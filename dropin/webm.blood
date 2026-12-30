@@ -451,20 +451,24 @@ priv fn webm_tags(mut all: std.bytes.Bytes, tags: Vec<(str, str)>, number: u64, 
 
 /// Read the neighbouring packets together. A file containing two hours of Opus
 /// can have 360,000 packets with only a few hundred bytes apiece.
-priv struct WebBuffer {
+struct WebBuffer {
     from: u64 = 0
     data: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-priv fn WebBuffer.append_block(mut b: WebBuffer, fd: std.os.Fd, mut c: mkv.Cluster, k: WebBlock, track: u8, padding: u64, duration: u64) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
-    let size = k.size.to_u64()
-    if k.pos < b.from || k.pos + size > b.from + b.data.len() {
-        b.from = k.pos
+fn WebBuffer.load(mut b: WebBuffer, fd: std.os.Fd, pos: u64, size: u64) -> u64 needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    if pos < b.from || pos + size > b.from + b.data.len() {
+        b.from = pos
         b.data.clear()
         let got = std.sys.Fs.read_at(fd, b.from, std.num.max(size, 262144), mut b.data)?
         if got < size { fail hand("an input became shorter while it was read") }
     }
-    let at = k.pos - b.from
+    pos - b.from
+}
+
+priv fn WebBuffer.append_block(mut b: WebBuffer, fd: std.os.Fd, mut c: mkv.Cluster, k: WebBlock, track: u8, padding: u64, duration: u64) needs { std.sys.Fs } fails { Hand, std.sys.IoError } {
+    let size = k.size.to_u64()
+    let at = b.load(fd, k.pos, size)?
     c.add(track, k.time, k.key, b.data.view_range(at, at + size), padding, duration)
 }
 

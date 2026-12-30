@@ -258,7 +258,7 @@ priv fn check_early(mut c: Command, format: str) fails { Hand } {
         "gif" => "f c ss t to an sn dn loop filter"
         "rawvideo" | "yuv4mpegpipe" => "f c ss t to map an sn dn frames filter pix_fmt"
         "mp3" => "f c ss t to map vn sn dn ar ac b q filter threads"
-        _ => "f c ss t to map vn sn dn ar ac b filter compression_level threads"
+        _ => if format == "opus" && out.copies("a") { "f c map vn sn dn movflags" } else { "f c ss t to map vn sn dn ar ac b filter compression_level threads" }
     }
     let known = names.split(" ")
     for g in out.given { if !known.contains(g.name) { fail hand("the option ${g.written} for the output is not used for $format here") } }
@@ -310,6 +310,11 @@ priv fn is_sound(name: str) -> bool { "mp3 wav flac m4a opus ogg oga ac3 dts aac
 
 /// Finds the job that fits and lets it make the new file under the name `place`.
 pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web } fails { Hand } {
+    if format == "opus" && c.outputs[0].copies("a") {
+        ask(s.wish, "copy")?
+        what = "copied"
+        return opus_copy_job(mut c, place, pulse)?
+    }
     // A working encoder is useful on its own even when the installed
     // comparator would normally win on listening or image quality.
     let lossy = format == "mp3" || format == "opus" || (format == "image2" && ending_of(c.outputs[0].name) == "webp")

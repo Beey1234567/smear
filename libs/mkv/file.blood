@@ -240,7 +240,9 @@ fn open_segment(mut f: File, mut w: Window, fd: std.os.Fd) -> (u64, u64) needs {
     if !s.unknown && !s.fits(size) { f.incomplete = true }
     if s.fits(size) {
         end = s.end()
-        f.another = w.element(fd, end)? is .Some(x) && x.id == EBML
+        // A strict copy must account for the entire input, not just
+        // the first segment (including when a second EBML header is absent).
+        f.another = (f.wish == .Webm && end != size) || (w.element(fd, end)? is .Some(x) && x.id == EBML)
     }
     (s.at, end)
 }
@@ -295,6 +297,7 @@ fn read_segment(mut f: File, mut w: Window, fd: std.os.Fd, from: u64, end: u64, 
         }
         if e.id == CLUSTER {
             if f.tracks.is_empty() {
+                if f.wish == .Webm { fail mp4.Bad { why: "WebM copy needs the tracks before the clusters" } }
                 // The list of tracks can stand behind the clusters.
                 if find_later(mut w, fd, e, end)? is .Some(x) { read_tracks(mut f, fd, x)? }
                 if f.tracks.is_empty() { fail mp4.Bad { why: "the file has no list of tracks" } }
@@ -315,6 +318,9 @@ fn read_segment(mut f: File, mut w: Window, fd: std.os.Fd, from: u64, end: u64, 
             // An unknown element is fine if something known comes behind it. Otherwise it is no element.
             at = pass_damage(mut f, mut w, fd, at, end)?
             continue
+        }
+        if f.wish == .Webm && ((e.id == INFO && have_info) || (e.id == TRACKS && !f.tracks.is_empty())) {
+            fail mp4.Bad { why: "WebM copy needs a single set of headers" }
         }
         if e.id == INFO && !have_info {
             read_info(mut f, fd, e)?
@@ -353,6 +359,9 @@ fn find_later(mut w: Window, fd: std.os.Fd, e: Element, end: u64) -> Option<Elem
 /// Finds the next cluster behind bytes that cannot be read, or the headers if they are not read yet, and
 /// gives its place or `end`.
 fn pass_damage(mut f: File, mut w: Window, fd: std.os.Fd, at: u64, end: u64) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    // A strict copy cannot recover across a gap. Do not scan the rest
+    // of a possibly very large damaged recording for a new sync point.
+    if f.wish == .Webm { fail mp4.Bad { why: "damaged WebM element" } }
     let from = at + 1
     while from < end && end - from > HEADER {
         w.load(fd, from, HEADER + 1)?
