@@ -50,6 +50,8 @@ pub struct Finish {
     pub w: u64
     pub h: u64
     pub filter: scale.Filter = .Bicubic
+    /// Input chroma for RGB48. None keeps the traditional centred pairs.
+    pub rgb48_chroma: Option<scale.Place> = .None
     /// The quantiser of JPEG as ffmpeg counts it, from 2 to 31; for WebP the quality, and none for lossless.
     pub q: u64 = 2
     pub lossless: bool = false
@@ -181,11 +183,13 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
             } else if to.paper == .Plain && to.pixels == .Gray {
                 if resized { p.scalers.push(scale.Scaler.new(if from.depth > 8 { .Gray10le } else { .Gray }, (from.w, from.h), (to.w, to.h), to.filter, .Left)?) }
             } else if from.rare() {
-                // Two pixels share a colour unless a GIF is made smaller. Rows of colour that are missing are made by the filter: so does ffmpeg with 10 bits.
-                p.pairs = to.paper == .Png || to.paper == .Plain || !resized
+                // RGB48 uses centred pairs unless the width is odd, when every pixel gets a colour.
+                p.pairs = if to.rgb48_chroma is .Some(_) { to.w % 2 == 0 } else { to.paper == .Png || to.paper == .Plain || !resized }
                 let kind: scale.Format = if from.depth > 8 { .Gray10le } else { .Gray }
                 p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
-                p.scalers.push(scale.Scaler.new(kind, (from.w / 2, if from.tall { from.h } else { from.h / 2 }), (if p.pairs { (to.w + 1) / 2 } else { to.w }, to.h), to.filter, .Left)?)
+                let chroma = (from.w / 2, if from.tall { from.h } else { from.h / 2 })
+                let across = if p.pairs { (to.w + 1) / 2 } else { to.w }
+                p.scalers.push(scale.Scaler.new(kind, chroma, (across, to.h), to.filter, .Centre, to.rgb48_chroma == .Some(.Left))?)
             } else if resized {
                 // Colour goes to the size of the pixels in one step.
                 p.scalers.push(scale.Scaler.new(.Gray, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
@@ -805,20 +809,28 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             if paper == .Jpeg && q is .None { to.q = 0 }
             if c.leftover() is .Some(z) { fail hand("$z is not used for pictures here") }
             what = "film to ${usual}"
-            let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
+            let film = Film.open(c.inputs[0].name, move movie, track, step, others, true)?
+            let shown = film.rotation.display(film.sheet)
+            // FFmpeg 9.1 honours the input chroma location when making RGB48, after any display rotation.
+            if !many && paper == .Png && shown.depth == 10 && !shown.tall {
+                let codec = film.movie.tracks[film.track].codec
+                if (codec == "h264" || codec == "hevc") && installed_timing() == .Nearest {
+                    to.rgb48_chroma = match film.looks.chroma_location { 0 => .Some(.Left), 1 => .Some(.Centre), _ => .None }
+                }
+            }
             // Without a rate ffmpeg keeps the usual distance between pictures, and may repeat or leave out some.
             if f.rate is .None && film.step is .None && most != .Some(1) { fail hand("the pictures of the film come at uneven times") }
-            let (x, y) = f.size_for(film.sheet.w, film.sheet.h)?
+            let (x, y) = f.size_for(shown.w, shown.h)?
             to.w = x
             to.h = y
             let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most }
             film.check_part(part, mut wanted, false)?
-            to.pixel = new_pixel(film.sheet.pixel, film.sheet.w, film.sheet.h, x, y)
+            to.pixel = new_pixel(shown.pixel, shown.w, shown.h, x, y)
             if pulse.m.info {
                 let page = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, film.movie, input.size)? }
                 let from = page.lines[number].clone()
                 let rate = if f.rate is .Some((a, z)) { Rate { n: a, per: z } } else { from.usual }
-                let output = picture_page(from, page.tags, film.sheet, x, y, rate, usual, if paper == .Png { if film.sheet.depth > 8 { "rgb48be" } else { "rgb24" } } else if film.sheet.tall { "yuvj422p" } else { "yuvj420p" }, name)?
+                let output = picture_page(from, page.tags, shown, x, y, rate, usual, if paper == .Png { if shown.depth > 8 { "rgb48be" } else { "rgb24" } } else if shown.tall { "yuvj422p" } else { "yuvj420p" }, name)?
                 let map: Vec<str> = [turned_line(0, number, from.codec, usual)]
                 pulse.opening = Speech { inputs: [move page], output: move output, map: move map }.text(pulse.m)
             }
