@@ -184,7 +184,7 @@ priv fn TransportAudio.description(a: TransportAudio, path: str, size: u64) -> P
     // Like the TS probe, estimate the end from the last explicit PES time.
     let end = a.last + 1024 * 90000 / rate
     if a.end != 0 {
-        let o = opening_of(front_of(path, 3_000_000)?, true)?
+        let o = opening_of(front_of(path, 3_000_000)?, true, a.kinds[0] == .Audio)?
         let .Some(k) = o.looks else { fail odd }
         let .Some(r) = k.rate else { fail odd }
         if k.fields || r.n == 0 || 90000 * r.per % r.n != 0 { fail odd }

@@ -62,9 +62,9 @@ def check(tool, root):
     env.pop('FFREPORT', None)
     out, ref = root / 'out.wav', root / 'ref.wav'
 
-    def run(src, *opts, verbose=False, native=True, decoder=()):
+    def run(src, *opts, verbose=False, native=True, decoder=(), before=()):
         args = ['-nostdin', '-y', *(['-hide_banner'] if verbose else ['-v', 'error']),
-                '-i', src, *opts, out]
+                *before, '-i', src, *opts, out]
         calls.unlink(missing_ok=True)
         out.unlink(missing_ok=True)
         if not native and not verbose:
@@ -169,6 +169,14 @@ def check(tool, root):
                 bad = root / ('multiple.' + ext)
                 ff('-i', src, '-map', '0', '-map', '0:a', '-c', 'copy', bad)
                 run(bad, *speech, native=False)
+
+    # An audio PID can precede the video PID in the program map. Check
+    # both the verbose stream numbers and the output of an explicit map.
+    first = root / 'audio-first.ts'
+    ff('-i', root / 'aac-video.ts', '-map', '0:a', '-map', '0:v', '-c', 'copy', first)
+    run(first, '-map', '0:0', *speech, verbose=True)
+    run(first, '-map', '0:1', native=False)
+    run(first, before=('-sseof', '-1'), native=False)
 
     # Exercise multiple decoder work units, and a final AAC packet with
     # explicit DiscardPadding even on legacy FFmpeg installations.
