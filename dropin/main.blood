@@ -321,7 +321,7 @@ pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, 
     let w = if lossy && s.wish == .Best && s.named == "" && find_other(s) is .None { Wish.Standalone } else { s.wish }
     let sequence = sequence_kind(c, format)
     if sequence != "" {
-        what = "$sequence sequence to h264"
+        what = if c.inputs.len() == 1 { "$sequence sequence to h264" } else { "$sequence sequence and WAV to h264 and AAC" }
         return sequence_job(mut c, s, place, mut pulse, sequence)?
     }
     if format == "mov" && asks_prores(c.outputs[0]) { return prores_job(mut c, w, place, mut what, mut pulse)? }

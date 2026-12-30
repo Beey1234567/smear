@@ -2,7 +2,7 @@
 namespace dropin
 
 fn sequence_kind(c: Command, format: str) -> str {
-    if format != "mp4" || c.inputs.len() != 1 || numbered(c.inputs[0].name, 0) is .None { return "" }
+    if format != "mp4" || (c.inputs.len() != 1 && !sequence_with_sound(c)) || numbered(c.inputs[0].name, 0) is .None { return "" }
     match ending_of(c.inputs[0].name) { "png" => "PNG", "jpg" | "jpeg" => "JPEG", _ => "" }
 }
 
@@ -65,7 +65,7 @@ priv fn feed_sequence(files: Vec<str>, frame: SequenceFrame, p: Plan, tray: Tray
     }
 }
 
-priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str) -> Told needs { std.sys.Fs } fails { Hand } {
+priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str, sound: Option<Soundtrack>, samples: u64) -> Told needs { std.sys.Fs } fails { Hand } {
     let (scale, d) = movie_ticks(p.rate)
     let n = roll.packets.len()
     let packets: Vec<mp4.Packet> = Vec.with_capacity(n)
@@ -76,15 +76,23 @@ priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str) -> Told needs 
         at += x.size
     }
     let entry = mp4.video_entry(roll.mark, roll.setup, p.w, p.h, 1, 1)
-    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: p.w, height: p.h, entries: [move entry] }])
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: p.w, height: p.h, entries: [move entry] }]
     let (fd, input) = open_plain(path)?
     std.sys.Fs.close_quiet(move fd)
     try {
-        // Round up to movie ticks so the edit cannot clip the last sample.
-        let edit = mp4.Edit { length: (n * d * 1000 + scale - 1) / scale, start: (roll.delay * d).to_i64(), rate: 0x10000 }
-        let take = mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [edit] }
-        mp4.write_file([move input], m, [move take], mp4.Look { timescale: 1000 }, place)?
-        Told { format: "mp4", frames: .Some(n), video: roll.bytes, size: size_of_new(place)?, until: .Some(mp4.scale((n - 1) * d, 1_000_000, scale)?) }
+        // Both movie clocks divide evenly into the chosen time base.
+        let timescale = if sound is .Some(t) { t.timescale } else { scale }
+        let edit = mp4.Edit { length: mp4.scale(n * d, timescale, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }
+        let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [edit] }]
+        let inputs: Vec<mp4.Input> = [move input]
+        let told = Told { format: "mp4", frames: .Some(n), video: roll.bytes, until: .Some(mp4.scale((n - 1) * d, 1_000_000, scale)?) }
+        if sound is .Some(t) {
+            let audio = t.track("$place.sound", samples, mut told)?
+            audio.append(mut tracks, mut takes, mut inputs)
+        }
+        mp4.write_file(inputs, mp4.Movie.made(tracks), move takes, mp4.Look { timescale, turns: sound is .Some(_) }, place)?
+        told.size = size_of_new(place)?
+        told
     } catch {
         mp4.Bad { why } => fail hand(why)
         std.sys.IoError { .. } => fail hand("the new film cannot be written")
@@ -102,6 +110,7 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
         if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
         pulse.closing = "[mp4 @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
     }
+    let sound = sequence_sound(mut c, s.wish, rate)?
     if c.leftover() is .Some(x) { fail hand("$x is not used for picture sequences") }
     ask(s.wish, "$kind sequence to h264")?
     let (steps, speed) = r.plan(s.wish, rate, 0)?
@@ -130,7 +139,9 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
         let to = Line { kind: .Video, codec: "h264", tag: "(avc1 / 0x31637661)", looks: "yuv420p($output_colours), $size", mean: rate, units: Rate { n: movie_ticks(rate).0 } }
         let input = Page { format: "image2", name: c.inputs[0].name.clone(), long: long_text(.Some(us), .Some(0), .None), lines: [move from] }
         let output = Page { format: "mp4", name: c.outputs[0].name.clone(), lines: [move to] }
-        pulse.opening = Speech { inputs: [move input], output: move output, map: [turned_line(0, 0, codec, "h264")] }.text(pulse.m)
+        let speech = Speech { inputs: [move input], output: move output, map: [turned_line(0, 0, codec, "h264")] }
+        if sound is .Some(t) { t.describe(mut speech)? }
+        pulse.opening = speech.text(pulse.m)
     }
     // The setting for films, a little higher to keep the size close to libx264 on RGB sequences.
     let quality = std.num.min(steps + 0.3, 51.0)
@@ -144,15 +155,16 @@ pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse, ki
     if (try std.sys.Fs.stat(path)) is .Ok(_) { fail hand("the work file already exists") }
     let tray = Tray.new(Chain.new(w, h, [1, 1]))
     defer std.sys.Fs.remove(path) ?? ()
-    let (sent, made) = scope {
+    let (sent, made, sung) = scope {
         let encoder = fork { try p.run(tray, path) }
+        let singer = fork { try { if sound is .Some(t) { t.encode("$place.sound")? } else { 0u64 } } }
         let result = try feed_sequence(files, frame, p, tray, mut pulse)
         std.sync.Channel.close(tray.canvases)
-        (move result, encoder.join_ok())
+        (move result, encoder.join_ok(), singer.join_ok())
     }
     tray.close()
     sent?
     let roll = made?
     if roll.packets.len() != files.len() { fail hand("the encoder gave the wrong number of pictures") }
-    pack_sequence(p, roll, path, place)?
+    pack_sequence(p, roll, path, place, sound, sung?)?
 }
