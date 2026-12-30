@@ -43,6 +43,53 @@ test "the yt-dlp merger gives literal file names and asks for repeated lines" {
     assert c.leftover() is .None
 }
 
+test "yt-dlp faststart belongs to the output muxer, not the input or suffix" {
+    let c = Command.read(line("-y -loglevel repeat+info -i file:song.m4a -vn -acodec libopus -movflags +faststart file:out.opus"))?
+    let m = Manner.take(mut c)?
+    assert m.info && m.over == .Some(true)
+    assert c.inputs[0].filed && c.outputs[0].filed
+    let format = format_of(mut c.outputs[0])?
+    assert format == "opus"
+    check_early(mut c, format)?
+    assert c.outputs[0].is_on("vn")
+    assert c.outputs[0].take_for("c", "a") == .Some("libopus")
+    assert c.leftover() is .None
+
+    for tail in ["out.mp4", "out.mov", "out.m4a", "-f mp4 out.opus", "-f ipod out.wav", "-f opus out.m4a", "out.flac", "out.wav", "out.webm"] {
+        let job = Command.read(line("-i a -movflags faststart $tail"))?
+        let kind = format_of(mut job.outputs[0])?
+        check_early(mut job, kind)?
+        if kind == "mp4" || kind == "mov" || kind == "ipod" {
+            assert job.outputs[0].take("movflags", "") == .Some("faststart")
+        } else { assert !job.outputs[0].has("movflags") }
+        assert job.leftover() is .None
+    }
+    for text in ["-movflags +faststart -i a out.opus", "-i a -movflags +frag_keyframe out.opus",
+                 "-i a -movflags +faststart -shortest out.opus"] {
+        let job = Command.read(line(text))?
+        assert (try check_early(mut job, "opus")).is_err()
+    }
+}
+
+test "a dangling audio group is not rebound to the output, but global options still count" {
+    let c = Command.read(line("-i file:song.m4a file:after.m4a -vn -y -acodec copy -loglevel repeat+info"))?
+    let m = Manner.take(mut c)?
+    assert m.info && m.over == .Some(true)
+    let format = format_of(mut c.outputs[0])?
+    check_early(mut c, format)?
+    assert c.trailing.len() == 2
+    assert c.outputs[0].given.is_empty() && !c.outputs[0].copies("a")
+    let next = Command.read(line("-i a first.m4a -vn -acodec copy second.m4a"))?
+    assert next.trailing.is_empty() && next.outputs[0].given.is_empty()
+    assert next.outputs[1].is_on("vn") && next.outputs[1].copies("a")
+    let input = Command.read(line("-i a first.m4a -vn -i b"))?
+    assert input.trailing.is_empty() && input.inputs[1].is_on("vn")
+    for text in ["-i a -vn", "first.m4a -i a -vn", "-i a -i b out.m4a -vn", "-i a first.m4a second.m4a -vn",
+                 "-i a out.m4a -t 1", "-i a out.m4a -acodec", "-i a out.m4a -vn -unknown"] {
+        assert refusal(text) != ""
+    }
+}
+
 test "a file prefix cannot introduce a pipe or another protocol" {
     for name in ["file:", "file:-", "file:pipe:0", "file:file:a", "file:http://x/a", "file://host/a"] {
         assert refusal("-i $name out") != ""
@@ -174,22 +221,35 @@ test "MP3 quality is stream specific and independent of bitrate" {
     assert c.leftover() == .Some("-q:v")
 }
 
+test "recognize rounding by the release banner across vector boundaries" {
+    assert mux_timing(b"9.1\x009.1.4\x009.1.6\x00") == .Truncate
+    assert mux_timing(b"FFmpeg version 9.10\x00") == .Truncate
+    for i in 0..66 {
+        for text in ["FFmpeg version 9.1\x00", "%s version %s\x009.1\x00"] {
+            let d = Vec.filled(i, 0u8)
+            let banner: [u8] = text
+            d.push_bytes(banner)
+            assert mux_timing(d) == .Nearest
+        }
+    }
+}
+
 test "only older FFmpeg versions request a complete final AAC packet" {
-    assert legacy_aac(b"libavformat.so.60")
-    assert legacy_aac(b"av/bin/libavformat.61.dylib")
-    assert legacy_aac(b"FFmpeg version 6.1.1-static")
-    assert !legacy_aac(b"libavformat.63.dylib")
-    assert !legacy_aac(b"FFmpeg version 9.0.2")
-    assert !legacy_aac(b"")
+    assert mux_timing(b"libavformat.so.60") == .Legacy
+    assert mux_timing(b"av/bin/libavformat.61.dylib") == .Legacy
+    assert mux_timing(b"FFmpeg version 6.1.1-static") == .Legacy
+    assert mux_timing(b"libavformat.63.dylib") == .Truncate
+    assert mux_timing(b"FFmpeg version 9.0.2") == .Truncate
+    assert mux_timing(b"") == .Truncate
     for i in 0..66 {
         let d = Vec.filled(i, 0u8)
         d.push_bytes(b"FFmpeg version 9.1 libavformat.so.63")
-        assert !legacy_aac(d)
+        assert mux_timing(d) == .Truncate
         d.push_bytes(b"libavformat.so.61")
-        assert legacy_aac(d)
+        assert mux_timing(d) == .Legacy
         let tail = Vec.filled(i, 0u8)
         tail.push_bytes(b"FFmpeg version 7.")
-        assert legacy_aac(tail)
+        assert mux_timing(tail) == .Legacy
     }
 }
 
@@ -613,6 +673,17 @@ priv fn timed_blocks(times: Vec<u64>) -> mkv.File needs { std.sys.Fs } fails { m
     mkv.File.read(fd, .Webm)?
 }
 
+test "WebM default duration rounding changes the end tag without moving frames" {
+    provide { std.sys.MemFs } {
+        let f = timed_blocks([0, 42, 83])?
+        f.tracks[0].step = 41_666_666
+        let earlier = web_blocks(f, 0, true, .Truncate)?
+        let later = web_blocks(f, 0, true, .Nearest)?
+        assert earlier.end == 124 && later.end == 125
+        for i in 0..3 { assert earlier.blocks[i].time == later.blocks[i].time }
+    }
+}
+
 test "missing WebM frame duration needs one rate and consistent rounding" {
     provide { std.sys.MemFs } {
         for (n, d) in [(24u64, 1u64), (24000, 1001), (25, 1), (30, 1), (30000, 1001), (50, 1), (60, 1), (60000, 1001)] {
@@ -734,4 +805,14 @@ test "legacy Matroska moves video by one rounded AAC delay, not two" {
         assert video.blocks[0].time == shift && video.end == audio.end
         assert audio.blocks[0].time == 0 && audio.delay == 0 && audio.padding == 0
     }
+}
+
+test "legacy WebM preserves the Opus trim when rebasing a separate audio input" {
+    let video = WebTrack { codec: "V_VP9", end: 41, blocks: [WebBlock { pos: 0, time: 0, size: 1, key: true }] }
+    let audio = WebTrack { codec: "A_OPUS", delay: 6_500_000, padding: 5_000_000, end: 41,
+        blocks: [WebBlock { pos: i, time: i, size: 1, key: true } for i in [0u64, 21]] }
+    legacy_matroska(mut video, mut audio)?
+    assert video.blocks[0].time == 0 && video.end == 41
+    assert audio.blocks[0].time == 7 && audio.blocks[1].time == 28 && audio.end == 48
+    assert audio.delay == 6_500_000 && audio.padding == 5_000_000
 }

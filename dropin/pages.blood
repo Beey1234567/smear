@@ -537,7 +537,7 @@ priv const DTS_RATES: [u64; 25] = [
 priv const AC3_RATES: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
 
 /// The name and the text of the comments in the second packet of Ogg, for Opus (RFC 7845, 5.2) and Vorbis (Vorbis I, 5).
-priv fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
+fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
     let odd = hand("the comments of the input are of a rare kind")
     let at = std.num.min(std.bytes.find(d, 0, d.len(), "OpusTags"), std.bytes.find(d, 0, d.len(), b"\x03vorbis"))
     if at + 16 > d.len() { fail odd }
@@ -546,7 +546,7 @@ priv fn comments_of_ogg(d: [u8]) -> Vec<(str, str)> fails { Hand } {
     let r = std.bytes.Reader.new(d[from..])
     let vendor = r.u32_le() ?? 0
     if r.skip(vendor.to_u64()) is .None { fail odd }
-    let count = r.u32_le() ?? 0
+    let .Some(count) = r.u32_le() else { fail odd }
     let out: Vec<(str, str)> = []
     for _ in 0..count {
         let .Some(n) = r.u32_le() else { fail odd }

@@ -139,7 +139,7 @@ priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool) -> Ready need
     let m = Manner.take(mut c)?
     if c.outputs.len() != 1 { fail hand("there is more than one output") }
     let format = format_of(mut c.outputs[0])?
-    check_early(c, format)?
+    check_early(mut c, format)?
     if m.info {
         // The description shows the names as they were given.
         for p in c.inputs {
@@ -221,13 +221,31 @@ priv fn do_it(s: Setting, mut x: Ready, note: dropin.system.Note) -> str needs {
     }
     if batch is .Some(b) { b.forget() }
     let told = r?
+    if x.m.warnings && !x.c.trailing.is_empty() { std.sys.Stdio.eprintln("Trailing option(s) found in the command: may be ignored.") }
     told.more = "${told.more}${pulse.closing}"
     told.show(x.m, (std.perf.now_ns() - x.begun).to_f64() / 1e9)
     what
 }
 
 /// Which options a job for this format could use at all. What is not among them ends here, before any file is opened; [[Command.leftover]] asks once more at the end.
-priv fn check_early(c: Command, format: str) fails { Hand } {
+priv fn check_early(mut c: Command, format: str) fails { Hand } {
+    let movie = format == "mp4" || format == "mov" || format == "ipod"
+    for g in c.trailing {
+        if g.faststart() && !movie { continue }
+        if g.name == "vn" && "ipod opus wav flac mp3".split(" ").contains(format) { continue }
+        if g.name == "c" && ((format == "ipod" && g.value == "copy") || (format == "opus" && g.value == "libopus")) { continue }
+        fail hand("the option ${g.written} stands behind the last file")
+    }
+    // yt-dlp supplies +faststart to every muxer. Only MOV-family jobs
+    // should see it; keep the original argument bytes intact for handoff.
+    if !movie {
+        for i in 0..c.outputs[0].given.len() {
+            if c.outputs[0].given[i].faststart() {
+                let _ = c.outputs[0].given.try_remove(i)
+                break
+            }
+        }
+    }
     let out = c.outputs[0]
     let copied = out.copies("v") && out.copies("a")
     let names = match format {
@@ -240,7 +258,7 @@ priv fn check_early(c: Command, format: str) fails { Hand } {
         "gif" => "f c ss t to an sn dn loop filter"
         "rawvideo" | "yuv4mpegpipe" => "f c ss t to map an sn dn frames filter pix_fmt"
         "mp3" => "f c ss t to map vn sn dn ar ac b q filter threads"
-        _ => "f c ss t to map vn sn dn ar ac b filter compression_level threads"
+        _ => if format == "opus" && out.copies("a") { "f c map vn sn dn movflags" } else { "f c ss t to map vn sn dn ar ac b filter compression_level threads" }
     }
     let known = names.split(" ")
     for g in out.given { if !known.contains(g.name) { fail hand("the option ${g.written} for the output is not used for $format here") } }
@@ -292,6 +310,11 @@ priv fn is_sound(name: str) -> bool { "mp3 wav flac m4a opus ogg oga ac3 dts aac
 
 /// Finds the job that fits and lets it make the new file under the name `place`.
 pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web } fails { Hand } {
+    if format == "opus" && c.outputs[0].copies("a") {
+        ask(s.wish, "copy")?
+        what = "copied"
+        return opus_copy_job(mut c, place, pulse)?
+    }
     // A working encoder is useful on its own even when the installed
     // comparator would normally win on listening or image quality.
     let lossy = format == "mp3" || format == "opus" || (format == "image2" && ending_of(c.outputs[0].name) == "webp")
