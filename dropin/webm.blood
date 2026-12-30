@@ -224,6 +224,45 @@ priv fn web_movie(m: mp4.Movie, path: str, matroska: bool) -> (Page, WebTrack) n
     (move page, WebTrack { codec: move codec, blocks: move blocks, setup: move setup, bytes, step, end })
 }
 
+/// Samples cut by the edit beyond any trim already in the last table entry.
+/// The edit uses movie ticks. The media duration uses exact sample ticks.
+priv fn aac_cut(t: mp4.Track, scale: u64, ticks: u64, last: u64, fragmented: bool = false) -> u64 fails { Hand, mp4.Bad } {
+    let odd = hand("the AAC edit does not identify a safe end inside the last packet")
+    if t.edits.is_empty() { return 0 }
+    let e = t.edits[0]
+    if e.rate != 0x10000 || scale == 0 { fail odd }
+    if fragmented && e.length == 0 { return 0 }
+    let rate = t.timescale
+    let start = e.start.to_u64()
+    let shown = ticks - start
+    let length = mp4.scale(shown, scale, rate)?
+    let given = e.length
+    if !fragmented {
+        let before = ticks - last
+        if given == 0 || t.duration <= before || t.duration > ticks { fail odd }
+        // At most mp4.MOST packets of 1024 samples times a 32-bit movie scale.
+        let movie = (t.duration - start) * scale
+        if given > (movie + rate - 1) / rate { fail odd }
+        if t.duration < ticks || last < 1024 {
+            // A shortened media duration already accounts for the cut.
+            // Allow rounding in either direction, but never omit a packet.
+            if (last < 1024 && t.duration != ticks) || given < movie / rate ||
+               mp4.scale(given, rate, scale)? <= before - start { fail odd }
+            return ticks - t.duration
+        }
+        // No sample-accurate duration to disambiguate a partial tick.
+        if given < length && (given == movie / rate || given * rate % scale != 0) { fail odd }
+    }
+    // The edit can end inside of the last packet, whose table entry still has the whole 1024 samples.
+    let cut = 0u64
+    if given != length && given != length + 1 {
+        let kept = mp4.scale(given, rate, scale)?
+        if fragmented || kept >= shown || shown - kept >= last { fail odd }
+        cut = shown - kept
+    }
+    cut
+}
+
 /// AAC-LC has 1024 samples per packet. Matroska keeps the decoder
 /// priming in CodecDelay and trims a partial final packet with DiscardPadding.
 priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails { Hand, mp4.Bad } {
@@ -258,17 +297,7 @@ priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails
     }
     if track.blocks.len() != count || ticks <= edit.to_u64() { fail odd }
     let shown = ticks - edit.to_u64()
-    // The edit can end inside of the last packet, whose table entry still has the whole 1024 samples.
-    let cut = 0u64
-    if !t.edits.is_empty() && t.edits[0].length != 0 {
-        let length = mp4.scale(shown, m.timescale, rate)?
-        let given = t.edits[0].length
-        if given != length && given != length + 1 {
-            let kept = mp4.scale(given, rate, m.timescale)?
-            if m.has_moofs || kept >= shown || shown - kept >= last { fail odd }
-            cut = shown - kept
-        }
-    }
+    let cut = aac_cut(t, m.timescale, ticks, last, m.has_moofs)?
     // A short fragment specifies a duration only. In a flat MP4 the
     // sample table also signals how many decoded samples to discard.
     if !m.has_moofs { track.padding = mp4.scale(1024 - last + cut, 1_000_000_000, rate)? }
