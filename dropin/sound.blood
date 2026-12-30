@@ -246,7 +246,7 @@ priv fn look_at_opus(path: str, fd: std.os.Fd) -> Source needs { std.sys.Fs } fa
 }
 
 /// Reads the whole index of the sound. This takes time with long files, so it comes when nothing else speaks against the job; and it comes before anything is written.
-fn Source.check(s: Source) needs { std.sys.Fs } fails { Hand } {
+fn Source.check(s: Source, from: u64 = 0) needs { std.sys.Fs } fails { Hand } {
     let path = s.path.clone()
     let (rate, channels) = match s.coding {
         .Mp3 => {
@@ -278,6 +278,11 @@ fn Source.check(s: Source) needs { std.sys.Fs } fails { Hand } {
                 aac.Refused { why } => fail hand("$path: $why")
                 mp4.Bad { why } => fail hand("$path: $why")
             }
+            // A movie can outlast its sound. Refuse an empty tail before
+            // announcing the output, even if a decoder keeps packet padding.
+            let heard: u64 = 0
+            for (a, b) in x.pieces { heard += b - a }
+            if from >= heard { fail hand("the part begins behind the end of the sound") }
             (x.rate, x.channels)
         }
         .Vorbis => {
@@ -723,6 +728,14 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if s.coding == .Aac && depth == 24 { fail hand("AAC to 24-bit PCM") }
     // The part and the changes.
     let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    let ready: Option<Page> = .None
+    if c.inputs[0].take("sseof", "") is .Some(value) {
+        if s.coding != .Wav && s.coding != .Aac { fail hand("-sseof for ${s.coding.name()}") }
+        if part.late && g.rate != s.rate { fail hand("-sseof with an end after resampling") }
+        let page = page_of_sound(s, c.inputs[0].name, false)?
+        part.seek = .Some(seek_from_end(value, page.us)?)
+        ready = .Some(move page)
+    }
     if s.jumps && (part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_)) { fail hand("the times of the sound jump") }
     // ffmpeg begins at the first key picture then, and the sound in front of it is lost.
     if part.seek is .Some(at) { if at < s.pictures { fail hand("the start lies in front of the first picture") } }
@@ -733,6 +746,9 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     let count = if change.late { g.rate } else { s.rate }
     change.from = samples_of(from, count)
     if part.long is .Some(us) { change.long = .Some(samples_of(us, count)) }
+    if ready is .Some(page) {
+        if change.long == .Some(0) || change.from >= samples_of(page.us ?? 0, count) { fail hand("-sseof leaves no samples") }
+    }
     if c.outputs[0].take_for("filter", "a") is .Some(f) {
         let (name, value) = split_at(f, "=")
         if format == "null" && f == "volumedetect" { measured = true }
@@ -780,8 +796,12 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if s.tags.odd.contains("text") || s.tags.odd.contains("LANGUAGE") || s.tags.odd.contains("ENCODED") || s.tags.odd.contains("TLAN") || s.tags.odd.contains("TENC") || s.tags.odd.contains("note") { fail hand("the input has ${s.tags.odd}") }
     what = "${s.coding.name()} to ${coding.name()}"
     judge(w, s, change, g)?
-    // decode_track checks the chosen index and format before writing its intermediate.
-    if s.coding == .Aac { g.whole_end = whole_aac_packet() } else { s.check()? }
+    if s.coding == .Aac {
+        // decode_track validates the index. A seek from the movie end
+        // also needs the selected track's length before packet padding.
+        if ready is .Some(_) { s.check(change.from)? }
+        g.whole_end = whole_aac_packet()
+    } else { s.check()? }
     // ffmpeg would take 32 bits from a source in floating point.
     let late = if coding == .Flac && g.depth == 24 && !(s.depth == 24 && s.rate == g.rate && s.channels == g.channels && change.gain is .None) { "[flac @ 0x0] encoding as 24 bits-per-sample, more is considered experimental. Add -strict experimental if you want to encode more than 24 bits-per-sample\n" } else { "" }
     // Files without a head do not say how long they are, and WAV files not always where their channels belong.
@@ -789,7 +809,7 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if p.m.warnings && !p.m.info { std.sys.Stdio.write_err_bytes("$front$late") ?? () }
     let opening = ""
     if p.m.info {
-        let page = page_of_sound(s, if c.piped { c.called } else { c.inputs[0].name }, c.flows)?
+        let page = if ready is .Some(x) { x.clone() } else { page_of_sound(s, if c.piped { c.called } else { c.inputs[0].name }, c.flows)? }
         if page.us is .Some(us) { if (mp4.scale(change.from, 1_000_000, count) ?? 0) >= us { fail hand("the part begins behind the end of ${s.path}") } }
         let stream = s.track
         let from = page.lines[stream].clone()
