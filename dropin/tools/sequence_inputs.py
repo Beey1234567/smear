@@ -87,6 +87,13 @@ def check(tool):
         if "-movflags" in args:
             data = movie.read_bytes()
             assert data.index(b"moov") < data.index(b"mdat")
+        if rate == 25 and not jpeg:
+            # Adding soundtrack support must not change the movie clock
+            # for ordinary video-only PNG sequences.
+            data = movie.read_bytes()
+            mvhd = data.index(b"mvhd")
+            clock = mvhd + (24 if data[mvhd + 4] == 1 else 16)
+            assert int.from_bytes(data[clock:clock+4], "big") == 1000
         ff(*args[:-1], "reference.mp4")
         (a, ours), (b, ref) = [decoded(m, Fraction(rate), count, jpeg) for m in (movie, "reference.mp4")]
         assert a == b, (args, a, b)

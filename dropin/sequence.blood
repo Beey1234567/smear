@@ -80,8 +80,10 @@ priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str, sound: Option<
     let (fd, input) = open_plain(path)?
     std.sys.Fs.close_quiet(move fd)
     try {
-        // Both movie clocks divide evenly into the chosen time base.
-        let timescale = if sound is .Some(t) { t.timescale } else { scale }
+        // Keep the existing millisecond movie clock when it can represent
+        // the whole video exactly. A rounded edit can cut the final frame short.
+        let unit = scale / mp4.gcd(scale, 1000)
+        let timescale = if sound is .Some(t) { t.timescale } else if n * d % unit == 0 { 1000u64 } else { scale }
         let edit = mp4.Edit { length: mp4.scale(n * d, timescale, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }
         let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [edit] }]
         let inputs: Vec<mp4.Input> = [move input]
