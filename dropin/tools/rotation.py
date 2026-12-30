@@ -87,7 +87,9 @@ def check(tool, root):
         rotate(angle)
         compare(f"r{angle}.mp4", (640, 360) if angle == 180 else (360, 640), info=angle == 90)
     compare("r90.mp4", (180, 320), "-vf", "scale=iw/2:ih/2", minimum=35)
-    compare("r90.mp4", (200, 160), "-vf", "scale=200:160", minimum=35)
+    compare("r90.mp4", (200, 160), "-vf", "scale=200:160", minimum=40)
+    compare("r90.mp4", (201, 157), "-vf", "scale=201:157", minimum=40)
+    compare("r270.mp4", (391, 711), "-vf", "scale=391:711", minimum=40)
     compare("r270.mp4", (144, 256), "-vf", "scale=144:-2", "-q:v", "2", ext="jpg", minimum=30)
     compare("r180.mp4", (640, 360), "-q:v", "3", ext="jpg", minimum=35)
 

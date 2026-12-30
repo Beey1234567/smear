@@ -52,8 +52,8 @@ pub struct Finish {
     pub w: u64
     pub h: u64
     pub filter: scale.Filter = .Bicubic
-    /// Input chroma for RGB48. None keeps the traditional centred pairs.
-    pub rgb48_chroma: Option<scale.Place> = .None
+    /// Input chroma when converting to RGB. None keeps the traditional centred pairs.
+    pub rgb_chroma: Option<scale.Place> = .None
     /// The quantiser of JPEG as ffmpeg counts it, from 2 to 31; for WebP the quality, and none for lossless.
     pub q: u64 = 2
     pub lossless: bool = false
@@ -184,19 +184,15 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
                 if resized { p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Centre)?) }
             } else if to.paper == .Plain && to.pixels == .Gray {
                 if resized { p.scalers.push(scale.Scaler.new(if from.depth > 8 { .Gray10le } else { .Gray }, (from.w, from.h), (to.w, to.h), to.filter, .Left)?) }
-            } else if from.rare() {
-                // RGB48 uses centred pairs unless the width is odd, when every pixel gets a colour.
-                p.pairs = if to.rgb48_chroma is .Some(_) { to.w % 2 == 0 } else { to.paper == .Png || to.paper == .Plain || !resized }
+            } else if from.rare() || resized {
+                // Scale luma and chroma independently. Odd-width RGB output
+                // needs one chroma sample for every pixel.
+                p.pairs = if to.rgb_chroma is .Some(_) { to.w % 2 == 0 } else { to.paper == .Png || to.paper == .Plain || !resized }
                 let kind: scale.Format = if from.depth > 8 { .Gray10le } else { .Gray }
                 p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
                 let chroma = (from.w / 2, if from.tall { from.h } else { from.h / 2 })
                 let across = if p.pairs { (to.w + 1) / 2 } else { to.w }
-                p.scalers.push(scale.Scaler.new(kind, chroma, (across, to.h), to.filter, .Centre, to.rgb48_chroma == .Some(.Left))?)
-            } else if resized {
-                // Colour goes to the size of the pixels in one step.
-                p.scalers.push(scale.Scaler.new(.Gray, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
-                p.pairs = to.paper == .Png || to.paper == .Plain
-                p.scalers.push(scale.Scaler.new(.Gray, (from.w / 2, from.h / 2), (if p.pairs { (to.w + 1) / 2 } else { to.w }, to.h), to.filter, .Left)?)
+                p.scalers.push(scale.Scaler.new(kind, chroma, (across, to.h), to.filter, .Centre, to.rgb_chroma == .Some(.Left))?)
             }
         } else if from.full_jpeg() {
             if to.paper != .Png { fail hand("a gray or 4:4:4 JPEG becomes a file other than PNG") }
@@ -834,18 +830,22 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
             what = "film to ${usual}"
             let film = Film.open(c.inputs[0].name, move movie, track, step, others, true)?
             let shown = film.rotation.display(film.sheet)
-            // FFmpeg 9.1 honours the input chroma location when making RGB48, after any display rotation.
-            if !many && paper == .Png && shown.depth == 10 && !shown.tall {
-                let codec = film.movie.tracks[film.track].codec
-                if (codec == "h264" || codec == "hevc") && installed_timing() == .Nearest {
-                    to.rgb48_chroma = match film.looks.chroma_location { 0 => .Some(.Left), 1 => .Some(.Centre), _ => .None }
-                }
-            }
             // Without a rate ffmpeg keeps the usual distance between pictures, and may repeat or leave out some.
             if f.rate is .None && film.step is .None && most != .Some(1) { fail hand("the pictures of the film come at uneven times") }
             let (x, y) = f.size_for(shown.w, shown.h)?
             to.w = x
             to.h = y
+            // A plain 8-bit still bypasses the scaler. When scaling to
+            // RGB, newer FFmpeg releases also honour left-sited 4:2:0.
+            let resized = shown.w != x || shown.h != y
+            if !many && paper == .Png && !shown.tall && (shown.depth == 10 || resized) {
+                let codec = film.movie.tracks[film.track].codec
+                if codec == "h264" || codec == "hevc" {
+                    if installed_timing() == .Nearest {
+                        to.rgb_chroma = match film.looks.chroma_location { 0 => .Some(.Left), 1 => .Some(.Centre), _ => .None }
+                    } else if resized && shown.depth == 8 { to.rgb_chroma = .Some(.Centre) }
+                }
+            }
             let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most }
             film.check_part(part, mut wanted, false)?
             to.pixel = new_pixel(shown.pixel, shown.w, shown.h, x, y)
