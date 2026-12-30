@@ -24,6 +24,7 @@ struct WebTrack {
     padding: u64 = 0
     channels: u64 = 0
     rate: u64 = 48_000
+    siting: [u64; 2] = [0; 2]
     /// End of the last packet in milliseconds, including the decoder delay.
     end: u64 = 0
 }
@@ -106,7 +107,7 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
     }
     let end = prev.to_u64() + length
     WebTrack { codec: t.codec_id.clone(), blocks: move blocks, setup: setup.to_vec(),
-               bytes, step: t.step, delay: t.delay, padding: t.drop_end, channels: t.channels, end }
+               bytes, step: t.step, delay: t.delay, padding: t.drop_end, channels: t.channels, siting: t.colour.siting, end }
 }
 
 /// Matroska permits in-band parameter sets. The array_completeness bit
@@ -407,6 +408,11 @@ priv fn webm_entry(t: WebTrack, l: Line, number: u64) -> std.bytes.Bytes fails {
         if k.steady { mkv.put_number(mut v, 0x9A, 2) }
         let c = std.bytes.Bytes.new()
         if k.matrix != 2 { mkv.put_number(mut c, 0x55B1, k.matrix) }
+        // VP9 can rely on the container to say where its chroma samples sit.
+        for i in 0..2u64 {
+            if t.siting[i] > 2 { fail hand("unknown WebM chroma siting") }
+            if t.siting[i] != 0 { mkv.put_number(mut c, 0x55B7 + i, t.siting[i]) }
+        }
         if k.primaries != 2 { mkv.put_number(mut c, 0x55BB, k.primaries) }
         if k.transfer != 2 { mkv.put_number(mut c, 0x55BA, k.transfer) }
         if k.full is .Some(full) { mkv.put_number(mut c, 0x55B9, if full { 2 } else { 1 }) }

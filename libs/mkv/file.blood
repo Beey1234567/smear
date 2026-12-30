@@ -35,6 +35,8 @@ pub struct Colour {
     primaries: u64 = 2
     /// 1 is the range of television, 2 the full range.
     range: u64 = 0
+    /// Horizontal and vertical ChromaSiting. 0 is unspecified, 1 collocated, 2 half a pixel away.
+    pub siting: [u64; 2] = [0; 2]
     max_cll: u64 = 0
     max_fall: u64 = 0
     /// Red, green, blue and white as x and y, then the highest and the lowest light.
@@ -580,6 +582,8 @@ fn read_colour(d: [u8], e: Element) -> Colour fails { mp4.Bad } {
     while next(d, mut at, e.end())? is .Some(x) {
         match x.id {
             0x55B1 => c.matrix = uint(d, x)?,
+            0x55B7 => c.siting[0] = uint(d, x)?,
+            0x55B8 => c.siting[1] = uint(d, x)?,
             0x55B9 => c.range = uint(d, x)?,
             0x55BA => c.transfer = uint(d, x)?,
             0x55BB => c.primaries = uint(d, x)?,
