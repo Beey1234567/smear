@@ -18,7 +18,7 @@ pub struct Source {
     pub tags: Tags
     /// Kinds of all its streams.
     pub kinds: Vec<Kind>
-    /// Absolute MP4 track index, not the ordinal among sound tracks.
+    /// Absolute input stream index, including any preceding video.
     pub track: u64 = 0
     /// The channels are not the usual ones for their number.
     pub odd_places: bool = false
@@ -26,6 +26,8 @@ pub struct Source {
     pub jumps: bool = false
     /// When the pictures beside the sound begin, in millionths of a second.
     pub pictures: u64 = 0
+    /// Whole-stream extraction from a packet container, not an MP4 edit list.
+    packets: Option<PacketAudio> = .None
 }
 
 /// Reads up to `n` bytes at `at`.
@@ -336,6 +338,9 @@ priv fn kind_name_of(depth: u64) -> str { match depth { 16 => "s16", 24 => "s24"
 
 /// Decodes the source into a WAV file, with at least the depth that is wanted.
 priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    if s.packets is .Some(p) && p.song is .Some(song) {
+        return decode_packets(s.path, song, exact || depth == 32, to)?
+    }
     let form = if exact || depth > 24 { "f32" } else { kind_name_of(depth) }
     provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
         match s.coding {
@@ -346,7 +351,7 @@ priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> 
             }
             .Opus => {
                 let told = answer_of("opus", opus.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
-                if !told.contains("\"bad_packets\":0,") { fail hand("${s.path} is damaged") }
+                if !told.contains("\"missing_samples\":0,\"bad_packets\":0,\"junk_bytes\":0}") { fail hand("${s.path} is damaged") }
                 if form == "f32" { 32 } else { depth }
             }
             .Aac => {
@@ -422,6 +427,9 @@ priv fn sound_steps(s: Source, c: Change, g: Goal, place: str, mut steps: u64) -
         let _ = decode(s, g.depth, s.rate != g.rate || s.channels != g.channels || c.gain is .Some(_), g.whole_end, name)?
     }
     let now = Middle.of(name)?
+    if s.packets is .Some(p) && (now.wav.frames != p.samples || now.wav.f.rate != s.rate || now.wav.f.channels != s.channels) {
+        fail hand("the decoded sound does not match the packet clock")
+    }
     if c.norm is .Some(settings) {
         let to = between(place, steps)
         steps += 1
@@ -671,9 +679,12 @@ fn mp3_quality(mut out: Part, bits: Option<str>) -> Option<u64> fails { Hand } {
 pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
     if c.inputs.len() != 1 { fail hand("sound is made from one input only") }
     // Chapters go into MP3 and MP4, not into WAV, FLAC or raw samples.
-    let mapped_wav = format == "wav" && c.outputs[0].has("map")
-    let s = if mapped_wav { read_sound(c.inputs[0].name, false, mut c.outputs[0])? }
-        else { look_at_sound(c.inputs[0].name, format == "mp3" || format == "ipod" || format == "mp4" || format == "opus")? }
+    let path = c.inputs[0].name.clone()
+    let kind = if format == "wav" && !c.piped { container_of(path)? } else { Container.Other }
+    let mapped_movie = kind == .Movie && c.outputs[0].has("map")
+    let s = if kind == .Matroska || kind == .Transport { packet_sound(c, kind, place, p.m.info)? }
+            else if mapped_movie { read_sound(path, false, mut c.outputs[0])? }
+            else { look_at_sound(path, format == "mp3" || format == "ipod" || format == "mp4" || format == "opus")? }
     // Which streams.
     let wide = format == "wav" || format == "mp3" || format == "s16le" || format == "s24le" || format == "f32le"
     if c.piped && s.coding == .Aac { fail hand("MP4 through a pipe") }
@@ -681,7 +692,7 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     for k in s.kinds { if k == .Video { film = true } }
     if film && !wide && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the picture too") }
     if s.tags.cover && format == "mp3" && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the cover too") }
-    if !mapped_wav || s.coding != .Aac {
+    if !mapped_movie {
         let shown = s.kinds.clone()
         if wide && !c.outputs[0].has("map") { shown = [k for k in s.kinds if k == .Audio] }
         let mapped = c.outputs[0].has("map")
@@ -796,12 +807,14 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if s.tags.odd.contains("text") || s.tags.odd.contains("LANGUAGE") || s.tags.odd.contains("ENCODED") || s.tags.odd.contains("TLAN") || s.tags.odd.contains("TENC") || s.tags.odd.contains("note") { fail hand("the input has ${s.tags.odd}") }
     what = "${s.coding.name()} to ${coding.name()}"
     judge(w, s, change, g)?
-    if s.coding == .Aac {
-        // decode_track validates the index. A seek from the movie end
-        // also needs the selected track's length before packet padding.
-        if ready is .Some(_) { s.check(change.from)? }
-        g.whole_end = whole_aac_packet()
-    } else { s.check()? }
+    if s.packets is .None {
+        if s.coding == .Aac {
+            // decode_track validates the index. A seek from the movie end
+            // also needs the selected track's length before packet padding.
+            if ready is .Some(_) { s.check(change.from)? }
+            g.whole_end = whole_aac_packet()
+        } else { s.check()? }
+    }
     // ffmpeg would take 32 bits from a source in floating point.
     let late = if coding == .Flac && g.depth == 24 && !(s.depth == 24 && s.rate == g.rate && s.channels == g.channels && change.gain is .None) { "[flac @ 0x0] encoding as 24 bits-per-sample, more is considered experimental. Add -strict experimental if you want to encode more than 24 bits-per-sample\n" } else { "" }
     // Files without a head do not say how long they are, and WAV files not always where their channels belong.
@@ -809,18 +822,20 @@ pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str
     if p.m.warnings && !p.m.info { std.sys.Stdio.write_err_bytes("$front$late") ?? () }
     let opening = ""
     if p.m.info {
-        let page = if ready is .Some(x) { x.clone() } else { page_of_sound(s, if c.piped { c.called } else { c.inputs[0].name }, c.flows)? }
+        let page = if ready is .Some(x) { x.clone() }
+                   else if s.packets is .Some(x) && x.page is .Some(input) { input.clone() }
+                   else { page_of_sound(s, if c.piped { c.called } else { c.inputs[0].name }, c.flows)? }
         if page.us is .Some(us) { if (mp4.scale(change.from, 1_000_000, count) ?? 0) >= us { fail hand("the part begins behind the end of ${s.path}") } }
         let stream = s.track
         let from = page.lines[stream].clone()
         if coding == .Flac && bits is .None { g.bitrate = 0 } else if coding == .Flac { if bits is .Some(b) { g.bitrate = rate_of(b)? } }
-        let output = sound_page(from, page.tags, s, g, change.gain is .Some(_) || change.norm is .Some(_), format, c.outputs[0].name)
+        let output = sound_page(from, if s.packets is .Some(_) { s.tags.said } else { page.tags }, s, g, change.gain is .Some(_) || change.norm is .Some(_), format, c.outputs[0].name)
         // The filter tells once that it has seen nothing yet, when it is set up.
         let early = if measured { "[Parsed_volumedetect_0 @ 0x0] n_samples: 0\n" } else { "" }
         let map: Vec<str> = [turned_line(0, stream, from.codec, split_at(output.lines[0].codec, " ").0)]
         let speech = Speech { inputs: [move page], output: move output, map: move map, front: move front, early, late }
-        // A later AAC element can contradict the requested layout. Don't announce a native mapping on handoff.
-        if s.coding == .Aac { opening = speech.text(p.m) } else { speech.say(p.m) }
+        // Waiting for packet validation prevents a native mapping on handoff.
+        if s.coding == .Aac || s.packets is .Some(_) { opening = speech.text(p.m) } else { speech.say(p.m) }
     }
     let frames = make_sound(s, change, g, place)?
     if opening != "" { std.sys.Stdio.write_err_bytes(opening) ?? () }

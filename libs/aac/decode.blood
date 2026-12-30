@@ -29,7 +29,7 @@ pub struct Song {
 }
 
 /// Reads the decoder settings: two bytes or more (14496-3, 1.6.2).
-priv fn read_settings(b: [u8], surround: bool = false) -> (u64, u64) fails { Refused } {
+pub fn read_settings(b: [u8], surround: bool = false) -> (u64, u64) fails { Refused } {
     let bits: u64 = 0
     // Up to eight bytes are enough for all that is looked at.
     for i in 0..8u64 { bits = bits << 8 | (if i < b.len() { b[i].to_u64() } else { 0 }) }

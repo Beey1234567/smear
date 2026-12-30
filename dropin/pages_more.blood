@@ -66,7 +66,7 @@ priv fn number_of(d: [u8]) -> u64 {
 }
 
 /// A Matroska or WebM file (RFC 9559). `f` was read before with all its packets.
-pub fn page_of_matroska(name: str, f: mkv.File, fd: std.os.Fd, size: u64, webm_ms: Option<u64> = .None) -> Page needs { std.sys.Fs } fails { Hand } {
+pub fn page_of_matroska(name: str, f: mkv.File, fd: std.os.Fd, size: u64, webm_ms: Option<u64> = .None, audio_skip_ms: u64 = 0) -> Page needs { std.sys.Fs } fails { Hand } {
     let p = Page { format: "matroska,webm", name: name.clone() }
     // The name of the library that wrote the file is the first text behind the title. A text about the encoder replaces it: then the last text moves to its place.
     let own: Vec<Vec<(str, str)>> = [[] for _ in f.tracks]
@@ -185,6 +185,7 @@ pub fn page_of_matroska(name: str, f: mkv.File, fd: std.os.Fd, size: u64, webm_m
         if t.kind == 2 { first = .Some((t.packets[0].place(), t.packets[0].begin())) }
         let delay = ((t.delay + tick / 2) / tick).to_i64()
         let begin = (t.packets[0].begin() + (base ?? 0) - delay) * tick.to_i64() / 1000
+        if t.kind == 2 { begin += audio_skip_ms.to_i64() * 1000 }
         start = .Some(std.num.min(start ?? begin, begin))
     }
     let late = false
