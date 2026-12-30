@@ -40,6 +40,20 @@ def main(program):
         target.write_bytes(b"old output")
         run("-y", True)
         assert target.read_bytes() == payload
+        if sys.platform == "darwin":
+            # A new file takes the group of its folder there.
+            group = next((g for g in os.getgroups() if g != os.getegid()), None)
+            if group is not None:
+                own = root.stat().st_gid
+                os.chown(root, -1, group)
+                target.unlink()
+                run("-y", True)
+                assert target.stat().st_gid == group
+                run("-y", True)
+                os.chown(root, -1, own)
+                run("-y", False)
+                target.unlink()
+                run("-y", True)
         run("-n", False)
         mode = target.stat().st_mode & 0o777
         target.chmod(mode ^ 0o100)
