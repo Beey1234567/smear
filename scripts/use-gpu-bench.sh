@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Installs blood-use-gpu 0.3.0 under ~/smear/tools and measures it, see docs/benchmark-mac.md.
+# Installs blood-use-gpu 0.3.0 under ~/smear/tools and measures it.
 set -e
 HERE=${0:A:h}
 T=${TOOLS:-$HOME/smear/tools}/use-gpu

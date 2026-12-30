@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Frame rate conversion and filter baselines: harness for docs/frame-rate-mac.md.
+"""Frame rate conversion and filter baselines: harness.
 
   fps.py filters [NAME...]          ms per 1080p frame of ffmpeg filters, 1 to 10 processes
   fps.py make TOOL IN OUT [MBIT]    30 to 60 frames/s with one tool (also 25 to 50)

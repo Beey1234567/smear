@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks the files that smear --fps and --slow write. For docs/frame-rate-mac.md.
+"""Checks the files that smear --fps and --slow write.
 
   check-fps.py media          small inputs from media/fps/speed40.mp4: rates, sizes, HDR, odd times
   check-fps.py files          frame count, length, times, sound and decoding of every output

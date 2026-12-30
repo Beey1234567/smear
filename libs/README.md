@@ -18,5 +18,4 @@ blood build mp3.main --release -o bbmp3
 | Images and text | [frames](frames/) · [gif](gif/) · [jpeg](jpeg/) · [webp](webp/) · [thumbs](thumbs/) · [titles](titles/) · [subs](subs/) |
 | Video processing | [capture](capture/) · [convert](convert/) · [edit](edit/) · [nvidia](nvidia/) · [scale](scale/) |
 
-See the [command reference](../docs/tools.md) for build targets and
-[the reports](../docs/README.md#media-libraries) for implementation details.
+See the [command reference](../docs/tools.md) for build targets.

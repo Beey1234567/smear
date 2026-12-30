@@ -1,4 +1,4 @@
-// What the chip encodes and decodes in hardware, asked from VideoToolbox. For docs/encoders-mac.md.
+// What the chip encodes and decodes in hardware, asked from VideoToolbox.
 //   clang -O2 -fobjc-arc -Wall scripts/hw-codecs.m -o build/hw-codecs -framework Foundation \
 //     -framework CoreMedia -framework VideoToolbox
 #import <Foundation/Foundation.h>

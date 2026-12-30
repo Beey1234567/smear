@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Builds an ffmpeg with SVT-AV1 for docs/encoders-mac.md in ~/smear/tools/ff3.
+# Builds an ffmpeg with SVT-AV1 in ~/smear/tools/ff3.
 # The sources of ffmpeg 9.0.2 are already in tools/src; SVT-AV1 and CMake are fetched. Nothing is installed.
 set -e
 T=$HOME/smear/tools

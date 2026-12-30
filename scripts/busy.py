@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exporting while the Mac is busy: timing harness for docs/busy-mac.md.
+"""Exporting while the Mac is busy: timing harness.
 
   busy.py prepare        two seconds of raw 1080p video for the heavy job
   busy.py round ROUND    one round: the heavy job alone, with each export, each export alone
@@ -10,7 +10,7 @@
 The heavy job is a libx264 encode of a fixed number of generated frames on all cores. An
 export starts one second after it. "Added time" of an export is the
 heavy job's time next to that export minus its time alone in the same round. Commands of the
-exports are those of docs/benchmark-mac.md (bench.py). BUSY_SET=light and BUSY_LOG=... select
+exports are those of bench.py. BUSY_SET=light and BUSY_LOG=... select
 the second set with ffmpeg commands made for low load. Round 0 is the warm-up.
 """
 import json, os, re, statistics, subprocess, sys, threading, time

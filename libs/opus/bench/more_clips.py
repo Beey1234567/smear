@@ -1,6 +1,6 @@
 """Fetches a second set of clips, which was not used for tuning: more_clips.py OUT_DIR
 Uses the functions and the archives of libs/aac/bench/clips.py, other recordings from them. Sources and licences are written to
-OUT_DIR/clips.json; the sounds are not in the repository, their checksums are in results/more-clips.json."""
+OUT_DIR/clips.json. Provide the recordings locally."""
 import os, re, sys, urllib.parse
 HERE = os.path.dirname(os.path.abspath(__file__))
 exec(open(HERE + "/../../aac/bench/clips.py").read().rsplit("\nmain()", 1)[0])

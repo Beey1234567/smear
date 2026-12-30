@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Existing encoders at 1080p on the Mac: harness for docs/encoders-mac.md.
+"""Existing encoders at 1080p on the Mac: harness.
 
   encoders.py raw                      raw frames of the clips, so that decoding costs nothing
   encoders.py trial CLIP NAME STEP...  one run each, with VMAF

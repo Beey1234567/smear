@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Makes the clips for docs/frame-rate-mac.md in ~/smear/media/fps, 1920x1080, 8 bit BT.709.
+# Makes the clips in ~/smear/media/fps, 1920x1080, 8 bit BT.709.
 # Usage: make-clips.sh NAME
 #   NAME-full.mp4   the original at 50 or 60 frames/s, nearly lossless: the reference
 #   NAME-half.mp4   every second frame of it: the input of every program

@@ -2,25 +2,11 @@
 
 This is a separate build for the Metal and VideoToolbox workflows. For the FFmpeg-compatible CLI on macOS, use [the main build](../README.md#build-from-source). Both build scripts write `build/smear`.
 
-Common ffmpeg jobs on the GPU of an Apple silicon Mac, written in the
-[Blood](https://github.com/anomalyco/blood) programming language: 30 to 60 frames
-per second, slow motion, scale, logo and text, HDR to SDR. Video goes from the hardware decoder through our own Metal
-kernels to the hardware H.264 encoder without leaving shared memory. Audio is
-copied unchanged.
-
-Whether this is worth it is answered with measurements. Scaling, overlay and HDR to SDR gain little:
-[docs/benchmark-mac.md](benchmark-mac.md). Changing the frame rate gains a lot; the new frames are
-made by Apple's converter, `smear` adds scene cuts, parallel work and the way from file to file:
-[docs/frame-rate-mac.md](frame-rate-mac.md). Exporting while the Mac is busy with other work is
-measured in [docs/busy-mac.md](busy-mac.md), the encoders of the Mac and Apple's noise filter in
-[docs/encoders-mac.md](encoders-mac.md).
-
 ## Build
 
-Needs Apple silicon, Xcode with the Metal toolchain
-(`xcodebuild -downloadComponent MetalToolchain`), and Blood **0.0.25** (pinned in
-`workspace.blood`). The kernels are compiled for macOS 15 and later; everything was
-tested on macOS 27.3.1 only.
+Use Apple silicon, Xcode with the Metal toolchain
+(`xcodebuild -downloadComponent MetalToolchain`) and Blood **0.0.25**.
+The kernels target macOS 15 or later. Frame interpolation requires macOS 15.4 or later.
 
 ```sh
 # Blood, in any folder, without an installer
@@ -58,9 +44,7 @@ any error; a failed run leaves no output file.
 
 `--fps` and `--slow` need macOS 15.4 or later; older systems get a message (not tried on one). They work
 together with `--size` and `--sdr`, not with `--logo` and `--text`. At a hard cut a frame is
-repeated instead of mixing two scenes. `--fps` copies the sound unchanged. A run needs about
-1.5 GB of memory at 1080p and 2.9 GB at 4K, and the very first run at a new frame size can take several
-seconds longer, while macOS prepares the converter.
+repeated instead of mixing two scenes. `--fps` copies the sound unchanged.
 
 ## Test
 
@@ -72,10 +56,7 @@ blood test --release --skip-tag slow smear    # without the 4K frames
 `blood test --release` alone also runs the tests of the other tools. `scripts/check-fps.py` and
 `scripts/check-colour.py` check whole files; they need ffmpeg in `~/smear/tools`.
 
-Every kernel runs through the production path and is compared with a CPU
-reference (`src/reference_tests.blood`) that is written in f64 from the formulas
-and shares no tables or constants with the program. Limits: 1 step of 8 bit,
-60 dB PSNR.
+The kernel tests compare the GPU output with an independent CPU implementation in `src/reference_tests.blood`.
 
 ## What the kernels do
 
@@ -119,11 +100,11 @@ flash, a fade or shaking.
 | `native/bbm_rate.m` | the frame rate converter in parallel sessions |
 | `native/bbm_image.m` | PNG and text |
 | `native/bbm.h` | the C interface between Blood and the rest |
-| `scripts/` | build, test media, benchmarks, checks; `apple-fps.m`, `apple-noise.m` and `hw-codecs.m` are small programs around Apple's interfaces for the measurements |
+| `scripts/` | Build tools and media checks |
 
 ## Limits
 
-`--fps` only adds frames. Ten of 406 cuts in the tests were missed and show one blended frame each.
+`--fps` only adds frames. If scene detection misses a cut, a frame can blend two scenes.
 
 One video track. No other codecs, containers, platforms or filters. Rotation flags and clean
 aperture of the input are ignored. Full range input is delivered as video range by the decoder.

@@ -1,6 +1,9 @@
-"""Offline checks for the measurement harness and the published benchmark snapshot."""
+"""Offline checks for routing, collection and export using temporary fixtures."""
+import csv
+from itertools import permutations
 import json
 import math
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -105,6 +108,8 @@ class ColabTests(unittest.TestCase):
                 colab_cpu.pack(binary, output)
             self.assertFalse(output.exists())
             binary.write_bytes(b"\x7fELF\x02\x01" + b"\0" * 12 + b"\x3e\0")
+            # Linux releases use a reproducible Unix epoch timestamp.
+            os.utime(binary, (0, 0))
             with patch("builtins.print"):
                 colab_cpu.pack(binary, output)
             with zipfile.ZipFile(output) as archive:
@@ -125,57 +130,36 @@ class ColabTests(unittest.TestCase):
             self.assertFalse((root / "unexpected").exists())
 
 
-class PublishedDataTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.html = page.PAGE.read_text()
-        cls.result = json.loads(cls.html.split(page.START)[1].split(page.END)[0])
-
-    def test_trial_export_matches_published_csv(self):
-        result = self.result
-        if "frames" not in result:
-            self.skipTest("no separate frame study")
-        file = page.PAGE.with_name("frame-trials.csv")
-        params = (result["quality"], result["hosts"], result["revision"])
-        self.assertEqual(result["frames"], page.frame_trials(file, *params))
+class ExportTests(unittest.TestCase):
+    def test_frame_trials_require_each_order_once_per_case(self):
+        quality = {"binary": "binary", "clips": [{"name": "clip"}]}
+        hosts = [{"binary": "binary", "version": "1.2.3"}]
         with tempfile.TemporaryDirectory() as directory:
-            truncated = Path(directory) / file.name
-            truncated.write_text("\n".join(file.read_text().splitlines()[:-1]))
+            file = Path(directory) / "frames.csv"
+            with file.open("w", newline="") as out:
+                writer = csv.writer(out)
+                writer.writerow(["case", "clip", "round", "execution_order", "smear_abcdef0_ms",
+                                 "smear_abcdef1_ms", "ffmpeg_1_2_3_ms"])
+                for case in (38, 39, 45, 46):
+                    for index, order in enumerate(permutations(("abcdef0", "abcdef1", "ffmpeg")), 1):
+                        writer.writerow([case, "clip", index, " ".join(order), 1, 1, 1])
+            result = page.frame_trials(file, quality, hosts, "abcdef1")
+            self.assertEqual(len(result["rows"]), 24)
+            file.write_text("\n".join(file.read_text().splitlines()[:-1]))
             with self.assertRaisesRegex(ValueError, "incomplete frame trials"):
-                page.frame_trials(truncated, *params)
+                page.frame_trials(file, quality, hosts, "abcdef1")
 
-    def test_report_is_complete_and_has_no_handoff_ratios(self):
-        html, result = self.html, self.result
-        self.assertNotRegex(html, r"/(?:Users|private|tmp|home|content|dev/shm)/")
-        self.assertEqual(page.render(html, result), html)
-        self.assertEqual(result["matrix"], format_matrix.matrix())
-        self.assertEqual([r["command"] for r in result["cases"]],
-                         [s.split(" | ", 1)[1] for s in everyday_report.commands()])
-        self.assertEqual([r["name"] for r in result["cases"]], page.TITLES)
-        self.assertEqual(len(result["cases"]), 60)
-        self.assertTrue(result["hosts"])
-        self.assertEqual(result["issues"], {key: number for number, keys in page.ISSUES.items()
-                                            for key in keys.split()})
-        page.check_quality(result["quality"], result["hosts"])
-        cells = [c for g in result["matrix"].values() for src in g["inputs"] for c in src["cells"]]
-        self.assertEqual((len(cells), sum("na" in c for c in cells), sum("case" in c for c in cells)), (111, 10, 31))
-        self.assertEqual(len(format_matrix.jobs()), 70)
-        for host in result["hosts"]:
-            self.assertNotIn("qa", host)
-            self.assertEqual(host["policy"], "installed")
-            self.assertEqual([r["id"] for r in host["rows"]], list(range(1, 61)))
-            self.assertEqual(set(host["extra"]), set(format_matrix.jobs()))
-            all_rows = {str(r["id"]): r for r in host["rows"]}
-            all_rows.update(host["extra"])
-            for key, row in all_rows.items():
-                with self.subTest(platform=host["id"], command=key):
-                    self.assertNotIn("error", row)
-                    if row.get("route") == "delegated" or ("routes" in row and not row["routes"][1]):
-                        self.assertIn(key, result["issues"])
-                        self.assertFalse(set(row) - {"id", "routes", "route", "optIn"})
-                    else:
-                        page.check_times(row, host["runs"], key)
-                        self.assertIsInstance(row["issues"], list)
+    def test_each_matrix_cell_names_an_existing_command_or_job(self):
+        cells = [cell for group in format_matrix.matrix().values()
+                 for source in group["inputs"] for cell in source["cells"]]
+        commands = everyday_report.commands()
+        self.assertEqual(len(commands), len(page.TITLES))
+        self.assertEqual({cell["id"] for cell in cells if "id" in cell}, set(format_matrix.jobs()))
+        for cell in cells:
+            if "case" in cell:
+                self.assertIn(cell["case"], range(1, len(commands) + 1))
+            else:
+                self.assertTrue("id" in cell or "na" in cell)
 
 
 if __name__ == "__main__":

@@ -351,7 +351,7 @@ def one(line, a):
     y = run(FF, words, a.media, stdin, piped, {k: v for k, v in os.environ.items() if not k.startswith("SMEAR")})
     said = [l for l in x["err"].splitlines() if l.startswith("smear: ")]
     ours = any(l.startswith("smear: done by smear") for l in said)
-    who = said[-1][8:] if said else "?"
+    who = said[-1].removeprefix("smear: ") if said else "?"
     diffs = []
     if x["status"] != y["status"]:
         diffs.append(("status", f"status {x['status']} not {y['status']}"))

@@ -42,7 +42,7 @@ for c in CASES:
     d = statistics.median(x) - statistics.median(y)
     worst = max(worst, d)
     who = subprocess.run([tool, *c], env={**env, "SMEAR_SAY": "1"}, capture_output=True, text=True, stdin=subprocess.DEVNULL).stderr.strip().split("\n")[-1]
-    print(f"{d:6.2f} ms ({min(x):.2f} to {max(x):.2f}, /bin/true {statistics.median(y):.2f})  {' '.join(os.path.basename(w) if '/' in w else w for w in c)}  -> {who[8:110]}")
+    print(f"{d:6.2f} ms ({min(x):.2f} to {max(x):.2f}, /bin/true {statistics.median(y):.2f})  {' '.join(os.path.basename(w) if '/' in w else w for w in c)}  -> {who.removeprefix('smear: ')[:102]}")
 print(f"worst {worst:.2f} ms")
 FF = "/usr/bin/ffmpeg"
 x, y = [], []

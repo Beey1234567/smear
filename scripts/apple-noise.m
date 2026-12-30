@@ -1,5 +1,5 @@
 // Apple's noise filter over time (VTTemporalNoiseFilterConfiguration, macOS 26) on raw frames.
-// Only for the measurement in docs/encoders-mac.md, not a part of smear.
+// Only for local comparisons, not a part of smear.
 //   clang -O2 -fobjc-arc -Wall scripts/apple-noise.m -o build/apple-noise -framework Foundation \
 //     -framework CoreMedia -framework CoreVideo -framework VideoToolbox
 //   apple-noise formats

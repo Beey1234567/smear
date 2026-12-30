@@ -1,5 +1,5 @@
 // Doubles the frame rate of a file with Apple's own frame processors in VideoToolbox.
-// Only an opponent for the measurements in docs/frame-rate-mac.md, not a part of smear.
+// Only an opponent for local comparisons, not a part of smear.
 //   clang -O2 -fobjc-arc -Wall scripts/apple-fps.m -o build/apple-fps -framework Foundation \
 //     -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework VideoToolbox
 //   apple-fps formats                                       what the processors accept at 1080p

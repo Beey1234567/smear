@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bundle a Linux build locally, or run the uploaded bundle on a Colab CPU VM.
 
-See docs/benchmarks/README.md for the CLI steps. No credentials, repository,
+Use --pack LINUX_SMEAR OUTPUT.zip to build a bundle. No credentials, repository,
 personal media or Drive mount are needed by the VM.
 """
 from datetime import datetime, timezone
@@ -33,7 +33,8 @@ def pack(binary, output):
         header = stream.read(20)
     if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
         raise ValueError("use a Linux x86-64 smear executable")
-    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED) as bundle:
+    # Reproducible Linux archives use mtime 0. ZIP starts in 1980.
+    with zipfile.ZipFile(output, "x", compression=zipfile.ZIP_DEFLATED, strict_timestamps=False) as bundle:
         bundle.write(binary, "smear")
         for name in FILES[1:]:
             bundle.write(Path(__file__).with_name(name), name)

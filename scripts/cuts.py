@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
-"""Scene cuts: test material with known cuts, and what `smear cuts` makes of it. For docs/frame-rate-mac.md.
+"""Scene cuts: test material with known cuts, and what `smear cuts` makes of it.
 
   cuts.py film NAME              bring a film from media/films to 1280 wide H.264 (bunny at 30 frames/s)
   cuts.py mixed NAME SEED CLIP...  pieces of the clips with a hard cut between any two
   cuts.py quiet NAME SEED CLIP...  no cut at all: flashes, fast pans, fades, dissolves, shaking
   cuts.py candidates NAME        places in a film that might be a cut, for labelling by eye
   cuts.py sheet NAME OUT.jpg N...  the frames before and after each place
-  cuts.py judge NAME...          compare with the truth: docs/frame-rate-mac-runs/cuts/NAME.txt for films
+  cuts.py judge NAME...          compare with the truth: $SMEAR_CUT_LABELS/NAME.txt for films
   cuts.py blended NAME           convert with --fps and look at the frames made at every true cut
 """
 import json, os, random, re, subprocess, sys, tempfile
 import bench
-from bench import FF, OURS, OUT, REPO, ROOT
+from bench import FF, OURS, OUT, ROOT
 
 MEDIA = f"{ROOT}/media/cuts"
-TRUTH = f"{REPO}/docs/frame-rate-mac-runs/cuts"  # films, labelled by eye; generated clips have theirs in MEDIA
+TRUTH = os.environ.get("SMEAR_CUT_LABELS", MEDIA)  # films, labelled by eye; generated clips have theirs in MEDIA
 PROBE = f"{ROOT}/tools/ff2/bin/ffprobe"
 X = "-an -c:v libx264 -preset veryfast -crf 14 -bf 0 -g 60 -pix_fmt yuv420p -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv".split()
 FILMS = {"tears": ("films/tears_of_steel_720p.mov", "null"), "sintel": ("films/sintel.mkv", "null"),

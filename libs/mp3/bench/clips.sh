@@ -1,6 +1,6 @@
 #!/bin/bash
 # The ten-second clips for the quality tests: clips.sh RECORDINGS_DIR TUNING_DIR UNSEEN_DIR
-# The recordings are those of results/recordings.json, under the names there.
+# Supply the input recordings locally.
 r=$1 a=$2 b=$3; mkdir -p "$a" "$b"
 cut() { ffmpeg -nostdin -v error -y -ss "$2" -t 10 -i "$r"/$1 -ar 48000 -ac "${5:-2}" -c:a pcm_s16le "$3/$4.wav"; }
 while read -r file at_a at_b name channels; do

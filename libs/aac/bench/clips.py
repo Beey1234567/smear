@@ -1,6 +1,6 @@
 """Fetches the clips for the quality test and cuts them: clips.py OUT_DIR
 Every clip becomes 16 bit, 48 kHz, two channels. Sources and licences are in SOURCES and are written to OUT_DIR/clips.json.
-The sounds are not in the repository; their checksums are in results/clips.json."""
+Provide the recordings locally."""
 import hashlib, html, io, json, os, re, subprocess, sys, tempfile, urllib.parse, urllib.request, zipfile
 import numpy as np
 

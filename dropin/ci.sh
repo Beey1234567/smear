@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 base=$1
-# The report tests use only Python's standard library and the recorded data.
+# The harness tests use synthetic data and the Python standard library.
 python3 dropin/tools/test_benchmark_page.py
 packages=dropin
 for f in $(git diff --name-only "$base...HEAD" | grep -E '\.(blood|c|h)$' || true); do

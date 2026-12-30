@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Timing harness for docs/benchmark-mac.md.
+"""Timing harness.
 
   bench.py round SET ROUND     one interleaved round of a set, appended to the log
   bench.py candidates NAME...  each named ffmpeg candidate once

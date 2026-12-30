@@ -82,7 +82,7 @@ for kind, text in lines:
         row["ratio"] = m(y, "wall") / m(x, "wall")
         print(f"{row['ratio']:6.2f}  {m(x, 'wall'):.3f} s ({min(z['wall'] for z in x):.3f} to {max(z['wall'] for z in x):.3f}), ffmpeg {m(y, 'wall'):.3f} ({min(z['wall'] for z in y):.3f} to {max(z['wall'] for z in y):.3f})  cpu {m(x, 'cpu'):.2f} {m(y, 'cpu'):.2f}  MiB {m(x, 'memory'):.0f} {m(y, 'memory'):.0f}  {text}", flush=True)
     elif a.what == "share":
-        print("ours  " if row["ours"] else "ffmpeg", kind, "|", text, "" if row["ours"] else "-> " + said[8:200], flush=True)
+        print("ours  " if row["ours"] else "ffmpeg", kind, "|", text, "" if row["ours"] else "-> " + said.removeprefix("smear: ")[:192], flush=True)
     rows.append(row)
 workspace.cleanup()
 n = sum(r["ours"] for r in rows)

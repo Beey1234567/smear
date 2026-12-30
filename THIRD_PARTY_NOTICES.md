@@ -129,7 +129,7 @@ authorization of the copyright holder.
 
 ## Codec specifications
 
-The references for the codec tables include the [AV1 specification](https://github.com/AOMediaCodec/av1-spec/tree/5e04f3f), the [VP9 specification](https://www.webmproject.org/vp9/), ETSI TS 102 366 (AC-3), ETSI TS 102 114 (DTS) and the [Vorbis I specification](https://xiph.org/vorbis/doc/Vorbis_I_spec.html). See the [documentation](docs/README.md) for the derivation and testing of each implementation.
+The references for the codec tables include the [AV1 specification](https://github.com/AOMediaCodec/av1-spec/tree/5e04f3f), the [VP9 specification](https://www.webmproject.org/vp9/), ETSI TS 102 366 (AC-3), ETSI TS 102 114 (DTS) and the [Vorbis I specification](https://xiph.org/vorbis/doc/Vorbis_I_spec.html). See the [documentation](docs/README.md) for the codec guides.
 
 ## Alliance for Open Media
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replace only the recorded measurements in the offline benchmark page."""
+"""Validate local results and export JSON or fill a supplied HTML template."""
 import argparse
 import csv
 from datetime import date
@@ -14,7 +14,6 @@ import compat_check
 import format_matrix
 from everyday_report import commands, native_cases
 
-PAGE = Path(__file__).resolve().parents[2] / "docs/benchmarks/index.html"
 START = '<script type="application/json" id="measurements">\n'
 END = "\n</script>"
 ROUTES = ("standalone", "installed", "preferred")
@@ -299,6 +298,11 @@ def render(page, data):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path)
-    parser.add_argument("--output", type=Path, default=PAGE)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--template", type=Path, help="HTML with a measurements script element")
     args = parser.parse_args()
-    args.output.write_text(render(PAGE.read_text(), collect(args.results)))
+    data = collect(args.results)
+    output = render(args.template.read_text(), data) if args.template else json.dumps(
+        data, ensure_ascii=False, allow_nan=False, indent=2
+    ) + "\n"
+    args.output.write_text(output)
