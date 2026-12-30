@@ -43,6 +43,53 @@ test "the yt-dlp merger gives literal file names and asks for repeated lines" {
     assert c.leftover() is .None
 }
 
+test "yt-dlp faststart belongs to the output muxer, not the input or suffix" {
+    let c = Command.read(line("-y -loglevel repeat+info -i file:song.m4a -vn -acodec libopus -movflags +faststart file:out.opus"))?
+    let m = Manner.take(mut c)?
+    assert m.info && m.over == .Some(true)
+    assert c.inputs[0].filed && c.outputs[0].filed
+    let format = format_of(mut c.outputs[0])?
+    assert format == "opus"
+    check_early(mut c, format)?
+    assert c.outputs[0].is_on("vn")
+    assert c.outputs[0].take_for("c", "a") == .Some("libopus")
+    assert c.leftover() is .None
+
+    for tail in ["out.mp4", "out.mov", "out.m4a", "-f mp4 out.opus", "-f ipod out.wav", "-f opus out.m4a", "out.flac", "out.wav", "out.webm"] {
+        let job = Command.read(line("-i a -movflags faststart $tail"))?
+        let kind = format_of(mut job.outputs[0])?
+        check_early(mut job, kind)?
+        if kind == "mp4" || kind == "mov" || kind == "ipod" {
+            assert job.outputs[0].take("movflags", "") == .Some("faststart")
+        } else { assert !job.outputs[0].has("movflags") }
+        assert job.leftover() is .None
+    }
+    for text in ["-movflags +faststart -i a out.opus", "-i a -movflags +frag_keyframe out.opus",
+                 "-i a -movflags +faststart -shortest out.opus"] {
+        let job = Command.read(line(text))?
+        assert (try check_early(mut job, "opus")).is_err()
+    }
+}
+
+test "a dangling audio group is not rebound to the output, but global options still count" {
+    let c = Command.read(line("-i file:song.m4a file:after.m4a -vn -y -acodec copy -loglevel repeat+info"))?
+    let m = Manner.take(mut c)?
+    assert m.info && m.over == .Some(true)
+    let format = format_of(mut c.outputs[0])?
+    check_early(mut c, format)?
+    assert c.trailing.len() == 2
+    assert c.outputs[0].given.is_empty() && !c.outputs[0].copies("a")
+    let next = Command.read(line("-i a first.m4a -vn -acodec copy second.m4a"))?
+    assert next.trailing.is_empty() && next.outputs[0].given.is_empty()
+    assert next.outputs[1].is_on("vn") && next.outputs[1].copies("a")
+    let input = Command.read(line("-i a first.m4a -vn -i b"))?
+    assert input.trailing.is_empty() && input.inputs[1].is_on("vn")
+    for text in ["-i a -vn", "first.m4a -i a -vn", "-i a -i b out.m4a -vn", "-i a first.m4a second.m4a -vn",
+                 "-i a out.m4a -t 1", "-i a out.m4a -acodec", "-i a out.m4a -vn -unknown"] {
+        assert refusal(text) != ""
+    }
+}
+
 test "a file prefix cannot introduce a pipe or another protocol" {
     for name in ["file:", "file:-", "file:pipe:0", "file:file:a", "file:http://x/a", "file://host/a"] {
         assert refusal("-i $name out") != ""
