@@ -33,6 +33,21 @@ For the library you changed, replace `libs/mp3` with its directory. MP4 tests us
 a debug build, so run `blood test libs/mp4`.
 The [Mac GPU tool](docs/mac-gpu.md#build) has a separate build and test path.
 
+## Update the agent skill
+
+Edit [SKILL.md](.agents/skills/smear/SKILL.md) and run
+`python3 dropin/tools/embed_skill.py`. Commit the regenerated
+`dropin/skill.blood` with the skill. CI compares the output of
+`smear --skill` against the source byte for byte.
+
+## Build an installable archive
+
+Run `dropin/pack/pack.sh build/release` on each supported host with the
+official Blood 0.0.25 distribution. If `blood` is a symlink, set `BLOOD_DIST`
+to the directory with the compiler and its notices. Linux builds need
+OpenSSL 3 development headers and `readelf`. Use the archive checksums to
+update [the Homebrew formula](Formula/smear.rb) for a new version.
+
 ## Check compatibility
 
 Use a separate FFmpeg and ffprobe installation for comparisons. This example

@@ -181,7 +181,9 @@ The pixels are those of ffmpeg, with the pointer. Asking the X server is 30 ms o
 ## Use
 
 ```
-smear [everything that ffmpeg takes]
+smear [FFmpeg arguments]
+smear --skills       # list bundled agent skills
+smear --skill        # print the default skill as Markdown
 
 SMEAR_SAY=1 smear -i film.mkv -c copy film.mp4
 smear: done by smear: remuxed
@@ -724,8 +726,8 @@ Since the end of 29 December the program takes the command line of `ffprobe` too
 
 ## Tests, packing, and what a run on GitHub costs
 
-- `blood test dropin --release`: 42 tests for the command line, numbers, choice of streams, filters, names, tags, rules, edit lists, the lines on standard error, titles and their forms, samples of 10 bits, the heads of VP9, parts of files on servers and places on the screen.
-- `dropin/pack/pack.sh FOLDER` makes `smear-linux-x86_64.tar.gz` with the program, the one for `https:`, its help, the install script and checksums; the same source gives the same bytes. `install.sh` copies into `~/.local`; `--link-ffmpeg` is a step of its own and never replaces a file; `--remove` takes both away. Nothing is published.
+- `blood test dropin --release`: 63 tests for the command line, numbers, choice of streams, filters, names, tags, rules, edit lists, the lines on standard error, titles and their forms, samples of 10 bits, the heads of VP9, parts of files on servers and places on the screen.
+- `dropin/pack/pack.sh FOLDER` builds the archive and checksum for Linux x86-64 or Apple silicon. The Linux package includes the OpenSSL 3 helper. The [installer](../README.md#install) puts `smear` and `smear-probe` under `~/.local` by default. The optional `--link-ffmpeg` and `--link-ffprobe` flags leave existing files in place. Use the matching installer with `--remove` to uninstall.
 - `.github/workflows/test.yml`: on pull requests only, one Linux job, read rights, no secrets, older runs stopped, 45 minutes at most, the one action pinned to a commit. It builds the program and tests the packages with changed files (`dropin/ci.sh`).
 
 The first three runs took 2 minutes 37 seconds, 3 minutes 40 and 4 minutes 1, nearly all of it for the build and the tests. GitHub counts whole minutes, so such a run costs 3 to 5 minutes of a Linux machine. A change in other packages tests a different number of them; that is not measured.

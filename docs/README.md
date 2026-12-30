@@ -1,6 +1,6 @@
 # smear docs
 
-[Build the CLI](../README.md#build) · [Try a command](../README.md#try-it) · [Browse all tools](tools.md) · [Contribute](../CONTRIBUTING.md)
+[Build the CLI](../README.md#build-from-source) · [Try a command](../README.md#try-it) · [Browse all tools](tools.md) · [Contribute](../CONTRIBUTING.md)
 
 ## Start here
 

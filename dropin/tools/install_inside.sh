@@ -31,9 +31,8 @@ job -i words.srt o14.vtt
 job -i s1.mkv -map 0:s:0 o15.srt
 job -i a.mp4 -i words.srt -c copy -c:s mov_text o16.mp4
 for f in o11.png o12_1.png o13.yuv o14.vtt o15.srt o16.mp4 o1.mp4 o2.mp4 o3.mp4 o4.wav o5.flac o6.m4a o7.wav o8.png o9.gif o10.jpg; do [ -s $f ]; done
-ln -s smear ~/.local/bin/smear-probe
+test -L ~/.local/bin/smear-probe
 [ "$(smear-probe -v error -show_entries format=duration -of csv=p=0 a.mp4 2>err)" = 8.000000 ] && grep -q "done by smear" err
-rm ~/.local/bin/smear-probe
 if smear -i a.mp4 o.avi 2>err; then echo "there should be no ffmpeg yet"; exit 1; fi
 echo "without ffmpeg: $(cat err)"
 if smear -i https://127.0.0.1:9/a.mp4 -c copy o.mp4 2>err; then echo "there is no such server"; exit 1; fi

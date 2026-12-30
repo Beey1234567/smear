@@ -1,6 +1,6 @@
 # Command reference
 
-Run these commands from the repository root with Blood 0.0.25. Start with [the FFmpeg-compatible CLI](../README.md#build). Individual tools have their own arguments and input requirements. See each report for examples.
+Run these commands from the repository root with Blood 0.0.25. Start with [the FFmpeg-compatible CLI](../README.md#build-from-source). Individual tools have their own arguments and input requirements. See each report for examples.
 
 ## Main programs
 

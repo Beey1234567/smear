@@ -1,26 +1,53 @@
 #!/bin/sh
-# Builds the program and packs it with its help, the install script and checksums: dropin/pack/pack.sh FOLDER. Nothing is published.
+# Build the CLI archive for this host. Usage: dropin/pack/pack.sh OUTPUT_DIRECTORY
 set -eu
 root=$(cd "$(dirname "$0")/../.." && pwd)
 out=$(mkdir -p "$1" && cd "$1" && pwd)
-name=smear-linux-x86_64
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-mkdir "$work/$name"
-# Without this the linker packs relocations in a form that C libraries before 2.36 do not read, and the program does not start on Ubuntu 22.04.
-export BLOOD_NO_RELR=1
-(cd "$root" && blood build dropin -o "$work/$name/smear" --release)
-# The program for https addresses needs libssl-dev to be built and OpenSSL 3 to start. Nothing else needs it.
-(cd "$root" && blood build dropin.tls.main -o "$work/$name/smear-tls" --release)
-for f in smear smear-tls; do
-    if readelf -d "$work/$name/$f" | grep -q RELR || readelf -V "$work/$name/$f" | grep -oE 'GLIBC_2\.[0-9]+' | grep -vE 'GLIBC_2\.([0-9]|[12][0-9]|3[0-4])$'; then
-        echo "$f needs a newer C library than 2.34" >&2
-        exit 1
-    fi
+platform="$(uname -s) $(uname -m)"
+case "$platform" in
+    "Linux x86_64")
+        name=smear-linux-x86_64
+        # Ubuntu 22.04 cannot load packed relocations.
+        export BLOOD_NO_RELR=1
+        checksum() { sha256sum "$@"; } ;;
+    "Darwin arm64")
+        name=smear-macos-arm64
+        checksum() { shasum -a 256 "$@"; } ;;
+    *) echo "unsupported release platform: $platform" >&2; exit 1 ;;
+esac
+dest=$work/$name
+mkdir "$dest"
+echo "$platform" > "$dest/PLATFORM"
+(cd "$root" && blood build dropin -o "$dest/smear" --release)
+"$dest/smear" --skill | cmp - "$root/.agents/skills/smear/SKILL.md"
+if [ "$platform" = "Linux x86_64" ]; then
+    # Only the HTTPS helper needs OpenSSL 3.
+    (cd "$root" && blood build dropin.tls.main -o "$dest/smear-tls" --release)
+    for f in smear smear-tls; do
+        readelf -d "$dest/$f" > "$work/dynamic"
+        readelf -V "$dest/$f" > "$work/versions"
+        if grep -q RELR "$work/dynamic" || grep -oE 'GLIBC_2\.[0-9]+' "$work/versions" | grep -vE 'GLIBC_2\.([0-9]|[12][0-9]|3[0-4])$'; then
+            echo "$f needs a newer C library than 2.34" >&2
+            exit 1
+        fi
+    done
+else
+    codesign --verify "$dest/smear"
+fi
+cp "$root/dropin/pack/HELP.txt" "$root/dropin/pack/install.sh" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$dest/"
+# Use the notices from the same official distribution as the compiler.
+blood_dir=${BLOOD_DIST:-$(dirname "$(command -v blood)")}
+for f in LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt; do
+    cp "$blood_dir/$f" "$dest/BLOOD-$f"
 done
-cp "$root/dropin/pack/HELP.txt" "$root/dropin/pack/install.sh" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$work/$name/"
-chmod 755 "$work/$name/smear" "$work/$name/smear-tls" "$work/$name/install.sh"
-(cd "$work/$name" && sha256sum smear smear-tls HELP.txt install.sh LICENSE THIRD_PARTY_NOTICES.md > SHA256SUMS)
-# The same input gives the same archive.
-tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf - "$name" | gzip -n -9 > "$out/$name.tar.gz"
-(cd "$out" && sha256sum "$name.tar.gz")
+chmod 755 "$dest"/smear* "$dest/install.sh"
+(cd "$dest" && checksum * > SHA256SUMS)
+if [ "$platform" = "Linux x86_64" ]; then
+    tar -C "$work" --sort=name --owner=0 --group=0 --numeric-owner --mtime=@0 -cf "$work/pack.tar" "$name"
+else
+    COPYFILE_DISABLE=1 tar -C "$work" --no-xattrs --uid 0 --gid 0 -cf "$work/pack.tar" "$name"
+fi
+gzip -n -9 < "$work/pack.tar" > "$out/$name.tar.gz"
+(cd "$out" && checksum "$name.tar.gz" > "$name.tar.gz.sha256" && cat "$name.tar.gz.sha256")

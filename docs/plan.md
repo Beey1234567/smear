@@ -657,7 +657,7 @@ This list describes the starting point on 29 December 2026. See [the current com
 3. **The gain shrinks in whole jobs.** Single steps are 2 to 9 times as fast, but decoding and encoding take most of the time: 1.07 times for a smaller MP4, 1.1 on a Mac.
 4. **Ordinary files are refused.** Interlaced H.264, H.264 with 10 bits, some valid HEVC, and VP8. AC-3, DTS and Vorbis sound can be decoded since 29 December, but only Vorbis is joined to another tool so far (`bbmkv mp4 --sound aac`). Subtitle tracks are handled by `bbsubs` and kept by `bbmkv` since 29 December.
 5. **Few machines.** Nearly everything was measured on one kind of machine: Linux, AMD, 4 cores. Seven command line tools ran on a Mac. Windows and Linux on ARM were not tried. Builds for Intel and AMD need AVX2.
-6. The original tools required separate builds. The [current build instructions](../README.md#build) cover the combined CLI.
+6. The original tools required separate builds. The [current build instructions](../README.md#build-from-source) cover the combined CLI.
 7. **No use in earnest yet.** Each tool had about an hour of damaged input. Nobody has listened to the sound encoders. Blood itself is at version 0.0.25 and changes often.
 
 ## Risks worth knowing

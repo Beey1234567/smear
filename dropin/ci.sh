@@ -20,6 +20,10 @@ done
 echo "packages: $packages"
 blood build dropin -o /tmp/smear --release
 SMEAR_FFMPEG=/bin/echo /tmp/smear -version
+test "$(/tmp/smear --skills)" = smear
+/tmp/smear --skill | cmp - .agents/skills/smear/SKILL.md
+/tmp/smear --skill smear | cmp - .agents/skills/smear/SKILL.md
+test "$(SMEAR_FFMPEG=/bin/echo /tmp/smear -i --skill output.mkv)" = "-i --skill output.mkv"
 status=0
 for p in $packages; do
     # The tests of mp4 are written for a build with all checks.

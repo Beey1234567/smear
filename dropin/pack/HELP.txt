@@ -1,6 +1,12 @@
 smear: the command line of ffmpeg, with faster parts where there are some
 
-    smear [everything that ffmpeg takes]
+    smear [FFmpeg arguments]
+    smear-probe [ffprobe arguments]
+    smear --skills                 list bundled skills
+    smear --skill                  print the smear agent skill as Markdown
+
+Run smear --skill without FFmpeg or a network connection. The command writes
+to standard output and leaves your agent configuration alone.
 
 What this program can do well it does itself; every other command goes to the installed ffmpeg, unchanged, with the same input, output and exit status.
 If one option, filter, codec or property of the input is not known to be handled right, the whole command goes to ffmpeg. No option is ignored.
@@ -28,7 +34,7 @@ Under the name ffprobe or smear-probe, as through a link, this program takes the
 
 What is written is what ffprobe 6.1 writes. If another version is installed, that one does all of it.
 
-For addresses with https a second program, smear-tls, has to lie beside this one, and the system has to have OpenSSL 3. Without them ffmpeg does it.
+The Linux release includes smear-tls for HTTPS inputs. It uses OpenSSL 3. When the helper is unavailable, FFmpeg handles HTTPS.
 
 Variables:
 

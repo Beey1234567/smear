@@ -1,6 +1,6 @@
 # Apple silicon video pipelines
 
-This is a separate build for the Metal and VideoToolbox workflows. For the FFmpeg-compatible CLI on macOS, use [the main build](../README.md#build). Both build scripts write `build/smear`.
+This is a separate build for the Metal and VideoToolbox workflows. For the FFmpeg-compatible CLI on macOS, use [the main build](../README.md#build-from-source). Both build scripts write `build/smear`.
 
 Common ffmpeg jobs on the GPU of an Apple silicon Mac, written in the
 [Blood](https://github.com/anomalyco/blood) programming language: 30 to 60 frames

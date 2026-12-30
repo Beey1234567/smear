@@ -14,11 +14,20 @@ priv fn is_probe() -> bool needs { std.sys.Env } {
     std.bytes.eq(d[at..], b"ffprobe") || std.bytes.eq(d[at..], b"smear-probe")
 }
 
-/// The option that ffmpeg does not have. It tells who does the job, as SMEAR_SAY=1 does.
+/// Tell who does the job, as SMEAR_SAY=1 does.
 pub const SAY: str = "-smear_say"
 
 /// `tls` says that this is the program that can open addresses of the kind `https:`.
 pub fn run(move given: Vec<std.bytes.Bytes>, tls: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
+    // Only intercept a complete skill request. A media argument can itself be "--skill".
+    if given.len() == 1 || given.len() == 2 {
+        let list = given.len() == 1 && std.bytes.eq(given[0].view_of(), b"--skills")
+        let show = std.bytes.eq(given[0].view_of(), b"--skill") && (given.len() == 1 || std.bytes.eq(given[1].view_of(), b"smear"))
+        if list || show {
+            let wrote = try std.sys.Stdio.write_out(if list { "smear\n" } else { AGENT_SKILL })
+            return if wrote is .Ok(_) { 0 } else { 1 }
+        }
+    }
     let s = Setting.read()
     // The words for ffmpeg are the very bytes that came in, without our own option.
     let args: Vec<std.bytes.Bytes> = []
