@@ -115,11 +115,11 @@ def main():
                 cmd, capture_output=True, stdin=subprocess.DEVNULL, cwd=work, env=options, timeout=30
             )
 
-        def check(name, flags, native=True):
+        def check(name, flags, native=True, options=env):
             cmd = ["-v", "error", *shlex.split(flags), name]
             want = run([ref, *cmd])
             want.check_returncode()
-            got = run([source, *cmd], env)
+            got = run([source, *cmd], options)
             route, _, err = got.stderr.partition(b"\n")
             expected = (
                 route == b"smear: done by smear" if native
@@ -183,6 +183,35 @@ def main():
         for name, query in checks:
             check(name, query, False)
         print(f"Matched {native} native answers and {len(checks)} delegated queries.")
+
+        # Exercise PATH lookup as well as the explicitly named reference.
+        # Both layout discovery and actual handoff must skip Smear copies.
+        first = Path(work) / "first"
+        last = Path(work) / "last"
+        first.mkdir()
+        last.mkdir()
+        (last / "ffprobe").symlink_to(ref)
+        search = dict(clean, SMEAR_SAY="1", PATH=os.pathsep.join(map(str, (first, last))))
+        shadow = first / "ffprobe"
+        for kind in ("symlink", "copy", "wrapper"):
+            if kind == "symlink":
+                shadow.symlink_to(smear)
+            elif kind == "copy":
+                shutil.copy2(smear, shadow)
+            else:
+                shadow.write_text('#!/bin/sh\nexec smear-probe "$@"\n')
+                shadow.chmod(0o755)
+            check("high.mp4", DURATION, options=search)
+            check(*checks[0], native=False, options=search)
+            shadow.unlink()
+        # A valid script has no known output layout. Let it answer even
+        # the simplest query, and check that the arguments reach ffprobe.
+        # Keep the checkout name out of the script. A script containing
+        # the word "smear" is conservatively treated as a possible loop.
+        shadow.write_text('#!/bin/sh\nexec ./last/ffprobe "$@"\n')
+        shadow.chmod(0o755)
+        check("high.mp4", DURATION, native=False, options=search)
+        print("Matched seven PATH and wrapper checks.")
 
 
 if __name__ == "__main__":

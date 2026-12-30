@@ -31,17 +31,6 @@ pub fn Setting.read() -> Setting needs { std.sys.Env } {
 @derive(Copy, Eq)
 pub enum Layout { Unknown, Six, Nine, NineOne, Selected }
 
-/// Match only output layouts we can write. Do not execute ffprobe to decide.
-/// In particular a wrapper or an unrecognized build must still get the job.
-fn layout(path: str) -> Layout needs { std.sys.Fs } {
-    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return .Unknown }
-    if there.len > LARGEST { return .Unknown }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return .Unknown }
-    let result = layout_of(map.view_of())
-    std.ReadMap.close(move map) ?? ()
-    result
-}
-
 /// Filter candidate positions by two bytes at a time. Still compare the
 /// whole string before accepting a match, including across block boundaries.
 fn first_marker(d: [u8], word: [u8]) -> u64 {
@@ -62,6 +51,25 @@ fn first_marker(d: [u8], word: [u8]) -> u64 {
         at += 32
     }
     std.bytes.find(d, at, d.len(), word)
+}
+
+/// A large Linux static build can have tens of MB of instructions before
+/// the ffprobe strings. Try the first separate read-only load segment on
+/// little-endian ELF64. This is only a hint, never a reason to reject a file.
+fn elf_constants(d: [u8]) -> [u8] {
+    if d.len() < 64 || !std.bytes.eq(d[..7], b"\x7FELF\x02\x01\x01") { return d[..0] }
+    let table = std.bytes.load_u64_le(d, 32)
+    let count = std.bytes.load_u16_le(d, 56).to_u64()
+    if std.bytes.load_u16_le(d, 54) != 56 || table > d.len() || count > (d.len() - table) / 56 { return d[..0] }
+    for i in 0..count {
+        let h = table + i * 56
+        // PT_LOAD, PF_R only. Skip the segment containing the file header.
+        if std.bytes.load_u32_le(d, h) != 1 || std.bytes.load_u32_le(d, h + 4) != 4 { continue }
+        let at = std.bytes.load_u64_le(d, h + 8)
+        let size = std.bytes.load_u64_le(d, h + 32)
+        if at != 0 && at < d.len() && size <= d.len() - at { return d[at..at + size] }
+    }
+    d[..0]
 }
 
 fn layout_of(d: [u8]) -> Layout {
@@ -129,38 +137,63 @@ priv fn release_9_0(d: [u8]) -> bool {
     false
 }
 
-/// Whether the file at `path` is this program, or a script that calls it. Calling that would never end.
-priv fn is_own(path: str, own: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } {
-    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    if own is .Some(o) { if o.inode == there.inode && o.inode_hi == there.inode_hi && o.dev == there.dev { return true } }
-    if there.len > LARGEST { return false }
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    let found = own_program(map.view_of())
-    std.ReadMap.close(move map) ?? ()
-    found
-}
-
 fn own_program(b: [u8]) -> bool {
     if first_marker(b, MARK) < b.len() { return true }
     b.len() > 2 && b.len() < 100_000 && b[0] == '#' && b[1] == '!' &&
         std.bytes.find(b, 0, b.len(), "smear") < b.len()
 }
 
-priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
-    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
-    s.kind == .File && s.mode.to_u32() & 0o111 != 0
+@derive(Copy, Eq)
+enum Lookup { ReadLayout, Execute }
+
+/// None means to skip a copy of Smear. A usable program can have an
+/// unknown layout, in which case it must answer the query itself.
+fn inspect(d: [u8], purpose: Lookup) -> Option<Layout> {
+    if purpose == .ReadLayout && d.len() > 2 * 1024 * 1024 {
+        let data = elf_constants(d)
+        if first_marker(data, b"stream_groups\x00") < data.len() && !own_program(data) {
+            let found = nine_layout(data, "libavformat.so.63")
+            if found != .Unknown { return .Some(found) }
+        }
+    }
+    // Before handing off, search the entire mapping for copies of Smear.
+    if own_program(d) { return .None }
+    .Some(if purpose == .ReadLayout { layout_of(d) } else { .Unknown })
 }
 
-/// The ffprobe to use: the one that is named, else the first in the path that is not this program.
-pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+priv fn candidate(path: str, own: Option<std.sys.Stat>, purpose: Lookup) -> Option<Layout> needs { std.sys.Fs } {
+    let name = std.path.OsPath.from_str(path)
+    let s = std.sys.Fs.stat_follow_os(name) catch { _ => return .None }
+    if s.kind != .File || s.mode.to_u32() & 0o111 == 0 { return .None }
+    if own is .Some(o) {
+        if o.inode == s.inode && o.inode_hi == s.inode_hi && o.dev == s.dev { return .None }
+    }
+    if s.len > LARGEST { return .Some(.Unknown) }
+    let map = std.sys.Fs.mmap_ro_os(name) catch { _ => return .Some(.Unknown) }
+    let result = inspect(map.view_of(), purpose)
+    std.ReadMap.close(move map) ?? ()
+    result
+}
+
+/// Match the named program or the first usable ffprobe on PATH. Never
+/// execute it to decide which output layout to use.
+fn locate(s: Setting, purpose: Lookup) -> Option<(str, Layout)> needs { std.sys.Env, std.sys.Fs } {
     let own: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?) } catch { std.sys.IoError { .. } => .None }
-    if s.named != "" { return if can_run(s.named) && !is_own(s.named, own) { .Some(s.named.clone()) } else { .None } }
+    if s.named != "" {
+        let .Some(layout) = candidate(s.named, own, purpose) else { return .None }
+        return .Some((s.named.clone(), layout))
+    }
     let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
     for folder in path.split(":") {
         let name = if folder == "" { "./ffprobe" } else { "$folder/ffprobe" }
-        if can_run(name) && !is_own(name, own) { return .Some(move name) }
+        if candidate(name, own, purpose) is .Some(layout) { return .Some((move name, layout)) }
     }
     .None
+}
+
+pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some((name, _)) = locate(s, .Execute) else { return .None }
+    .Some(move name)
 }
 
 /// Lets ffprobe do the job. Only comes back when there is none, with the exit status for that: 127, as a shell has it.

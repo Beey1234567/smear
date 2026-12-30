@@ -106,6 +106,47 @@ test "program markers may begin in any lane or cross a search block" {
     }
 }
 
+test "a separate read-only ELF segment is only a search hint" {
+    let d = std.bytes.Bytes.new()
+    d.push_bytes(b"\x7FELF\x02\x01\x01")
+    d.resize(64 + 3 * 56, 0)
+    d.put_u32_le(32, 64)
+    d.put_u16_le(54, 56)
+    d.put_u16_le(56, 3)
+    for i in 0..3u64 {
+        let h = 64 + 56 * i
+        d.put_u32_le(h, 1)
+        d.put_u32_le(h + 4, if i == 1 { 5 } else { 4 })
+        d.put_u32_le(h + 8, i.to_u32() * 1_500_000)
+        d.put_u32_le(h + 32, 14)
+    }
+    d.resize(3_000_000, 0)
+    d.push_bytes(b"stream_groups\x00mime_codec_string\x00seek_preroll\x00FFmpeg version 9.1\x00")
+    assert std.bytes.eq(elf_constants(d.view_of()), b"stream_groups\x00")
+    // The other markers fall outside the segment. The full search still runs.
+    assert inspect(d.view_of(), .ReadLayout) == .Some(.NineOne)
+    let last = 64 + 2 * 56
+    d.put_u32_le(last + 32, (d.len() - 3_000_000).to_u32())
+    assert inspect(d.view_of(), .ReadLayout) == .Some(.NineOne)
+    assert inspect(d.view_of(), .Execute) == .Some(.Unknown)
+    let size = d.len()
+    d.push_bytes(b"smear-dropin-41c7a2")
+    assert inspect(d.view_of(), .Execute) is .None
+    d.put_u32_le(last + 32, (d.len() - 3_000_000).to_u32())
+    assert inspect(d.view_of(), .ReadLayout) is .None
+    d.resize(size, 0)
+    d.put_u32_le(last + 32, (size - 3_000_000).to_u32())
+    for at in [32u64, last + 8, last + 32] {
+        d.put_u32_le(at + 4, 0xFFFFFFFF)
+        assert elf_constants(d.view_of()).len() == 0
+        d.put_u32_le(at + 4, 0)
+    }
+    assert elf_constants(d.view_of()[..63]).len() == 0
+    assert elf_constants(d.view_of()[..last + 55]).len() == 0
+    d.put_u16_le(54, 55)
+    assert elf_constants(d.view_of()).len() == 0
+}
+
 test "probe still checks distant names in large executables" {
     let d = std.bytes.Bytes.new()
     d.push_bytes(b"\xCF\xFA\xED\xFE\x00libavformat.63.dylib\x009.0.2\x00")

@@ -56,8 +56,8 @@ priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>) -> Ask needs { std.sys.E
     for a in args { words.push(a.to_str() catch { _ => fail hand("a word of the command is not UTF-8") }) }
     let a = Ask.read(words)?
     if s.wish != .Ours {
-        if find_other(s) is .Some(path) {
-            a.use_layout(layout(path))?
+        if locate(s, .ReadLayout) is .Some((_, layout)) {
+            a.use_layout(layout)?
         }
     }
     a
