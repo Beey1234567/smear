@@ -1,0 +1,140 @@
+/// The range coder of RFC 9043, 3.8.1, one binary value at a time. It writes and reads the header of the stream and is
+/// the plain form that the fast code is tested against.
+namespace ffv1
+
+pub struct RangeWriter { bytes: Vec<u8> = [], low: u32 = 0, range: u32 = 0xFF00 }
+
+/// `next` has the following states of both values, as [[ffv1.both_ways]] makes them.
+fn RangeWriter.bit(mut w: RangeWriter, next: [u8], mut state: u8, one: bool) {
+    let part = (w.range * state.to_u32()) >> 8
+    if one {
+        w.low += w.range - part
+        w.range = part
+    } else {
+        w.range -= part
+    }
+    state = next[(if one { 256u64 } else { 0 }) + state.to_u64()]
+    if w.range < 256 {
+        w.range <<= 8
+        w.shift()
+    }
+}
+
+/// Moves the top byte out, and a carry into the bytes before it.
+priv fn RangeWriter.shift(mut w: RangeWriter) {
+    let top = w.low >> 8
+    if top > 255 {
+        let i = w.bytes.len()
+        while i > 0 {
+            i -= 1
+            if w.bytes[i] != 255 {
+                w.bytes[i] += 1
+                break
+            }
+            w.bytes[i] = 0
+        }
+    }
+    w.bytes.push(top.to_u8())
+    w.low = (w.low & 255) << 8
+}
+
+/// A whole number (RFC 9043, 3.8.1.2).
+fn RangeWriter.number(mut w: RangeWriter, next: [u8], mut states: [u8], v: i32, signed: bool) {
+    let bins = bins_of(v, signed)
+    for i in 0..bins.n { w.bit(next, mut states[bins.at[i].to_u64()], bins.one[i]) }
+}
+
+/// The bytes. A reader takes in two bytes at the start and one for each that was moved out, so it never needs more.
+fn RangeWriter.finish(mut w: RangeWriter) -> Vec<u8> {
+    w.shift()
+    w.shift()
+    std.mem.replace(mut w.bytes, [])
+}
+
+/// The binary values of a number in coding order, each with its state (RFC 9043, figure 21).
+struct Bins { at: [u8; 72], one: [bool; 72], n: u64 }
+
+priv fn Bins.add(mut b: Bins, at: u64, one: bool) {
+    b.at[b.n] = at.to_u8()
+    b.one[b.n] = one
+    b.n += 1
+}
+
+fn bins_of(v: i32, signed: bool) -> Bins {
+    let b = Bins { at: [0; 72], one: [false; 72], n: 0 }
+    b.add(0, v == 0)
+    if v == 0 { return b }
+    let size = std.i32.unsigned_abs(v)
+    let e: u64 = 0
+    while (size >> e.to_u32()) > 1 { e += 1 }
+    for i in 0..e { b.add(1 + std.num.min<u64>(i, 9), true) }
+    b.add(1 + std.num.min<u64>(e, 9), false)
+    for k in 0..e {
+        let i = e - 1 - k
+        b.add(22 + std.num.min<u64>(i, 9), (size >> i.to_u32()) & 1 == 1)
+    }
+    if signed { b.add(11 + std.num.min<u64>(e, 10), v < 0) }
+    b
+}
+
+/// Reads what a [[ffv1.RangeWriter]] wrote. Bytes behind the end count as zero.
+@derive(Copy)
+pub struct RangeReader { low: u32, range: u32 = 0xFF00, at: u64 = 2 }
+
+priv fn byte_or_zero(d: [u8], at: u64) -> u32 { if at < d.len() { d[at].to_u32() } else { 0 } }
+
+fn RangeReader.new(d: [u8]) -> RangeReader fails { Bad } {
+    let low = (byte_or_zero(d, 0) << 8) | byte_or_zero(d, 1)
+    // No writer can start above the first range.
+    if low >= 0xFF00 { fail Bad { why: "the coded data starts with a value outside its range" } }
+    RangeReader { low }
+}
+
+@inline(always)
+@overflow(wrap)
+fn RangeReader.bit(mut r: RangeReader, d: [u8], next: [u8], mut state: u8) -> bool {
+    let part = (r.range * state.to_u32()) >> 8
+    let rest = r.range - part
+    let one = r.low >= rest
+    if one {
+        r.low -= rest
+        r.range = part
+    } else {
+        r.range = rest
+    }
+    state = next[(if one { 256u64 } else { 0 }) + state.to_u64()]
+    if r.range < 256 {
+        r.range <<= 8
+        r.low = (r.low << 8) | byte_or_zero(d, r.at)
+        r.at += 1
+    }
+    one
+}
+
+/// A whole number. Nothing when it has more than 31 bits, or a state became zero, which no valid file does.
+@inline(always)
+fn RangeReader.number(mut r: RangeReader, d: [u8], next: [u8], mut states: [u8], signed: bool) -> Option<i32> {
+    if r.bit(d, next, mut states[0]) { return .Some(0) }
+    let e: u64 = 0
+    while r.bit(d, next, mut states[1 + std.num.min<u64>(e, 9)]) {
+        e += 1
+        if e > 30 { return .None }
+    }
+    let v: i32 = 1
+    let i = e
+    while i > 0 {
+        i -= 1
+        v = (v << 1) | (if r.bit(d, next, mut states[22 + std.num.min<u64>(i, 9)]) { 1 } else { 0 })
+    }
+    if signed && r.bit(d, next, mut states[11 + std.num.min<u64>(e, 10)]) { .Some(-v) } else { .Some(v) }
+}
+
+/// Whether a slice of `size` bytes ends about where its last sample was read. This shows a wrong size of the picture,
+/// for which there is no checksum. The last symbol of a slice is read first; without it a reader is two bytes off.
+@overflow(wrap)
+fn RangeReader.at_end(r: RangeReader, size: u64) -> bool {
+    let part = (r.range * 129) >> 8
+    let range = if r.low >= r.range - part { part } else { r.range - part }
+    let at = r.at + (if range < 256 { 1 } else { 0 })
+    at + 1 >= size && at <= size + 3
+}

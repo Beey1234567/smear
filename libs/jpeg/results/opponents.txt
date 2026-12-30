@@ -1,0 +1,17 @@
+ffmpeg -q:v 1 -huffman default -threads 8: 0.733 s (0.570 to 0.885), 120 files, 56.3 MB, SSIM 0.99704 0.99655
+ffmpeg -q:v 1 -huffman optimal -threads 8: 0.857 s (0.670 to 1.348), 120 files, 55.4 MB, SSIM 0.99704 0.99655
+ffmpeg -q:v 2 -huffman default -threads 1: 1.515 s (1.388 to 1.740), 120 files, 36.3 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman default -threads 4: 0.656 s (0.480 to 0.885), 120 files, 36.3 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman default -threads 8: 0.618 s (0.480 to 0.783), 120 files, 36.3 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman default: 0.648 s (0.478 to 0.747), 120 files, 36.3 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman optimal -threads 1: 2.026 s (1.894 to 2.084), 120 files, 35.6 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman optimal -threads 4: 1.158 s (0.577 to 1.189), 120 files, 35.6 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman optimal -threads 8: 0.967 s (0.568 to 1.328), 120 files, 35.6 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 2 -huffman optimal: 0.828 s (0.547 to 1.015), 120 files, 35.6 MB, SSIM 0.99372 0.99255
+ffmpeg -q:v 3 -huffman default -threads 8: 0.607 s (0.468 to 0.764), 120 files, 27.4 MB, SSIM 0.98963 0.98799
+ffmpeg -q:v 3 -huffman optimal -threads 8: 0.804 s (0.486 to 1.117), 120 files, 26.7 MB, SSIM 0.98963 0.98799
+ffmpeg -q:v 2 -huffman default, 4 processes for a quarter each: 0.793 s (0.465 to 0.963), 120 files, 36.3 MB, SSIM 0.99372 0.99255
+libjpeg-turbo, 4 threads, standard Huffman tables: 0.243 s (0.167 to 0.273), 120 files, 30.4 MB, SSIM 0.99169 0.98580
+libjpeg-turbo, 4 threads, fitted Huffman tables: 0.579 s (0.388 to 0.934), 120 files, 30.1 MB, SSIM 0.99169 0.98580
+libjpeg-turbo, 8 threads, standard Huffman tables: 0.285 s (0.172 to 0.354), 120 files, 30.4 MB, SSIM 0.99169 0.98580
+libjpeg-turbo, 8 threads, fitted Huffman tables: 0.612 s (0.412 to 0.802), 120 files, 30.1 MB, SSIM 0.99169 0.98580

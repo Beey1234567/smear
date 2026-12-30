@@ -1,0 +1,337 @@
+/// The file of a recording. It grows in fragments of half a second, and after each one it can be played as it is: a program that is killed or a
+/// full disk costs what came after the last fragment. When the recording ends well, a complete list of all packets is written behind them, and
+/// the file becomes an ordinary MP4 file: a box of 16 bytes near its start, which nobody looks at until then, is turned into the start of one large
+/// media box that covers all fragments with their headers. These 16 bytes are written last and in one go.
+namespace capture
+
+/// One second has so many ticks for a track of pictures: [[ticks]].
+pub struct Film {
+    pub rate: u64
+    pub per: u64
+    pub width: u64
+    pub height: u64
+    /// The sample entry.
+    pub entry: Vec<u8>
+}
+
+pub struct Tone {
+    pub rate: u64
+    pub channels: u64
+    pub setup: [u8; 2]
+}
+
+/// A packet in the list for the end of the file: 8 bytes, because a recording can have millions. The top bit of `size`
+/// says whether it is a key picture; a packet is smaller than 2^30.
+@derive(Copy)
+priv struct Short { size: u32, step: u32 }
+
+/// The packets of a track that lie together in a fragment.
+@derive(Copy)
+priv struct Group { at: u64, count: u32 }
+
+/// One track on its way into the file.
+priv struct Lane {
+    /// Packets that wait for the next fragment, and their bytes. Places count from the start of the bytes.
+    packets: Vec<mp4.Packet> = []
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// All packets that are in the file.
+    list: Vec<Short> = []
+    groups: Vec<Group> = []
+    /// The time of the next packet of sound.
+    next: i64 = 0
+}
+
+/// Where a fragment ends: before packet `count` of the first track, and at its time.
+@derive(Copy)
+priv struct Border { count: u64, time: i64 }
+
+pub struct Reel {
+    priv movie: mp4.Movie
+    /// The timescale of each track.
+    priv scales: Vec<u64>
+    priv lanes: Vec<Lane>
+    priv film: bool
+    priv tone: bool
+    /// Ticks for one frame, and the time of the first picture.
+    priv step: u64
+    priv first: u64 = 0
+    priv fresh: bool = true
+    /// Where the next byte goes, and where the small box is.
+    priv at: u64 = 0
+    priv mark: u64 = 0
+    priv number: u64 = 1
+    /// Fragments that are complete in the first track and wait for the sound. Only what is recorded decides where they end, not
+    /// when it arrives here, so the same recording always gives the same file.
+    priv borders: Vec<Border> = []
+    /// Room for a fragment that is being written.
+    priv out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether the list became too long to keep. Then the file stays in fragments.
+    priv long: bool = false
+}
+
+/// Time between fragments, in parts of a second, and the bytes after which one is written early.
+priv const PARTS: u64 = 2
+priv const HEAVY: u64 = 8 * 1024 * 1024
+/// So many packets are kept for the list at the end: at 60 pictures a second with sound more than five hours.
+pub const MOST_PACKETS: u64 = 2_097_152
+/// The delay of the encoder for AAC in samples, which the file tells players to leave out.
+priv const DELAY: i64 = 1024
+
+/// Units of time in a second, and how many a frame takes.
+priv fn ticks(rate: u64, per: u64) -> (u64, u64) {
+    let k: u64 = 1
+    while rate * k < 10000 && per * k < 1_000_000_000 { k *= 2 }
+    (rate * k, per * k)
+}
+
+/// A new file with pictures, sound or both. `fd` must be empty and open for writing.
+pub fn Reel.open(fd: std.os.Fd, film: Option<Film>, tone: Option<Tone>) -> Reel needs { std.sys.Fs } fails { Bad } {
+    let tracks: Vec<mp4.NewTrack> = []
+    let scales: Vec<u64> = []
+    let step: u64 = 0
+    if film is .Some(f) {
+        let (scale, one) = ticks(f.rate, f.per)
+        step = one
+        scales.push(scale)
+        tracks.push(mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: f.width, height: f.height, entries: [f.entry.clone()] })
+    }
+    if tone is .Some(t) {
+        scales.push(t.rate)
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: t.rate, entries: [mp4.aac_entry(t.setup, t.rate, t.channels)] })
+    }
+    let lanes: Vec<Lane> = []
+    for _ in scales { lanes.push(Lane {}) }
+    let r = Reel { movie: mp4.Movie.made(tracks), scales: move scales, lanes: move lanes, film: film is .Some(_), tone: tone is .Some(_), step }
+    // An edit of no length shows everything that follows.
+    let whole = try { mp4.init_segment(r.movie, r.takes(false, 0, 0), mp4.Look { timescale: r.scales[0] })? }
+    let head = match move whole { .Ok(x) => move x, .Err(mp4.Bad { why }) => fail Bad { why: why.clone() } }
+    // The type of the file, the small box, and the headers without packets.
+    let first = std.bytes.load_u32_be(head, 0).to_u64()
+    r.out.push_u32_be(32)
+    for name in ["ftyp", "isom"] { r.out.push_u32_be(mp4.tag(name)) }
+    r.out.push_u32_be(512)
+    for name in ["isom", "iso6", "iso4", "mp41"] { r.out.push_u32_be(mp4.tag(name)) }
+    r.mark = r.out.len()
+    r.out.push_u32_be(16)
+    r.out.push_u32_be(mp4.tag("free"))
+    r.out.push_u64_be(0)
+    r.out.push_bytes(head.view_of()[first..])
+    r.put(fd)?
+    r
+}
+
+/// Writes what is in `out` to the end of the file. If the disk is full, what was written of it is taken away again.
+priv fn Reel.put(mut r: Reel, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    try { mp4.write_whole(fd, r.at, r.out)? } catch {
+        mp4.Bad { why } => {
+            std.sys.Fs.truncate(fd, r.at) ?? ()
+            fail Bad { why: why.clone() }
+        }
+        std.sys.IoError { kind, .. } => {
+            std.sys.Fs.truncate(fd, r.at) ?? ()
+            fail Bad { why: "cannot write to the file: $kind" }
+        }
+    }
+    r.at += r.out.len()
+    r.out.clear()
+}
+
+/// The tracks with their edits. `frames` and `samples` are the length of the recording, or 0 if it is not known.
+priv fn Reel.takes(r: Reel, filled: bool, frames: u64, samples: u64) -> Vec<mp4.Take> {
+    let out: Vec<mp4.Take> = []
+    let i: u64 = 0
+    if r.film {
+        let edits: Vec<mp4.Edit> = []
+        if filled && !r.lanes[0].list.is_empty() {
+            // The list counts from the first picture. If that came late, nothing is shown before it, so that it stays with its sound.
+            if r.first > 0 { edits.push(mp4.Edit { length: r.first, start: -1, rate: 0x10000 }) }
+            edits.push(mp4.Edit { length: (frames * r.step).saturating_sub(r.first), start: 0, rate: 0x10000 })
+        }
+        out.push(mp4.Take { track: 0, packets: if filled { r.all(0) } else { [] }, edits: move edits })
+        i = 1
+    }
+    if r.tone {
+        // Lengths of edits count in the ticks of the first track.
+        let length = samples / r.scales[i] * r.scales[0] + samples % r.scales[i] * r.scales[0] / r.scales[i]
+        out.push(mp4.Take { track: i, packets: if filled { r.all(i) } else { [] }, edits: [mp4.Edit { length, start: DELAY, rate: 0x10000 }] })
+    }
+    out
+}
+
+/// The full list of a track.
+priv fn Reel.all(r: Reel, i: u64) -> Vec<mp4.Packet> {
+    let l = r.lanes[i]
+    let out: Vec<mp4.Packet> = Vec.with_capacity(l.list.len())
+    let time: i64 = 0
+    let k: u64 = 0
+    for g in l.groups {
+        let pos = g.at
+        for _ in 0..g.count {
+            let s = l.list[k]
+            let duration = s.step.to_u64()
+            let size = (s.size & 0x7FFF_FFFF).to_u64()
+            out.push(mp4.Packet { dts: time, pts: time, duration, size, pos, key: s.size >> 31 == 1, entry: 1 })
+            time += duration.to_i64()
+            pos += size
+            k += 1
+        }
+    }
+    out
+}
+
+/// How many frames may lie between two pictures: the file has 32 bits for the time. At 60 frames a second these are three days.
+pub fn Reel.pause(r: Reel) -> u64 { 0xFFFF_FFFF / std.num.max(r.step, 1) }
+
+/// Writes all sound that is there and all pictures but the last, without waiting for a border. This is for a time in which no pictures come: the sound must
+/// neither wait in memory nor be lost if the program is killed.
+pub fn Reel.alone(mut r: Reel, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    if r.lanes.len() < 2 { return }
+    let n = r.lanes[0].packets.len()
+    r.write(fd, [if n > 0 { n - 1 } else { 0 }, r.lanes[1].packets.len()])?
+    r.borders.clear()
+}
+
+/// Up to what time in ns, from the start, the sound has come.
+pub fn Reel.heard(r: Reel) -> u64 {
+    if r.lanes.len() < 2 { return 0 }
+    r.lanes[1].next.to_u64() / r.scales[1] * 1_000_000_000 + r.lanes[1].next.to_u64() % r.scales[1] * 1_000_000_000 / r.scales[1]
+}
+
+/// Adds a picture for frame `frame`, a number below 2^40: a unit as the encoder gives it. Frames come in order.
+pub fn Reel.picture(mut r: Reel, fd: std.os.Fd, unit: [u8], key: bool, frame: u64) needs { std.sys.Fs } fails { Bad } {
+    if unit.len() > 0x3FFF_FFFF { fail Bad { why: "a picture is too large" } }
+    if frame > 1 << 40 { fail Bad { why: "the recording is too long" } }
+    let time = (frame * r.step).to_i64()
+    let n = r.lanes[0].packets.len()
+    if n > 0 {
+        let gap = time - r.lanes[0].packets[n - 1].dts
+        // Whoever calls this keeps the order and the longest pause, see [[Reel.pause]].
+        if gap <= 0 || gap > 0xFFFF_FFFF { fail Bad { why: "the pictures are not in order" } }
+        r.lanes[0].packets[n - 1].duration = gap.to_u64()
+    }
+    if r.fresh {
+        r.fresh = false
+        r.first = time.to_u64()
+    }
+    r.close_fragment(time)
+    r.lanes[0].packets.push(mp4.Packet { dts: time, pts: time, duration: r.step, size: unit.len() + 4, pos: r.lanes[0].bytes.len(), key, entry: 1 })
+    r.lanes[0].bytes.push_u32_be(unit.len().to_u32())
+    r.lanes[0].bytes.push_bytes(unit)
+    r.pour(fd)?
+}
+
+/// Adds packets of sound.
+pub fn Reel.sound(mut r: Reel, fd: std.os.Fd, made: aac.Made) needs { std.sys.Fs } fails { Bad } {
+    let i = r.lanes.len() - 1
+    for size in made.sizes {
+        let n = r.lanes[i].packets.len()
+        let time = r.lanes[i].next
+        r.lanes[i].next += aac.FRAME.to_i64()
+        if i == 0 { r.close_fragment(time) }
+        let pos = if n > 0 { r.lanes[i].packets[n - 1].pos + r.lanes[i].packets[n - 1].size } else { 0 }
+        r.lanes[i].packets.push(mp4.Packet { dts: time, pts: time, duration: aac.FRAME, size: size.to_u64(), pos, key: true, entry: 1 })
+    }
+    r.lanes[i].bytes.push_bytes(made.bytes)
+    r.pour(fd)?
+}
+
+/// Ends a fragment before a packet of the first track at `time`, if there is enough in it.
+priv fn Reel.close_fragment(mut r: Reel, time: i64) {
+    let n = r.lanes[0].packets.len()
+    let from = if r.borders.is_empty() { 0 } else { r.borders[r.borders.len() - 1].count }
+    if from == n { return }
+    let first = r.lanes[0].packets[from]
+    let last = r.lanes[0].packets[n - 1]
+    if (time - first.dts).to_u64() * PARTS >= r.scales[0] || last.pos + last.size - first.pos >= HEAVY { r.borders.push(Border { count: n, time }) }
+}
+
+/// Writes the fragments that are complete.
+priv fn Reel.pour(mut r: Reel, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    while !r.borders.is_empty() {
+        let b = r.borders[0]
+        let counts: Vec<u64> = [b.count]
+        if r.lanes.len() > 1 {
+            // All sound that begins before the border goes along.
+            let due = b.time.to_u64() * r.scales[1]
+            if r.lanes[1].next.to_u64() * r.scales[0] < due { return }
+            let n: u64 = 0
+            while n < r.lanes[1].packets.len() && r.lanes[1].packets[n].dts.to_u64() * r.scales[0] < due { n += 1 }
+            counts.push(n)
+        }
+        r.write(fd, counts)?
+        let _ = try r.borders.remove(0)
+        for x in mut r.borders { x.count -= b.count }
+    }
+}
+
+/// Writes a fragment with the first packets of each track, `kept` says how many.
+priv fn Reel.write(mut r: Reel, fd: std.os.Fd, kept: Vec<u64>) needs { std.sys.Fs } fails { Bad } {
+    let takes: Vec<mp4.Take> = []
+    let any = false
+    for i in 0..r.lanes.len() {
+        if kept[i] > 0 { any = true }
+        takes.push(mp4.Take { track: i, packets: r.lanes[i].packets.view_of()[0..kept[i]].to_vec() })
+    }
+    if !any { return }
+    let head = match move try mp4.segment_head(r.movie, takes, r.number) { .Ok(x) => move x, .Err(mp4.Bad { why }) => fail Bad { why: why.clone() } }
+    r.out.push_bytes(head)
+    let place = r.at + head.len()
+    let ends: Vec<u64> = []
+    for i in 0..r.lanes.len() {
+        let end = if kept[i] == 0 { 0 } else { r.lanes[i].packets[kept[i] - 1].pos + r.lanes[i].packets[kept[i] - 1].size }
+        r.out.push_bytes(r.lanes[i].bytes.view_of()[0..end])
+        ends.push(end)
+    }
+    // If this fails, the packets are still there, but nobody asks for them any more.
+    r.put(fd)?
+    r.number += 1
+    let count: u64 = 0
+    for l in r.lanes { count += l.list.len() }
+    if count > MOST_PACKETS { r.long = true }
+    for i in 0..r.lanes.len() {
+        if kept[i] == 0 { continue }
+        if !r.long {
+            r.lanes[i].groups.push(Group { at: place, count: kept[i].to_u32() })
+            for p in takes[i].packets { r.lanes[i].list.push(Short { size: (p.size | (if p.key { 1u64 << 31 } else { 0 })).to_u32(), step: p.duration.to_u32() }) }
+        }
+        place += ends[i]
+        let n = r.lanes[i].packets.len()
+        r.lanes[i].packets.copy_within(0, kept[i], n - kept[i])
+        r.lanes[i].packets.truncate(n - kept[i])
+        for p in mut r.lanes[i].packets { p.pos -= ends[i] }
+        r.lanes[i].bytes.consume(ends[i])
+    }
+}
+
+/// Ends the file. The recording has `frames` frames, and `samples` samples of sound that are heard. If the disk is full, the file stays
+/// as it is after its last fragment, which players can read as well; the message then says so.
+pub fn Reel.close(mut r: Reel, fd: std.os.Fd, frames: u64, samples: u64) needs { std.sys.Fs } fails { Bad } {
+    if r.film {
+        let n = r.lanes[0].packets.len()
+        if n > 0 {
+            let end = (frames * r.step).to_i64()
+            r.lanes[0].packets[n - 1].duration = std.num.max(end - r.lanes[0].packets[n - 1].dts, r.step.to_i64()).to_u64()
+        }
+    }
+    r.pour(fd)?
+    r.write(fd, [l.packets.len() for l in r.lanes])?
+    if r.long { return }
+    let count: u64 = 0
+    for l in r.lanes { count += l.list.len() }
+    if count == 0 { return }
+    let made = try mp4.closing_moov(r.movie, r.takes(true, frames, samples), mp4.Look { timescale: r.scales[0] })
+    r.out = match move made { .Ok(x) => move x, .Err(mp4.Bad { why }) => fail Bad { why: why.clone() } }
+    let end = r.at
+    r.put(fd)?
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(1)
+    b.push_u32_be(mp4.tag("mdat"))
+    b.push_u64_be(end - r.mark)
+    try { mp4.write_whole(fd, r.mark, b)? } catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() }
+        std.sys.IoError { kind, .. } => fail Bad { why: "cannot write to the file: $kind" }
+    }
+}
+
+/// How large the file is.
+pub fn Reel.size(r: Reel) -> u64 { r.at }

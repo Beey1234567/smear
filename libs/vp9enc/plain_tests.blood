@@ -1,0 +1,192 @@
+/// The fast functions against the formulas, written down one number at a time.
+namespace vp9enc
+
+/// Numbers that look random and are the same in every run.
+priv fn draw(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+test "samples between samples are those of the decoder, for all filters, positions and widths, also with extreme samples" {
+    let seed: u64 = 3
+    let s: Vec<u8> = []
+    for i in 0..160 * 100 { s.push(if i / 160 % 16 < 8 { draw(mut seed).to_u8() } else if draw(mut seed) & 1 == 0 { 0 } else { 255 }) }
+    let half: Vec<u8> = Vec.zeroed_u8(HALF_ROOM)
+    let bad: u64 = 0
+    for taps in 0..3 {
+        for f in 0..256 {
+            let (fx, fy) = (f & 15, f >> 4)
+            for k in 0..5 {
+                let w = 4u64 << k
+                for mix in [false, true] {
+                    let first: Vec<u8> = []
+                    for _ in 0..64 * 70 { first.push(draw(mut seed).to_u8()) }
+                    let (a, b) = (first.clone(), first.clone())
+                    let n = if k == 4 { 24 } else { w }
+                    interpolate(s, 160 * 8 + 8, 160, taps, fx, fy, mut half, mut a, 64, 64, w, n, mix)
+                    vp9.interpolate(s, 160 * 8 + 8, 160, taps, fx, fy, mut half, mut b, 64, 64, w, n, mix)
+                    if a != b { bad += 1 }
+                }
+            }
+        }
+    }
+    assert bad == 0
+}
+
+/// A transform as its definition has it: cosine, or for four and more numbers the sine transforms of the format.
+priv fn plain_forward(x: Vec<f64>, sine: bool) -> Vec<f64> {
+    let n = x.len()
+    let out: Vec<f64> = []
+    let size = n.to_f64()
+    for k in 0..n {
+        let sum: f64 = 0.0
+        for i in 0..n {
+            let (kf, f) = (k.to_f64(), i.to_f64())
+            let angle = if !sine { (2.0 * f + 1.0) * kf / (4.0 * size) } else if n == 4 { (f + 1.0) * (2.0 * kf + 1.0) / 18.0 } else { (2.0 * f + 1.0) * (2.0 * kf + 1.0) / (8.0 * size) }
+            // The angle is in full turns.
+            let v = if sine { std.f64.sin(angle * 2.0 * std.f64.PI) } else { std.f64.cos(angle * 2.0 * std.f64.PI) }
+            sum += x[i] * v
+        }
+        let scale = if sine && n == 4 { 2.0 / 3.0 } else if !sine && k == 0 { std.f64.sqrt(1.0 / size) } else { std.f64.sqrt(2.0 / size) }
+        out.push(sum * scale)
+    }
+    move out
+}
+
+// With 16x16 and 32x32 there is no room in 16 bits for more places behind the point, so rounding adds up to five samples in one coefficient of extreme pictures.
+test "the transforms are those of their formulas, but for rounding" {
+    let seed: u64 = 9
+    let bad: u64 = 0
+    let f = Forward {}
+    for tx in 0..4 {
+        let n = 4u64 << tx
+        for kind in 0..(if tx == 3 { 1u64 } else { 4 }) {
+            for round in 0..6 {
+                let (now, pred): (Vec<u8>, Vec<u8>) = ([], [])
+                for _ in 0..64 * 64 + 64 {
+                    now.push(if round < 2 { draw(mut seed).to_u8() } else if draw(mut seed) % round == 0 { 255 } else { 0 })
+                    pred.push(if round < 2 { 128 } else { 255 - now[now.len() - 1] })
+                }
+                let out: Vec<i16> = Vec.filled(1088, 0)
+                f.run(now, pred, 0, tx, kind, mut out, 0)
+                // Columns first, then rows.
+                let half: Vec<Vec<f64>> = []
+                for x in 0..n {
+                    let c: Vec<f64> = []
+                    for y in 0..n { c.push(now[y * 64 + x].to_f64() - pred[y * 64 + x].to_f64()) }
+                    half.push(plain_forward(c, kind & 1 != 0))
+                }
+                for y in 0..n {
+                    let r: Vec<f64> = []
+                    for x in 0..n { r.push(half[x][y]) }
+                    let real = plain_forward(r, kind & 2 != 0)
+                    for x in 0..n { if std.f64.abs(real[x] * (if tx == 3 { 4.0 } else { 8.0 }) - out[x * n + y].to_f64()) > [4.0f64, 8.0, 40.0, 24.0][tx] { bad += 1 } }
+                }
+            }
+        }
+    }
+    assert bad == 0
+}
+
+test "decisions come back from the decoder's reader" {
+    let seed: u64 = 21
+    for round in 0..40 {
+        let out: Vec<u8> = Vec.zeroed_u8(20000)
+        let p = Pen.new(mut out, 0)
+        let list: Vec<(bool, u64)> = []
+        for _ in 0..draw(mut seed) % 9000 {
+            let prob = if round % 3 == 0 { 1 + draw(mut seed) % 255 } else if round % 3 == 1 { 255 } else { 1 }
+            let bit = draw(mut seed) % 256 >= prob
+            list.push((bit, prob))
+            p.put(mut out, bit, prob)
+        }
+        let n = p.finish(mut out)
+        let a = vp9.Arith.new(out, 0, n)?
+        let bad: u64 = 0
+        for (bit, prob) in list { if a.get(out, prob) != bit { bad += 1 } }
+        assert bad == 0 && !a.beyond()
+    }
+}
+
+test "levels go back to what they stand for, and what is left is counted right" {
+    let seed: u64 = 33
+    let sc = Scans.new()
+    let wrong: u64 = 0
+    for factor in [1u64, 20, 90, 200, 255] {
+        for tx in 0..4 {
+            let n = 16u64 << (2 * tx)
+            let (dc, ac) = (vp9.DC_FACTORS[factor].to_u64(), vp9.AC_FACTORS[factor].to_u64())
+            let s = Steps.new(dc, ac, tx == 3, 56, 44)
+            let c: Vec<i16> = []
+            for i in 0..n { c.push(if i % 5 == 0 { (draw(mut seed) % 65000).to_i64() - 32500 } else { (draw(mut seed) % (3 * ac)).to_i64() - ac.to_i64() }.to_i16()) }
+            let levels: Vec<i16> = Vec.filled(n, 7)
+            let r = quantize(c, 0, n, s, tx, sc, scan_at(tx, 0), mut levels, 0)
+            let (left, whole, end): (u64, u64, u64) = (0, 0, 0)
+            for i in 0..n {
+                let pos = (sc.word[scan_at(tx, 0) + i] & 1023).to_u64()
+                let q = (if i == 0 { dc } else { ac }).to_i64()
+                let level = levels[pos].to_i64()
+                let size = level.abs() * q
+                if tx == 3 { size /= 2 }
+                let real = c[pos].to_i64().abs()
+                if (level < 0) != (c[pos] < 0) && level != 0 { wrong += 1 }
+                // Never further away than a whole step, unless the level would not fit.
+                let step = if tx == 3 { (q + 1) / 2 } else { q }
+                if (real - size).abs() > step { wrong += 1 }
+                left += ((real - size) * (real - size)).to_u64()
+                whole += (real * real).to_u64()
+                if level != 0 { end = i + 1 }
+            }
+            if r.left != left || r.whole != whole || r.end != end { wrong += 1 }
+        }
+    }
+    assert wrong == 0
+}
+
+priv fn moved_back(v: u64, m: u64) -> u64 { if v > 2 * m { v } else if v & 1 == 1 { m - (v + 1) / 2 } else { m + v / 2 } }
+
+test "changes of probabilities are coded so that the decoder finds the same" {
+    let c = Changer.new()
+    for old in 1..256 {
+        for new in 1..256 {
+            if new == old { continue }
+            let d = c.delta(old.to_u8(), new.to_u8())
+            // The decoder's rule.
+            let v = vp9.INV_MAP[d].to_u64()
+            let m = old - 1
+            let r = if 2 * m <= 255 { 1 + moved_back(v, m) } else { 255 - moved_back(v, 254 - m) }
+            assert r == new
+        }
+    }
+}
+
+test "whatever is coded, the way back stays within sixteen bits" {
+    let seed: u64 = 77
+    let sc = Scans.new()
+    let x = Prices.new()
+    x.set(Odds.start())
+    let cache: [u8; 1024] = [0; 1024]
+    let (bad, near): (u64, u64) = (0, 0)
+    for round in 0..600 {
+        let tx = round % 4
+        let n = 16u64 << (2 * tx)
+        let kind = if tx == 3 { 0 } else { round / 4 % 4 }
+        let factor = 120 + draw(mut seed) % 136
+        let s = Steps.new(vp9.DC_FACTORS[factor].to_u64(), vp9.AC_FACTORS[factor].to_u64(), tx == 3, 64, 64)
+        // Coefficients of noise that is as strong as possible, or of a few strong waves.
+        let c: Vec<i16> = []
+        for _ in 0..n {
+            let v = (draw(mut seed) % 9000).to_i64() - 4500
+            if round % 3 == 0 && draw(mut seed) % 9 != 0 { v = 0 } else if round % 3 == 0 { v *= 7 }
+            c.push(v.to_i16())
+        }
+        let levels: Vec<i16> = Vec.filled(n, 0)
+        let order = scan_at(tx, kind)
+        let q = quantize(c, 0, n, s, tx, sc, order, mut levels, 0)
+        if !stays_inside(levels, 0, tx, s, kind) { near += 1 }
+        let _ = x.trim(c, 0, mut levels, 0, tx, sc, order, s, q, if tx == 3 { 4 } else { 6 }, 1, 1, 0, false, kind, mut cache)
+        if !stays_inside(levels, 0, tx, s, kind) { bad += 1 }
+    }
+    // The coefficients are such that something had to be done for many blocks.
+    assert bad == 0 && near > 50
+}

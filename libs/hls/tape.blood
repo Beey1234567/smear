@@ -1,0 +1,295 @@
+namespace hls
+
+/// How many pieces are read at the same time.
+priv const WORKERS: u64 = 4
+/// The tables must come within this many bytes.
+priv const TABLES_WITHIN: u64 = 8 * 1024 * 1024
+
+/// The last packet of a stream: its number, or 255 without one, and its content.
+priv struct Tail { number: u8 = 255, bytes: Vec<u8> = [] }
+
+/// Everything that is known about a transport stream while it is read.
+priv struct Tape {
+    map: Map
+    reel: Reel
+    speech: Speech
+    out: mp4.Pour
+    breaks: Vec<(u64, u64)> = []
+    /// Where parts are missing: packets before it in both tracks, and the ticks that are missing.
+    gaps: Vec<Gap> = []
+    video: Tail = Tail {}
+    audio: Tail = Tail {}
+    skipped: u64 = 0
+    holes: u64 = 0
+    scrambled: bool = false
+    notes: Vec<str> = []
+}
+
+/// Finds the program: the first one with a stream that can be used.
+priv fn find_map(path: str, at: u64, len: u64, mut notes: Vec<str>) -> Map needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = std.bytes.Bytes.new()
+    let seen: Vec<str> = []
+    let found = false
+    for want in [262144u64, TABLES_WITHIN] {
+        raw.clear()
+        seen = []
+        let _ = std.sys.Fs.read_at(fd, at, std.num.min(want, len), mut raw)?
+        let d = raw.view_of()
+        let .Some(g) = find_grid(d) else { fail mp4.Bad { why: "$path is not a transport stream" } }
+        let programs: Vec<(u64, u64)> = []
+        let parts: Vec<Vec<u8>> = []
+        let maps: Vec<Option<Map>> = []
+        let list: Vec<u8> = []
+        let p = g.2
+        while p + g.1 + PACKET <= d.len() {
+            let b = p + g.1
+            if d[b] != SYNC {
+                p = find_sync(d, p, d.len(), g.0, g.1) ?? d.len()
+                continue
+            }
+            p += g.0
+            let head = std.bytes.load_u32_be(d, b).to_u64()
+            let pid = (head >> 8) & 0x1FFF
+            let from = b + 4 + (if head & 0x20 != 0 { 1 + d[b + 4].to_u64() } else { 0 })
+            if head & 0x10 == 0 || from >= b + PACKET { continue }
+            let tables: Vec<Vec<u8>> = []
+            if pid == 0 {
+                gather(mut list, d[from..b + PACKET], head & 0x40_0000 != 0, mut tables)
+                if programs.is_empty() {
+                    for t in tables { for x in read_programs(t) { programs.push(x) } }
+                    for _ in programs {
+                        parts.push([])
+                        maps.push(.None)
+                    }
+                }
+                continue
+            }
+            for i in 0..programs.len() {
+                if programs[i].1 != pid || maps[i].is_some() { continue }
+                gather(mut parts[i], d[from..b + PACKET], head & 0x40_0000 != 0, mut tables)
+                for t in tables {
+                    let .Some(s) = read_streams(t) else { continue }
+                    if s.0 != programs[i].0 { continue }
+                    let m = Map { program: s.0, pid }
+                    choose_streams(mut m, s.1)
+                    maps[i] = .Some(m)
+                    let left: Vec<str> = []
+                    for x in s.1 { if x.pid != m.video && x.pid != m.audio { left.push("stream ${x.pid} (${stream_name(x.kind)}) is not used") } }
+                    let fits = m.video != NO_PID || m.audio != NO_PID
+                    if seen.is_empty() || (fits && !found) { seen = move left }
+                    if fits { found = true }
+                }
+                tables = []
+            }
+            for i in 0..maps.len() {
+                let .Some(m) = maps[i] else { break }
+                if m.video == NO_PID && m.audio == NO_PID { continue }
+                notes.append_cloned(seen)
+                if programs.len() > 1 { notes.push("program ${m.program} is used, one of ${programs.len()}") }
+                return m
+            }
+        }
+        // A program in front never came; take the first that did.
+        if found && want >= std.num.min(len, TABLES_WITHIN) {
+            for x in maps { if x is .Some(m) { if m.video != NO_PID || m.audio != NO_PID { return m } } }
+        }
+        if want >= len { break }
+    }
+    if seen.is_empty() { fail mp4.Bad { why: "$path has no table of its streams in the first ${TABLES_WITHIN / 1048576} MiB" } }
+    let names = ""
+    for i in 0..std.num.min(seen.len(), 8) {
+        if i > 0 { names.push(", ") }
+        names.push(seen[i])
+    }
+    fail mp4.Bad { why: "$path has no H.264, HEVC or AAC stream: $names" }
+}
+
+/// The place in the pieces where the next load starts.
+priv struct Cursor { piece: u64, spot: Spot, opens: bool }
+
+/// The place behind a load, if the load ends as `to` says.
+priv fn next_place(pieces: Vec<Piece>, x: Cursor, to: Spot) -> Cursor {
+    if to.at < pieces[x.piece].at + pieces[x.piece].len { return Cursor { piece: x.piece, spot: to.clone(), opens: false } }
+    // Another file: only the choice of streams goes on.
+    let at = if x.piece + 1 < pieces.len() { pieces[x.piece + 1].at } else { 0 }
+    Cursor { piece: x.piece + 1, spot: Spot { at, stride: to.stride, offset: to.offset, map: to.map }, opens: true }
+}
+
+/// Prepares a load for the place `x` and returns where it should end.
+priv fn aim(mut load: Load, pieces: Vec<Piece>, x: Cursor, step: u64) -> Spot {
+    let p = pieces[x.piece]
+    if load.path != p.path { load.path = p.path.clone() }
+    load.opens = x.opens
+    load.breaks = x.opens && p.breaks
+    load.hole = if x.opens { p.hole } else { 0 }
+    load.from = x.spot.clone()
+    load.size = p.at + p.len
+    load.limit = std.num.min(x.spot.at + std.num.max(step / x.spot.stride, 1) * x.spot.stride, load.size)
+    let to = x.spot.clone()
+    to.at = load.limit
+    to
+}
+
+/// Reads the pieces of a stream from start to end.
+priv struct Player {
+    pieces: Vec<Piece>
+    tape: Tape
+    loads: Vec<Load> = []
+    next: Cursor
+    /// About how much one load reads.
+    step: u64
+    /// Bytes that were read, and all that there are.
+    read: u64 = 0
+    whole: u64 = 0
+}
+
+priv fn new_player(pieces: Vec<Piece>, map: Map, lists: bool, step: u64) -> Player needs { std.tasks.Tasks } {
+    let tape = Tape { map, reel: Reel { hevc: map.hevc, lists, now: Sets { hevc: map.hevc } }, speech: Speech { lists }, out: mp4.Pour.new() }
+    let x = Player { pieces: pieces.clone(), tape: move tape, next: Cursor { piece: 0, spot: Spot { at: pieces[0].at, map }, opens: true }, step }
+    for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, WORKERS) { x.loads.push(Load { from: Spot { at: 0, map }, to: Spot { at: 0, map } }) }
+    for p in pieces { x.whole = x.whole.saturating_add(p.len) }
+    x
+}
+
+/// Reads the next loads and adds them to the tape. Returns false at the end.
+///
+/// Several loads are read at once, each as if nothing unusual happened in those before it: no new tables, no
+/// lost packets. Where that was wrong, the load is read again with what is known then.
+priv fn play(mut x: Player) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad } {
+    if x.next.piece == x.pieces.len() {
+        x.tape.reel.flush(mut x.tape.speech, mut x.tape.out)?
+        x.tape.speech.flush(x.tape.reel.packets.len())?
+        let end = x.tape.out.place()
+        x.tape.speech.release(mut x.tape.out, end)
+        return false
+    }
+    let places: Vec<Cursor> = []
+    let ahead = Cursor { piece: x.next.piece, spot: x.next.spot.clone(), opens: x.next.opens }
+    while places.len() < x.loads.len() && ahead.piece < x.pieces.len() {
+        let to = aim(mut x.loads[places.len()], x.pieces, ahead, x.step)
+        let behind = next_place(x.pieces, ahead, to)
+        places.push(move ahead)
+        ahead = move behind
+    }
+    let n = places.len()
+    if n == 1 { sift(mut x.loads[0]) } else { std.tasks.par_for_chunks_mut(mut x.loads[0..n], 1) { _, w => sift(mut w[0]) } }
+    for i in 0..n {
+        if x.next.piece != places[i].piece || x.next.spot != places[i].spot {
+            if x.next.piece == x.pieces.len() { break }
+            let _ = aim(mut x.loads[i], x.pieces, x.next, x.step)
+            sift(mut x.loads[i])
+        }
+        absorb(mut x.tape, x.loads[i], x.read)?
+        x.read += x.loads[i].to.at - x.loads[i].from.at
+        x.next = next_place(x.pieces, x.next, x.loads[i].to)
+    }
+    true
+}
+
+/// Moves media data that is ready to `out` and returns its place in the file, if there is enough of it.
+priv fn pour(mut t: Tape, mut out: std.bytes.Bytes, read: u64, whole: u64) -> Option<u64> fails { mp4.Bad } {
+    if t.speech.hold.len() >= HELD_MOST || (t.reel.unit is .None && t.reel.nal is .None) {
+        let place = t.out.start() + t.reel.ready(t.out)
+        let by = t.speech.hold.len()
+        t.speech.release(mut t.out, place)
+        t.reel.move_open(by)
+    }
+    // The tables take about this much for each packet, most of it for sizes, shifts and places.
+    let count = t.reel.packets.len() * 24 + t.speech.packets.len() * 8
+    let guess = mp4.scale(count, whole, std.num.max(read, 1))? * 5 / 4 + 65536
+    let ready = t.reel.ready(t.out)
+    t.out.next(mut out, guess, ready)
+}
+
+/// Whether the first packet of a lane is a copy of the last one before it. Counts a hole if some are missing.
+priv fn joins(before: Tail, x: Lane, mut holes: u64) -> bool {
+    if before.number == 255 || x.first == 255 || x.jumps || x.first == (before.number + 1) & 15 { return false }
+    if x.first == before.number && x.bytes.view_range(0, x.lead) == before.bytes { return true }
+    holes += 1
+    false
+}
+
+/// Remembers the last packet of a lane, if it has one.
+priv fn keep_tail(mut t: Tail, x: Lane) {
+    if x.last == 255 { return }
+    let n = x.bytes.len()
+    t = Tail { number: x.last, bytes: x.bytes.view_range(n - x.tail, n).to_vec() }
+}
+
+/// Takes what a load has: its runs of picture and sound in the order of the file. `before` counts the bytes of the
+/// stream in front of the load, in all files.
+priv fn absorb(mut t: Tape, x: Load, before: u64) fails { mp4.Bad } {
+    if x.fault is .Some(why) { fail mp4.Bad { why: why.clone() } }
+    if x.scrambled { fail mp4.Bad { why: "the stream is encrypted, which is not supported" } }
+    t.skipped += x.skipped
+    t.holes += x.video.holes + x.audio.holes
+    if x.breaks {
+        t.reel.flush(mut t.speech, mut t.out)?
+        t.speech.flush(t.reel.packets.len())?
+        t.breaks.push((t.reel.packets.len(), t.speech.packets.len()))
+    }
+    if x.hole > 0 && !x.breaks {
+        // What was open at the end of the part before cannot go on here.
+        t.reel.flush(mut t.speech, mut t.out)?
+        t.speech.flush(t.reel.packets.len())?
+        t.gaps.push(Gap { pictures: t.reel.packets.len(), sounds: t.speech.packets.len(), ticks: std.num.min(x.hole, HOLE_MOST).to_i64() * 90 })
+    }
+    let v: u64 = 0
+    let a: u64 = 0
+    if x.opens {
+        t.video = Tail {}
+        t.audio = Tail {}
+    } else {
+        // A copy at the start of a load is left out.
+        if joins(t.video, x.video, mut t.holes) { v = x.video.lead }
+        if joins(t.audio, x.audio, mut t.holes) { a = x.audio.lead }
+    }
+    keep_tail(mut t.video, x.video)
+    keep_tail(mut t.audio, x.audio)
+    if x.to.map.video != NO_PID && x.to.map.hevc != t.reel.hevc {
+        if !t.reel.packets.is_empty() || t.reel.unit is .Some(_) { fail mp4.Bad { why: "the picture changes between H.264 and HEVC, which one track cannot hold" } }
+        t.reel.hevc = x.to.map.hevc
+        t.reel.now.hevc = x.to.map.hevc
+    }
+
+    let c: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.video.marks.len() && x.video.marks[i].at < v { i += 1 }
+    while j < x.audio.marks.len() && x.audio.marks[j].at < a { j += 1 }
+    // Runs go from one mark to the next; the first can continue a packet of the load before.
+    let vm: Option<u64> = .None
+    let am: Option<u64> = .None
+    if i < x.video.marks.len() && x.video.marks[i].at == v { vm = .Some(before + x.video.marks[i].pos - x.from.at) }
+    if j < x.audio.marks.len() && x.audio.marks[j].at == a { am = .Some(before + x.audio.marks[j].pos - x.from.at) }
+    if vm is .Some(_) { i += 1 }
+    if am is .Some(_) { j += 1 }
+    while v < x.video.bytes.len() || a < x.audio.bytes.len() {
+        if v < x.video.bytes.len() && (a >= x.audio.bytes.len() || (vm ?? 0) <= (am ?? 0)) {
+            let to = if i < x.video.marks.len() { x.video.marks[i].at } else { x.video.bytes.len() }
+            t.reel.feed(mut t.speech, mut t.out, x.video.bytes, x.codes, mut c, v, to, vm)?
+            v = to
+            if i < x.video.marks.len() { vm = .Some(before + x.video.marks[i].pos - x.from.at) }
+            i += 1
+        } else {
+            let to = if j < x.audio.marks.len() { x.audio.marks[j].at } else { x.audio.bytes.len() }
+            t.speech.feed(t.reel.packets.len(), x.audio.bytes, a, to, am)?
+            a = to
+            if j < x.audio.marks.len() { am = .Some(before + x.audio.marks[j].pos - x.from.at) }
+            j += 1
+        }
+    }
+    if t.reel.pes.scrambled || t.speech.pes.scrambled { fail mp4.Bad { why: "the stream is encrypted, which is not supported" } }
+}
+
+/// Sentences about what was wrong with a stream.
+priv fn faults(t: Tape) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.holes > 0 { out.push("warning: packets are missing at ${t.holes} places; pictures and sound can have faults there") }
+    if t.skipped > 0 { out.push("warning: ${t.skipped} bytes are no complete transport packets and were skipped") }
+    if t.speech.skipped > 0 { out.push("warning: ${t.speech.skipped} bytes of the sound are no complete frames and were skipped") }
+    if t.reel.dropped > 0 { out.push("${t.reel.dropped} pictures before the first keyframe are not in the new file") }
+    out
+}

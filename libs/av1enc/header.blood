@@ -1,0 +1,319 @@
+/// The headers of the stream: units, the sequence header, frame headers.
+namespace av1enc
+
+/// Why something cannot be done, in words.
+pub struct Bad { pub why: str }
+
+/// Bits, the highest one first.
+pub struct Bits {
+    priv out: Vec<u8> = []
+    priv free: u64 = 0
+}
+
+pub fn Bits.put(mut b: Bits, x: u64, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        if b.free == 0 {
+            b.out.push(0)
+            b.free = 8
+        }
+        b.free -= 1
+        let last = b.out.len() - 1
+        b.out[last] |= (((x >> i) & 1) << b.free).to_u8()
+    }
+}
+
+pub fn Bits.flag(mut b: Bits, x: bool) { b.put(if x { 1 } else { 0 }, 1) }
+
+/// Zeros up to the end of the byte.
+pub fn Bits.align(mut b: Bits) { b.free = 0 }
+
+/// trailing_bits: a one, then zeros.
+pub fn Bits.close(mut b: Bits) {
+    b.put(1, 1)
+    b.free = 0
+}
+
+/// Appends a unit of the given type with its size.
+pub fn put_unit(mut out: Vec<u8>, kind: u8, head: [u8], body: [u8]) {
+    out.push((kind << 3) | 2)
+    let n = head.len() + body.len()
+    while n >= 128 {
+        out.push((n & 127).to_u8() | 128)
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+    out.push_bytes(head)
+    out.push_bytes(body)
+}
+
+priv const UNIT_SEQUENCE: u8 = 1
+priv const UNIT_TIME: u8 = 2
+priv const UNIT_HEADER: u8 = 3
+priv const UNIT_FRAME: u8 = 6
+
+/// Bits of an order hint.
+priv const ORDER_BITS: u64 = 7
+
+/// What the numbers of the samples stand for: the codes of primaries, transfer and matrix.
+@derive(Copy, Eq)
+pub struct Colour { pub primaries: u8 = 2, pub transfer: u8 = 2, pub matrix: u8 = 2, pub full_range: bool = false }
+
+/// What is the same for all pictures.
+@derive(Copy)
+pub struct Shape {
+    pub width: u64
+    pub height: u64
+    pub rate: u64
+    pub per: u64
+    /// The shape of a pixel, or 0.
+    pub across: u64 = 0
+    pub down: u64 = 0
+    pub colour: Colour = Colour {}
+    /// seq_level_idx.
+    pub level: u64 = 0
+    /// The size in units of 4 samples, always even, and in superblocks.
+    pub cols: u64
+    pub rows: u64
+    pub wide: u64
+    pub high: u64
+}
+
+/// For each level that is defined: its number, the most samples in a picture, the longest sides, the most samples in a second.
+priv const LEVELS: [[u64; 5]; 14] = [
+    [0, 147_456, 2048, 1152, 4_423_680], [1, 278_784, 2816, 1584, 8_363_520], [4, 665_856, 4352, 2448, 19_975_680], [5, 1_065_024, 5504, 3096, 31_950_720],
+    [8, 2_359_296, 6144, 3456, 70_778_880], [9, 2_359_296, 6144, 3456, 141_557_760], [12, 8_912_896, 8192, 4352, 267_386_880],
+    [13, 8_912_896, 8192, 4352, 534_773_760], [14, 8_912_896, 8192, 4352, 1_069_547_520], [15, 8_912_896, 8192, 4352, 1_069_547_520],
+    [16, 35_651_584, 16384, 8704, 1_069_547_520], [17, 35_651_584, 16384, 8704, 2_139_095_040], [18, 35_651_584, 16384, 8704, 4_278_190_080],
+    [19, 35_651_584, 16384, 8704, 4_278_190_080],
+]
+
+/// The largest picture that is taken: one tile may be no wider than 4096 samples and have no more than 4096 x 2304, and this encoder writes only one.
+pub const MOST_WIDE: u64 = 4096
+pub const MOST_SAMPLES: u64 = 4096 * 2304
+pub const LEAST_SIDE: u64 = 16
+
+/// Checks what was asked for.
+pub fn Shape.new(width: u64, height: u64, rate: u64, per: u64) -> Shape fails { Bad } {
+    if width < LEAST_SIDE || height < LEAST_SIDE { fail Bad { why: "pictures of $width x $height are too small; 16 x 16 is the least" } }
+    if width > MOST_WIDE || height > 8192 { fail Bad { why: "pictures of $width x $height are too large; 4096 x 2304 samples are the most" } }
+    if width & 1 == 1 || height & 1 == 1 { fail Bad { why: "pictures of $width x $height cannot be encoded: both sides must be even" } }
+    let cols = 2 * ((width + 7) >> 3)
+    let rows = 2 * ((height + 7) >> 3)
+    let (wide, high) = ((cols + 15) >> 4, (rows + 15) >> 4)
+    // The limit for a tile counts whole superblocks.
+    if wide * high * 4096 > MOST_SAMPLES { fail Bad { why: "pictures of $width x $height are too large; 4096 x 2304 samples are the most" } }
+    if rate == 0 || per == 0 || rate > 1_000_000_000 || per > 1_000_000_000 || rate > 1000 * per { fail Bad { why: "a frame rate of $rate / $per cannot be used" } }
+    let s = Shape { width, height, rate, per, cols, rows, wide, high }
+    let speed = width * height * rate / per
+    s.level = 31
+    for l in LEVELS {
+        if width * height <= l[1] && width <= l[2] && height <= l[3] && speed <= l[4] {
+            s.level = l[0]
+            break
+        }
+    }
+    s
+}
+
+/// The bytes of a picture: planar 4:2:0.
+pub fn Shape.frame_size(s: Shape) -> u64 { s.width * s.height * 3 / 2 }
+
+/// The sequence header (5.5) without the header of its unit.
+pub fn Shape.sequence(s: Shape) -> Vec<u8> {
+    let b = Bits {}
+    b.put(0, 3)
+    // Not a still picture, no reduced header, no timing, no delays, one operating point with everything.
+    b.put(0, 2)
+    b.put(0, 2)
+    b.put(0, 5)
+    b.put(0, 12)
+    b.put(s.level, 5)
+    if s.level > 7 { b.put(0, 1) }
+    let (w, h) = (floor_log(s.width - 1) + 1, floor_log(s.height - 1) + 1)
+    b.put(w - 1, 4)
+    b.put(h - 1, 4)
+    b.put(s.width - 1, w)
+    b.put(s.height - 1, h)
+    // No frame numbers; superblocks of 64; no filter-intra, no filter for edges.
+    b.put(0, 1)
+    b.put(0, 3)
+    // No blend with intra, no masks, no warps, no dual filter.
+    b.put(0, 4)
+    // Order hints, without distance weights and projected motion.
+    b.put(1, 1)
+    b.put(0, 2)
+    // Screen content tools are never used.
+    b.put(0, 1)
+    b.put(0, 1)
+    b.put(ORDER_BITS - 1, 3)
+    // No scaling, CDEF, no restoration.
+    b.put(0, 1)
+    b.put(1, 1)
+    b.put(0, 1)
+    // 8 bits, with colour.
+    b.put(0, 2)
+    let c = s.colour
+    let known = c.primaries != 2 || c.transfer != 2 || c.matrix != 2
+    b.flag(known)
+    if known {
+        b.put(c.primaries.to_u64(), 8)
+        b.put(c.transfer.to_u64(), 8)
+        b.put(c.matrix.to_u64(), 8)
+    }
+    b.flag(c.full_range)
+    b.put(0, 2)
+    b.put(0, 1)
+    b.put(0, 1)
+    b.close()
+    b.out
+}
+
+/// What the header of a frame says.
+@derive(Copy)
+pub struct Head {
+    pub key: bool = false
+    /// Whether it is shown at once; if not, it is shown later by another header.
+    pub show: bool = true
+    /// Its place in the order of showing.
+    pub order: u64 = 0
+    /// Which of the seven references has the probabilities to begin with, or 7.
+    pub primary: u64 = 7
+    /// Which slots it goes to, a bit for each.
+    pub refresh: u64 = 0
+    /// The slot of each reference, and its place in the order of showing.
+    pub refs: [u8; 7] = [0; 7]
+    pub orders: [u64; 7] = [0; 7]
+    pub q: u64 = 0
+    /// Whether superblocks can change the quantizer, in steps of 4.
+    pub delta_q: bool = false
+    pub fine_mv: bool = false
+    /// Filter levels: vertical and horizontal edges of luma, U, V.
+    pub levels: [u8; 4] = [0; 4]
+    pub sharpness: u64 = 0
+    pub damping: u64 = 3
+    /// How many bits say which strength a superblock uses, and the strengths: first and second of luma and of chroma.
+    pub cdef_bits: u64 = 0
+    pub cdef: [[u8; 4]; 8] = [[0; 4]; 8]
+    pub tx_select: bool = false
+    /// Whether blocks may have two references.
+    pub pairs: bool = false
+    pub skip_mode: bool = false
+}
+
+/// How far place `a` is behind `b`, as order hints tell it.
+@overflow(wrap)
+pub fn apart(a: u64, b: u64) -> i64 {
+    let m = 1i64 << (ORDER_BITS - 1).to_i64()
+    let x = a.to_i64() - b.to_i64()
+    (x & (m - 1)) - (x & m)
+}
+
+/// The two references that blocks in skip mode use, or 0 when there are none (skip_mode_params).
+pub fn Head.skip_refs(h: Head) -> (i8, i8) {
+    if h.key || !h.pairs { return (0, 0) }
+    let none: u64 = 8
+    let (before, after) = (none, none)
+    for i in 0..7u64 {
+        let x = apart(h.orders[i], h.order)
+        if x < 0 && (before == none || apart(h.orders[i], h.orders[before]) > 0) { before = i }
+        if x > 0 && (after == none || apart(h.orders[i], h.orders[after]) < 0) { after = i }
+    }
+    if before == none { return (0, 0) }
+    if after == none {
+        for i in 0..7u64 {
+            if apart(h.orders[i], h.orders[before]) >= 0 { continue }
+            if after == none || apart(h.orders[i], h.orders[after]) > 0 { after = i }
+        }
+        if after == none { return (0, 0) }
+    }
+    ((std.num.min(before, after) + 1).to_i8(), (std.num.max(before, after) + 1).to_i8())
+}
+
+/// The frame header (5.9), without what follows it in its unit.
+pub fn Head.write(h: Head, s: Shape) -> Bits {
+    let b = Bits {}
+    b.put(0, 1)
+    b.put(if h.key { 0 } else { 1 }, 2)
+    b.flag(h.show)
+    if !h.show { b.put(1, 1) }
+    // Never error resilient, except for shown key frames, which are without a word.
+    if !(h.key && h.show) { b.put(0, 1) }
+    b.put(0, 1)
+    b.put(0, 1)
+    b.put(h.order & ((1 << ORDER_BITS) - 1), ORDER_BITS)
+    if !h.key { b.put(h.primary, 3) }
+    if !(h.key && h.show) { b.put(h.refresh, 8) }
+    if h.key {
+        b.put(0, 1)
+    } else {
+        b.put(0, 1)
+        for r in h.refs { b.put(r.to_u64(), 3) }
+        b.put(0, 1)
+        b.flag(h.fine_mv)
+        // The regular filter everywhere; no other kinds of motion.
+        b.put(0, 1)
+        b.put(0, 2)
+        b.put(0, 1)
+    }
+    // Probabilities are kept.
+    b.put(0, 1)
+    // One tile.
+    b.put(1, 1)
+    if s.wide > 1 { b.put(0, 1) }
+    if s.high > 1 { b.put(0, 1) }
+    b.put(h.q, 8)
+    b.put(0, 3)
+    b.put(0, 1)
+    b.put(0, 1)
+    b.flag(h.delta_q)
+    if h.delta_q {
+        b.put(2, 2)
+        b.put(0, 1)
+    }
+    b.put(h.levels[0].to_u64(), 6)
+    b.put(h.levels[1].to_u64(), 6)
+    if h.levels[0] | h.levels[1] != 0 {
+        b.put(h.levels[2].to_u64(), 6)
+        b.put(h.levels[3].to_u64(), 6)
+    }
+    b.put(h.sharpness, 3)
+    b.put(0, 1)
+    b.put(h.damping - 3, 2)
+    b.put(h.cdef_bits, 2)
+    for i in 0..1u64 << h.cdef_bits {
+        for k in 0..2u64 {
+            b.put(h.cdef[i][2 * k].to_u64(), 4)
+            b.put(std.num.min(h.cdef[i][2 * k + 1], 3).to_u64(), 2)
+        }
+    }
+    b.flag(h.tx_select)
+    if !h.key {
+        b.flag(h.pairs)
+        if h.skip_refs().0 != 0 { b.flag(h.skip_mode) }
+    }
+    // Few kinds of transforms, no global motion.
+    b.put(1, 1)
+    if !h.key { b.put(0, 7) }
+    b
+}
+
+/// Appends the unit that shows the picture in `slot`.
+pub fn put_again(mut out: Vec<u8>, slot: u64) {
+    let b = Bits {}
+    b.put(1, 1)
+    b.put(slot, 3)
+    b.close()
+    put_unit(mut out, UNIT_HEADER, b.out, [])
+}
+
+/// The av1C box (AV1 in ISOBMFF): what a player should know before it opens the stream.
+pub fn Shape.setup(s: Shape) -> Vec<u8> {
+    let out: Vec<u8> = [0x81, s.level.to_u8(), 0x0C, 0]
+    put_unit(mut out, UNIT_SEQUENCE, s.sequence(), [])
+    mp4.boxed("av1C", out)
+}
+
+@inline(always)
+pub fn abs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }

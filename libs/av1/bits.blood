@@ -1,0 +1,91 @@
+/// Reading headers bit by bit (4.10 of the specification).
+namespace av1
+
+/// Why a stream or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// A place in a header. `end` is the bit behind the last one; reading past it is an error.
+@derive(Copy)
+pub struct Reader { pub at: u64, pub end: u64 }
+
+/// A reader over the bytes `from` up to, but not with, `to`.
+pub fn Reader.new(from: u64, to: u64) -> Reader { Reader { at: from * 8, end: to * 8 } }
+
+/// The next `n` bits, at most 32: f(n).
+pub fn Reader.bits(mut r: Reader, d: [u8], n: u64) -> u64 fails { Bad } {
+    if n > 32 || r.at > r.end || n > r.end - r.at || r.end > d.len() * 8 { fail Bad { why: "a header ends too early" } }
+    let x: u64 = 0
+    for _ in 0..n {
+        x = (x << 1) | ((d[r.at >> 3].to_u64() >> (7 - (r.at & 7))) & 1)
+        r.at += 1
+    }
+    x
+}
+
+pub fn Reader.flag(mut r: Reader, d: [u8]) -> bool fails { Bad } { r.bits(d, 1)? == 1 }
+
+/// A signed number of `n` bits: su(n).
+pub fn Reader.signed(mut r: Reader, d: [u8], n: u64) -> i64 fails { Bad } {
+    let x = r.bits(d, n)?.to_i64()
+    let half = 1i64 << (n - 1).to_i64()
+    if x >= half { x - 2 * half } else { x }
+}
+
+/// A number below `n`: ns(n).
+pub fn Reader.below(mut r: Reader, d: [u8], n: u64) -> u64 fails { Bad } {
+    if n <= 1 { return 0 }
+    let w = floor_log(n) + 1
+    let m = (1u64 << w) - n
+    let v = r.bits(d, w - 1)?
+    if v < m { return v }
+    (v << 1) - m + r.bits(d, 1)?
+}
+
+/// A number in bytes of seven bits, the lowest first: leb128().
+pub fn Reader.leb(mut r: Reader, d: [u8]) -> u64 fails { Bad } {
+    let x: u64 = 0
+    for i in 0..8 {
+        let b = r.bits(d, 8)?
+        x |= (b & 127) << (i * 7)
+        if b < 128 {
+            if x > 0xFFFF_FFFF { break }
+            return x
+        }
+    }
+    fail Bad { why: "a length in the stream is too large" }
+}
+
+/// uvlc(); its value is never needed.
+pub fn Reader.skip_uvlc(mut r: Reader, d: [u8]) fails { Bad } {
+    let zeros: u64 = 0
+    while !r.flag(d)? {
+        zeros += 1
+        if zeros > 64 { fail Bad { why: "a number in a header is too long" } }
+    }
+    if zeros < 32 { let _ = r.bits(d, zeros)? }
+}
+
+/// Goes on to the next whole byte.
+pub fn Reader.align(mut r: Reader) { r.at = (r.at + 7) & ~7u64 }
+
+/// FloorLog2, for numbers above 0.
+@inline(always)
+pub fn floor_log(x: u64) -> u64 { 63 - std.u64.leading_zeros(x | 1) }
+
+/// CeilLog2.
+@inline(always)
+pub fn ceil_log(x: u64) -> u64 { if x < 2 { 0 } else { floor_log(x - 1) + 1 } }
+
+@inline(always)
+@overflow(wrap)
+pub fn abs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+
+@inline(always)
+@overflow(wrap)
+pub fn abs_32(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }
+
+/// Sets `n` numbers from place `at` on.
+@inline
+@overflow(wrap)
+pub fn paint(mut xs: [u8], at: u64, n: u64, x: u8) { for i in at..at + n { xs[i] = x } }

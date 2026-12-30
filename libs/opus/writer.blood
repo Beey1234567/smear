@@ -1,0 +1,169 @@
+/// The range encoder (RFC 6716, section 5.1), the mirror of range.blood.
+///
+/// The functions run without overflow checks: `rng` lies between 2^23 and 2^31 after every symbol, `val` below 2^32, and every
+/// place in the buffer is compared with the size of the frame. A frame that does not fit sets `over`.
+namespace opus
+
+@derive(Copy)
+pub struct Writer {
+    priv d: [u8; 1280]
+    /// The next byte from the front, bytes from the back, and the size of the frame.
+    priv at: u64
+    priv back: u64
+    priv size: u64
+    /// Bits for the back that do not fill a byte yet.
+    priv window: u64
+    priv used: u64
+    priv val: u32
+    priv rng: u32
+    priv bits: i32
+    pub over: bool
+}
+
+/// An empty frame of `size` bytes, at most 1275.
+pub fn Writer.new(size: u64) -> Writer { Writer { d: [0; 1280], at: 0, back: 0, size: std.num.min(size, MOST_BYTES), window: 0, used: 0, val: 0, rng: 0x8000_0000, bits: 33, over: false } }
+
+@inline(always)
+@overflow(wrap)
+pub fn Writer.tell(w: Writer) -> i32 { w.bits - 32 + std.u32.leading_zeros(w.rng).to_i32() }
+
+@inline
+@overflow(wrap)
+pub fn Writer.tell_eighths(w: Writer) -> i32 { w.bits * 8 - log_eighths(w.rng) }
+
+/// Appends the nine bits `c`; the highest is a carry into the bytes before.
+@inline
+@overflow(wrap)
+priv fn Writer.byte(mut w: Writer, c: u32) {
+    if c > 255 {
+        let i = w.at
+        while i > 0 {
+            i -= 1
+            w.d[i] = (w.d[i].to_u32() + 1).to_u8()
+            if w.d[i] != 0 { break }
+        }
+    }
+    if w.at + w.back >= w.size {
+        w.over = true
+        return
+    }
+    w.d[w.at] = (c & 255).to_u8()
+    w.at += 1
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Writer.refill(mut w: Writer) {
+    while w.rng <= 0x80_0000 {
+        w.byte(w.val >> 23)
+        w.val = (w.val << 8) & 0x7FFF_FFFF
+        w.rng <<= 8
+        w.bits += 8
+    }
+}
+
+/// The symbol from `low` to below `high` of `total`.
+@inline
+@overflow(wrap)
+pub fn Writer.put(mut w: Writer, low: u32, high: u32, total: u32) {
+    let unit = w.rng / total
+    if low > 0 {
+        w.val += w.rng - unit * (total - low)
+        w.rng = unit * (high - low)
+    } else {
+        w.rng -= unit * (total - high)
+    }
+    w.refill()
+}
+
+@inline
+@overflow(wrap)
+pub fn Writer.symbol(mut w: Writer, x: u64, table: [u8], log: u32) {
+    let unit = w.rng >> log
+    if x > 0 {
+        w.val += w.rng - unit * table[x - 1].to_u32()
+        w.rng = unit * (table[x - 1].to_u32() - table[x].to_u32())
+    } else {
+        w.rng -= unit * table[0].to_u32()
+    }
+    w.refill()
+}
+
+@inline
+@overflow(wrap)
+pub fn Writer.flag(mut w: Writer, set: bool, log: u32) {
+    let part = w.rng >> log
+    if set {
+        w.val += w.rng - part
+        w.rng = part
+    } else {
+        w.rng -= part
+    }
+    w.refill()
+}
+
+/// `n` bits for the end of the frame, at most 25.
+@inline
+@overflow(wrap)
+pub fn Writer.raw(mut w: Writer, x: u32, n: u64) {
+    w.window |= x.to_u64() << w.used
+    w.used += n
+    w.bits += n.to_i32()
+    while w.used >= 8 {
+        if w.at + w.back >= w.size {
+            w.over = true
+            return
+        }
+        w.back += 1
+        w.d[w.size - w.back] = (w.window & 255).to_u8()
+        w.window >>= 8
+        w.used -= 8
+    }
+}
+
+/// One of `total` equally probable numbers.
+@overflow(wrap)
+pub fn Writer.even(mut w: Writer, x: u32, total: u32) {
+    let last = total - 1
+    let size = 32 - std.u32.leading_zeros(last)
+    if size <= 8 {
+        w.put(x, x + 1, total)
+        return
+    }
+    let more = size - 8
+    let part = (last >> more) + 1
+    w.put(x >> more, (x >> more) + 1, part)
+    w.raw(x & ((1u32 << more) - 1), more.to_u64())
+}
+
+/// Counts all bits up to `total` as used.
+@overflow(wrap)
+pub fn Writer.fill(mut w: Writer, total: i32) { w.bits += total - w.tell() }
+
+/// Ends the frame (section 5.1.5): as few bits as are needed so that anything may follow, then the bits of the end.
+@overflow(wrap)
+pub fn Writer.finish(mut w: Writer) {
+    let l = std.u32.leading_zeros(w.rng).to_i32()
+    let mask: u32 = 0x7FFF_FFFFu32 >> l.to_u32()
+    let end = (w.val + mask) & ~mask
+    if (end | mask) >= w.val + w.rng {
+        l += 1
+        mask >>= 1
+        end = (w.val + mask) & ~mask
+    }
+    while l > 0 {
+        w.byte(end >> 23)
+        end = (end << 8) & 0x7FFF_FFFF
+        l -= 8
+    }
+    if w.used > 0 {
+        // The last bits share a byte with the front if there is no other.
+        let i = w.size - w.back - 1
+        if w.back >= w.size || (w.at + w.back >= w.size && (0 - l).to_u64() < w.used) { w.over = true } else { w.d[i] = w.d[i] | (w.window & 255).to_u8() }
+    }
+}
+
+pub fn Writer.bytes(w: Writer) -> [u8] { w.d[0..w.size] }
+
+/// The state after the last symbol, the same as the decoder's.
+pub fn Writer.state(w: Writer) -> u32 { w.rng }

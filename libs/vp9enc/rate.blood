@@ -1,0 +1,82 @@
+/// Choosing the step so that a video comes close to a bit rate.
+///
+/// The look ahead says what the blocks of each picture will cost, as absolute differences. Over five clips and qualities from 22 to 46 the size of a picture was
+/// close to K * differences / step, with a K that hardly changes within a clip (docs/vp9enc.md). So the step for a rate follows from what is known of the next pictures, and K from the
+/// sizes of finished ones.
+///
+/// So that the result does not depend on the threads, the step of a group follows from the sizes of all groups but the last one before it, and no others, even if more are known.
+namespace vp9enc
+
+/// How the size of a picture differs from the usual one for its cost: by height in the pyramid, and for key pictures.
+priv const SHARE: [f64; 5] = [0.65, 1.0, 1.0, 0.9, 0.9]
+priv const KEY_SHARE: f64 = 1.5
+
+/// A group whose size was foretold: the ids of its pictures, its work, and the step.
+@derive(Copy)
+priv struct Bet { from: u64, end: u64, work: f64, base: f64 }
+
+pub struct Budget {
+    /// Bits for each picture.
+    share: f64
+    /// How many pictures long an error may last at most.
+    span: f64
+    /// See above; this is that of a video of which nothing is known.
+    k: f64 = 0.6
+    counted: u64 = 0
+    bets: Vec<Bet> = []
+    /// Bits of all pictures of groups that are counted, and the number of those pictures.
+    spent: f64 = 0.0
+    done: u64 = 0
+    /// The last step.
+    last: f64 = 0.0
+}
+
+pub fn Budget.new(bits: u64, rate: u64, per: u64) -> Budget {
+    let second = rate.to_f64() / per.to_f64()
+    Budget { share: bits.to_f64() / second, span: std.f64.clamp(second * 6.0, 48.0, 400.0) }
+}
+
+/// What a picture weighs: its size will be K times this, divided by the step of the quality. `cost` is its sum of differences and `against` its own step against that of the quality.
+pub fn work_of(key: bool, height: u64, cost: f64, against: f64) -> f64 {
+    // Even a picture without changes has some bits, about as many as 2,000 differences.
+    (cost + 2000.0) * (if key { KEY_SHARE } else { SHARE[std.num.min(height, 4)] }) / against * 8.0
+}
+
+/// Counts the group with the first unknown size; `sizes` has the bits of its pictures.
+pub fn Budget.count(mut b: Budget, sizes: [u64]) {
+    if b.bets.is_empty() { return }
+    let x = b.bets[0]
+    let _ = try b.bets.remove(0)
+    let sum: f64 = 0.0
+    for n in sizes { sum += n.to_f64() }
+    b.spent += sum
+    b.done += x.end - x.from
+    if x.work <= 0.0 { return }
+    let real = std.f64.clamp(sum * x.base / x.work, 0.02, 20.0)
+    // The first sizes count fully, later ones correct what is known.
+    b.counted += 1
+    let trust = if b.counted <= 2 { 0.8 } else { 0.5 }
+    b.k = std.f64.exp2(std.f64.log2(b.k) * (1.0 - trust) + std.f64.log2(real) * trust)
+}
+
+/// The step for the next group, whose pictures are `from` to `end` and weigh `work`. `pictures` and `all_work` are those of all that is known from there on, and `ended` says whether that is the rest of the video.
+/// `fresh` is true when a new scene begins, so that the last step says nothing.
+pub fn Budget.choose(mut b: Budget, from: u64, end: u64, work: f64, pictures: u64, all_work: f64, ended: bool, fresh: bool) -> f64 {
+    // What was spent too much, with what is still in work as it was foretold.
+    let used = b.spent
+    let begun = b.done
+    for x in b.bets {
+        used += b.k * x.work / x.base
+        begun += x.end - x.from
+    }
+    let debt = used - b.share * begun.to_f64()
+    let n = pictures.to_f64()
+    let part = if ended { 1.0 } else { std.f64.min(n / b.span, 1.0) }
+    let bits = std.f64.clamp(b.share * n - debt * part, b.share * n * 0.3, b.share * n * 2.5)
+    let base = b.k * all_work / bits
+    if b.last > 0.0 && !fresh { base = std.f64.clamp(base, b.last * 0.7, b.last * 1.6) }
+    base = std.f64.clamp(base, 6.0, 1828.0)
+    b.last = base
+    b.bets.push(Bet { from, end, work, base })
+    base
+}

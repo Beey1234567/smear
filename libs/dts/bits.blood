@@ -1,0 +1,128 @@
+/// Reading bits, and the code books of clause D.5.
+namespace dts
+
+pub struct Bad { pub why: str }
+
+/// A place in a frame, in bits. The frame is followed by [[SLACK]] bytes that may be read, so a place is compared with the end after
+/// every part of a frame and not for every number.
+@derive(Copy)
+pub struct Reader { pub at: u64, pub end: u64 }
+
+/// Bytes behind a frame that can be read. The largest part between two comparisons is the side information of one channel, less than
+/// 700 bytes, or eight samples of 32 bands with 23 bits, 736 bytes.
+pub const SLACK: u64 = 1024
+
+/// The next bits, highest first; at least 57 of them are right.
+@inline(always)
+@overflow(wrap)
+fn peek(d: [u8], r: Reader) -> u64 { std.bytes.load_u64_be(d, r.at >> 3) << (r.at & 7).to_u32() }
+
+/// `n` bits, at most 57.
+@inline(always)
+@overflow(wrap)
+fn take(d: [u8], mut r: Reader, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = peek(d, r) >> (64 - n).to_u32()
+    r.at += n
+    v
+}
+
+fn Reader.over(r: Reader) -> bool { r.at > r.end }
+
+/// Where the numbers of a book are in [[Books.list]], and how many bits choose one of them.
+@derive(Copy)
+struct Book { at: u32, bits: u32 }
+
+/// All code books as tables. A number in the list holds the length of a code in its lowest eight bits and the value in the upper 16.
+/// For codes longer than `bits` it has bit 7 set, the bits that choose again below that, and the place of the second table above.
+pub struct Books { list: Vec<u32>, books: [Book; 62] }
+
+const FIRST_BITS: u64 = 9
+const MORE: u32 = 128
+
+pub fn Books.new() -> Books {
+    let b = Books { list: [], books: [Book { at: 0, bits: 0 }; 62] }
+    for n in 0..BOOKS {
+        let from = BOOK_AT[n]
+        let to = BOOK_AT[n + 1]
+        let longest = length_of(CODES[to - 1])
+        let bits = std.num.min(longest, FIRST_BITS)
+        let at = b.list.len()
+        b.books[n] = Book { at: at.to_u32(), bits: bits.to_u32() }
+        for _ in 0..1u64 << bits.to_u32() { b.list.push(0) }
+        // Longer codes that begin alike share a second table, as large as the longest of them needs.
+        let extra: Vec<u64> = Vec.filled(1u64 << bits.to_u32(), 0)
+        for i in from..to {
+            let len = length_of(CODES[i])
+            let code = (CODES[i] & 0xFFFF).to_u64()
+            if len > bits {
+                let head = code >> (len - bits).to_u32()
+                extra[head] = std.num.max(extra[head], len - bits)
+            }
+        }
+        for head in 0..extra.len() {
+            if extra[head] == 0 { continue }
+            b.list[at + head] = b.list.len().to_u32() << 8 | MORE | extra[head].to_u32()
+            for _ in 0..1u64 << extra[head].to_u32() { b.list.push(0) }
+        }
+        for i in from..to {
+            let len = length_of(CODES[i])
+            let code = (CODES[i] & 0xFFFF).to_u64()
+            let value = (CODES[i] >> 24).to_i32() - 128
+            let entry = ((value + 65536) & 0xFFFF).to_u32() << 16 | len.to_u32()
+            let place: u64 = 0
+            let free: u64 = 0
+            if len <= bits {
+                free = bits - len
+                place = at + (code << free.to_u32())
+            } else {
+                let head = code >> (len - bits).to_u32()
+                let second = b.list[at + head]
+                free = extra[head] - (len - bits)
+                place = (second >> 8).to_u64() + ((code - (head << (len - bits).to_u32())) << free.to_u32())
+            }
+            for k in 0..1u64 << free.to_u32() { b.list[place + k] = entry }
+        }
+    }
+    b
+}
+
+priv fn length_of(c: u32) -> u64 { ((c >> 16) & 255).to_u64() }
+
+/// The number for the code at the top of `w`.
+@inline(always)
+@overflow(wrap)
+fn find(list: [u32], k: Book, w: u64) -> u32 {
+    let e = list[k.at.to_u64() + (w >> (64 - k.bits))]
+    if (e & MORE) == 0 { return e }
+    list[(e >> 8).to_u64() + ((w << k.bits) >> (64 - (e & 127)))]
+}
+
+/// One value, coded with book number `n`.
+@inline(always)
+@overflow(wrap)
+fn Books.read(b: Books, d: [u8], mut r: Reader, n: u64) -> i32 {
+    let e = find(b.list, b.books[n], peek(d, r))
+    r.at += (e & 255).to_u64()
+    e.to_i32() >> 16
+}
+
+/// Eight values. No code is longer than 16 bits, so three of them fit into what is read at once.
+@inline(always)
+@overflow(wrap)
+fn Books.read8(b: Books, d: [u8], mut r: Reader, n: u64, mut q: [i32; 8]) {
+    let k = b.books[n]
+    let list = b.list.view_of()
+    let i: u64 = 0
+    while i < 8 {
+        let w = peek(d, r)
+        let used: u64 = 0
+        for _ in 0..(if i == 6 { 2u64 } else { 3 }) {
+            let e = find(list, k, w << used.to_u32())
+            used += (e & 255).to_u64()
+            q[i] = e.to_i32() >> 16
+            i += 1
+        }
+        r.at += used
+    }
+}

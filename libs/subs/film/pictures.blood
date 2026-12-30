@@ -1,0 +1,236 @@
+/// Subtitles that are pictures, copied to files without being read: PGS of Blu-ray as .sup, VobSub of DVD as .idx and
+/// .sub.
+namespace subs.film
+
+/// A packet of pictures: where it lies and when it is shown, in units of 1/90,000 second.
+@derive(Copy)
+struct Picture { pos: u64, size: u64, time: u64 }
+
+/// The largest packet. One of VobSub has at most 65,535 bytes, a segment of PGS too, and a block holds few of them.
+const PICTURE_LIMIT: u64 = 16_777_216
+/// What all packets of a track may have together after unpacking. Without zlib it is the size of the film.
+const UNPACKED_LIMIT: u64 = 2_147_483_648
+
+/// What the packets of a track have in common.
+struct Common { front: Vec<u8> = [], zipped: bool = false }
+
+/// Reads one packet.
+fn load(fd: std.os.Fd, p: Picture, c: Common) -> Vec<u8> needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    if p.size > PICTURE_LIMIT { fail mp4.Bad { why: "a packet has ${p.size} bytes, which is too much for a subtitle" } }
+    let b = std.bytes.Bytes.with_capacity(c.front.len() + p.size)
+    b.push_bytes(c.front)
+    if std.sys.Fs.read_at(fd, p.pos, p.size, mut b)? != p.size { fail mp4.Bad { why: "the file became shorter while it was read" } }
+    if c.zipped { mkv.unzip(b, PICTURE_LIMIT)? } else { b.into_vec() }
+}
+
+/// The files that [[copy_pictures]] writes for an output name.
+pub fn picture_files(t: Track, path: str) -> Vec<str> {
+    if t.codec == "hdmv_pgs_subtitle" { return [path.clone()] }
+    let base = if path.ends_with(".idx") || path.ends_with(".sub") { path[0..path.len() - 4].clone() } else { path.clone() }
+    ["$base.idx", "$base.sub"]
+}
+
+/// Copies a track with pictures to files: `path` for PGS, `path` with the endings .idx and .sub for VobSub. Gives the
+/// number of packets.
+pub fn copy_pictures(fd: std.os.Fd, f: Film, t: Track, path: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    if t.closed != "" { fail mp4.Bad { why: "track ${t.index} cannot be copied: ${t.closed}" } }
+    let list: Vec<Picture> = []
+    let c = Common {}
+    let head = std.bytes.Bytes.new()
+    let files = picture_files(t, path)
+    let pgs = files.len() == 1
+    if f.movie is .Some(m) {
+        if pgs { fail mp4.Bad { why: "track ${t.index} has a form of PGS that is not known here" } }
+        for x in shown_samples(m, t.index)? { list.push(Picture { pos: x.pos, size: x.size, time: mp4.scale(std.num.max(x.from, 0).to_u64(), 90_000, SECOND)? }) }
+        put_movie_head(mut head, m, t.index)?
+    } else {
+        let x = mkv.File.read_titles(fd, .Some(t.index))?
+        let start = beginning(x)?
+        let y = x.tracks[t.index]
+        for p in y.packets {
+            if p.time == mkv.LACED { continue }
+            let from = std.num.max(mkv.nanos(p.time, x.tick)? - start, 0).to_u64()
+            list.push(Picture { pos: p.pos, size: p.size.to_u64(), time: mp4.scale(from, 90_000, SECOND)? })
+        }
+        c.zipped = y.zipped
+        c.front.push_bytes(x.head.view_range(y.front.at, y.front.at + y.front.len))
+        if !pgs {
+            head.push_str("# VobSub index file, v7 (do not modify this line!)\n")
+            head.push_str(subs.trim_lines(mkv.as_text(x.head.view_range(y.settings.at, y.settings.at + y.settings.len))))
+            head.push_byte(10)
+        }
+    }
+    if !pgs {
+        head.push_str("\nlangidx: 0\n\nid: ")
+        head.push_str(short_language(t.language))
+        head.push_str(", index: 0\n")
+    }
+    {
+        // Both files get their names when they are complete.
+        errdefer { for i in 0..files.len() { std.sys.Fs.remove("${files[i]}.part") ?? () } }
+        let out = std.sys.Fs.open("${files[files.len() - 1]}.part", .Truncate)?
+        defer std.sys.Fs.close(move out)?
+        let most = if c.zipped { UNPACKED_LIMIT } else { std.sys.Fs.size(fd)? + c.front.len() * list.len() }
+        write_pictures(fd, out, list, c, pgs, most, mut head)?
+        if !pgs {
+            let index = std.sys.Fs.open("${files[0]}.part", .Truncate)?
+            defer std.sys.Fs.close(move index)?
+            mp4.write_whole(index, 0, head)?
+        }
+    }
+    for x in files { std.sys.Fs.rename("$x.part", x)? }
+    list.len()
+}
+
+fn write_pictures(fd: std.os.Fd, out: std.os.Fd, list: Vec<Picture>, c: Common, pgs: bool, most: u64, mut head: std.bytes.Bytes) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let total: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for p in list {
+        let data = load(fd, p, c)?
+        total += data.len()
+        if total > most { fail mp4.Bad { why: "the packets of the track overlap or are packed too tightly: together they are larger than ${most / 1048576} MiB" } }
+        if pgs { put_segments(mut bytes, data, p.time) } else {
+            // The index names the place of the first pack of each picture.
+            put_index(mut head, p.time, at + bytes.len())
+            put_packs(mut bytes, data, p.time)
+        }
+        if bytes.len() > 1_048_576 {
+            mp4.write_whole(out, at, bytes)?
+            at += bytes.len()
+            bytes.clear()
+        }
+    }
+    mp4.write_whole(out, at, bytes)?
+}
+
+/// The segments of a block, each with the header that they have in a .sup file: the letters PG, the time of showing and
+/// that of decoding, which may be zero.
+fn put_segments(mut out: std.bytes.Bytes, d: [u8], time: u64) {
+    let at: u64 = 0
+    while d.len() - at >= 3 {
+        let n: u64 = 3 + std.bytes.load_u16_be(d, at + 1).to_u64()
+        if n > d.len() - at { break }
+        out.push_str("PG")
+        out.push_u32_be((time & 0xFFFF_FFFF).to_u32())
+        out.push_u32_be(0)
+        out.push_bytes(d[at..at + n])
+        at += n
+    }
+}
+
+fn put_index(mut out: std.bytes.Bytes, time: u64, place: u64) {
+    out.push_str("timestamp: ")
+    let ms = (time + 45) / 90
+    subs.put_digits(mut out, ms / 3_600_000, 2)
+    out.push_byte(':')
+    subs.put_digits(mut out, ms / 60_000 % 60, 2)
+    out.push_byte(':')
+    subs.put_digits(mut out, ms / 1000 % 60, 2)
+    out.push_byte(':')
+    subs.put_digits(mut out, ms % 1000, 3)
+    out.push_str(", filepos: ")
+    let shapes = b"0123456789abcdef"
+    for i in 0..9u64 { out.push_byte(shapes[(place >> (4 * (8 - i))) & 15]) }
+    out.push_byte(10)
+}
+
+/// The size of a pack on a DVD.
+const PACK: u64 = 2048
+
+/// One picture in packs of an MPEG program stream (ISO/IEC 13818-1, 2.5.3), as private stream 1 with the number 0x20.
+fn put_packs(mut out: std.bytes.Bytes, d: [u8], time: u64) {
+    let at: u64 = 0
+    let first = true
+    while first || at < d.len() {
+        let begin = out.len()
+        // The pack header: the clock in 33 bits with marks between them, and a rate.
+        out.push_u32_be(0x1BA)
+        let t = time & 0x1_FFFF_FFFF
+        let clock: u64 = (1u64 << 46) | ((t >> 30) << 43) | (1u64 << 42) | (((t >> 15) & 0x7FFF) << 27) | (1u64 << 26) | ((t & 0x7FFF) << 11) | (1u64 << 10) | 1
+        out.push_u16_be((clock >> 32).to_u16())
+        out.push_u32_be((clock & 0xFFFF_FFFF).to_u32())
+        out.push_bytes([0x01u8, 0x89, 0xC3, 0xF8])
+        let stamp: u64 = if first { 5 } else { 0 }
+        // Behind the pack header: 9 bytes of packet header, the time, the number of the stream.
+        let room = PACK - 14 - 9 - stamp - 1
+        let n: u64 = std.num.min(room, d.len() - at)
+        // A gap too small for a packet of padding is filled inside the header.
+        let left = room - n
+        let fill: u64 = if left < 6 { left } else { 0 }
+        out.push_u32_be(0x1BD)
+        out.push_u16_be((3 + stamp + fill + 1 + n).to_u16())
+        out.push_byte(0x81)
+        out.push_byte(if first { 0x80 } else { 0 })
+        out.push_byte((stamp + fill).to_u8())
+        if first {
+            out.push_byte((0x21 | ((t >> 30) << 1)).to_u8())
+            out.push_u16_be(((((t >> 15) & 0x7FFF) << 1) | 1).to_u16())
+            out.push_u16_be((((t & 0x7FFF) << 1) | 1).to_u16())
+        }
+        for _ in 0..fill { out.push_byte(255) }
+        out.push_byte(0x20)
+        out.push_bytes(d[at..at + n])
+        at += n
+        if left >= 6 {
+            out.push_u32_be(0x1BE)
+            out.push_u16_be((left - 6).to_u16())
+            out.resize(begin + PACK, 255)
+        }
+        first = false
+    }
+}
+
+/// The index for a track of MP4: the size of the picture and the palette, which stands in the sample entry as 16 colours
+/// of four bytes: zero, Y, Cr, Cb.
+fn put_movie_head(mut out: std.bytes.Bytes, m: mp4.Movie, index: u64) fails { mp4.Bad } {
+    let d = m.head.view_of()
+    let t = m.tracks[index]
+    let at: u64 = if mp4.get8(d, t.track_header, 0)? == 1 { 88 } else { 76 }
+    let w = mp4.get32(d, t.track_header, at)? >> 16
+    let h = mp4.get32(d, t.track_header, at + 4)? >> 16
+    out.push_str("# VobSub index file, v7 (do not modify this line!)\nsize: ${if w == 0 { 720 } else { w }}x${if h == 0 { 576 } else { h }}\n")
+    let entries = mp4.sample_entries(m, index)?
+    if entries[0].body.len <= 8 { return }
+    let .Some(p) = find_palette(d, entries[0].body) else { return }
+    out.push_str("palette: ")
+    for i in 0..16u64 {
+        let y = d[p + 4 * i + 1].to_f64() - 16.0
+        let r = d[p + 4 * i + 2].to_f64() - 128.0
+        let b = d[p + 4 * i + 3].to_f64() - 128.0
+        if i > 0 { out.push_str(", ") }
+        // ITU-R BT.601, limited range.
+        for v in [1.164383 * y + 1.596027 * r, 1.164383 * y - 0.391762 * b - 0.812968 * r, 1.164383 * y + 2.017232 * b] { subs.put_hex(mut out, std.num.clamp(std.f64.round(v), 0.0, 255.0).to_u32(), 2) }
+    }
+    out.push_byte(10)
+}
+
+/// Where the 64 bytes of the palette are: the settings of the decoder in the descriptors of ISO/IEC 14496-1.
+fn find_palette(d: [u8], entry: mp4.Span) -> Option<u64> {
+    let x = mp4.find_atom(d, mp4.Span { at: entry.at + 8, len: entry.len - 8 }, mp4.tag("esds"))?
+    let end = x.at + x.len
+    let at = x.at + 4
+    for _ in 0..4 {
+        if at >= end { return .None }
+        let kind = d[at]
+        at += 1
+        let n: u64 = 0
+        for _ in 0..4 {
+            if at >= end { return .None }
+            let c: u64 = d[at].to_u64()
+            at += 1
+            n = (n << 7) | (c & 127)
+            if c < 128 { break }
+        }
+        if kind == 5 { return if n >= 64 && at <= end && end - at >= 64 { .Some(at) } else { .None } }
+        at += if kind == 3 { 3 } else if kind == 4 { 13 } else { n }
+    }
+    .None
+}
+
+/// A language in the two letters that .idx files have, or "--".
+fn short_language(given: str) -> str {
+    let three = mkv.language(given)
+    for x in mkv.SHORT { if x.1 == three { return x.0.clone() } }
+    "--"
+}

@@ -1,0 +1,261 @@
+/// Feeds damaged streams to the decoder. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT [SECONDS [tell]]`. With `tell` it names each input first; with a COUNT of 1 the input is written to the file fuzz-input. A crash ends the program; so does an input that takes longer than five seconds, or
+/// that gives something else with four threads than with one.
+namespace av1.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Where units with tiles begin, behind their size, and where those with headers do.
+    units: Vec<u64>
+    heads: Vec<u64>
+    /// What it gives undamaged.
+    good: Outcome
+}
+
+/// What came out of a stream: how many pictures, a number made of all their samples, and the message.
+@derive(Eq)
+priv struct Outcome { pictures: u64 = 0, sum: u64 = 0, why: str = "" }
+
+/// Finds units (OBUs): in the frames of an IVF file, in the media data of an MP4 file, or in a plain file.
+priv fn find_units(d: [u8], mut units: Vec<u64>, mut heads: Vec<u64>) {
+    if d.len() > 44 && std.bytes.load_u32_be(d, 0) == mp4.tag("DKIF") {
+        for k in 4..32u64 { if k == 8 { heads.push(k) } }
+        let at: u64 = 32
+        while at + 12 <= d.len() {
+            let n: u64 = std.bytes.load_u32_le(d, at).to_u64()
+            walk(d, at + 12, std.num.min(at + 12 + n, d.len()), mut units, mut heads)
+            at += 12 + n
+        }
+    } else if d.len() > 8 && std.bytes.load_u32_be(d, 4) == mp4.tag("ftyp") {
+        for i in 0..d.len() - 8 {
+            if std.bytes.load_u32_be(d, i) == mp4.tag("mdat") {
+                walk(d, i + 4, d.len(), mut units, mut heads)
+                break
+            }
+        }
+    } else {
+        walk(d, 0, d.len(), mut units, mut heads)
+    }
+    if units.is_empty() { units.push(0) }
+    if heads.is_empty() { heads.push(0) }
+}
+
+/// Goes from unit to unit by the sizes in them.
+priv fn walk(d: [u8], from: u64, to: u64, mut units: Vec<u64>, mut heads: Vec<u64>) {
+    let at = from
+    while at + 2 < to {
+        let kind = d[at].to_u64() >> 3 & 15
+        // Without sizes there is no way on.
+        if d[at] & 0x82 != 2 { return }
+        let first = at + if d[at] & 4 != 0 { 2 } else { 1 }
+        let (size, shift, n) = (0u64, 0u64, 0u64)
+        while first + n < to && n < 5 {
+            size |= (d[first + n].to_u64() & 127) << shift
+            shift += 7
+            n += 1
+            if d[first + n - 1] < 128 { break }
+        }
+        if kind == 4 || kind == 6 { units.push(first + n) }
+        if kind == 1 || kind == 3 || kind == 6 || kind == 7 { heads.push(first + n) }
+        at = first + n + size
+    }
+}
+
+/// Damages a copy of the seed in one to five places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(5) {
+        if b.len() < 16 { return b }
+        let unit = s.units[r.below(s.units.len())]
+        let what = r.below(20)
+        // Sequence and frame headers, the beginning of tiles, or anywhere.
+        let place = r.below(10)
+        let at = if place < 3 {
+            s.heads[r.below(s.heads.len())] + r.below(24)
+        } else if place < 7 {
+            unit + r.below(12)
+        } else {
+            r.below(b.len())
+        }
+        if at + 8 >= b.len() { continue }
+        if what < 9 {
+            b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+        } else if what < 12 {
+            b[at] = r.next().to_u8()
+        } else if what < 13 {
+            for i in 0..r.below(8) { b[at + i] = r.next().to_u8() }
+        } else if what < 14 {
+            let v: u8 = if r.below(2) == 0 { 0 } else { 255 }
+            for i in 0..std.num.min(1 + r.below(200), b.len() - at) { b[at + i] = v }
+        } else if what < 15 {
+            b.truncate(at)
+        } else if what < 17 {
+            // Bytes are lost.
+            let to = std.num.min(at + 1 + r.below(300), b.len())
+            let tail = b.view_of()[to..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+        } else if what < 18 {
+            // Bytes come twice.
+            let part = b.view_of()[at..std.num.min(at + 1 + r.below(2000), b.len())].to_vec()
+            let tail = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            b.push_bytes(part)
+            b.push_bytes(tail)
+        } else {
+            // A piece of another unit.
+            let from = s.units[r.below(s.units.len())]
+            let n = std.num.min(r.below(400), std.num.min(b.len() - at, if from < b.len() { b.len() - from } else { 0 }))
+            let part = b.view_of()[std.num.min(from, b.len())..std.num.min(from, b.len()) + n].to_vec()
+            for i in 0..n { b[at + i] = part[i] }
+        }
+    }
+    b
+}
+
+@overflow(wrap)
+priv fn add_up(d: [u8], from: u64) -> u64 {
+    let sum = from
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        sum = (sum ^ std.bytes.load_u64_le(d, i)) * 0x9E37_79B9_7F4A_7C15
+        sum ^= sum >> 29
+        i += 8
+    }
+    while i < d.len() {
+        sum = (sum ^ d[i].to_u64()) * 0x9E37_79B9_7F4A_7C15
+        i += 1
+    }
+    sum
+}
+
+/// Decodes everything with `threads` threads.
+priv fn decode(d: Vec<u8>, threads: u64, lax: bool) -> Outcome needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = Outcome {}
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in", d)?
+        let fd = std.sys.Fs.open("in", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let opened = try av1.Units.open(d, fd)
+        match move opened {
+            .Ok(units) => {
+                let crew = av1.Crew.new(threads)
+                crew.lax = lax
+                let v = av1.Video.new(move units, av1.Options { threads })
+                scope {
+                    let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                    if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                    collect(mut v, crew, d, mut out)
+                    crew.stop()
+                    tasks.drain_with { move t => t.join_ok() }
+                }
+                v.close(crew)
+                crew.close()
+            }
+            .Err(why) => { out.why = "${why.why}" }
+        }
+    }
+    out
+}
+
+priv fn collect(mut v: av1.Video, crew: av1.Crew, d: [u8], mut out: Outcome) {
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        match try v.next(crew, d) {
+            .Ok(.Some(f)) => {
+                bytes.clear()
+                f.write(mut bytes)
+                crew.give_back(move f)
+                out.pictures += 1
+                out.sum = add_up(bytes, out.sum)
+            }
+            .Ok(.None) => return
+            .Err(av1.Bad { why }) => {
+                out.why = why.clone()
+                return
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) } }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT [SECONDS [tell]]")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let limit = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 1_000_000 }
+        let seeds: Vec<Seed> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let (units, heads): (Vec<u64>, Vec<u64>) = ([], [])
+            find_units(bytes, mut units, mut heads)
+            let good = decode(bytes, 1, false)?
+            if good.why != "" { std.sys.Stdio.eprintln("$name: ${good.why}") }
+            seeds.push(Seed { name: name.clone(), bytes: move bytes, units: move units, heads: move heads, good: move good })
+        }
+        let began = std.perf.now_ns()
+        let slowest: u64 = 0
+        let (told, same, silent, pictures): (u64, u64, u64, u64) = (0, 0, 0, 0)
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s: view Seed = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+            if args.len() > 4 { std.sys.Stdio.write_out("input $i from ${s.name}\n")? }
+            // Most damaged tiles do not end as they should, and then the second pass would never begin.
+            let lax = r.below(4) != 0
+            let start = std.perf.now_ns()
+            let one = decode(data, 1, lax)?
+            let took = std.perf.now_ns() - start
+            slowest = std.num.max(slowest, took)
+            if took > 5_000_000_000 {
+                std.sys.Stdio.eprintln("input $i from ${s.name} takes ${took / 1_000_000} ms")
+                return 3
+            }
+            if i % 2 == 0 || count == 1 {
+                let many = decode(data, 4, lax)?
+                if !(many == one) {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: ${one.pictures} pictures (${one.why}) with one thread, ${many.pictures} (${many.why}) with four")
+                    return 3
+                }
+            }
+            pictures += one.pictures
+            if one.why != "" { told += 1 } else if one == s.good { same += 1 } else { silent += 1 }
+            let over = (std.perf.now_ns() - began) / 1_000_000_000 >= limit
+            if (i + 1) % 1000 == 0 || i + 1 == first + count || over {
+                std.sys.Stdio.write_out("${i + 1 - first} inputs from $first on: reported $told, all pictures as before $same, other pictures without a message $silent, pictures $pictures, slowest ${slowest / 1_000_000} ms\n")?
+            }
+            if over { return 0 }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

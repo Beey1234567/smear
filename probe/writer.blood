@@ -1,0 +1,358 @@
+/// The seven forms of the output (ffprobe-all(1), "WRITERS"). Found by trying what ffprobe 6.1 does with each part, empty ones included.
+namespace probe
+
+@derive(Copy, Eq)
+pub enum Form { Default, Compact, Csv, Flat, Ini, Json, Xml }
+
+@derive(Copy, Eq)
+pub enum Escape { C, Csv, None }
+
+/// A form with its options.
+@derive(Copy)
+pub struct Style {
+    pub form: Form = .Default
+    /// default: no names; compact and csv: the same.
+    pub bare: bool = false
+    /// default: no lines around a part. compact and csv: no name of the part in front.
+    pub open: bool = false
+    pub mark: u8 = '|'
+    pub escape: Escape = .C
+    /// json: a part in one line.
+    pub tight: bool = false
+}
+
+priv fn switch_of(v: str) -> bool fails { Hand } { match v { "1" => true, "0" => false, _ => fail hand("the form of the output has the option value '$v'") } }
+
+/// Reads the value of -of: a name, and options behind `=` and between colons.
+pub fn Style.read(text: str) -> Style fails { Hand } {
+    let at: Option<u64> = try { .Some(text.find("=")?) } catch { std.NotFound {} => .None }
+    let name = if at is .Some(i) { text[..i].clone() } else { text.clone() }
+    let s = Style {}
+    match name {
+        "default" => s.form = .Default,
+        "compact" => s.form = .Compact,
+        "csv" => {
+            s.form = .Csv
+            s.mark = ','
+            s.escape = .Csv
+            s.bare = true
+        }
+        "flat" => {
+            s.form = .Flat
+            s.mark = '.'
+        }
+        "ini" => s.form = .Ini,
+        "json" => s.form = .Json,
+        "xml" => s.form = .Xml,
+        _ => fail hand("the form of the output is '$name'"),
+    }
+    let .Some(i) = at else { return s }
+    let rest: str = text[i + 1..].clone()
+    for one in rest.split(":") {
+        let j = one.find("=") catch { std.NotFound {} => fail hand("the form of the output has the option '$one'") }
+        let (key, v) = (one[..j].clone(), one[j + 1..].clone())
+        let line = s.form == .Compact || s.form == .Csv
+        if (key == "nk" || key == "nokey") && (line || s.form == .Default) { s.bare = switch_of(v)? } else if (key == "nw" || key == "noprint_wrappers") && s.form == .Default { s.open = switch_of(v)? } else if (key == "p" || key == "print_section") && line { s.open = !switch_of(v)? } else if (key == "s" || key == "item_sep") && line {
+            // Letters, quotes and backslashes have a meaning of their own there.
+            let b: [u8] = v
+            if b.len() != 1 || b[0] <= ' ' || b[0] >= 127 || b[0] == '\\' || b[0] == '\'' || b[0] == '"' { fail hand("the form of the output has the separator '$v'") }
+            s.mark = b[0]
+        } else if (key == "e" || key == "escape") && line {
+            s.escape = match v { "c" => .C, "csv" => .Csv, "none" => .None, _ => fail hand("the form of the output has the option '$one'") }
+        } else if (key == "c" || key == "compact") && s.form == .Json { s.tight = switch_of(v)? } else { fail hand("the form of the output has the option '$one'") }
+    }
+    s
+}
+
+/// A name with its value.
+pub struct Field {
+    pub key: str
+    pub value: str
+    /// JSON writes it without quotes.
+    pub number: bool = false
+    /// Nothing is known, or the word says that: JSON and XML leave such entries out.
+    pub idle: bool = false
+}
+
+/// A part that is open: how many entries and parts are in it already.
+@derive(Copy)
+priv struct Level { part: Option<Part>, count: u64 = 0, index: u64 = 0 }
+
+pub struct Writer {
+    pub s: Style
+    pub out: std.bytes.Bytes
+    levels: Vec<Level> = []
+    /// flat and ini: the names of the parts that are open, with a point behind each.
+    path: str = ""
+    paths: Vec<u64> = []
+    /// compact: what stands in front of a name, such as `tag:`.
+    front: str = ""
+    /// xml: the first tag of the part is not closed yet.
+    loose: bool = false
+}
+
+pub fn Writer.new(s: Style) -> Writer { Writer { s, out: std.bytes.Bytes.new() } }
+
+priv fn Writer.indent(mut w: Writer, n: u64) { for _ in 0..n { w.out.push_str("    ") } }
+
+pub fn Writer.begin(mut w: Writer) {
+    w.levels.push(Level { part: .None })
+    match w.s.form {
+        .Json => w.out.push_str("{\n"),
+        .Xml => w.out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ffprobe>\n"),
+        .Ini => w.out.push_str("# ffprobe output\n\n"),
+        _ => {}
+    }
+}
+
+pub fn Writer.end(mut w: Writer) {
+    match w.s.form {
+        .Json => w.out.push_str("\n}\n"),
+        .Xml => w.out.push_str("</ffprobe>\n"),
+        _ => {}
+    }
+    w.levels.clear()
+}
+
+/// Lower letters and digits; everything else is an underline.
+priv fn plain_word(s: str) -> str {
+    let out = ""
+    let d: [u8] = s
+    for x in d { out.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else if (x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') { x } else { '_' }) }
+    out
+}
+
+/// Opens a part. `side` is the name of the kind of side data.
+pub fn Writer.open(mut w: Writer, p: Part, side: str = "") {
+    let up = w.levels.len() - 1
+    let before = w.levels[up].count
+    let build = p.build()
+    let name = p.name()
+    let listed = if w.levels[up].part is .Some(x) { x.build() == .List } else { false }
+    match w.s.form {
+        .Default => { if build != .List && build != .Tags && p != .Disposition && !w.s.open { w.out.push_str("[${name.upper()}]\n") } }
+        .Compact | .Csv => {
+            if p == .Packet || p == .Stream || p == .Chapter || p == .Format {
+                w.front = ""
+                if !w.s.open {
+                    w.out.push_str(name)
+                    w.out.push_byte(w.s.mark)
+                }
+            } else if build == .Tags { w.front = "tag:" } else if p == .Disposition { w.front = "disposition:" } else if build == .Side { w.front = "side_datum/${plain_word(side)}:" }
+        }
+        .Flat | .Ini => {
+            if w.s.form == .Ini && before > 0 { w.out.push_str("\n") }
+            w.paths.push(w.path.len())
+            w.path.push(name)
+            if listed { w.path.push(".${w.levels[up].index}") }
+            if w.s.form == .Ini && build != .List { w.out.push_str("[${w.path}]\n") }
+            w.path.push(".")
+        }
+        .Json => {
+            if before > 0 { w.out.push_str(",\n") }
+            // The parts lie one step further in for each one around them.
+            w.indent(up + 1)
+            if !listed { w.out.push_str("\"$name\": ") }
+            w.out.push_str(if build == .List { "[\n" } else if w.s.tight { "{ " } else { "{\n" })
+        }
+        .Xml => {
+            w.settle()
+            if up == 0 && before > 0 { w.out.push_str("\n") }
+            w.indent(up + 1)
+            w.out.push_str("<$name")
+            if build == .Side {
+                w.out.push_str(" type=\"")
+                push_xml(mut w.out, side)
+                w.out.push_str("\"")
+            }
+            if build == .Plain {
+                w.out.push_str(" ")
+                w.loose = true
+            } else { w.out.push_str(">\n") }
+        }
+    }
+    // The mark in front of side data stands there even when nothing of it is wanted, if anything was opened or written in front of its list.
+    if (w.s.form == .Compact || w.s.form == .Csv) && build == .Side && w.levels[up - 1].count > 1 { w.out.push_byte(w.s.mark) }
+    w.levels[up].count += 1
+    w.levels[up].index += 1
+    w.levels.push(Level { part: .Some(p) })
+}
+
+/// Closes the first tag of a part in XML, when something comes into it.
+priv fn Writer.settle(mut w: Writer) {
+    if w.loose { w.out.push_str(">\n") }
+    w.loose = false
+}
+
+pub fn Writer.close(mut w: Writer) {
+    let l = w.levels.pop() ?? Level { part: .None }
+    let .Some(p) = l.part else { return }
+    let build = p.build()
+    let up = w.levels.len()
+    match w.s.form {
+        .Default => { if build != .List && build != .Tags && p != .Disposition && !w.s.open { w.out.push_str("[/${p.name().upper()}]\n") } }
+        .Compact | .Csv => { if p == .Packet || p == .Stream || p == .Chapter || p == .Format { w.out.push_str("\n") } }
+        .Flat | .Ini => {
+            let n = w.paths.pop() ?? 0
+            w.path = w.path[..n].clone()
+        }
+        .Json => {
+            if w.s.tight && build != .List { w.out.push_str(" }") } else {
+                w.out.push_str("\n")
+                w.indent(up)
+                w.out.push_str(if build == .List { "]" } else { "}" })
+            }
+        }
+        .Xml => {
+            if w.loose {
+                w.out.push_str("/>\n")
+                w.loose = false
+            } else {
+                w.indent(up)
+                w.out.push_str("</${p.name()}>\n")
+            }
+        }
+    }
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+priv fn push_json(mut out: std.bytes.Bytes, s: str) {
+    let d: [u8] = s
+    for x in d {
+        match x {
+            '"' => out.push_str("\\\""), '\\' => out.push_str("\\\\"), '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"),
+            8 => out.push_str("\\b"), 12 => out.push_str("\\f"),
+            _ => if x < 32 { out.push_str("\\u00${HEX[(x / 16).to_u64()..(x / 16).to_u64() + 1]}${HEX[(x % 16).to_u64()..(x % 16).to_u64() + 1]}") } else { out.push_byte(x) }
+        }
+    }
+}
+
+priv fn push_xml(mut out: std.bytes.Bytes, s: str) {
+    let d: [u8] = s
+    for x in d { match x { '&' => out.push_str("&amp;"), '<' => out.push_str("&lt;"), '>' => out.push_str("&gt;"), '"' => out.push_str("&quot;"), _ => out.push_byte(x) } }
+}
+
+priv fn push_ini(mut out: std.bytes.Bytes, s: str) {
+    let d: [u8] = s
+    for x in d {
+        match x {
+            '\n' => out.push_str("\\n"), '\r' => out.push_str("\\r"), '\t' => out.push_str("\\t"), 8 => out.push_str("\\b"), 12 => out.push_str("\\f"),
+            '\\' | '#' | '=' | ':' => {
+                out.push_byte('\\')
+                out.push_byte(x)
+            }
+            _ => out.push_byte(x),
+        }
+    }
+}
+
+/// A value in compact and csv.
+priv fn Writer.push_item(mut w: Writer, s: str) {
+    let d: [u8] = s
+    match w.s.escape {
+        .None => w.out.push_str(s),
+        .Csv => {
+            let quoted = false
+            for x in d { if x == w.s.mark || x == '"' || x == '\n' || x == '\r' { quoted = true } }
+            if !quoted {
+                w.out.push_str(s)
+                return
+            }
+            w.out.push_byte('"')
+            for x in d {
+                if x == '"' { w.out.push_byte('"') }
+                w.out.push_byte(x)
+            }
+            w.out.push_byte('"')
+        }
+        .C => for x in d {
+            match x {
+                '\n' => w.out.push_str("\\n"), '\r' => w.out.push_str("\\r"), '\\' => w.out.push_str("\\\\"), 8 => w.out.push_str("\\b"), 12 => w.out.push_str("\\f"),
+                _ => {
+                    if x == w.s.mark { w.out.push_byte('\\') }
+                    w.out.push_byte(x)
+                }
+            }
+        }
+    }
+}
+
+/// Writes one entry. The caller has asked whether it is wanted.
+pub fn Writer.put(mut w: Writer, f: Field) {
+    if f.idle && (w.s.form == .Json || w.s.form == .Xml) { return }
+    let top = w.levels.len() - 1
+    let .Some(p) = w.levels[top].part else { return }
+    let build = p.build()
+    let first = w.levels[top].count == 0
+    match w.s.form {
+        .Default => {
+            if !w.s.bare {
+                if build == .Tags { w.out.push_str("TAG:") } else if p == .Disposition { w.out.push_str("DISPOSITION:") }
+                w.out.push_str(f.key)
+                w.out.push_byte('=')
+            }
+            w.out.push_str(f.value)
+            w.out.push_byte('\n')
+        }
+        .Compact | .Csv => {
+            // Side data has written its mark already. In front of the first tag there is one if anything was opened or written before.
+            if !first || ((build == .Tags || p == .Disposition) && w.levels[top - 1].count > 1) { w.out.push_byte(w.s.mark) }
+            if !w.s.bare {
+                w.out.push_str(w.front)
+                w.out.push_str(f.key)
+                w.out.push_byte('=')
+            }
+            w.push_item(f.value)
+        }
+        .Flat => {
+            w.out.push_str(w.path)
+            let d: [u8] = f.key
+            for x in d { w.out.push_byte(if (x >= 'A' && x <= 'Z') || (x >= 'a' && x <= 'z') || (x >= '0' && x <= '9') { x } else { '_' }) }
+            w.out.push_byte('=')
+            if f.number { w.out.push_str(f.value) } else {
+                w.out.push_byte('"')
+                let v: [u8] = f.value
+                for x in v {
+                    match x { '\n' => w.out.push_str("\\n"), '\r' => w.out.push_str("\\r"), '\\' => w.out.push_str("\\\\"), '"' => w.out.push_str("\\\""), '`' => w.out.push_str("\\`"), '$' => w.out.push_str("\\$"), _ => w.out.push_byte(x) }
+                }
+                w.out.push_byte('"')
+            }
+            w.out.push_byte('\n')
+        }
+        .Ini => {
+            push_ini(mut w.out, f.key)
+            w.out.push_byte('=')
+            push_ini(mut w.out, f.value)
+            w.out.push_byte('\n')
+        }
+        .Json => {
+            if !first { w.out.push_str(if w.s.tight { ", " } else { ",\n" }) }
+            if !w.s.tight { w.indent(top + 1) }
+            w.out.push_byte('"')
+            push_json(mut w.out, f.key)
+            w.out.push_str("\": ")
+            if f.number { w.out.push_str(f.value) } else {
+                w.out.push_byte('"')
+                push_json(mut w.out, f.value)
+                w.out.push_byte('"')
+            }
+        }
+        .Xml => {
+            if build == .Plain {
+                if !first { w.out.push_byte(' ') }
+                w.out.push_str("${f.key}=\"")
+                push_xml(mut w.out, f.value)
+                w.out.push_byte('"')
+            } else {
+                w.indent(top + 1)
+                w.out.push_str(if build == .Tags { "<tag key=\"" } else { "<side_datum key=\"" })
+                push_xml(mut w.out, f.key)
+                w.out.push_str("\" value=\"")
+                push_xml(mut w.out, f.value)
+                w.out.push_str("\"/>\n")
+            }
+        }
+    }
+    w.levels[top].count += 1
+}

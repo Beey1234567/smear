@@ -1,0 +1,132 @@
+/// From RGB to the YUV of lossy pictures: ITU-R BT.601 with luma from 16 to 235 (RFC 9649, section 2.5), colour as the mean of four
+/// pixels.
+namespace webp
+
+/// The rows of a picture as single colours, one place longer than the picture is wide.
+pub struct Split { priv r: [Vec<u8>; 2], priv g: [Vec<u8>; 2], priv b: [Vec<u8>; 2], priv a: [Vec<u8>; 2] }
+
+pub fn Split.new() -> Split { Split { r: [[], []], g: [[], []], b: [[], []], a: [[], []] } }
+
+/// Indices that take every byte of a colour out of the `nth` 16 bytes of 16 pixels; 128 gives 0.
+priv fn gather(colour: u64, nth: u64, size: u64) -> simd<u8, 16> {
+    let a: [u8; 16] = [128; 16]
+    for i in 0..16u64 {
+        let at = i * size + colour
+        if at / 16 == nth { a[i] = (at % 16).to_u8() }
+    }
+    std.simd.u8x16.from_array(a)
+}
+
+/// Takes one colour out of a row.
+@overflow(wrap)
+priv fn take_colour(row: [u8], colour: u64, size: u64, w: u64, mut out: [u8]) {
+    let none = std.simd.u8x16.splat(0)
+    let picks = [none, none, none, none]
+    for i in 0..size { picks[i] = gather(colour, i, size) }
+    let x: u64 = 0
+    while x + 16 <= w {
+        let v = none
+        for i in 0..size { v = v | std.simd.u8x16.load(row, x * size + i * 16).swizzle(picks[i & 3]) }
+        v.store(mut out, x)
+        x += 16
+    }
+    while x < w {
+        out[x] = row[x * size + colour]
+        x += 1
+    }
+    out[w] = out[w - 1]
+}
+
+@overflow(wrap)
+priv fn luma_row(r: [u8], g: [u8], b: [u8], mut out: [u8]) {
+    let n = out.len()
+    let (r, g, b) = (r[0..n], g[0..n], b[0..n])
+    // Factors times 65536; they add up to 219 / 255.
+    for x in 0..n { out[x] = ((16839 * r[x].to_i32() + 33059 * g[x].to_i32() + 6420 * b[x].to_i32() + 1081344) >> 16).to_u8() }
+}
+
+/// The sums of four pixels, and what they are as Cb and Cr.
+@inline(always)
+@overflow(wrap)
+priv fn chroma_of(r: i32, g: i32, b: i32) -> (u8, u8) {
+    (((28800 * b - 9719 * r - 19081 * g + 33685504) >> 18).to_u8(), ((28800 * r - 24116 * g - 4684 * b + 33685504) >> 18).to_u8())
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four(a: [u8], b: [u8], x: u64) -> i32 { a[2 * x].to_i32() + a[2 * x + 1].to_i32() + b[2 * x].to_i32() + b[2 * x + 1].to_i32() }
+
+@overflow(wrap)
+priv fn chroma_row(s: Split, mut u: [u8], mut v: [u8]) {
+    let n = u.len()
+    let m = 2 * n
+    let (r0, r1, g0, g1, b0, b1) = (s.r[0].view_of()[0..m], s.r[1].view_of()[0..m], s.g[0].view_of()[0..m], s.g[1].view_of()[0..m], s.b[0].view_of()[0..m], s.b[1].view_of()[0..m])
+    for x in 0..n {
+        let (cb, cr) = chroma_of(four(r0, r1, x), four(g0, g1, x), four(b0, b1, x))
+        u[x] = cb
+        v[x] = cr
+    }
+}
+
+/// The same where pixels are transparent: what cannot be seen should not colour its neighbours, so each pixel counts as much as it can
+/// be seen.
+@overflow(wrap)
+priv fn clear_chroma_row(s: Split, mut u: [u8], mut v: [u8]) {
+    for x in 0..u.len() {
+        let sum: [i32; 4] = [0; 4]
+        for y in 0..2u64 {
+            for k in 2 * x..2 * x + 2 {
+                let a = s.a[y][k].to_i32()
+                sum[0] += a
+                sum[1] += a * s.r[y][k].to_i32()
+                sum[2] += a * s.g[y][k].to_i32()
+                sum[3] += a * s.b[y][k].to_i32()
+            }
+        }
+        let (cb, cr) = if sum[0] == 0 { chroma_of(four(s.r[0], s.r[1], x), four(s.g[0], s.g[1], x), four(s.b[0], s.b[1], x)) } else { chroma_of(4 * sum[1] / sum[0], 4 * sum[2] / sum[0], 4 * sum[3] / sum[0]) }
+        u[x] = cb
+        v[x] = cr
+    }
+}
+
+/// Turns the rows from `y0` to `y1` (even, or the end) of a picture into planes: luma to `luma`, both others to `u` and `v`, and
+/// transparency to `alpha` if there is any. Each slice begins with row `y0`. Returns whether a pixel is not opaque.
+pub fn from_rgb(px: [u8], s: Shape, y0: u64, y1: u64, mut t: Split, mut luma: [u8], mut u: [u8], mut v: [u8], mut alpha: [u8]) -> bool {
+    let size = s.size()
+    let cw = (s.w + 1) / 2
+    let clear = false
+    for i in 0..2 {
+        if t.r[i].len() != s.w + 1 {
+            t.r[i] = Vec.zeroed_u8(s.w + 1)
+            t.g[i] = Vec.zeroed_u8(s.w + 1)
+            t.b[i] = Vec.zeroed_u8(s.w + 1)
+            t.a[i] = Vec.zeroed_u8(s.w + 1)
+        }
+    }
+    let y = y0
+    while y < y1 {
+        let some = false
+        for i in 0..2u64 {
+            // Behind an odd last row it goes on.
+            let from = std.num.min(y + i, s.h - 1)
+            let row = px[from * s.w * size..(from + 1) * s.w * size]
+            take_colour(row, 0, size, s.w, mut t.r[i])
+            take_colour(row, 1, size, s.w, mut t.g[i])
+            take_colour(row, 2, size, s.w, mut t.b[i])
+            if size == 4 {
+                take_colour(row, 3, size, s.w, mut t.a[i])
+                for a in t.a[i] { if a != 255 { some = true } }
+            }
+            if y + i < y1 {
+                let at = (y + i - y0) * s.w
+                luma_row(t.r[i], t.g[i], t.b[i], mut luma[at..at + s.w])
+                if size == 4 { let _ = std.slice.copy_bytes(mut alpha[at..at + s.w], t.a[i].view_of()[0..s.w]) }
+            }
+        }
+        let at = (y - y0) / 2 * cw
+        if some { clear_chroma_row(t, mut u[at..at + cw], mut v[at..at + cw]) } else { chroma_row(t, mut u[at..at + cw], mut v[at..at + cw]) }
+        clear = clear || some
+        y += 2
+    }
+    clear
+}

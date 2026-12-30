@@ -1,0 +1,60 @@
+/// From the YUV of lossy pictures to RGB: ITU-R BT.601 with luma from 16 to 235, as RFC 9649, section 2.5 recommends.
+///
+/// Every colour sample stands for a square of four pixels and lies in its middle. A pixel takes 9/16 of the nearest one, 3/16
+/// of the next ones across and down, and 1/16 of the one behind the corner.
+namespace webp
+
+/// One row of colour, twice as wide as before: `near` counts three times as much as `far`.
+@overflow(wrap)
+priv fn stretch(near: [u8], far: [u8], w: u64, mut out: [i32]) {
+    let n = (w + 1) / 2
+    let last = 3 * near[0].to_i32() + far[0].to_i32()
+    out[0] = (last * 4 + 8) >> 4
+    for i in 1..n {
+        let v = 3 * near[i].to_i32() + far[i].to_i32()
+        out[2 * i - 1] = (last * 3 + v + 8) >> 4
+        out[2 * i] = (last + v * 3 + 8) >> 4
+        last = v
+    }
+    if w & 1 == 0 { out[w - 1] = (last * 4 + 8) >> 4 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn byte(v: i32) -> u8 { std.num.clamp((v + 32768) >> 16, 0, 255).to_u8() }
+
+/// Writes the planes without what lies behind the ends of the picture.
+pub fn Planes.push_plane(p: Planes, w: u64, h: u64, mut out: std.bytes.Bytes) {
+    let (ys, cs) = (p.across * 16, p.across * 8)
+    for y in 0..h { out.push_bytes(p.y.view_of()[y * ys..y * ys + w]) }
+    for y in 0..(h + 1) / 2 { out.push_bytes(p.u.view_of()[y * cs..y * cs + (w + 1) / 2]) }
+    for y in 0..(h + 1) / 2 { out.push_bytes(p.v.view_of()[y * cs..y * cs + (w + 1) / 2]) }
+}
+
+/// Writes the rows from `y0` to `y1` of a picture of `w` x `h` pixels as RGB, or RGBA if `alpha` is there, from planes in whole
+/// macroblocks.
+@overflow(wrap)
+pub fn to_rgb(p: Planes, alpha: [u8], w: u64, h: u64, y0: u64, y1: u64, mut out: std.bytes.Bytes) {
+    let cs = p.across * 8
+    let ch = (h + 1) / 2
+    let size: u64 = if alpha.is_empty() { 3 } else { 4 }
+    let us: Vec<i32> = Vec.filled(w + 2, 0)
+    let vs: Vec<i32> = Vec.filled(w + 2, 0)
+    let row: Vec<u8> = Vec.zeroed_u8(w * size)
+    for y in y0..y1 {
+        let c = y / 2
+        let other = if y & 1 == 0 { if c == 0 { 0 } else { c - 1 } } else { std.num.min(c + 1, ch - 1) }
+        stretch(p.u.view_of()[c * cs..(c + 1) * cs], p.u.view_of()[other * cs..(other + 1) * cs], w, mut us)
+        stretch(p.v.view_of()[c * cs..(c + 1) * cs], p.v.view_of()[other * cs..(other + 1) * cs], w, mut vs)
+        for x in 0..w {
+            // Factors times 65536: 255/219, and 2(1 - Kr), 2(1 - Kb) and their shares in green, times 255/224.
+            let l = (p.y[y * p.across * 16 + x].to_i32() - 16) * 76309
+            let (u, v) = (us[x] - 128, vs[x] - 128)
+            row[x * size] = byte(l + 104597 * v)
+            row[x * size + 1] = byte(l - 25675 * u - 53279 * v)
+            row[x * size + 2] = byte(l + 132201 * u)
+            if size == 4 { row[x * size + 3] = alpha[y * w + x] }
+        }
+        out.push_bytes(row)
+    }
+}

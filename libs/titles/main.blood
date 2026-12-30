@@ -1,0 +1,347 @@
+namespace titles
+
+const USAGE: str = """
+    bbtitles --size WxH --fps N[/D] --subs FILE.srt --font FILE.ttf [options] IN -o OUT
+    bbtitles --size WxH --fps N[/D] --text "..." --font FILE.ttf [options] IN -o OUT
+
+    Draws subtitles or a text into raw pictures (yuv420p, one after another) or a Y4M file. IN and OUT may be - for
+    standard input and output. A Y4M file knows its size and rate itself, so --size and --fps are not needed for it.
+
+      --subs FILE       subtitles in SubRip (.srt) or WebVTT (.vtt), or a film (MKV, WebM, MP4, MOV) with a track of them
+      --track N         which track of that film, as "bbsubs list" numbers them; not needed if it has only one with text
+      --text TEXT       a text; "\\N" begins a new line
+      --from T, --to T  when the text is seen, in seconds or as H:MM:SS.mmm; without them always
+      --place WHERE     bottom (default), top or center
+      --at X:Y          upper left corner of the text in pixels, instead of --place
+      --font FILE       TrueType font; can be given more than once: letters that one lacks are taken from the next
+      --font-bold FILE, --font-italic FILE
+                        fonts for <b> and <i>; without them the letters are thickened and leaned
+      --font-size N     pixels to the em; default: lines are 1/18 of the picture high
+      --color C         a name such as yellow, or RRGGBB; with @0.5 half seen through
+      --outline N       width of the outline in pixels; default 1/288 of the height
+      --outline-color C default black
+      --box             a box behind the text
+      --box-color C     default black@0.5
+      --margin X:Y      distance from the borders; default 1/38.4 of the width and 1/28.8 of the height
+      --matrix KIND     bt601 or bt709: what the colours of the pictures mean; default bt709 from 720 lines up
+      --range KIND      tv (default) or pc
+      --no-kerning      letters stand as wide as they are, even in pairs like "AV"
+      --threads N       default and maximum: the number of processors
+      --stats           print the number of pictures to standard error
+    """
+
+/// What the command line asks for. Sizes that depend on the pictures are kept as they were given.
+priv struct Asked {
+    input: str = "", output: str = "", subs: str = "", track: Option<u64> = .None, text: Option<str> = .None, from: u64 = 0, to: Option<u64> = .None,
+    size: Option<(u64, u64)> = .None, fps: Option<(u64, u64)> = .None, fonts: Vec<str> = [], bold: str = "", italic: str = "",
+    letters: f64 = 0.0, colour: (u32, u8), outline: f64 = -1.0, edge: (u32, u8), boxed: bool = false,
+    back: (u32, u8), margin: Option<(u64, u64)> = .None, place: u8 = 2, at: Option<(i64, i64)> = .None,
+    matrix: str = "", full: bool = false, kern: bool = true, threads: u64, stats: bool = false,
+}
+
+priv fn number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn length(flag: str, v: str, lo: f64, hi: f64) -> f64 fails { Bad } {
+    let x = std.num.parse_f64(v) catch { _ => fail Bad { why: "$flag needs a number, not '$v'" } }
+    if !(x >= lo && x <= hi) { fail Bad { why: "$flag is out of its limits: '$v'" } }
+    x
+}
+
+priv fn two(flag: str, v: str, sep: str, hi: u64) -> (u64, u64) fails { Bad } {
+    let p = v.split(sep)
+    if p.len() != 2 { fail Bad { why: "$flag needs two numbers with $sep between them, not '$v'" } }
+    (number(flag, p[0], 0, hi)?, number(flag, p[1], 0, hi)?)
+}
+
+/// "yellow", "ffee00" or either with "@0.5".
+priv fn colour(flag: str, v: str) -> (u32, u8) fails { Bad } {
+    let p = v.split("@")
+    let c: Option<u32> = if p.len() <= 2 { parse_colour(p[0]) } else { .None }
+    let .Some(rgb) = c else { fail Bad { why: "$flag needs a colour such as yellow, ffee00 or black@0.5, not '$v'" } }
+    (rgb, if p.len() == 2 { (length(flag, p[1], 0.0, 1.0)? * 255.0 + 0.5).to_u8() } else { 255 })
+}
+
+/// Seconds, or hours, minutes and seconds.
+priv fn moment(flag: str, v: str) -> u64 fails { Bad } {
+    let p = v.split(":")
+    if p.len() > 3 { fail Bad { why: "$flag needs a time such as 2.5 or 0:01:30, not '$v'" } }
+    let whole: u64 = 0
+    for i in 0..p.len() - 1 { whole = whole * 60 + number(flag, p[i], 0, 100000)? }
+    whole * 60000 + (length(flag, p[p.len() - 1], 0.0, 1e9)? * 1000.0 + 0.5).to_u64()
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let q = Asked { threads: width, colour: (0xFFFFFF, 255), edge: (0, 255), back: (0, 128) }
+    let i: u64 = 0
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--stats" {
+            q.stats = true
+            continue
+        }
+        if f == "--no-kerning" {
+            q.kern = false
+            continue
+        }
+        if f == "--box" {
+            q.boxed = true
+            continue
+        }
+        if f == "-" || !f.starts_with("-") {
+            if !q.input.is_empty() { fail Bad { why: "there can be one input only, not both '${q.input}' and '$f'" } }
+            if f.is_empty() { fail Bad { why: "the name of the input is empty" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--size" {
+            let (w, h) = two(f, v, "x", MOST_SIDE)?
+            if w == 0 || h == 0 { fail Bad { why: "--size must be from 1x1 to ${MOST_SIDE}x$MOST_SIDE" } }
+            q.size = .Some((w, h))
+        } else if f == "--fps" {
+            let p = v.split("/")
+            if p.len() > 2 { fail Bad { why: "--fps must look like 25 or 30000/1001" } }
+            q.fps = .Some((number(f, p[0], 1, 1000000)?, if p.len() == 2 { number(f, p[1], 1, 1000000)? } else { 1 }))
+        } else if f == "--subs" { q.subs = move v } else if f == "--track" { q.track = .Some(number(f, v, 0, 100000)?) } else if f == "--text" { q.text = .Some(move v) } else if f == "--from" { q.from = moment(f, v)? } else if f == "--to" { q.to = .Some(moment(f, v)?) } else if f == "--place" {
+            q.place = if v == "bottom" { 2 } else if v == "top" { 8 } else if v == "center" { 5 } else { fail Bad { why: "--place is bottom, top or center, not '$v'" } }
+        } else if f == "--at" {
+            let (x, y) = two(f, v, ":", MOST_SIDE)?
+            q.at = .Some((x.to_i64(), y.to_i64()))
+        } else if f == "--font" {
+            if q.fonts.len() >= 32 { fail Bad { why: "there can be 32 fonts at most" } }
+            q.fonts.push(move v)
+        } else if f == "--font-bold" { q.bold = move v } else if f == "--font-italic" { q.italic = move v } else if f == "--font-size" { q.letters = length(f, v, 4.0, 4096.0)? } else if f == "--color" { q.colour = colour(f, v)? } else if f == "--outline" { q.outline = length(f, v, 0.0, 256.0)? } else if f == "--outline-color" { q.edge = colour(f, v)? } else if f == "--box-color" { q.back = colour(f, v)? } else if f == "--margin" { q.margin = .Some(two(f, v, ":", MOST_SIDE)?) } else if f == "--matrix" {
+            if v != "bt601" && v != "bt709" { fail Bad { why: "--matrix is bt601 or bt709, not '$v'" } }
+            q.matrix = move v
+        } else if f == "--range" {
+            if v != "tv" && v != "pc" { fail Bad { why: "--range is tv or pc, not '$v'" } }
+            q.full = v == "pc"
+        } else if f == "--threads" {
+            let n = number(f, v, 1, 4096)?
+            q.threads = if n < width { n } else { width }
+        } else if f == "-o" { q.output = move v } else { fail Bad { why: "unknown option $f" } }
+    }
+    if q.input.is_empty() { fail Bad { why: "the input is missing: a file, or - for standard input" } }
+    if q.output.is_empty() { fail Bad { why: "-o is missing" } }
+    if q.fonts.is_empty() { fail Bad { why: "--font is missing" } }
+    if q.subs.is_empty() == (q.text is .None) { fail Bad { why: "give either --subs or --text" } }
+    if q.track is .Some(_) && q.subs.is_empty() { fail Bad { why: "--track is for --subs with a film" } }
+    if q.text is .None && (q.from != 0 || q.to is .Some(_)) { fail Bad { why: "--from and --to are for --text" } }
+    if q.to is .Some(t) { if t <= q.from { fail Bad { why: "--to must be later than --from" } } }
+    move q
+}
+
+priv fn read_file(what: str, path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let b = std.sys.Fs.read_regular_bounded(path, most) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the $what $path: ${kind.message()} (at most $most bytes)" } }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// The bytes of a file with subtitles, or those that a track of a film would have as such a file.
+priv fn read_subtitles(path: str, track: Option<u64>) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let taken: Option<Vec<u8>> = try { from_film(path, track)? } catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the subtitles $path: ${kind.message()}" }
+    }
+    if move taken is .Some(b) { return b }
+    if track is .Some(_) { fail Bad { why: "--track is for films, and $path is none" } }
+    read_file("subtitles", path, MOST_TEXT)?
+}
+
+/// A track of a film as SubRip, or as WebVTT if it is that. Nothing if the file is no film.
+priv fn from_film(path: str, track: Option<u64>) -> Option<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let first = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 8, mut first)?
+    if !subs.film.is_film(first) { return .None }
+    let f = subs.film.open(fd)?
+    let lost = subs.Losses.new()
+    let x = subs.film.read_text(fd, f, if track is .Some(i) { i } else { subs.film.choose(f)? }, mut lost)?
+    let to: subs.Format = if x.script.format == .Vtt { .Vtt } else { .Srt }
+    let s = subs.Script { format: x.script.format, head: x.script.head.clone(), cues: std.mem.take(mut x.script.cues) }
+    .Some(subs.write(subs.convert(move s, to)).into_vec())
+}
+
+priv fn open_font(path: str) -> Font needs { std.sys.Fs } fails { Bad } {
+    Font.open(path, read_file("font", path, MOST_FONT)?) catch { Bad { why } => fail Bad { why: "$path: $why" } }
+}
+
+/// A line at its ink position, or a file of cues at their normal positions.
+/// The caller chooses a TrueType font. Pictures must arrive in display order.
+pub enum Caption {
+    Line(str, u64, u64, u64, u32)
+    File(str)
+}
+
+pub fn Caption.open(c: Caption, font: str, w: u64, h: u64, rate: u64, per: u64, full: bool) -> Burner needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    if w == 0 || h == 0 || w > MOST_SIDE || h > MOST_SIDE || rate == 0 || per == 0 { fail Bad { why: "invalid caption dimensions or rate" } }
+    let film = Film { w, h, rate, per, head: [] }
+    let q = Asked { fonts: [font.clone()], full, threads: std.tasks.Tasks.width(), colour: (0xFFFFFF, 255), edge: (0, 255), back: (0, 128) }
+    match c {
+        .File(path) => q.subs = path.clone()
+        .Line(text, x, y, size, rgb) => {
+            if x >= w || y >= h || size < 4 || size > 4096 { fail Bad { why: "invalid caption position or size" } }
+            q.text = .Some(text.clone())
+            q.at = .Some((x.to_i64(), y.to_i64()))
+            q.margin = .Some((0, 0))
+            q.letters = size.to_f64()
+            q.outline = 0.0
+            q.colour = (rgb, 255)
+            q.place = 1
+        }
+    }
+    let show = show_of(q, film)?
+    if !show.check()?.is_empty() { fail Bad { why: "the chosen font lacks a requested letter" } }
+    if c is .Line(text, x, y, size, _) {
+        // drawtext puts the top of the actual letters at y, not the line box.
+        let face = show.fonts.plain[0]
+        let unit = size.to_f64() / face.em.to_f64()
+        let m = read_markup(text, false)?
+        let top: i64 = 0
+        for letter in m.letters { top = std.num.max(top, face.top(face.glyph(letter.c))?) }
+        let above = std.f64.ceil(top.to_f64() * unit).to_i64()
+        let ascent = std.f64.round(face.ascent.to_f64() * unit).to_i64()
+        show.look.at = .Some((x.to_i64(), y.to_i64() + above - ascent))
+        let block = lay_out(m, show.fonts, show.look, w.to_f64())
+        if block.rows.len() > 1 { fail Bad { why: "the text would wrap" } }
+    }
+    Burner.new(move show)
+}
+
+/// Puts together what is drawn, for pictures of this kind.
+priv fn show_of(q: Asked, film: Film) -> Show needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let fonts = Fonts { plain: [] }
+    for p in q.fonts { fonts.plain.push(open_font(p)?) }
+    if !q.bold.is_empty() { fonts.bold = .Some(open_font(q.bold)?) }
+    if !q.italic.is_empty() { fonts.italic = .Some(open_font(q.italic)?) }
+    let cues: Vec<Cue> = if q.text is .Some(t) { [Cue { from: q.from, to: q.to ?? FOR_EVER, text: t.clone() }] } else {
+        read_cues(read_subtitles(q.subs, q.track)?) catch { Bad { why } => fail Bad { why: "${q.subs}: $why" } }
+    }
+    film.fit(mut cues)
+    let h = film.h.to_f64()
+    let first = fonts.plain[0].ascent + fonts.plain[0].descent
+    let size = if q.letters > 0.0 { q.letters } else { high(h / 18.0, 6.0) * fonts.plain[0].em.to_f64() / first.to_f64() }
+    let (side, level) = if q.margin is .Some((x, y)) { (x.to_f64(), y.to_f64()) } else { (film.w.to_f64() / 38.4, h / 28.8) }
+    let look = Look {
+        size: std.num.min(size, 4096.0), colour: q.colour.0, opacity: q.colour.1, outline: if q.outline >= 0.0 { q.outline } else { h / 288.0 }, edge: q.edge.0, boxed: q.boxed,
+        back: q.back.0, back_opacity: q.back.1, pad: size / 5.0, side, level, place: q.place, kern: q.kern, at: q.at,
+    }
+    let space = if q.matrix == "bt601" || q.matrix.is_empty() && film.h < 720 { BT601 } else { BT709 }
+    space.full = q.full
+    Show { fonts: move fonts, look: move look, space, w: film.w, h: film.h, cues: move cues }
+}
+
+/// Size and rate from the command line and the head of the input, which must not disagree.
+priv fn film_of(q: Asked, move head: Option<Film>) -> Film fails { Bad } {
+    let raw = head is .None
+    let f = if move head is .Some(x) { x } else { Film { w: 0, h: 0, rate: 0, per: 0, head: [] } }
+    if q.size is .Some((w, h)) {
+        if !raw && (w != f.w || h != f.h) { fail Bad { why: "--size is ${w}x$h, but the pictures are ${f.w}x${f.h}" } }
+        f.w = w
+        f.h = h
+    }
+    if q.fps is .Some((n, d)) {
+        f.rate = n
+        f.per = d
+    }
+    if raw && q.size is .None { fail Bad { why: "raw pictures need --size and --fps" } }
+    if f.w > MOST_SIDE || f.h > MOST_SIDE { fail Bad { why: "pictures of ${f.w}x${f.h} are too large: at most $MOST_SIDE pixels each way" } }
+    if f.rate == 0 || f.per == 0 || f.rate > 1000000 || f.per > 1000000 { fail Bad { why: if raw { "raw pictures need --size and --fps" } else { "the input does not say its rate, or a strange one; give --fps" } } }
+    move f
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn warn(missing: Vec<u32>) needs { std.sys.Stdio } {
+    if missing.is_empty() { return }
+    let s = ""
+    for c in missing {
+        if !s.is_empty() { s.push(", ") }
+        s.push("U+")
+        let digits = "0123456789ABCDEF"
+        let from: u32 = if c > 0xFFFF { 24 } else { 16 }
+        while from > 0 {
+            from -= 4
+            let d = ((c >> from) & 15).to_u64()
+            s.push(digits[d..d + 1])
+        }
+    }
+    std.sys.Stdio.eprintln("bbtitles: no font has these characters, a box stands for them: $s; add another --font")
+}
+
+/// Reads the head, prepares everything and draws. The output is opened last, so that a mistake costs no file.
+priv fn work(q: Asked, input: Option<view std.os.Fd>) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let begun = std.bytes.Bytes.with_capacity(4096)
+    if input is .Some(fd) { let _ = std.sys.Fs.read_at(fd, 0, MOST_HEAD, mut begun)? } else {
+        while begun.len() < MOST_HEAD { if std.sys.Stdio.read_in_max(mut begun, MOST_HEAD - begun.len())? == 0 { break } }
+    }
+    let film = film_of(q, read_head(begun.view_of())?)?
+    if input is .Some(fd) { film.check_length(std.sys.Fs.size(fd)?)? }
+    let show = show_of(q, film)?
+    warn(show.check()?)
+    let rest = begun.view_of()[film.head.len()..begun.len()]
+    if q.output == "-" { return burn(film, show, input, rest, .None, true, q.threads)? }
+    let output = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create ${q.output}: ${kind.message()}" } }
+    let plain = if stat_of(q.output) is .Some(s) { s.kind == .File } else { false }
+    let done: Result<Report, str> = try { .Ok(burn(film, show, input, rest, .Some(output), !plain || input is .None, q.threads)?) } catch {
+        Bad { why } => .Err(why)
+        std.sys.IoError { kind, .. } => .Err("cannot read or write: ${kind.message()}")
+    }
+    let closed: Result<(), str> = try { .Ok(std.sys.Fs.close(move output)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write ${q.output}: ${kind.message()}") }
+    let fault: Option<str> = if done is .Err(why) { .Some(why.clone()) } else if closed is .Err(why) { .Some(why.clone()) } else { .None }
+    if fault is .Some(why) {
+        if plain { std.sys.Fs.remove(q.output) ?? () }
+        fail Bad { why: why.clone() }
+    }
+    let .Ok(r) = done else { fail Bad { why: "" } }
+    Report { pictures: r.pictures, drawn: r.drawn }
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let q = read_flags(a, std.tasks.Tasks.width())?
+    if stat_of(q.output) is .Some(o) {
+        let read: Vec<str> = [q.input.clone(), q.subs.clone(), q.bold.clone(), q.italic.clone()]
+        for p in q.fonts { read.push(p.clone()) }
+        for p in read {
+            if stat_of(p) is .Some(s) { if o.kind == .File && o.inode == s.inode && o.dev == s.dev { fail Bad { why: "$p is read, and -o would write over it" } } }
+        }
+    }
+    let r = try {
+        if q.input == "-" { work(q, .None)? } else {
+            if stat_of(q.input) is .Some(s) { if s.kind != .File { fail Bad { why: "${q.input} is no file; use - and a pipe" } } }
+            let input = std.sys.Fs.open(q.input, .Read) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read ${q.input}: ${kind.message()}" } }
+            defer std.sys.Fs.close_quiet(move input)
+            work(q, .Some(input))?
+        }
+    } catch {
+        Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, .. } => fail Bad { why: "cannot read or write: ${kind.message()}" }
+    }
+    if q.stats { std.sys.Stdio.eprintln("pictures ${r.pictures} with titles ${r.drawn}") }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            run(a)?
+            0
+        } catch { Bad { why } => {
+            std.sys.Stdio.eprintln("bbtitles: $why")
+            1
+        } }
+    }
+}

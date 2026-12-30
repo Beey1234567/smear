@@ -1,0 +1,319 @@
+namespace webp
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let r = Dice { state: seed }
+    let b: Vec<u8> = []
+    for _ in 0..n { b.push(r.next().to_u8()) }
+    b
+}
+
+/// A picture with slopes, a flat part, and an edge.
+priv fn scene(w: u64, h: u64, size: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for y in 0..h { for x in 0..w { for c in 0..size {
+        b.push(if x > w / 2 && y > h / 3 { (30 + c * 50).to_u8() } else { ((x * (c + 1) + y * 2) & 255).to_u8() })
+    } } }
+    b
+}
+
+test "bools come back as they were written, with any probabilities" {
+    let r = Dice { state: 1 }
+    let bits: Vec<(u64, u64)> = []
+    for i in 0..20000u64 {
+        let p = if i % 1000 < 20 { 255 } else { 1 + r.next() % 255 }
+        // Mostly the likely one, sometimes long rows of the unlikely one, which make carries.
+        let bit: u64 = if i % 3000 < 100 { 1 } else if r.next() % 256 >= p { 1 } else { 0 }
+        bits.push((bit, p))
+    }
+    let out: Vec<u8> = Vec.zeroed_u8(30000)
+    let w = BoolWriter { at: 5 }
+    for (bit, p) in bits { w.put(mut out, bit, p) }
+    w.finish(mut out)
+    let b = Bools.new(5, w.at)
+    let wrong: u64 = 0
+    for (bit, p) in bits { if b.bit(out, p.to_u8()) != (bit == 1) { wrong += 1 } }
+    assert wrong == 0
+    assert !b.over()
+    for _ in 0..200 { let _ = b.bit(out, 128) }
+    assert b.over()
+}
+
+test "prefix codes: complete ones are read, others refused" {
+    let c = Codes {}
+    // Lengths 1, 2, 3, 3: codes 0, 10, 110, 111, the first bit lowest.
+    let code = c.add([1, 2, 3, 3]) catch { _ => Code {} }
+    let d: [u8; 9] = [0b1110_1010, 0b1101_1011, 0, 0, 0, 0, 0, 0, 0]
+    let b = Bits {}
+    b.fill(d)
+    let got: Vec<u64> = []
+    for _ in 0..6 { got.push(symbol(c.table, code, mut b)) }
+    assert got == [0, 1, 1, 3, 2, 2]
+    assert (try c.add([1, 1, 1])).is_err()
+    assert (try c.add([1, 2, 0])).is_err()
+    // A single symbol takes no bits, whatever its length.
+    let one = c.add([0, 0, 5]) catch { _ => Code { bits: 9 } }
+    let before = b.have
+    assert one.bits == 0 && symbol(c.table, one, mut b) == 2 && b.have == before
+}
+
+test "codes of up to fifteen bits are found in two looks" {
+    let lengths: Vec<u8> = []
+    for l in 1..15u8 { lengths.push(l) }
+    lengths.push(15)
+    lengths.push(15)
+    let c = Codes {}
+    let code = c.add(lengths) catch { _ => Code {} }
+    for s in 0..16u64 {
+        // The code of symbol s is s ones, and a zero but for the last.
+        let v = (1u64 << s) - 1
+        let d: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut d, 0, v & 0x7fff)
+        let b = Bits {}
+        b.fill(d)
+        assert symbol(c.table, code, mut b) == s
+        assert b.have == 56 + 7 - std.num.min(s + 1, 15) || b.have == 56 - std.num.min(s + 1, 15)
+    }
+}
+
+test "lengths and distances: prefix codes and their extra bits" {
+    for v in 1..5000u64 {
+        let (code, e, x) = prefix_of(v)
+        let back = if code < 4 { code + 1 } else { ((2 + (code & 1)) << ((code - 2) >> 1)) + x + 1 }
+        assert back == v && (code < 4 || e == (code - 2) >> 1)
+    }
+    assert prefix_of(4096).0 == 23
+}
+
+test "four transforms at once give what the formulas of the RFC give" {
+    let r = Dice { state: 7 }
+    for round in 0..200u64 {
+        let v: [i16; 400] = [0; 400]
+        for i in 0..64u64 { if r.next() % 3 == 0 { v[i] = ((r.next() % 4001).to_i64() - 2000).to_i16() } }
+        let a: [u8; 1024] = [0; 1024]
+        for i in 0..1024u64 { a[i] = if round % 4 == 0 { 255 } else { r.next().to_u8() } }
+        let b = a
+        for i in 0..4u64 { cosine_back(v, i * 16, mut a, LUMA + i * 4) }
+        cosine_four(v, [0, 16, 32, 48], mut b, LUMA, LUMA + 8)
+        assert a == b
+        let c = a
+        let dc: [i16; 400] = [0; 400]
+        dc[0] = v[0]
+        cosine_back(dc, 0, mut a, LUMA)
+        cosine_flat(v[0], mut c, LUMA)
+        assert a == c
+    }
+}
+
+test "forward and back transforms cancel, up to rounding" {
+    let r = Dice { state: 3 }
+    for round in 0..200u64 {
+        let rows: [[i16; 16]; 4] = [[0; 16]; 4]
+        for y in 0..4 { for x in 0..16 { rows[y][x] = if round == 0 { 255 } else if round == 1 { -255 } else { ((r.next() % 511).to_i64() - 255).to_i16() } } }
+        let f = forward([std.simd.i16x16.from_array(rows[0]), std.simd.i16x16.from_array(rows[1]), std.simd.i16x16.from_array(rows[2]), std.simd.i16x16.from_array(rows[3])])
+        let b = back(f)
+        for y in 0..4 {
+            let got = b[y].to_array()
+            for x in 0..16 { assert (got[x] - rows[y][x]).abs() <= 1 }
+        }
+    }
+    let v: [i16; 16] = [0; 16]
+    for i in 0..16 { v[i] = ((r.next() % 4081).to_i64() - 2040).to_i16() }
+    let w = walsh_back(walsh(v))
+    for i in 0..16 { assert (w[i] - v[i]).abs() <= 1 }
+}
+
+test "all ten small predictions at once are those of the RFC" {
+    let r = Dice { state: 5 }
+    for _ in 0..300 {
+        let e: [u8; 16] = [0; 16]
+        for i in 0..16 { e[i] = r.next().to_u8() }
+        let p = predictions(e)
+        for mode in 0..10u64 {
+            let rows = predict_small(e, mode.to_u8())
+            let t: [u8; 16] = [0; 16]
+            p[mode].store(mut t, 0)
+            for y in 0..4u64 { assert std.bytes.load_u32_le(t, y * 4) == rows[y] }
+        }
+    }
+}
+
+/// One byte of a pixel.
+priv fn part_of(v: u32, shift: u32) -> i32 { ((v >> shift) & 255).to_i32() }
+
+/// Of left and above the one that is nearer to left + above - corner (mode 11).
+@overflow(wrap)
+priv fn select_px(l: u32, t: u32, c: u32) -> u32 {
+    let near: i32 = 0
+    for s in 0..4u32 {
+        let (a, b, k) = (part_of(l, s * 8), part_of(t, s * 8), part_of(c, s * 8))
+        // The estimate is as far from left as above is from the corner, and the other way round.
+        near += (b - k).abs() - (a - k).abs()
+    }
+    if near < 0 { l } else { t }
+}
+
+/// a + b - c, limited (mode 12).
+@overflow(wrap)
+priv fn full_px(a: u32, b: u32, c: u32) -> u32 {
+    let v: u32 = 0
+    for s in 0..4u32 { v |= std.num.clamp(part_of(a, s * 8) + part_of(b, s * 8) - part_of(c, s * 8), 0, 255).to_u32() << (s * 8) }
+    v
+}
+
+test "spans of select and clamp are done as pixel by pixel" {
+    let d = noise(4 * 200, 11)
+    let a: Vec<u32> = []
+    for i in 0..200u64 { a.push(std.bytes.load_u32_le(d, i * 4)) }
+    let (b, c) = (a.clone(), a.clone())
+    let w: u64 = 90
+    for i in w + 1..2 * w { b[i] = add_px(b[i], select_px(b[i - 1], b[i - w], b[i - w - 1])) }
+    predict_span(11, w, w + 1, 2 * w, mut c)
+    assert b == c
+    for i in w + 1..2 * w { b[i] = add_px(b[i], full_px(b[i - 1], b[i - w], b[i - w - 1])) }
+    predict_span(12, w, w + 1, 2 * w, mut c)
+    assert b == c
+}
+
+test "lossless pictures come back, written by one thread or three" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u64, 1u64), (5, 3), (16, 16), (17, 70), (100, 130), (131, 64)] {
+            for size in [3u64, 4] {
+                for kind in 0..2 {
+                    let px = if kind == 0 { noise(w * h * size, w) } else { scene(w, h, size) }
+                    let s = Shape { w, h, colours: if size == 4 { .Rgba } else { .Rgb } }
+                    let (e, f) = (Exact.new(), Exact.new())
+                    let n = e.write(px, s, false, 1)
+                    assert f.write(px, s, false, 3) == n && e.out.view_of()[0..n] == f.out.view_of()[0..n]
+                    let got: Vec<u32> = []
+                    assert (try read_lossless(e.out.view_of()[0..n], mut got)).is_ok()
+                    let b = std.bytes.Bytes.new()
+                    for v in got {
+                        b.push_byte((v >> 16).to_u8())
+                        b.push_byte((v >> 8).to_u8())
+                        b.push_byte(v.to_u8())
+                        if size == 4 { b.push_byte((v >> 24).to_u8()) }
+                    }
+                    assert b.view_of() == px.view_of()
+                }
+            }
+        }
+    }
+}
+
+test "a flat picture takes next to nothing" {
+    provide { std.tasks.PoolTasks } {
+        let e = Exact.new()
+        let px: Vec<u8> = Vec.filled(640 * 480 * 3, 77)
+        assert e.write(px, Shape { w: 640, h: 480, colours: .Rgb }, false, 1) < 400
+    }
+}
+
+test "lossy pictures are near the source and the same from one thread and three" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(1u64, 1u64), (16, 16), (33, 47), (200, 120)] {
+            let px = scene(w, h, 1)
+            px.resize_u8(planar_size(w, h), 100)
+            let (e, f) = (Lossy.new(), Lossy.new())
+            let small = Tuning {}
+            small.v[6] = 1
+            for t in [Tuning {}, small, Level.Graphics.tuning()] {
+                let n = e.write(px, Source.packed(w, h), 90, t, 1) catch { _ => 0 }
+                assert n > 0 && (f.write(px, Source.packed(w, h), 90, t, 3) catch { _ => 0 }) == n
+                assert e.out.view_of()[0..n] == f.out.view_of()[0..n]
+                let got = std.bytes.Bytes.new()
+                match try read_lossy(e.out.view_of()[0..n]) {
+                    .Ok(p) => p.push_plane(w, h, mut got)
+                    .Err(_) => assert false
+                }
+                let sum: u64 = 0
+                for i in 0..px.len() {
+                    let d = px[i].to_i64() - got.view_of()[i].to_i64()
+                    sum += (d * d).to_u64()
+                }
+                assert sum / px.len() < 12
+            }
+        }
+    }
+}
+
+test "colours: gray and the corners of RGB come back" {
+    for v in [(0u8, 0u8, 0u8), (255, 255, 255), (128, 128, 128), (255, 0, 0), (0, 255, 0), (0, 0, 255), (200, 100, 50)] {
+        let px: Vec<u8> = []
+        for _ in 0..256 {
+            px.push(v.0)
+            px.push(v.1)
+            px.push(v.2)
+        }
+        let p = Planes.new(1, 1)
+        let t = Split.new()
+        let none: Vec<u8> = []
+        let clear = from_rgb(px, Shape { w: 16, h: 16, colours: .Rgb }, 0, 16, mut t, mut p.y, mut p.u, mut p.v, mut none)
+        assert !clear
+        let b = std.bytes.Bytes.new()
+        to_rgb(p, [], 16, 16, 0, 16, mut b)
+        for i in 0..px.len() { assert (px[i].to_i64() - b.view_of()[i].to_i64()).abs() <= 2 }
+    }
+}
+
+test "half transparent pixels over others" {
+    assert over(0xff102030, 0x80ffffff) == 0xff102030
+    assert over(0x00102030, 0xff405060) == 0xff405060
+    assert over(0x80ff0000, 0xff0000ff) == 0xff80007f
+    assert over(0x00102030, 0x00405060) == 0
+}
+
+test "files: sizes and places are not believed" {
+    let c = Coded { lossless: true, alpha: false, data: [0x2f, 0, 0, 0, 0, 0x88, 0x88, 0x08], clear: [] }
+    let out = std.bytes.Bytes.new()
+    assert (try still(mut out, c, 1, 1)).is_ok()
+    let good: Vec<u8> = out.view_of().to_vec()
+    assert (try File.parse(good)).is_ok()
+    for n in 0..good.len() { assert (try File.parse(good.view_of()[0..n])).is_err() }
+    // A chunk that says it is longer than the file.
+    let bad = good.clone()
+    bad[16] = 200
+    assert (try File.parse(bad)).is_err()
+    bad = good.clone()
+    bad[19] = 255
+    assert (try File.parse(bad)).is_err()
+    // An unknown version of the lossless format.
+    bad = good.clone()
+    bad[24] = 0x20
+    assert (try File.parse(bad)).is_err()
+}
+
+test "only what has changed goes into an animation" {
+    let q = Wish { w: 20, h: 10, format: .Rgb }
+    let a: Vec<u8> = Vec.filled(600, 9)
+    let b = a.clone()
+    assert changed(a, b, q) is .None
+    b[(3 * 20 + 7) * 3 + 1] = 0
+    b[(5 * 20 + 12) * 3] = 0
+    let .Some(r) = changed(a, b, q) else { return assert false }
+    assert r == Rect { x: 6, y: 2, w: 8, h: 4 }
+    let yuv = Wish { w: 5, h: 5, format: .Yuv }
+    let a: Vec<u8> = Vec.filled(yuv.size(), 9)
+    let b = a.clone()
+    b[25 + 8] = 1
+    let .Some(r) = changed(a, b, yuv) else { return assert false }
+    assert r == Rect { x: 4, y: 4, w: 1, h: 1 }
+    assert cut_out(b, yuv, r) == [9, 1, 9]
+}
+
+test "times of pictures do not drift" {
+    assert time_of(30000, (30000, 1001)) == 1001000
+    assert time_of(3, (3, 1)) == 1000 && time_of(1, (3, 1)) == 333
+}

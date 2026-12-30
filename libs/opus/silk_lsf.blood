@@ -1,0 +1,315 @@
+/// From the line spectral frequencies of a SILK frame to the filter (RFC 6716, sections 4.2.7.5.3 to 4.2.7.5.8).
+///
+/// Every step is fixed by the RFC to the last bit and follows its source listing (NLSF_decode.c, NLSF_VQ_weights_laroia.c,
+/// NLSF_stabilize.c, NLSF2A.c, LPC_inv_pred_gain.c, bwexpander.c, bwexpander_32.c, Inlines.h, macros.h; copyright notice in
+/// tables.blood), with the changes of RFC 8251, sections 6 and 7.
+///
+/// The functions run without overflow checks because the listing counts on arithmetic modulo 2^32 for damaged frames. No result
+/// is used as a place in memory without a limit.
+namespace opus
+
+/// a * (the low 16 bits of b, with sign) / 2^16.
+@inline(always)
+@overflow(wrap)
+fn mul_wb(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i16().to_i64()) >> 16).to_i32() }
+
+/// a * b / 2^16.
+@inline(always)
+@overflow(wrap)
+fn mul_ww(a: i32, b: i32) -> i32 { ((a.to_i64() * b.to_i64()) >> 16).to_i32() }
+
+/// The low 16 bits of both, multiplied.
+@inline(always)
+@overflow(wrap)
+fn mul_bb(a: i32, b: i32) -> i32 { a.to_i16().to_i32() * b.to_i16().to_i32() }
+
+/// a / 2^n, rounded.
+@inline(always)
+@overflow(wrap)
+fn shift_round(a: i32, n: i32) -> i32 { ((a >> (n - 1)) + 1) >> 1 }
+
+@inline(always)
+@overflow(wrap)
+fn shift_round64(a: i64, n: i64) -> i64 { ((a >> (n - 1)) + 1) >> 1 }
+
+@inline(always)
+fn clip16(a: i32) -> i32 { std.num.min(std.num.max(a, -32768), 32767) }
+
+/// a + 16 x, held within 32 bits at both steps. The filters of a file that lost packets can run off; the listing leaves 32 bits
+/// there, which C does not define, and libopus 1.4 stops at the ends.
+@inline(always)
+@overflow(wrap)
+fn add_16(a: i32, x: i32) -> i32 {
+    let y = std.num.min(std.num.max(x, -134217728), 134217727) << 4
+    std.i32.saturating_add(a, y)
+}
+
+@inline(always)
+@overflow(wrap)
+fn leading(a: i32) -> i32 { std.u32.leading_zeros(a.to_u32()).to_i32() }
+
+/// A rough square root (Inlines.h).
+@overflow(wrap)
+fn root(x: i32) -> i32 {
+    if x <= 0 { return 0 }
+    let lz = leading(x)
+    // Seven bits behind the first one.
+    let n = 24 - lz
+    let u = x.to_u32()
+    let frac = ((if n == 0 { u } else if n < 0 { (u << (0 - n).to_u32()) | (u >> (32 + n).to_u32()) } else { (u << (32 - n).to_u32()) | (u >> n.to_u32()) }) & 0x7F).to_i32()
+    let y: i32 = if lz & 1 == 1 { 32768 } else { 46214 }
+    y >>= lz >> 1
+    y + mul_wb(y, mul_bb(213, frac))
+}
+
+/// 2^q / b (Inlines.h); b is not 0.
+@overflow(wrap)
+fn inverse(b: i32, q: i32) -> i32 {
+    let room = leading(if b < 0 { 0 - b } else { b }) - 1
+    let norm = b << room
+    let guess = 0x1FFF_FFFF / (norm >> 16)
+    let result = guess << 16
+    let error = ((1i32 << 29) - mul_wb(norm, guess)) << 3
+    result += mul_ww(error, guess)
+    let n = 61 - room - q
+    if n <= 0 { shift_up_sat(result, 0 - n) } else if n < 32 { result >> n } else { 0 }
+}
+
+/// a * 2^q / b (Inlines.h); b is not 0.
+@overflow(wrap)
+fn divide(a: i32, b: i32, q: i32) -> i32 {
+    let room_a = leading(if a < 0 { 0 - a } else { a }) - 1
+    let left = a << room_a
+    let room_b = leading(if b < 0 { 0 - b } else { b }) - 1
+    let norm = b << room_b
+    let guess = 0x1FFF_FFFF / (norm >> 16)
+    let result = mul_wb(left, guess)
+    left -= ((norm.to_i64() * result.to_i64()) >> 32).to_i32() << 3
+    result += mul_wb(left, guess)
+    let n = 29 + room_a - room_b - q
+    if n < 0 { shift_up_sat(result, 0 - n) } else if n < 32 { result >> n } else { 0 }
+}
+
+@overflow(wrap)
+fn shift_up_sat(a: i32, n: i32) -> i32 {
+    if n > 31 { return if a > 0 { std.i32.MAX } else if a < 0 { std.i32.MIN } else { 0 } }
+    std.num.min(std.num.max(a, std.i32.MIN >> n), std.i32.MAX >> n) << n
+}
+
+/// The frequencies that the symbols stand for, in 1/2^15 of half the sampling rate, in rising order.
+@overflow(wrap)
+fn read_lsf(wide: bool, note: [i32; 17], mut f: [i32; 16]) {
+    let order: u64 = if wide { 16 } else { 10 }
+    let first = note[0].to_u64() & 31
+    for i in 0..order { f[i] = (if wide { LSF_CB1_W[first * 16 + i] } else { LSF_CB1_N[first * 10 + i] }) << 7 }
+    let rest: [i32; 16] = [0; 16]
+    let step: i32 = if wide { 9830 } else { 11796 }
+    let x: i32 = 0
+    for k in 0..order {
+        let i = order - 1 - k
+        let p = i + (lsf_choice(wide, first, i) & 1) * (order - 1)
+        let guess = mul_bb(x, if wide { LSF_PREDICT_W[p] } else { LSF_PREDICT_N[p] }) >> 8
+        x = note[i + 1] << 10
+        if x > 0 { x -= 102 } else if x < 0 { x += 102 }
+        x = guess + mul_wb(x, step)
+        rest[i] = x
+    }
+    // Weights by the distance to the neighbours: 2^17 divided by each of the two.
+    let w: [i32; 16] = [0; 16]
+    let below = 131072 / std.num.max(f[0], 1)
+    for i in 0..order {
+        let next = if i + 1 < order { f[i + 1] } else { 32768 }
+        let above = 131072 / std.num.max(next - f[i], 1)
+        w[i] = std.num.min(below + above, 32767)
+        below = above
+    }
+    for i in 0..order { f[i] = std.num.min(std.num.max(f[i] + (rest[i].to_i16().to_i32() << 14) / root(w[i] << 16), 0), 32767) }
+    spread_lsf(wide, mut f)
+}
+
+@inline(always)
+fn gap(wide: bool, i: u64) -> i32 { if wide { LSF_GAP_W[i] } else { LSF_GAP_N[i] } }
+
+/// Moves frequencies apart that are too close (section 4.2.7.5.4).
+@overflow(wrap)
+fn spread_lsf(wide: bool, mut f: [i32; 16]) {
+    let order: u64 = if wide { 16 } else { 10 }
+    for _ in 0..20 {
+        let least = f[0] - gap(wide, 0)
+        let at: u64 = 0
+        for i in 1..order {
+            let d = f[i] - f[i - 1] - gap(wide, i)
+            if d < least {
+                least = d
+                at = i
+            }
+        }
+        let d = 32768 - f[order - 1] - gap(wide, order)
+        if d < least {
+            least = d
+            at = order
+        }
+        if least >= 0 { return }
+        if at == 0 {
+            f[0] = gap(wide, 0)
+        } else if at == order {
+            f[order - 1] = 32768 - gap(wide, order)
+        } else {
+            let half = gap(wide, at) >> 1
+            let lowest = half
+            for i in 0..at { lowest += gap(wide, i) }
+            let highest = 32768 - half
+            for i in at + 1..order + 1 { highest -= gap(wide, i) }
+            let sum = f[at - 1] + f[at]
+            let middle = std.num.min(std.num.max((sum >> 1) + (sum & 1), lowest), highest)
+            f[at - 1] = middle - half
+            f[at] = f[at - 1] + gap(wide, at)
+        }
+    }
+    for i in 1..order {
+        let x = f[i]
+        let k = i
+        while k > 0 && f[k - 1] > x {
+            f[k] = f[k - 1]
+            k -= 1
+        }
+        f[k] = x
+    }
+    f[0] = std.num.max(f[0], gap(wide, 0))
+    for i in 1..order { f[i] = std.num.max(f[i], std.num.min(f[i - 1] + gap(wide, i), 32767)) }
+    f[order - 1] = std.num.min(f[order - 1], 32768 - gap(wide, order))
+    for k in 1..order {
+        let i = order - 1 - k
+        f[i] = std.num.min(f[i], f[i + 1] - gap(wide, i + 1))
+    }
+}
+
+/// In which order the frequencies are multiplied; the rounding depends on it.
+const LSF_ORDER_W: [u64; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1]
+const LSF_ORDER_N: [u64; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7]
+
+/// The polynomial with the roots of every other number in `c`.
+@overflow(wrap)
+priv fn polynomial(c: [i32; 16], from: u64, half: u64, mut out: [i32; 9]) {
+    out[0] = 65536
+    out[1] = 0 - c[from]
+    for k in 1..half {
+        let x: i64 = c[2 * k + from].to_i64()
+        out[k + 1] = 2 * out[k - 1] - shift_round64(x * out[k].to_i64(), 16).to_i32()
+        let n = k
+        while n > 1 {
+            out[n] += out[n - 2] - shift_round64(x * out[n - 1].to_i64(), 16).to_i32()
+            n -= 1
+        }
+        out[1] -= x.to_i32()
+    }
+}
+
+/// Moves the poles of a filter inwards; the numbers have any scale.
+@overflow(wrap)
+priv fn widen32(mut a: [i32; 16], order: u64, factor: i32) {
+    let c = factor
+    for i in 0..order {
+        a[i] = mul_ww(c, a[i])
+        c += shift_round(c * (factor - 65536), 16)
+    }
+}
+
+/// The same for a filter of 16-bit numbers, with another rounding.
+@overflow(wrap)
+fn widen(mut a: [i32; 16], order: u64, factor: i32) {
+    let c = factor
+    for i in 0..order {
+        a[i] = shift_round(c * a[i], 16).to_i16().to_i32()
+        c += shift_round(c * (factor - 65536), 16)
+    }
+}
+
+/// The filter, scaled by 2^12, that belongs to frequencies in rising order.
+@overflow(wrap)
+fn filter_of(f: [i32; 16], order: u64, mut out: [i32; 16]) {
+    let c: [i32; 16] = [0; 16]
+    for k in 0..order {
+        // The frequencies are at most 32767.
+        let at: u64 = (f[k] >> 8).to_u64() & 127
+        let x = LSF_COS[at]
+        let y = shift_round((x << 8) + (LSF_COS[at + 1] - x) * (f[k] & 255), 4)
+        c[if order == 16 { LSF_ORDER_W[k] } else { LSF_ORDER_N[k] }] = y
+    }
+    let half = order / 2
+    let p: [i32; 9] = [0; 9]
+    let q: [i32; 9] = [0; 9]
+    polynomial(c, 0, half, mut p)
+    polynomial(c, 1, half, mut q)
+    let a: [i32; 16] = [0; 16]
+    for k in 0..half {
+        let s = p[k + 1] + p[k]
+        let d = q[k + 1] - q[k]
+        a[k] = 0 - d - s
+        a[order - 1 - k] = d - s
+    }
+    let tries: u64 = 0
+    while tries < 10 {
+        let most: i32 = 0
+        let at: u64 = 0
+        for k in 0..order {
+            let x = if a[k] < 0 { 0 - a[k] } else { a[k] }
+            if x > most {
+                most = x
+                at = k
+            }
+        }
+        most = shift_round(most, 5)
+        if most <= 32767 { break }
+        most = std.num.min(most, 163838)
+        widen32(mut a, order, 65470 - ((most - 32767) << 14) / ((most * (at + 1).to_i32()) >> 2))
+        tries += 1
+    }
+    for k in 0..order {
+        out[k] = shift_round(a[k], 5)
+        if tries == 10 {
+            out[k] = clip16(out[k])
+            a[k] = out[k] << 5
+        }
+        out[k] = out[k].to_i16().to_i32()
+    }
+    for i in 0..16i32 {
+        if inverse_gain(out, order) >= 107374 { break }
+        widen32(mut a, order, 65536 - (2i32 << i))
+        for k in 0..order { out[k] = shift_round(a[k], 5).to_i16().to_i32() }
+    }
+}
+
+/// The inverse of the gain of a filter, times 2^30; 0 when the filter is not stable (section 4.2.7.5.8).
+@overflow(wrap)
+fn inverse_gain(f: [i32; 16], order: u64) -> i32 {
+    let limit: i32 = 16773022
+    let a: [i32; 16] = [0; 16]
+    let sum: i32 = 0
+    for k in 0..order {
+        sum += f[k]
+        a[k] = f[k] << 12
+    }
+    if sum >= 4096 { return 0 }
+    let gain: i32 = 1 << 30
+    let k = order
+    while k > 0 {
+        k -= 1
+        if a[k] > limit || a[k] < 0 - limit { return 0 }
+        let rc: i64 = (0 - (a[k] << 7)).to_i64()
+        let m1 = (1i32 << 30) - ((rc * rc) >> 32).to_i32()
+        gain = ((gain.to_i64() * m1.to_i64()) >> 32).to_i32() << 2
+        if k == 0 { break }
+        let q = 32 - leading(m1)
+        let m2: i64 = inverse(m1, q + 30).to_i64()
+        let b = a
+        for n in 0..k {
+            let x = b[n].to_i64() - shift_round64(b[k - n - 1].to_i64() * rc, 31).to_i32().to_i64()
+            x = std.num.min(std.num.max(x, -2147483648), 2147483647)
+            let y = shift_round64(x * m2, q.to_i64())
+            if y > 2147483647 || y < -2147483648 { return 0 }
+            a[n] = y.to_i32()
+        }
+    }
+    gain
+}

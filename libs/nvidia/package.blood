@@ -1,0 +1,20 @@
+/// Noise reduction and HDR to SDR on NVIDIA cards: decoder, our kernels and encoder of the card, from file to file.
+Package {
+    name: "nvidia"
+    entry: "nvidia.cli.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "hls", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "smear", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bbn_*"]
+        common: Link {
+            c_sources: ["native/place.c", "native/card.c"]
+            include_dirs: ["native"]
+            c_flags: ["-O2", "-Wall"]
+            libs: ["m", "dl"]
+        }
+    }
+}

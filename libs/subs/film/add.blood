@@ -1,0 +1,49 @@
+/// What a new track of an MP4 film has to know of the film, and of the language.
+namespace subs.film
+
+/// The size at which the picture of a film is shown.
+fn picture_size(m: mp4.Movie) -> (u64, u64) fails { mp4.Bad } {
+    let d = m.head.view_of()
+    for t in m.tracks {
+        if t.handler != mp4.VIDEO { continue }
+        let at: u64 = if mp4.get8(d, t.track_header, 0)? == 1 { 52 } else { 40 }
+        // The first number of the matrix is zero if the picture lies on its side.
+        let turned = mp4.get32(d, t.track_header, at)? == 0
+        let w = mp4.get32(d, t.track_header, at + 36)? >> 16
+        let h = mp4.get32(d, t.track_header, at + 40)? >> 16
+        if w > 0 && h > 0 { return if turned { (h, w) } else { (w, h) } }
+        if t.width > 0 && t.height > 0 { return (t.width, t.height) }
+    }
+    (1920, 1080)
+}
+
+/// The language for a media header, and in the longer form if that says more.
+pub fn languages(given: str) -> (u64, str) fails { mp4.Bad } {
+    let b: [u8] = given
+    let small = std.bytes.Bytes.new()
+    for c in b {
+        if !(subs.low(c) >= 'a' && subs.low(c) <= 'z' || subs.is_digit(c) || c == '-') { fail mp4.Bad { why: "'$given' is no language; write for example en, ger or pt-BR" } }
+        small.push_byte(subs.low(c))
+    }
+    if b.len() < 2 || b.len() > 35 { fail mp4.Bad { why: "'$given' is no language; write for example en, ger or pt-BR" } }
+    let three = mkv.language(small.to_str() ?? "")
+    let dash = std.bytes.find_byte(b, 0, b.len(), '-')
+    let more = dash < b.len() || (three == "und" && b.len() != 3)
+    (mkv.packed_language(three), if more { given.clone() } else { "" })
+}
+
+/// Says what the user may not expect of a new track in this film.
+pub fn check_extra(m: mp4.Movie, x: mp4.Extra, mut notes: Vec<str>) fails { mp4.Bad } {
+    let units: u64 = 0
+    for s in x.samples { units += s.1.to_u64() }
+    if m.duration > 0 && m.timescale > 0 && !m.fragmented {
+        let film = mp4.scale(m.duration, x.rate, m.timescale)?
+        if units > film + 1000 { notes.push("the last title ends ${(units - film) / 1000} seconds after the end of the film") }
+    }
+    if !x.on { return }
+    let d = m.head.view_of()
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if mp4.is_subtitle(t.handler) && mp4.get32(d, t.track_header, 0)? & 1 != 0 { notes.push("track $i is marked as default, too; players mostly take the first") }
+    }
+}

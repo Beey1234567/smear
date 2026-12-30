@@ -1,0 +1,481 @@
+{
+ "nproc": 4,
+ "rows": [
+  {
+   "job": "cut 220 s",
+   "to": "xfs",
+   "flushed": false,
+   "runs": 10,
+   "cached": 1,
+   "commands": {
+    "new": "bbmp4 cut fs/xfs/big.mp4 --from 10 --to 230 -o fs/xfs/new.mp4",
+    "old": "bbmp4_before cut fs/xfs/big.mp4 --from 10 --to 230 -o fs/xfs/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -ss 10 -to 230 -i fs/xfs/big.mp4 -c copy fs/xfs/new.mp4",
+    "cp, shared blocks": "cp --reflink=always fs/xfs/big.mp4 fs/xfs/new.mp4"
+   },
+   "wall_s": {
+    "new": [
+     0.007,
+     0.0086,
+     0.0063,
+     0.0071,
+     0.0068,
+     0.0065,
+     0.0089,
+     0.0163,
+     0.0111,
+     0.0109
+    ],
+    "old": [
+     2.3766,
+     2.8472,
+     2.0752,
+     1.7617,
+     1.994,
+     2.2476,
+     2.0543,
+     1.9603,
+     2.4453,
+     3.5029
+    ],
+    "ffmpeg": [
+     3.2071,
+     2.5592,
+     1.7519,
+     2.7193,
+     2.6669,
+     2.5284,
+     2.2355,
+     3.0469,
+     3.2625,
+     3.6915
+    ],
+    "cp, shared blocks": [
+     0.0029,
+     0.0039,
+     0.0029,
+     0.0032,
+     0.0038,
+     0.0034,
+     0.0084,
+     0.0046,
+     0.0057,
+     0.0067
+    ]
+   },
+   "cpu_s": {
+    "new": [
+     0.0064,
+     0.007,
+     0.0057,
+     0.006,
+     0.0061,
+     0.0059,
+     0.0083,
+     0.012,
+     0.009,
+     0.008
+    ],
+    "old": [
+     1.881,
+     2.7085,
+     1.905,
+     1.5372,
+     1.9792,
+     2.2383,
+     2.0461,
+     1.8177,
+     2.371,
+     3.0346
+    ],
+    "ffmpeg": [
+     3.99,
+     3.2283,
+     2.4877,
+     3.4978,
+     3.475,
+     3.3922,
+     2.6919,
+     3.3306,
+     3.3695,
+     3.5203
+    ],
+    "cp, shared blocks": [
+     0.0024,
+     0.0025,
+     0.0024,
+     0.0026,
+     0.0032,
+     0.0029,
+     0.0043,
+     0.0035,
+     0.003,
+     0.0034
+    ]
+   },
+   "most_bytes": {
+    "new": 19193856,
+    "old": 19193856,
+    "ffmpeg": 63262720,
+    "cp, shared blocks": 19193856
+   }
+  },
+  {
+   "job": "join ten files",
+   "to": "xfs",
+   "flushed": false,
+   "runs": 10,
+   "cached": 1,
+   "commands": {
+    "new": "bbmp4 join fs/xfs/part0.mp4 fs/xfs/part1.mp4 fs/xfs/part2.mp4 fs/xfs/part3.mp4 fs/xfs/part4.mp4 fs/xfs/part5.mp4 fs/xfs/part6.mp4 fs/xfs/part7.mp4 fs/xfs/part8.mp4 fs/xfs/part9.mp4 -o fs/xfs/new.mp4",
+    "old": "bbmp4_before join fs/xfs/part0.mp4 fs/xfs/part1.mp4 fs/xfs/part2.mp4 fs/xfs/part3.mp4 fs/xfs/part4.mp4 fs/xfs/part5.mp4 fs/xfs/part6.mp4 fs/xfs/part7.mp4 fs/xfs/part8.mp4 fs/xfs/part9.mp4 -o fs/xfs/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -f concat -safe 0 -i fs/xfs/parts.txt -c copy fs/xfs/new.mp4",
+    "cp, shared blocks": "cp --reflink=always fs/xfs/big.mp4 fs/xfs/new.mp4"
+   },
+   "wall_s": {
+    "new": [
+     0.0115,
+     0.014,
+     0.0243,
+     0.0092,
+     0.0084,
+     0.0095,
+     0.0175,
+     0.022,
+     0.0145,
+     0.007
+    ],
+    "old": [
+     5.4439,
+     6.0084,
+     2.7195,
+     3.6958,
+     3.7674,
+     5.3424,
+     3.189,
+     3.3409,
+     2.6074,
+     3.0857
+    ],
+    "ffmpeg": [
+     8.3861,
+     6.8514,
+     6.6057,
+     4.9523,
+     4.4403,
+     4.2994,
+     7.0807,
+     5.0675,
+     3.8613,
+     3.7657
+    ],
+    "cp, shared blocks": [
+     0.0037,
+     0.0129,
+     0.0133,
+     0.006,
+     0.0099,
+     0.0049,
+     0.0035,
+     0.0047,
+     0.01,
+     0.0133
+    ]
+   },
+   "cpu_s": {
+    "new": [
+     0.0096,
+     0.0102,
+     0.0145,
+     0.008,
+     0.0069,
+     0.008,
+     0.0144,
+     0.0166,
+     0.0087,
+     0.006
+    ],
+    "old": [
+     3.0675,
+     4.2128,
+     2.3981,
+     3.1562,
+     2.5449,
+     3.4825,
+     3.0568,
+     2.5302,
+     2.1688,
+     2.5981
+    ],
+    "ffmpeg": [
+     6.6639,
+     5.6745,
+     6.4219,
+     5.2008,
+     4.4119,
+     4.3993,
+     6.3305,
+     4.9662,
+     4.009,
+     4.1864
+    ],
+    "cp, shared blocks": [
+     0.0025,
+     0.0095,
+     0.0056,
+     0.0026,
+     0.0036,
+     0.0035,
+     0.0029,
+     0.0024,
+     0.0029,
+     0.0042
+    ]
+   },
+   "most_bytes": {
+    "new": 22470656,
+    "old": 22470656,
+    "ffmpeg": 66220032,
+    "cp, shared blocks": 22470656
+   }
+  },
+  {
+   "job": "pack",
+   "to": "xfs",
+   "flushed": false,
+   "runs": 10,
+   "cached": 1,
+   "commands": {
+    "new": "bbmp4 pack fs/xfs/big.mp4 -o fs/xfs/new.mp4",
+    "old": "bbmp4_before pack fs/xfs/big.mp4 -o fs/xfs/new.mp4",
+    "ffmpeg, room reserved": "ffmpeg -nostdin -v error -y -i fs/xfs/big.mp4 -c copy -moov_size 1000000 fs/xfs/new.mp4",
+    "cp, shared blocks": "cp --reflink=always fs/xfs/big.mp4 fs/xfs/new.mp4"
+   },
+   "wall_s": {
+    "new": [
+     0.005,
+     0.0141,
+     0.0061,
+     0.0083,
+     0.0065,
+     0.0065,
+     0.0093,
+     0.0042,
+     0.0055,
+     0.0049
+    ],
+    "old": [
+     2.4318,
+     2.1875,
+     2.5165,
+     1.8033,
+     1.8987,
+     2.0367,
+     2.8329,
+     1.962,
+     1.7696,
+     1.5838
+    ],
+    "ffmpeg, room reserved": [
+     3.658,
+     2.7341,
+     2.4662,
+     3.7045,
+     3.2877,
+     3.1003,
+     2.1105,
+     2.4186,
+     1.7157,
+     2.0022
+    ],
+    "cp, shared blocks": [
+     0.004,
+     0.0034,
+     0.0062,
+     0.0035,
+     0.0052,
+     0.0032,
+     0.0034,
+     0.006,
+     0.0028,
+     0.003
+    ]
+   },
+   "cpu_s": {
+    "new": [
+     0.0036,
+     0.0099,
+     0.0046,
+     0.0054,
+     0.0039,
+     0.004,
+     0.0059,
+     0.0032,
+     0.004,
+     0.0032
+    ],
+    "old": [
+     2.2367,
+     2.0458,
+     2.3922,
+     1.7245,
+     1.8368,
+     2.0038,
+     2.8202,
+     1.9456,
+     1.7673,
+     1.5517
+    ],
+    "ffmpeg, room reserved": [
+     3.7897,
+     2.9993,
+     3.0137,
+     3.7178,
+     3.8375,
+     3.6929,
+     2.9222,
+     3.1019,
+     2.4491,
+     2.8499
+    ],
+    "cp, shared blocks": [
+     0.0032,
+     0.0027,
+     0.0033,
+     0.0027,
+     0.0038,
+     0.0025,
+     0.0022,
+     0.0036,
+     0.0024,
+     0.0025
+    ]
+   },
+   "most_bytes": {
+    "new": 22470656,
+    "old": 22470656,
+    "ffmpeg, room reserved": 63410176,
+    "cp, shared blocks": 22470656
+   }
+  },
+  {
+   "job": "pack fragments",
+   "to": "xfs",
+   "flushed": false,
+   "runs": 10,
+   "cached": 1,
+   "commands": {
+    "new": "bbmp4 pack fs/xfs/fragments.mp4 -o fs/xfs/new.mp4",
+    "old": "bbmp4_before pack fs/xfs/fragments.mp4 -o fs/xfs/new.mp4",
+    "ffmpeg, room reserved": "ffmpeg -nostdin -v error -y -i fs/xfs/fragments.mp4 -c copy -moov_size 1000000 fs/xfs/new.mp4",
+    "cp, shared blocks": "cp --reflink=always fs/xfs/big.mp4 fs/xfs/new.mp4"
+   },
+   "wall_s": {
+    "new": [
+     0.0285,
+     0.0107,
+     0.0135,
+     0.0158,
+     0.01,
+     0.0095,
+     0.0125,
+     0.0092,
+     0.0104,
+     0.0063
+    ],
+    "old": [
+     5.8863,
+     4.3679,
+     4.128,
+     2.9844,
+     3.1604,
+     2.4683,
+     2.7298,
+     1.7843,
+     2.8642,
+     1.9469
+    ],
+    "ffmpeg, room reserved": [
+     6.0799,
+     7.7689,
+     3.6982,
+     3.5036,
+     4.3674,
+     4.7146,
+     3.4912,
+     2.876,
+     3.7059,
+     2.8091
+    ],
+    "cp, shared blocks": [
+     0.0084,
+     0.0062,
+     0.0055,
+     0.0047,
+     0.0045,
+     0.005,
+     0.0035,
+     0.007,
+     0.0052,
+     0.0023
+    ]
+   },
+   "cpu_s": {
+    "new": [
+     0.0147,
+     0.0099,
+     0.01,
+     0.0129,
+     0.0087,
+     0.008,
+     0.0093,
+     0.0079,
+     0.0077,
+     0.0057
+    ],
+    "old": [
+     3.5932,
+     2.9961,
+     3.1137,
+     2.6877,
+     3.0098,
+     2.308,
+     2.6047,
+     1.7475,
+     2.7926,
+     1.9387
+    ],
+    "ffmpeg, room reserved": [
+     4.6792,
+     5.3035,
+     3.6785,
+     3.5303,
+     5.0498,
+     5.1543,
+     3.6804,
+     3.3697,
+     4.0661,
+     3.038
+    ],
+    "cp, shared blocks": [
+     0.0052,
+     0.0021,
+     0.0034,
+     0.0031,
+     0.0033,
+     0.003,
+     0.0029,
+     0.0028,
+     0.003,
+     0.0018
+    ]
+   },
+   "most_bytes": {
+    "new": 22470656,
+    "old": 22470656,
+    "ffmpeg, room reserved": 80486400,
+    "cp, shared blocks": 22470656
+   }
+  }
+ ]
+}

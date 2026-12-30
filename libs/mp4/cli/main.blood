@@ -1,0 +1,6 @@
+/// The bbmp4 command.
+namespace mp4.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, mp4.disk.Kernel, mp4.disk.Linux } { mp4.tool.run(std.os.args()) }
+}

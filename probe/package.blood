@@ -1,0 +1,12 @@
+/// Tells what is in a film as ffprobe does: the same options, the same text. What it is not sure about it leaves to the installed ffprobe.
+Package {
+    name: "probe"
+    entry: "probe.main"
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "av1", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "dropin.system", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

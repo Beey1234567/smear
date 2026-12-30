@@ -1,0 +1,178 @@
+/// Scaling one plane, or a band of its rows, on the calling thread: every input row across, then every output row as a
+/// sum of whole rows.
+namespace scale
+
+/// What is needed to scale one plane. It is only read, so all threads can share it.
+pub struct Plan { across: Across, down: Axis, losses: Vec<i16> }
+
+/// Memory that is used again for every plane and band. `rows` holds input rows that are scaled across, as a ring; `flat`
+/// holds the streams of an output row before they are woven together.
+/// `next` is the first input row that is not in it yet.
+pub struct Work { strip: Strip, rows: Vec<u8>, places: Vec<u64>, flat: Vec<u8>, next: u64 }
+
+/// How a plane is made: its size before and after, and that of the whole picture, whose ratio counts. They differ for chroma.
+/// `gap` is the number of samples per pixel. `left` and `top` are set for halved chroma that sits on the left or the
+/// upper luma sample, not between two.
+pub struct Shape { from: (u64, u64), to: (u64, u64), big_from: (u64, u64), big_to: (u64, u64), gap: u64, bits: u64, left: bool = false, top: bool = false }
+
+pub fn Plan.new(s: Shape, f: Filter) -> Plan fails { Bad } {
+    let across = Axis.new(s.from.0, s.to.0, s.big_from.0, s.big_to.0, if s.left { 0.25 } else { 0.5 }, f)?
+    let down = Axis.new(s.from.1, s.to.1, s.big_from.1, s.big_to.1, if s.top { 0.25 } else { 0.5 }, f)?
+    let losses = down.losses(across.zeros(16 - s.bits))
+    Plan { across: Across.new(move across, s.gap, s.bits)?, down: move down, losses: move losses }
+}
+
+pub fn Plan.work(p: Plan) -> Work {
+    Work { strip: p.across.strip(), rows: Vec.filled(p.across.row_bytes() * p.ring(), 0), places: Vec.filled(p.down.taps, 0), flat: Vec.filled(p.across.weave * p.flat_step(), 0), next: 0 }
+}
+
+priv fn Plan.ring(p: Plan) -> u64 { std.num.min(p.down.taps, p.down.from) }
+
+/// Bytes from one stream of finished samples to the next.
+priv fn Plan.flat_step(p: Plan) -> u64 { p.across.each() * p.across.size + 32 }
+
+/// The memory that work() takes, in bytes.
+pub fn Plan.work_bytes(p: Plan) -> u64 { p.across.row_bytes() * p.ring() + p.across.strip_bytes() + p.down.taps * 8 + p.across.weave * p.flat_step() }
+
+/// Bytes in a row of the input and of the output.
+pub fn Plan.row_in(p: Plan) -> u64 { p.across.axis.from * p.across.gap * p.across.size }
+pub fn Plan.row_out(p: Plan) -> u64 { p.across.axis.to * p.across.gap * p.across.size }
+
+/// One output row of bytes as a sum of rows. The values are at most 27853 in size, `high` with a weight halves them
+/// again: every partial sum stays below 27853 * 1.7 / 2 + 8192 + 52 = 31919.
+@inline(never)
+@overflow(wrap)
+priv fn down_bytes(weights: [i16], places: [u64], loss: i16, rows: [u8], mut out: [u8]) {
+    let n = weights.len
+    // A step of the output is 64 here. 8192 is the 128 that was taken off, and 32 rounds.
+    let first = values(8192 + 32 + loss)
+    let x: u64 = 0
+    while x + 128 <= out.len {
+        let s: [simd<i16, 16>; 8] = [first; 8]
+        for k in 0..n {
+            let c = values(weights[k])
+            let r = rows[places[k] + x * 2..places[k] + x * 2 + 256]
+            for i in 0..8 { s[i] = s[i] + high(std.simd.i16x16.load(r, i * 32), c) }
+        }
+        for i in 0..4 { bytes_of(s[i * 2] >> values(6), s[i * 2 + 1] >> values(6)).store(mut out, x + i * 32) }
+        x += 128
+    }
+    while x < out.len {
+        let (s, t) = (first, first)
+        for k in 0..n {
+            let c = values(weights[k])
+            let at = places[k] + x * 2
+            s = s + high(std.simd.i16x16.load(rows, at), c)
+            t = t + high(std.simd.i16x16.load(rows, at + 32), c)
+        }
+        let b = bytes_of(s >> values(6), t >> values(6))
+        if x + 32 <= out.len {
+            b.store(mut out, x)
+        } else {
+            let last = b.to_array()
+            for i in 0..out.len - x { out[x + i] = last[i & 31] }
+        }
+        x += 32
+    }
+}
+
+/// The same with sums of 32 bits, for deeper samples and for many taps. Partial sums stay below 27853 * 32768 * 1.7,
+/// which is 0.73 of the largest number, and the rounding adds at most 2 to the power of 21.
+@inline(never)
+@overflow(wrap)
+priv fn down_exact(weights: [i16], places: [u64], rows: [u8], bits: u64, mut out: [u8]) {
+    let n = weights.len
+    let shift = std.simd.i32x8.splat((30 - bits).to_i32())
+    let first = std.simd.i32x8.splat(1i32 << (29 - bits).to_i32())
+    let middle = std.simd.i32x8.splat(1i32 << (bits - 1).to_i32())
+    let (low, top) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat((1i32 << bits.to_i32()) - 1))
+    let x: u64 = 0
+    let size = if bits > 8 { 2u64 } else { 1u64 }
+    let samples = out.len / size
+    while x < samples {
+        let (s, t) = (first, first)
+        let k: u64 = 0
+        while k < n {
+            let a = std.simd.i16x16.load(rows, places[k] + x * 2)
+            let pair = k + 1 < n
+            let b = if pair { std.simd.i16x16.load(rows, places[k + 1] + x * 2) } else { values(0) }
+            let (v, w) = (values(weights[k]), if pair { values(weights[k + 1]) } else { values(0) })
+            let c = zip_low(v, w)
+            s = s + std.simd.i16x16.madd(zip_low(a, b), c)
+            t = t + std.simd.i16x16.madd(zip_high(a, b), c)
+            k += 2
+        }
+        let r = narrow(((s >> shift) + middle).max(low).min(top), ((t >> shift) + middle).max(low).min(top))
+        if size == 2 && x + 16 <= samples {
+            r.store(mut out, x * 2)
+        } else {
+            let last = r.to_array()
+            for i in 0..std.num.min(samples - x, 16) {
+                let v = last[i & 15].to_u16()
+                out[(x + i) * size] = v.to_u8()
+                if size == 2 { out[(x + i) * 2 + 1] = (v >> 8).to_u8() }
+            }
+        }
+        x += 16
+    }
+}
+
+/// The input rows that output rows `from` to `to` need: the first one and the one after the last one.
+pub fn Plan.needs(p: Plan, from: u64, to: u64) -> (u64, u64) {
+    let last = p.down.from.to_i64() - 1
+    let end = p.down.start[to - 1] + p.down.taps.to_i64() - 1
+    (std.num.clamp(p.down.start[from], 0, last).to_u64(), std.num.clamp(end, 0, last).to_u64() + 1)
+}
+
+/// The input rows that are still to come when output rows `from` to `to` are made after those before `from`.
+pub fn Plan.needs_more(p: Plan, w: Work, from: u64, to: u64) -> (u64, u64) {
+    let (first, end) = p.needs(from, to)
+    (std.num.max(first, std.num.min(w.next, end)), end)
+}
+
+/// Scales rows `from` to `to` of the output on the calling thread. `src` is the whole input plane with rows `step` bytes
+/// apart, `dst` receives only the asked rows, `out_step` bytes apart. Samples deeper than 8 bits are little endian.
+/// A picture made in bands has the same bytes as one made at once; every band scales the input rows across that it needs.
+pub fn Plan.band(p: Plan, src: [u8], step: u64, from: u64, to: u64, mut dst: [u8], out_step: u64, mut w: Work) fails { Bad } {
+    w.next = 0
+    p.more(src, 0, step, from, to, mut dst, out_step, mut w)?
+}
+
+/// The same for a picture that arrives in pieces: `src` begins with input row `first` and holds at least the rows that
+/// needs_more() names. The rows of a plane are asked for from top to bottom, and w.next is set to 0 before each plane.
+pub fn Plan.more(p: Plan, src: [u8], first: u64, step: u64, from: u64, to: u64, mut dst: [u8], out_step: u64, mut w: Work) fails { Bad } {
+    let (wide, out_wide) = (p.row_in(), p.row_out())
+    if from >= to || to > p.down.to || out_step < out_wide || out_step > MOST_STEP || dst.len < out_step * (to - from - 1) + out_wide { fail Bad { why: "the output band does not fit" } }
+    let (begin, end) = p.needs_more(w, from, to)
+    // Sizes are at most 65535 with 4 samples of 2 bytes, and the steps are limited, so nothing here overflows.
+    if step < wide || step > MOST_STEP || begin < first || (begin < end && src.len < step * (end - first - 1) + wide) { fail Bad { why: "the input plane is smaller than its size says" } }
+    let row = p.across.row_bytes()
+    let n = p.down.taps
+    let ring = p.ring()
+    if w.rows.len() < row * ring || w.places.len() < n { fail Bad { why: "the work memory belongs to another plan" } }
+    let last = p.down.from.to_i64() - 1
+    let exact = p.across.bits > 8 || n > MOST_QUICK
+    for y in from..to {
+        let (top, below) = p.needs_more(w, y, y + 1)
+        for i in top..below { p.across.row(src[(i - first) * step..(i - first) * step + wide], mut w.strip, mut w.rows, i % ring * row) }
+        w.next = std.num.max(w.next, below)
+        for k in 0..n { w.places[k] = std.num.clamp(p.down.start[y] + k.to_i64(), 0, last).to_u64() % ring * row }
+        let at = (y - from) * out_step
+        if p.across.weave == 1 {
+            p.down_row(y, exact, w.places, w.rows, 0, mut dst[at..at + out_wide])
+            continue
+        }
+        let apart = p.flat_step()
+        for i in 0..p.across.weave { p.down_row(y, exact, w.places, w.rows, i * p.across.broad, mut w.flat.slice_mut(i * apart, i * apart + p.across.each() * p.across.size)) }
+        p.across.weave_in(w.flat, apart, mut dst[at..at + out_wide])
+    }
+}
+
+/// Row y of the output, or the stream of it that begins at `plus` in every row of the ring.
+priv fn Plan.down_row(p: Plan, y: u64, exact: bool, places: [u64], rows: [u8], plus: u64, mut out: [u8]) {
+    let n = p.down.taps
+    let weights = p.down.weight.view_of()[y * n..y * n + n]
+    if exact { down_exact(weights, places[0..n], rows[plus..rows.len], p.across.bits, mut out) } else { down_bytes(weights, places[0..n], p.losses[y], rows[plus..rows.len], mut out) }
+}
+
+priv const MOST_STEP: u64 = 1099511627776

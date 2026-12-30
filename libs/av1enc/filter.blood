@@ -1,0 +1,334 @@
+/// The loop filter process (7.14) for a row of superblocks, in the window of the picture that is being made. This follows libs/av1/deblock.blood, for samples of 8 bits and
+/// with one strength for all blocks of a picture.
+///
+/// Calculated without overflow checks: at most 16 samples of 8 bits are added up, so that 16 bits are enough.
+namespace av1enc
+
+/// The sizes of transforms, as far as the filter needs them.
+pub struct Marks {
+    /// For each 4 x 4 samples of luma and of chroma the transform size; the rows of a superblock and the one above them.
+    pub luma: Vec<u8> = []
+    pub tint: Vec<u8> = []
+    pub cols: u64 = 0
+    /// For each 4 samples of an edge 0, or how it is filtered: 1 with 4 samples on both sides together, 2 with 6, 3 with 8, 4 with 14. Vertical edges go down column by column.
+    priv kind: Vec<u8> = []
+}
+
+pub fn Marks.open(mut m: Marks, cols: u64) {
+    m.cols = cols
+    m.luma = Vec.filled(cols * 17, 0u8)
+    m.tint = Vec.filled(cols / 2 * 9, 0u8)
+    m.kind = Vec.filled((cols + 4) * 20, 0u8)
+}
+
+/// Notes the transform sizes of a block.
+@overflow(wrap)
+pub fn Marks.note(mut m: Marks, b: Block) {
+    let size = b.size.to_u64()
+    let (y, x) = ((b.row & 15).to_u64() + 1, b.col.to_u64())
+    let (w, h) = (std.num.min(av1.WIDE4[size].to_u64(), m.cols - x), std.num.min(av1.HIGH4[size].to_u64(), 17 - y))
+    for i in y..y + h { std.slice.fill(mut m.luma.slice_mut(i * m.cols + x, i * m.cols + x + w), b.tx) }
+    let t = chroma_tx(size).to_u8()
+    let half = m.cols / 2
+    let (v, u) = (y / 2 + 1, x / 2)
+    for i in v..v + h / 2 { std.slice.fill(mut m.tint.slice_mut(i * half + u, i * half + u + w / 2), t) }
+}
+
+/// The last row becomes the one above the next superblocks.
+pub fn Marks.go_on(mut m: Marks) {
+    m.luma.copy_within(0, 16 * m.cols, m.cols)
+    m.tint.copy_within(0, 8 * (m.cols / 2), m.cols / 2)
+}
+
+/// How many places the map of vertical edges has for each column.
+priv const COLUMN: u64 = 20
+
+/// Filters the superblocks from row `row` on, in units of 4 samples: the vertical edges, and then the horizontal ones.
+@overflow(wrap)
+pub fn Worker.deblock(mut w: Worker, row: u64) {
+    if w.head.levels[0] | w.head.levels[1] == 0 { return }
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        if c > 0 && w.head.levels[1 + c] == 0 { continue }
+        let cols = w.plan.cols >> less
+        let rows = std.num.min(16, w.plan.rows - row) >> less
+        let first = row >> less
+        let line = w.canvas.line[less]
+        let n = w.canvas.planes[c].len()
+        for pass in 0..2u64 {
+            let level = w.head.levels[if c == 0 { pass } else { c + 1 }]
+            if level == 0 { continue }
+            w.settle(c, pass, first, rows, cols)
+            let limits = Limits.new(level, w.head.sharpness)
+            if pass == 0 {
+                for x in 1..cols {
+                    let y: u64 = 0
+                    while y < rows {
+                        let k = std.bytes.load_u32_le(w.marks.kind, x * COLUMN + y)
+                        if k != 0 {
+                            let at = w.canvas.at(c, x * 4, (first + y) * 4)
+                            upright(mut w.canvas.planes[c].slice_mut(0, n), at, line, k, limits)
+                        }
+                        y += 4
+                    }
+                }
+            } else {
+                for y in 0..rows {
+                    let x: u64 = 0
+                    while x < cols {
+                        let k = std.bytes.load_u32_le(w.marks.kind, y * (cols + 4) + x)
+                        if k != 0 {
+                            let at = w.canvas.at(c, x * 4, (first + y) * 4)
+                            level_edge(mut w.canvas.planes[c].slice_mut(0, n), at, line, k, limits)
+                        }
+                        x += 4
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Finds out how every edge is filtered. Only the first place of each transform block can be an edge.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.settle(mut w: Worker, c: u64, pass: u64, first: u64, rows: u64, cols: u64) {
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    std.slice.fill(mut w.marks.kind.view_of_mut(), 0)
+    // Edges beyond the picture are not filtered, although blocks go on there.
+    let (wide, high) = (((w.shape.width + 3) >> 2) + less >> less, ((w.shape.height + 3) >> 2) + less >> less)
+    let sizes = if c == 0 { w.marks.luma.view_of() } else { w.marks.tint.view_of() }
+    let line = w.plan.cols >> 1
+    for y in 0..rows {
+        let row = first + y
+        if row >= high || (pass == 1 && row == 0) { continue }
+        let at = (y + 1) * cols
+        // Places in the map of blocks, which has one for 8 x 8 samples of luma.
+        let less_grid = 1 - less
+        let here = (row >> less_grid) * line
+        let back = if pass == 0 { here } else { ((row - 1) >> less_grid) * line }
+        let x: u64 = 0
+        while x < wide {
+            let t = sizes[at + x].to_u64()
+            let across = WIDE_TX[t].to_u64()
+            if pass == 0 {
+                if x > 0 {
+                    let (i, j) = (w.plan.grid[here + (x >> less_grid)], w.plan.grid[here + ((x - 1) >> less_grid)])
+                    if i != j || !w.is_still(i) { w.marks.kind[x * COLUMN + y] = edge_kind(std.num.min(WIDE_TX[t], WIDE_TX[sizes[at + x - 1].to_u64()]), c) }
+                }
+            } else if row & (HIGH_TX[t].to_u64() - 1) == 0 {
+                for q in x..std.num.min(x + across, wide) {
+                    let (i, j) = (w.plan.grid[here + (q >> less_grid)], w.plan.grid[back + (q >> less_grid)])
+                    if i != j || !w.is_still(i) { w.marks.kind[y * (cols + 4) + q] = edge_kind(std.num.min(HIGH_TX[t], HIGH_TX[sizes[at - cols + q].to_u64()]), c) }
+                }
+            }
+            x += across
+        }
+    }
+}
+
+/// Whether a block only moves: inside it nothing is filtered.
+@inline(always)
+priv fn Worker.is_still(w: Worker, i: u32) -> bool {
+    let b: view Block = w.plan.blocks[i.to_u64()]
+    b.skip && b.inter
+}
+
+/// Which filter is used where the smaller of both transforms has `n` times 4 samples across the edge.
+@inline(always)
+priv fn edge_kind(n: u8, c: u64) -> u8 { if n == 1 { 1 } else if c > 0 { 2 } else if n == 2 { 3 } else { 4 } }
+
+/// What a level means (the adaptive filter strength process).
+@derive(Copy)
+priv struct Limits { limit: i16, outer: i16, thresh: i16 }
+
+@overflow(wrap)
+pub fn Limits.new(level: u8, sharpness: u64) -> Limits {
+    let l = level.to_i16()
+    let limit = l >> (if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 })
+    if sharpness > 0 { limit = std.num.min(limit, 9 - sharpness.to_i16()) }
+    limit = std.num.max(limit, 1)
+    Limits { limit, outer: 2 * (l + 2) + limit, thresh: l >> 4 }
+}
+
+/// Each of the four bytes as four numbers.
+@inline(always)
+priv fn four_times(x: u32) -> simd<i16, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut t, 0, x)
+    wide(std.simd.u8x16.load(t, 0).swizzle(std.simd.u8x16.from_array([0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3])))
+}
+
+@inline(always)
+priv fn choose(m: simd<bool, 16>, a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.select(m, a, b) }
+
+@inline(always)
+priv fn some(m: simd<bool, 16>) -> bool { std.simd.boolx16.any(m) }
+
+/// Everything the filters need to know about sixteen samples along an edge.
+@derive(Copy)
+priv struct Along { kind: simd<i16, 16>, most: u32, l: Limits }
+
+@inline(always)
+@overflow(wrap)
+priv fn Along.new(kinds: u32, l: Limits) -> Along {
+    Along { kind: four_times(kinds), most: std.num.max(std.num.max(kinds & 255, (kinds >> 8) & 255), std.num.max((kinds >> 16) & 255, kinds >> 24)), l }
+}
+
+/// The sample filtering process for sixteen places along an edge. `v` has the samples across it: the edge lies between 7 and 8. Returns how many samples on each side
+/// can be different now.
+@inline(always)
+@overflow(wrap)
+priv fn smooth_edge(mut v: [simd<i16, 16>; 16], a: Along) -> u64 {
+    let zero = all(0)
+    let (p0, p1, q0, q1) = (v[7], v[6], v[8], v[9])
+    let near = size_of(p1 - p0).max(size_of(q1 - q0))
+    let worst = near
+    let flat = near
+    let sixes = a.kind > all(1)
+    if a.most >= 2 {
+        let (p2, q2) = (v[5], v[10])
+        worst = worst.max(choose(sixes, size_of(p2 - p1).max(size_of(q2 - q1)), zero))
+        flat = flat.max(size_of(p2 - p0)).max(size_of(q2 - q0))
+        if a.most >= 3 {
+            let (p3, q3, eights) = (v[4], v[11], a.kind > all(2))
+            worst = worst.max(choose(eights, size_of(p3 - p2).max(size_of(q3 - q2)), zero))
+            flat = flat.max(choose(eights, size_of(p3 - p0).max(size_of(q3 - q0)), zero))
+        }
+    }
+    let across = size_of(p0 - q0)
+    // Numbers instead of truth values: -1 where the filter is used, so that they can be combined.
+    let yes = all(-1)
+    let use = choose(a.kind > zero, choose(worst <= all(a.l.limit), choose(across + across + (size_of(p1 - q1) >> all(1)) <= all(a.l.outer), yes, zero), zero), zero)
+    if !some(use < zero) { return 0 }
+    let smooth = if a.most >= 2 { choose(flat <= all(1), choose(sixes, use, zero), zero) } else { zero }
+
+    // The narrow filter, where the samples are not flat.
+    let done: u64 = 2
+    let narrow = choose(smooth < zero, zero, use)
+    if some(narrow < zero) {
+        let (lo, hi, most) = (all(-128), all(127), all(255))
+        let hev = near > all(a.l.thresh)
+        let base = choose(hev, (p1 - q1).max(lo).min(hi), zero)
+        let d = q0 - p0
+        let x = (base + d + d + d).max(lo).min(hi)
+        let f1 = (x + all(4)).min(hi) >> all(3)
+        let f2 = (x + all(3)).min(hi) >> all(3)
+        let on = narrow < zero
+        v[8] = choose(on, (q0 - f1).max(zero).min(most), q0)
+        v[7] = choose(on, (p0 + f2).max(zero).min(most), p0)
+        let g = (f1 + all(1)) >> all(1)
+        let outer = choose(hev, zero, narrow) < zero
+        v[9] = choose(outer, (q1 - g).max(zero).min(most), q1)
+        v[6] = choose(outer, (p1 + g).max(zero).min(most), p1)
+    }
+    if a.most < 2 || !some(smooth < zero) { return done }
+
+    let on = smooth < zero
+    let (p2, q2) = (v[5], v[10])
+    if a.most == 2 {
+        // Six samples, for chroma.
+        let c = p0 + q0
+        let four = all(4)
+        v[6] = choose(on, (p2 + p2 + p2 + p1 + p1 + p0 + c + four) >> all(3), v[6])
+        v[7] = choose(on, (p2 + p1 + p1 + p0 + c + q0 + q1 + four) >> all(3), v[7])
+        v[8] = choose(on, (p1 + p0 + c + q0 + q1 + q1 + q2 + four) >> all(3), v[8])
+        v[9] = choose(on, (c + q0 + q1 + q1 + q2 + q2 + q2 + four) >> all(3), v[9])
+        return done
+    }
+    let (p3, q3) = (v[4], v[11])
+    let wide = zero
+    let (p4, p5, p6, q4, q5, q6) = (v[3], v[2], v[1], v[12], v[13], v[14])
+    if a.most == 4 {
+        let far = size_of(p4 - p0).max(size_of(p5 - p0)).max(size_of(p6 - p0)).max(size_of(q4 - q0)).max(size_of(q5 - q0)).max(size_of(q6 - q0))
+        wide = choose(far <= all(1), choose(a.kind > all(3), smooth, zero), zero)
+    }
+    let eight = choose(wide < zero, zero, smooth) < zero
+    if some(eight) {
+        let four = all(4)
+        let s = p2 + p1 + p0 + q0 + four
+        let t = p0 + q0 + q1 + q2 + four
+        v[5] = choose(eight, (p3 + p3 + p3 + p2 + s) >> all(3), v[5])
+        v[6] = choose(eight, (p3 + p3 + p1 + q1 + s) >> all(3), v[6])
+        v[7] = choose(eight, (p3 + p2 + p1 + p0 + t) >> all(3), v[7])
+        v[8] = choose(eight, (q3 + q2 + q1 + q0 + p2 + p1 + p0 + q0 + four) >> all(3), v[8])
+        v[9] = choose(eight, (q3 + q3 + q1 + p1 + t) >> all(3), v[9])
+        v[10] = choose(eight, (q3 + q3 + q3 + q2 + t) >> all(3), v[10])
+        done = 3
+    }
+    let fourteen = wide < zero
+    if some(fourteen) {
+        // Each result has the thirteen samples around its place, those beyond the last ones replaced by them, and the middle three twice.
+        let x = [p6, p6, p6, p6, p6, p6, p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6, q6, q6, q6, q6, q6, q6]
+        let s = all(8)
+        for i in 1..14u64 { s = s + x[i] }
+        for i in 0..12u64 {
+            // Here the middle is x[7 + i].
+            let m = x[6 + i] + x[7 + i] + x[8 + i]
+            v[2 + i] = choose(fourteen, (s + m) >> all(4), v[2 + i])
+            s = s - x[1 + i] + x[14 + i]
+        }
+        done = 6
+    }
+    done
+}
+
+/// Filters sixteen samples along a horizontal edge; `at` is the first one below it.
+@inline(never)
+@overflow(wrap)
+priv fn level_edge(mut d: [u8], at: u64, line: u64, kinds: u32, l: Limits) {
+    let a = Along.new(kinds, l)
+    let reach: u64 = if a.most == 4 { 7 } else if a.most == 3 { 4 } else { 3 }
+    let v: [simd<i16, 16>; 16] = [all(0); 16]
+    let top = at - 8 * line
+    for i in 8 - reach..8 + reach { v[i] = wide(std.simd.u8x16.load(d, top + i * line)) }
+    let n = smooth_edge(mut v, a)
+    for i in 8 - n..8 + n { pack_16(v[i]).store(mut d, top + i * line) }
+}
+
+/// Eight samples from each of two places.
+@inline(always)
+priv fn two_eights(d: [u8], a: u64, b: u64) -> simd<i16, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, a))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(d, b))
+    wide(std.simd.u8x16.load(t, 0))
+}
+
+@inline(always)
+priv fn put_eights(v: simd<i16, 16>, mut d: [u8], a: u64, b: u64) {
+    let t: [u8; 16] = [0; 16]
+    pack_16(v).store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut d, a, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut d, b, std.bytes.load_u64_le(t, 8))
+}
+
+/// Filters sixteen rows at a vertical edge; `at` is the first sample behind it. Rows below the superblocks can be among them, but they stay as they are.
+@inline(never)
+@overflow(wrap)
+priv fn upright(mut d: [u8], at: u64, line: u64, kinds: u32, l: Limits) {
+    let a = Along.new(kinds, l)
+    let v: [simd<i16, 16>; 16] = [all(0); 16]
+    let r: [simd<i16, 16>; 8] = [all(0); 8]
+    if a.most < 4 {
+        for i in 0..8u64 { r[i] = two_eights(d, at - 4 + i * line, at - 4 + (i + 8) * line) }
+        let t = turn_8(r)
+        for i in 0..8u64 { v[4 + i] = t[i] }
+        if smooth_edge(mut v, a) == 0 { return }
+        for i in 0..8u64 { r[i] = v[4 + i] }
+        let u = turn_8(r)
+        for i in 0..8u64 { put_eights(u[i], mut d, at - 4 + i * line, at - 4 + (i + 8) * line) }
+        return
+    }
+    for h in 0..2u64 {
+        for i in 0..8u64 { r[i] = two_eights(d, at - 8 + 8 * h + i * line, at - 8 + 8 * h + (i + 8) * line) }
+        let t = turn_8(r)
+        for i in 0..8u64 { v[8 * h + i] = t[i] }
+    }
+    if smooth_edge(mut v, a) == 0 { return }
+    for h in 0..2u64 {
+        for i in 0..8u64 { r[i] = v[8 * h + i] }
+        let u = turn_8(r)
+        for i in 0..8u64 { put_eights(u[i], mut d, at - 8 + 8 * h + i * line, at - 8 + 8 * h + (i + 8) * line) }
+    }
+}

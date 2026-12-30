@@ -1,0 +1,352 @@
+/// From file to file: several lanes work on parts of the video at the same time, and the new file gets their packets in order.
+namespace nvidia
+
+@derive(Copy)
+pub struct Options {
+    /// Width and height of the result; the source's if not given.
+    pub size: Option<(u64, u64)> = .None
+    /// Parts at the same time; 0 leaves the choice to the tool.
+    pub parts: u64 = 0
+    /// NVIDIA's presets from 1, the fastest, to 7.
+    pub preset: u64 = 4
+    /// Bits per second.
+    pub bitrate: u64 = 8_000_000
+    pub gop: u64 = 60
+    pub between: u64 = 2
+}
+
+/// What a run came to.
+pub struct Done { pub pictures: u64, pub parts: u64, pub left_out: Vec<u64> }
+
+/// What one lane made.
+priv struct Made {
+    bytes: std.bytes.Bytes
+    packets: Vec<CardPacket>
+    sets: Vec<u8>
+}
+
+/// The largest result that is kept in memory until the file is written.
+priv const MOST: u64 = 8_589_934_592
+
+pub fn convert(g: Gpu, input: str, output: str, task: Task, o: Options) -> Done needs { Driver, std.sys.Fs, std.tasks.Tasks } fails { Bad, mp4.Bad, std.sys.IoError } {
+    g.video()?
+    if same_file(input, output) { fail Bad { why: "input and output are the same file" } }
+    let s = Source.open(input)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?
+    defer std.ReadMap.close(move map) ?? ()
+    let d = map.view_of()
+    let settings = settings_for(s, task, o)?
+    let wanted = o.parts
+    if wanted == 0 {
+        let pictures = s.packets.len()
+        wanted = if pictures < WORTH_ASKING { 1 } else { parts_by_itself(pictures, g.facts()?[5].to_u64()) }
+    }
+    let parts = s.parts(d, std.num.clamp(wanted, 1, 64))?
+    // Better now than after all the work.
+    let part = "$output.part"
+    let fd = std.sys.Fs.open(part, .Truncate)?
+    std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(part)?
+    let budget = MOST / parts.len()
+    let stop = std.sync.Atomic.new<bool>(false)
+    let made: Vec<std.Result<Made, Bad>> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<std.Result<Made, Bad>, std.tasks.NoError>>()
+        for i in 0..parts.len() { tasks.push_linear(fork { lane(g.handle, s, d, parts[i], task, settings, budget, stop) }) }
+        tasks.drain_with { move t => made.push(t.join_ok()) }
+    }
+    // The first lane that failed says why; the others may have been stopped because of it.
+    let results: Vec<Made> = []
+    let why: Option<str> = .None
+    for r in move made {
+        match move r {
+            .Ok(x) => results.push(x)
+            .Err(Bad { why: text }) => { if why is .None || why == .Some(STOPPED) { why = .Some(text) } }
+        }
+    }
+    if why is .Some(text) {
+        // Damage in the file speaks for itself; about a kernel one wants to know what it was doing.
+        let doing = if text.contains("kernel") { " (${task.text()}, ${settings.width}x${settings.height} to ${settings.out_width}x${settings.out_height})" } else { "" }
+        fail Bad { why: "$text$doing" }
+    }
+    let pictures: u64 = 0
+    for r in results { pictures += r.packets.len() }
+    let count = results.len()
+    let left_out = s.left_out.clone()
+    write(s, d, move results, settings, input, output)?
+    Done { pictures, parts: count, left_out }
+}
+
+priv const STOPPED: str = "stopped"
+
+/// From so many pictures on it is worth asking the card how many encoders it has. That opens an encoder and seems to cost 0.3 to 0.5 s.
+priv const WORTH_ASKING: u64 = 600
+
+/// How many parts a video gets if the user does not say.
+///
+/// The numbers behind this are from one card, a T4 with one encoder: a second part cost 0.25 s with 236 pictures and gained nothing with
+/// 118; with 1440 pictures of 4K two parts were the best, 4 % ahead of one, and four were slower than one. A single part keeps an encoder
+/// at 85 to 95 % of what it can do, so one more than there are encoders is enough, and only for long videos. That more encoders need more
+/// parts follows from NVIDIA's documentation: one session never uses two of them.
+pub fn parts_by_itself(pictures: u64, encoders: u64) -> u64 {
+    let most = std.num.clamp(encoders, 1, 7) + (if pictures >= 2 * WORTH_ASKING { 1 } else { 0 })
+    std.num.clamp(pictures / (WORTH_ASKING / 2), 1, most)
+}
+
+/// Whether two names lead to one file, whatever they look like. Writing would destroy the video while it is read.
+pub fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+priv fn settings_for(s: Source, task: Task, o: Options) -> VideoSettings fails { Bad } {
+    let t = s.movie.tracks[s.track]
+    let sdr = task is .Sdr { .. }
+    if sdr && !s.hevc { fail Bad { why: "HDR to SDR needs HEVC video with 10 bits" } }
+    let (width, height) = o.size ?? (t.width, t.height)
+    if o.size is .Some(_) && !sdr { fail Bad { why: "noise reduction does not change the size" } }
+    for side in [t.width, t.height, width, height] {
+        if side < 48 || side > 8192 || side % 2 != 0 { fail Bad { why: "pictures must have even sides from 48 to 8192; this would be ${t.width}x${t.height} to ${width}x${height}" } }
+    }
+    if width < 146 || height < 50 || width > 4096 || height > 4096 { fail Bad { why: "the encoder takes H.264 pictures from 146x50 to 4096x4096, not ${width}x${height}" } }
+    if o.preset < 1 || o.preset > 7 { fail Bad { why: "the preset must be from 1 to 7" } }
+    if o.bitrate < 10_000 || o.bitrate > 500_000_000 { fail Bad { why: "the bit rate must be from 10000 to 500000000" } }
+    if o.gop < 1 || o.gop > 10_000 { fail Bad { why: "the distance of key frames must be from 1 to 10000" } }
+    if o.between > 4 { fail Bad { why: "at most 4 B-frames can follow each other" } }
+    let (rate, scale) = s.rate()
+    VideoSettings {
+        codec: if s.hevc { 8 } else { 4 }, deep: if sdr { 1 } else { 0 }, width: t.width.to_i32(), height: t.height.to_i32(),
+        out_width: width.to_i32(), out_height: height.to_i32(), rate: rate.to_i32(), scale: scale.to_i32(), preset: o.preset.to_i32(),
+        bitrate: o.bitrate.to_i32(), gop: o.gop.to_i32(), between: o.between.to_i32(), sdr: if sdr { 1 } else { 0 },
+    }
+}
+
+/// One thread's work: decodes a part, starts the kernels for every picture, and collects what the encoder makes.
+priv fn lane(card: CardHandle, s: Source, d: [u8], p: Part, task: Task, v: VideoSettings, budget: u64, stop: std.sync.Atomic<bool>) -> std.Result<Made, Bad> needs { Driver } {
+    let r = try work(card, s, d, p, task, v, budget, stop)
+    if r.is_err() { stop.store(true, .Release) }
+    r
+}
+
+priv fn work(card: CardHandle, s: Source, d: [u8], p: Part, task: Task, v: VideoSettings, budget: u64, stop: std.sync.Atomic<bool>) -> Made needs { Driver } fails { Bad } {
+    let .Some(lane) = Driver.lane_open(card) else { fail driver_error() }
+    let chain: Option<Chain> = .None
+    // The lane waits for its kernels when it closes, so their memory goes afterwards.
+    defer {
+        Driver.lane_close(lane)
+        if chain is .Some(c) { c.close() }
+    }
+    check(Driver.video_open(lane, v))?
+    // No packet is larger than a raw picture.
+    let room: Vec<u8> = Vec.filled<u8>(v.out_width.to_u64() * v.out_height.to_u64() * 3 / 2 + 65536, 0)
+    let made = Made { bytes: std.bytes.Bytes.new(), packets: [], sets: [] }
+    let unit = std.bytes.Bytes.new()
+    unit.push_bytes(s.sets)
+    let sent: u64 = 0
+    for i in p.first..p.last + 1 {
+        if stop.load(.Acquire) { fail Bad { why: STOPPED } }
+        // After the last packet comes the end, for which the decoder gives out what it still holds.
+        let stamp: i64 = 0
+        if i < p.last {
+            s.unit(d, i, mut unit)?
+            stamp = s.packets[i].pts
+        }
+        check(Driver.video_feed(lane, unit, stamp))?
+        unit.clear()
+        loop {
+            take_packets(lane, mut room, mut made, budget)?
+            let f = CardFrame {}
+            check(Driver.video_next(lane, p.from, p.until, mut f))?
+            if f.found == 0 { break }
+            if chain is .None { chain = .Some(new_chain(card, lane, s, task, v, f)?) }
+            let .Some(c) = chain else { fail Bad { why: "there are no kernels" } }
+            if f.from_pitch.to_u64() != c.shape.pitch || f.to_pitch.to_u64() != c.shape.out_pitch { fail Bad { why: "the card changes the layout of pictures on the way" } }
+            provide { std.mem.Arena } { c.run(lane, f.from, f.to)? }
+            check(Driver.video_encode(lane, f))?
+            sent += 1
+        }
+    }
+    let wanted = s.pictures(p)
+    if sent != wanted { fail Bad { why: "the video is damaged: the decoder gives $sent of $wanted pictures" } }
+    check(Driver.video_end(lane))?
+    take_packets(lane, mut room, mut made, budget)?
+    if made.packets.len() != sent { fail Bad { why: "the encoder made ${made.packets.len()} packets from $sent pictures" } }
+    check(Driver.lane_wait(lane))?
+    if sent > 0 {
+        let n = Driver.video_sets(lane, mut room)
+        if n <= 0 { fail driver_error() }
+        made.sets = room[0..std.num.min(n.to_u64(), room.len())].to_vec()
+    }
+    made
+}
+
+priv fn take_packets(lane: LaneHandle, mut room: Vec<u8>, mut made: Made, budget: u64) needs { Driver } fails { Bad } {
+    loop {
+        let p = CardPacket {}
+        check(Driver.video_take(lane, mut room, mut p))?
+        if p.found == 0 { return }
+        if p.size > budget - made.bytes.len() { fail Bad { why: "the new video is larger than ${MOST / 1073741824} GiB, which is not supported" } }
+        made.bytes.push_bytes(room[0..p.size])
+        made.packets.push(p)
+    }
+}
+
+/// Sets up the kernels once the first picture shows how the card lays them out and which colours it has.
+priv fn new_chain(card: CardHandle, lane: LaneHandle, s: Source, task: Task, v: VideoSettings, f: CardFrame) -> Chain needs { Driver } fails { Bad } {
+    let shape = Shape {
+        width: v.width.to_u64(), height: v.height.to_u64(), pitch: f.from_pitch.to_u64(), lines: f.from_lines.to_u64(),
+        out_width: v.out_width.to_u64(), out_height: v.out_height.to_u64(), out_pitch: f.to_pitch.to_u64(), out_lines: f.to_lines.to_u64(),
+    }
+    match task {
+        .Denoise { strength, patch, range } => Chain.denoise(card, shape, strength, patch, range)?
+        .Sdr { peak } => {
+            let codes: [i32; 4] = [0; 4]
+            check(Driver.video_colour(lane, mut codes))?
+            let light = Light { primaries: codes[0], transfer: codes[1], matrix: codes[2], full: codes[3] != 0, max_cll: s.max_cll, mastering: s.mastering, peak }
+            Chain.sdr(card, shape, light)?
+        }
+    }
+}
+
+// ---- The new file
+
+/// Appends H.264 with start codes to `out`, each unit with its length in four bytes instead.
+pub fn put_units(d: [u8], mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while next_unit(d, mut at) is .Some(u) {
+        out.push_u32_be((u.1 - u.0).to_u32())
+        out.push_bytes(d[u.0..u.1])
+    }
+}
+
+/// The next unit behind a start code, without the zeros at its end; moves `at` to the start code after it.
+priv fn next_unit(d: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let n = d.len()
+    while at + 3 <= n && !(d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1) { at += 1 }
+    if at + 3 >= n { return .None }
+    let from = at + 3
+    let end = from
+    while end + 3 <= n && !(d[end + 2] <= 1 && d[end] == 0 && d[end + 1] == 0) {
+        // No start code can begin before a byte above 1.
+        end += if d[end + 2] > 1 { 3 } else { 1 }
+    }
+    if end + 3 > n { end = n }
+    at = end
+    while end > from && d[end - 1] == 0 { end -= 1 }
+    if end == from { return next_unit(d, mut at) }
+    .Some((from, end))
+}
+
+priv fn write(s: Source, d: [u8], move made: Vec<Made>, v: VideoSettings, input: str, output: str) needs { std.sys.Fs } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let setup: Vec<u8> = []
+    let times: Vec<i64> = []
+    for m in made {
+        if m.packets.is_empty() { continue }
+        if setup.is_empty() { setup = m.sets.clone() }
+        if m.sets != setup { fail Bad { why: "the encoder's settings differ between the parts" } }
+        for p in m.packets { times.push(p.stamp) }
+    }
+    if times.is_empty() { fail Bad { why: "the video has no pictures" } }
+    // Pictures go into the file in the order of decoding. Their decode times are the display times in order, moved back until
+    // none lies behind its picture.
+    let order = times.clone()
+    order.sort()
+    let lag: i64 = 0
+    for i in 0..times.len() { lag = std.num.max(lag, order[i] - times[i]) }
+
+    let rate = s.movie.tracks[s.track].timescale
+    let packets: Vec<mp4.Packet> = Vec.with_capacity(times.len())
+    let origins: Vec<mp4.Origin> = []
+    let inputs: Vec<mp4.Input> = []
+    let next: Vec<u64> = [0 for _ in s.others]
+    let sounds: Vec<Vec<mp4.Packet>> = [t.packets.clone() for t in s.others]
+    let sources: Vec<Vec<mp4.Origin>> = [[] for _ in s.others]
+    let last = s.packets[s.packets.len() - 1].duration
+    let count = made.len()
+    let part: u64 = 0
+    for m in move made {
+        // The other tracks go between the pictures, each packet in front of the first picture that is not earlier.
+        let held = std.bytes.Bytes.with_capacity(m.bytes.len() + m.bytes.len() / 8)
+        let at: u64 = 0
+        for k in 0..m.packets.len() + 1 {
+            let i = packets.len()
+            let end = k == m.packets.len()
+            if end && part + 1 < count { break }
+            for o in 0..sounds.len() {
+                let r = s.movie.tracks[s.others[o].track].timescale
+                while next[o] < sounds[o].len() {
+                    let q = sounds[o][next[o]]
+                    let time = (q.dts - sounds[o][0].dts).to_f64() / r.to_f64()
+                    if !end && time > (order[i] - order[0]).to_f64() / rate.to_f64() { break }
+                    if q.pos > d.len() || q.size > d.len() - q.pos { fail Bad { why: "a packet lies outside the file" } }
+                    sounds[o][next[o]].pos = held.len()
+                    held.push_bytes(d[q.pos..q.pos + q.size])
+                    next[o] += 1
+                }
+            }
+            if end { break }
+            let p = m.packets[k]
+            let pos = held.len()
+            put_units(m.bytes.view_of()[at..at + p.size], mut held)
+            at += p.size
+            let duration = if i + 1 < order.len() { (order[i + 1] - order[i]).to_u64() } else { last }
+            packets.push(mp4.Packet { dts: order[i] - lag, pts: p.stamp, duration, size: held.len() - pos, pos, key: p.key != 0, entry: 1 })
+        }
+        origins.push(mp4.Origin { input: part, until: packets.len() })
+        for o in 0..sounds.len() { sources[o].push(mp4.Origin { input: part, until: next[o] }) }
+        inputs.push(mp4.Input.held(held.into_vec()))
+        part += 1
+    }
+
+    // The headers are those of the source, with another sample entry and size for the picture.
+    let x = s.movie.clone()
+    let shape = hls.Sets { hevc: false }
+    let at: u64 = 0
+    while next_unit(setup, mut at) is .Some(u) { shape.sets.push(setup[u.0..u.1].to_vec()) }
+    let .Some(look) = hls.shape_of(shape) else { fail Bad { why: "the encoder's parameter sets cannot be read" } }
+    let (across, down) = pixel(s, v)?
+    let entry = mp4.video_entry("avc1", hls.setup_box(shape, look), v.out_width.to_u64(), v.out_height.to_u64(), across, down)
+    let place = x.head.len()
+    x.head.push_u32_be(0)
+    x.head.push_u32_be(1)
+    x.head.push_bytes(entry)
+    x.tracks[s.track].entries = mp4.Span { at: place, len: x.head.len() - place }
+    // The last eight bytes of a track header are its size.
+    let h = x.tracks[s.track].track_header
+    let old = s.movie.tracks[s.track]
+    if h.len >= 84 && (v.out_width.to_u64() != old.width || v.out_height.to_u64() != old.height) {
+        x.head.put_u32_be(h.at + h.len - 8, (v.out_width.to_u32() * across.to_u32() / down.to_u32()) << 16)
+        x.head.put_u32_be(h.at + h.len - 4, v.out_height.to_u32() << 16)
+    }
+
+    let shown: Vec<mp4.Edit> = [mp4.Edit { length: s.length, start: packets[0].pts - packets[0].dts, rate: 0x10000 }]
+    // The first packet is a key frame and the first picture that is shown.
+    let takes: Vec<mp4.Take> = [mp4.Take { track: s.track, packets: move packets, origins: move origins, edits: move shown }]
+    for o in 0..sounds.len() {
+        takes.push(mp4.Take { track: s.others[o].track, packets: sounds[o].clone(), origins: sources[o].clone(), bump: s.others[o].bump, edits: s.others[o].edits.clone() })
+    }
+    mp4.write_file(inputs, x, move takes, mp4.Look { timescale: s.timescale, titles: true }, output)?
+}
+
+/// The shape of a pixel in the result, so that the picture keeps its proportions as well as whole pixels allow.
+priv fn pixel(s: Source, v: VideoSettings) -> (u64, u64) fails { mp4.Bad } {
+    let d = s.movie.head.view_of()
+    let entries = mp4.sample_entries(s.movie, s.track)?
+    let across: u64 = 1
+    let down: u64 = 1
+    if mp4.find_atom(d, mp4.tail(entries[0].body, 78)?, mp4.tag("pasp")) is .Some(x) {
+        across = std.num.clamp(mp4.get32(d, x, 0) ?? 1, 1, 65535)
+        down = std.num.clamp(mp4.get32(d, x, 4) ?? 1, 1, 65535)
+    }
+    across *= v.width.to_u64() * v.out_height.to_u64()
+    down *= v.height.to_u64() * v.out_width.to_u64()
+    let g = mp4.gcd(across, down)
+    across /= g
+    down /= g
+    while across > 4096 || down > 4096 {
+        across = std.num.max(across / 2, 1)
+        down = std.num.max(down / 2, 1)
+    }
+    (across, down)
+}

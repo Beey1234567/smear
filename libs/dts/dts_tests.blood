@@ -1,0 +1,303 @@
+/// Tests that need no files: small frames are written here, after the document, and decoded.
+namespace dts
+
+/// Bits, highest first.
+priv struct Pen { b: Vec<u8> = [], n: u64 = 0 }
+
+priv fn Pen.put(mut p: Pen, v: u64, n: u64) {
+    for i in 0..n {
+        if p.n % 8 == 0 { p.b.push(0) }
+        let k = p.n / 8
+        std.bytes.set_byte(mut p.b, k, p.b[k] | (((v >> (n - 1 - i).to_u32()) & 1) << (7 - p.n % 8).to_u32()).to_u8())
+        p.n += 1
+    }
+}
+
+/// What a test frame is made of: one channel, or two that are sums and differences.
+@derive(Copy)
+priv struct Plan { steps: u64 = 16, mode: u64 = 0, low: u64 = 0, history: bool = true, predict: bool = false, sum: bool = false, seed: u64 = 1, bands: u64 = 6 }
+
+/// A core frame whose bands have 8 bits for each sample; the samples come from a simple generator.
+@overflow(wrap)
+priv fn frame(q: Plan) -> Vec<u8> {
+    let p = Pen {}
+    let channels = MODE_CHANNELS[q.mode]
+    for x in [(0x7FFE8001u64, 32u64), (1, 1), (31, 5), (0, 1), (q.steps - 1, 7), (0, 14), (q.mode, 6), (13, 4), (24, 5), (0, 1), (0, 4), (0, 3), (0, 1), (0, 1), (q.low, 2), (if q.history { 1 } else { 0 }, 1),
+        (0, 1), (7, 4), (0, 2), (6, 3), (if q.sum { 1 } else { 0 }, 1), (0, 1), (0, 4)] { p.put(x.0, x.1) }
+    p.put(q.steps / 8 - 1, 4)
+    p.put(channels - 1, 3)
+    for x in [(q.bands - 2, 5u64), (q.bands - 1, 5), (0, 3), (3, 2), (5, 3), (6, 3)] { for _ in 0..channels { p.put(x.0, x.1) } }
+    for a in 1..11u64 { for _ in 0..channels { p.put(if a == 1 { 1 } else if a < 6 { 3 } else { 7 }, if a == 1 { 1 } else if a < 6 { 2 } else { 3 }) } }
+    let s = q.seed
+    for _ in 0..q.steps / 8 {
+        p.put(0, 5)
+        for _ in 0..channels { p.put(if q.predict { (1u64 << q.bands.to_u32()) - 1 } else { 0 }, q.bands) }
+        if q.predict { for _ in 0..channels * q.bands { p.put(77, 12) } }
+        for _ in 0..channels * q.bands { p.put(11, 5) }
+        for _ in 0..channels * q.bands { p.put(30, 6) }
+        if q.low > 0 {
+            for _ in 0..2 * q.low {
+                s = s * 6364136223846793005 + 1442695040888963407
+                p.put(s >> 56, 8)
+            }
+            p.put(90, 8)
+        }
+        for _ in 0..channels * q.bands * 8 {
+            s = s * 6364136223846793005 + 1442695040888963407
+            // -31 to 32 in 8 bits.
+            p.put(((s >> 58) - 31) & 255, 8)
+        }
+        p.put(0xFFFF, 16)
+    }
+    while p.b.len() < 96 || p.b.len() % 4 != 0 { p.put(0, 8 - p.n % 8) }
+    // The size stands behind 46 bits.
+    let v = std.bytes.load_u32_be(p.b, 4).to_u64() | (p.b.len() - 1) << 4
+    for i in 0..4u64 { std.bytes.set_byte(mut p.b, 4 + i, ((v >> (24 - 8 * i).to_u32()) & 255).to_u8()) }
+    p.b
+}
+
+/// The same frame packed in another way.
+priv fn packed(b: Vec<u8>, how: Packing) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let words: Vec<u64> = []
+    if how == .Big16 || how == .Little16 { for i in 0..b.len() / 2 { words.push(b[2 * i].to_u64() << 8 | b[2 * i + 1].to_u64()) } } else {
+        let r = Reader { at: 0, end: 0 }
+        let d = b.clone()
+        for _ in 0..16 { d.push(0) }
+        while r.at < b.len() * 8 {
+            let w = take(d, mut r, 14)
+            words.push(w | if w >= 0x2000 { 0xC000 } else { 0 })
+        }
+    }
+    for w in words {
+        if how == .Big16 || how == .Big14 {
+            out.push((w >> 8).to_u8())
+            out.push((w & 255).to_u8())
+        } else {
+            out.push((w & 255).to_u8())
+            out.push((w >> 8).to_u8())
+        }
+    }
+    out
+}
+
+/// Decodes a stream in memory: the line that is printed and the WAV.
+priv fn decoded(b: Vec<u8>, threads: u64, cut: Option<u64>, extensions: bool, stereo: bool) -> (str, Vec<u8>) needs { std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in", b)?
+        let line = decode(Asked { input: "in", output: "out", kind: .F32, threads, stereo, extensions, cut })?
+        (line, std.sys.Fs.read("out")?)
+    }
+}
+
+test "every code of every book gives its value, and eight at once give the same" {
+    let b = Books.new()
+    for n in 0..BOOKS {
+        for i in BOOK_AT[n]..BOOK_AT[n + 1] {
+            let c = CODES[i]
+            let len = ((c >> 16) & 255).to_u64()
+            let p = Pen {}
+            for _ in 0..8 { p.put((c & 0xFFFF).to_u64(), len) }
+            for _ in 0..16 { p.put(0xA5, 8) }
+            let r = Reader { at: 0, end: 0 }
+            assert b.read(p.b, mut r, n) == (c >> 24).to_i32() - 128
+            assert r.at == len
+            let q: [i32; 8] = [0; 8]
+            r.at = 0
+            b.read8(p.b, mut r, n, mut q)
+            for v in q { assert v == (c >> 24).to_i32() - 128 }
+            assert r.at == 8 * len
+        }
+    }
+}
+
+test "the books are complete: the shares of their codes add up to one" {
+    for n in 0..BOOKS {
+        let sum: u64 = 0
+        for i in BOOK_AT[n]..BOOK_AT[n + 1] { sum += 1u64 << (16 - ((CODES[i] >> 16) & 255)) }
+        assert sum == 65536
+    }
+}
+
+test "headers are found in all four ways of packing" {
+    let b = frame(Plan { mode: 9, low: 2, bands: 3 })
+    for how in [Packing.Big16, .Little16, .Big14, .Little14] {
+        let x = packed(b, how)
+        let .Some(h) = find_head(x, 0) else { return assert false }
+        assert h.packing == how && h.size == b.len() && h.stored == x.len()
+        assert h.channels == 5 && h.rate == 48000 && h.steps == 16 && h.low == 2 && h.history
+        let y = std.bytes.Bytes.new()
+        let _ = unpack(x, how, mut y)
+        assert y.view_of()[0..b.len()] == b.view_of()
+    }
+}
+
+test "the sound does not depend on the packing" {
+    provide { std.tasks.PoolTasks } {
+        let good: Vec<u8> = []
+        for how in [Packing.Big16, .Little16, .Big14, .Little14] {
+            let s: Vec<u8> = []
+            for i in 0..12u64 { s.push_bytes(packed(frame(Plan { mode: 9, low: 1, seed: i + 1, bands: 3 }), how)) }
+            let (line, wav) = decoded(s, 2, .None, false, false)?
+            assert line.contains("\"frames\":12,") && line.contains("\"bad_frames\":0")
+            if good.is_empty() { good = wav.clone() }
+            assert wav == good
+        }
+    }
+}
+
+/// The filter bank as clause C.3.6 writes it down, for one step after the other.
+priv fn slow_bank(x: Vec<f64>, perfect: bool) -> Vec<f64> {
+    let past: [f64; 512] = [0.0; 512]
+    let next: [f64; 64] = [0.0; 64]
+    let out: Vec<f64> = []
+    let pi = std.f64.PI
+    for t in 0..x.len() / 32 {
+        let k = 511u64
+        while k >= 32 {
+            past[k] = past[k - 32]
+            k -= 1
+        }
+        for k in 0..16u64 {
+            let a = 0.0
+            let b = 0.0
+            for i in 0..16u64 {
+                a += (x[32 * t + 2 * i] + x[32 * t + 2 * i + 1]) * std.f64.cos(((2 * i + 1) * (2 * k + 1)).to_f64() * pi / 64.0)
+                b += (x[32 * t + 2 * i] + if i > 0 { x[32 * t + 2 * i - 1] } else { 0.0 }) * std.f64.cos((i * (2 * k + 1)).to_f64() * pi / 32.0)
+            }
+            past[k] = (a + b) * 0.25 / (2.0 * std.f64.cos((2 * k + 1).to_f64() * pi / 128.0))
+            past[31 - k] = (a - b) * -0.25 / (2.0 * std.f64.sin((2 * k + 1).to_f64() * pi / 128.0))
+        }
+        for i in 0..32u64 {
+            let sum = next[i]
+            let later = 0.0
+            for j in 0..8u64 {
+                let c = 64 * j + i
+                sum += (if perfect { FIR_PERFECT[c] } else { FIR_USUAL[c] }).to_f64() * (past[c] - past[64 * j + 31 - i])
+                later += (if perfect { FIR_PERFECT[c + 32] } else { FIR_USUAL[c + 32] }).to_f64() * (0.0 - past[c] - past[64 * j + 31 - i])
+            }
+            out.push(sum)
+            next[i] = later
+        }
+    }
+    out
+}
+
+/// Numbers from -1 to 1.
+@overflow(wrap)
+priv fn noise(n: u64) -> Vec<f64> {
+    let x: Vec<f64> = []
+    let s: u64 = 5
+    for _ in 0..n {
+        s = s * 6364136223846793005 + 1442695040888963407
+        x.push((s >> 40).to_f64() / 8388608.0 - 1.0)
+    }
+    x
+}
+
+test "the fast filter bank does what the pseudo-code of the document does" {
+    for perfect in [false, true] {
+        let x = noise(32 * 48)
+        let want = slow_bank(x, perfect)
+        let shapes = Shapes.new(1.0)
+        let v = Voice.new()
+        for f in 0..3u64 {
+            for t in 0..16u64 { for b in 0..32u64 { v.x[ROW * b + HEAD + t] = x[32 * (16 * f + t) + b].to_f32() } }
+            synthesis(shapes, perfect, mut v, 16, false)
+            for i in 0..512u64 { assert std.f64.abs(v.out[i].to_f64() - want[512 * f + i]) < 0.000001 }
+        }
+    }
+}
+
+test "sums and differences are undone" {
+    provide { std.tasks.PoolTasks } {
+        let plain = decoded(frame(Plan { mode: 2, bands: 4 }), 1, .None, false, false)?.1
+        let sums = decoded(frame(Plan { mode: 2, bands: 4, sum: true }), 1, .None, false, false)?.1
+        let at = plain.len() - 512 * 8
+        for i in 0..512u64 {
+            let l = std.f32.from_bits(std.bytes.load_u32_le(plain, at + 8 * i))
+            let r = std.f32.from_bits(std.bytes.load_u32_le(plain, at + 8 * i + 4))
+            assert std.f32.abs(std.f32.from_bits(std.bytes.load_u32_le(sums, at + 8 * i)) - (l + r)) < 0.0000005
+            assert std.f32.abs(std.f32.from_bits(std.bytes.load_u32_le(sums, at + 8 * i + 4)) - (l - r)) < 0.0000005
+        }
+    }
+}
+
+test "a stream that is predicted without end is the same in one piece and in small blocks" {
+    provide { std.tasks.PoolTasks } {
+        let s: Vec<u8> = []
+        for i in 0..150u64 { s.push_bytes(frame(Plan { predict: true, low: 2, seed: i + 1, history: i > 0, bands: 4 })) }
+        let (whole, a) = decoded(s, 1, .Some(1000000), false, false)?
+        assert whole.contains("\"bad_frames\":0") && whole.contains("\"blocks\":1,")
+        for threads in 1..5u64 {
+            let (line, b) = decoded(s, threads, .Some(100), false, false)?
+            assert a == b
+            // Nothing but the state of the block before helps here.
+            assert !line.contains("\"blocks_compared\":0")
+        }
+    }
+}
+
+test "a damaged frame is silent, and the others keep their place" {
+    provide { std.tasks.PoolTasks } {
+        let s: Vec<u8> = []
+        let good: Vec<u8> = []
+        for i in 0..20u64 {
+            let f = frame(Plan { seed: i + 1 })
+            good.push_bytes(f)
+            // The check word behind the samples.
+            if i == 9 { for k in 100..f.len() { std.bytes.set_byte(mut f, k, 0) } }
+            s.push_bytes(f)
+        }
+        let (_, a) = decoded(good, 1, .None, false, false)?
+        let (line, b) = decoded(s, 3, .Some(16), false, false)?
+        assert line.contains("\"bad_frames\":1,") && line.contains("\"why\"")
+        assert a.len() == b.len()
+        let head = a.len() - 20 * 512 * 4
+        assert a.view_of()[0..head + 9 * 2048] == b.view_of()[0..head + 9 * 2048]
+        // The filter has forgotten the gap one frame later.
+        assert a.view_of()[head + 12 * 2048..] == b.view_of()[head + 12 * 2048..]
+    }
+}
+
+test "values are rounded to whole steps with halves up" {
+    let x = whole8(std.simd.f32x8.from_array([0.5, -0.5, 1.4, -1.5, -1.6, 2.5, 9000000.0, -9000000.0])).to_array()
+    let want: [f32; 8] = [1.0, 0.0, 1.0, -1.0, -2.0, 3.0, 8388607.0, -8388608.0]
+    for i in 0..8u64 { assert x[i] == want[i] }
+}
+
+test "the predictor of the lossless extension is undone to the last bit" {
+    let q: [i32; 5] = [-40, 33, 12, -7, 3]
+    let x: Vec<i32> = []
+    for i in 0..300u64 { x.push(((i * i * 7919) % 60001).to_i32() - 30000) }
+    // The encoder's side, written out with the coefficients that come out of an impulse.
+    let y = x.clone()
+    let c: Vec<i64> = []
+    for k in q {
+        let g = if k >= 0 { TANH[k.to_u64()].to_i64() } else { -TANH[(-k).to_u64()].to_i64() }
+        let n = c.len()
+        let d: Vec<i64> = []
+        for m in 0..n { d.push(c[m] + ((g * c[n - 1 - m] + 32768) >> 16)) }
+        d.push(g)
+        c = d
+    }
+    for i in 5..300u64 {
+        let sum: i64 = 32768
+        for k in 0..5u64 { sum += c[k] * x[i - 1 - k].to_i64() }
+        y[i] = x[i] + (sum >> 16).to_i32()
+    }
+    adaptive(q, mut y.items.slice_mut(0, 300))
+    assert y == x
+}
+
+test "nonsense is refused with a message" {
+    provide { std.tasks.PoolTasks } {
+        for t in ["", "abc", "RIFF1234WAVEfmt nothing here at all, really", "0123456789 and so on, without a sync word"] {
+            let said = try { decoded(std.bytes.of_str(t), 1, .None, true, false)?.0 } catch {
+                Bad { why } => why
+                std.sys.IoError { .. } => "io"
+            }
+            assert said == "no DTS frames in this file"
+        }
+    }
+}

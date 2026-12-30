@@ -1,0 +1,270 @@
+/// Outlines to pixels with smooth edges.
+///
+/// The share of each pixel that the shape covers is exact for shapes made of straight lines; curves are cut into pieces
+/// that stay within 1/100 of a pixel. Each line adds, for every pixel of its rows, the area to its right. Seen from left
+/// to right only the changes are kept, and one running sum per row gives the coverage. Lines that go down count positive
+/// and lines that go up negative, so the inside of holes comes out as zero.
+namespace titles
+
+/// A straight piece in pixels, y downwards.
+@derive(Copy)
+pub struct Line { x0: f64, y0: f64, x1: f64, y1: f64 }
+
+/// From units to pixels: size of a unit, how far the top leans to the right, and where the origin lies.
+@derive(Copy)
+pub struct Placing { scale: f64, lean: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0 }
+
+const FLAT: f64 = 0.01
+const MOST_STEPS: u64 = 256
+
+@inline(always)
+priv fn put(p: Placing, x: f64, y: f64) -> (f64, f64) { (p.x + (x + y * p.lean) * p.scale, p.y - y * p.scale) }
+
+priv fn add_curve(a: (f64, f64), c: (f64, f64), b: (f64, f64), mut out: Vec<Line>) {
+    // A parabola is at most |a - 2c + b| / 4 away from its chord, and cutting it into n equal steps divides that by n * n.
+    let ex = a.0 - 2.0 * c.0 + b.0
+    let ey = a.1 - 2.0 * c.1 + b.1
+    let n = std.f64.ceil(std.f64.sqrt(std.f64.sqrt(ex * ex + ey * ey) / (4.0 * FLAT))).to_u64()
+    n = if n < 1 { 1 } else if n > MOST_STEPS { MOST_STEPS } else { n }
+    let last = a
+    for i in 1..=n {
+        let t = i.to_f64() / n.to_f64()
+        let s = 1.0 - t
+        let now = if i == n { b } else { (s * s * a.0 + 2.0 * s * t * c.0 + t * t * b.0, s * s * a.1 + 2.0 * s * t * c.1 + t * t * b.1) }
+        out.push(Line { x0: last.0, y0: last.1, x1: now.0, y1: now.1 })
+        last = now
+    }
+}
+
+/// Pieces of all letters of one title; ordinary titles have about 5,000.
+const MOST_LINES: u64 = 1000000
+const TOO_MUCH: str = "the letters of this font are too complicated to draw"
+
+/// Cuts an outline into straight pieces and adds them to `out`.
+pub fn flatten(o: Outline, p: Placing, mut out: Vec<Line>) fails { Bad } {
+    let from: u64 = 0
+    for end in o.ends {
+        let dots = o.dots.view_of()[from..end]
+        from = end
+        let n = dots.len()
+        if n < 2 { continue }
+        // Begin on the curve: at the first point, at the last one, or half way between two control points.
+        let first = put(p, dots[0].x, dots[0].y)
+        let last = put(p, dots[n - 1].x, dots[n - 1].y)
+        let begin = if dots[0].on { first } else if dots[n - 1].on { last } else { ((first.0 + last.0) / 2.0, (first.1 + last.1) / 2.0) }
+        let at = begin
+        let held: Option<(f64, f64)> = .None
+        for i in 0..n {
+            // Each point adds 257 pieces at most.
+            if out.len() > MOST_LINES { fail Bad { why: TOO_MUCH.clone() } }
+            let q = put(p, dots[i].x, dots[i].y)
+            if dots[i].on {
+                if held is .Some(c) { add_curve(at, c, q, mut out) } else { out.push(Line { x0: at.0, y0: at.1, x1: q.0, y1: q.1 }) }
+                held = .None
+                at = q
+            } else {
+                if held is .Some(c) {
+                    let mid = ((c.0 + q.0) / 2.0, (c.1 + q.1) / 2.0)
+                    add_curve(at, c, mid, mut out)
+                    at = mid
+                }
+                held = .Some(q)
+            }
+        }
+        if held is .Some(c) { add_curve(at, c, begin, mut out) } else { out.push(Line { x0: at.0, y0: at.1, x1: begin.0, y1: begin.1 }) }
+    }
+}
+
+/// The smallest box of whole pixels around lines and `more` around them, as left, top, right and bottom; empty for none.
+pub fn box_of(lines: [Line], more: f64) -> (i64, i64, i64, i64) {
+    if lines.is_empty() { return (0, 0, 0, 0) }
+    let (l, t, r, b) = (1e9f64, 1e9f64, -1e9f64, -1e9f64)
+    for s in lines {
+        l = low(l, low(s.x0, s.x1))
+        r = high(r, high(s.x0, s.x1))
+        t = low(t, low(s.y0, s.y1))
+        b = high(b, high(s.y0, s.y1))
+    }
+    (std.f64.floor(l - more).to_i64(), std.f64.floor(t - more).to_i64(), std.f64.ceil(r + more).to_i64(), std.f64.ceil(b + more).to_i64())
+}
+
+@inline(always)
+priv fn low(a: f64, b: f64) -> f64 { if a < b { a } else { b } }
+
+@inline(always)
+priv fn high(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+
+/// A picture of coverage, 0 to 255, with its place.
+pub struct Mask { x: i64, y: i64, w: u64, h: u64, px: Vec<u8> }
+
+/// Room for the running sums, kept from glyph to glyph.
+pub struct Paper { priv sums: Vec<f32>, priv far: Vec<f32>, priv work: u64 }
+
+/// Steps that the titles of a group may cost together, about two seconds on one processor, and what each may cost in any
+/// case. Ordinary titles take 5 million; a hostile font could ask for hours.
+pub const MOST_WORK: u64 = 2000000000
+pub const LEAST_WORK: u64 = 100000000
+
+pub fn Paper.new() -> Paper { Paper { sums: [], far: [], work: 0 } }
+
+/// Begins a new title, which may cost so many steps.
+pub fn Paper.renew(mut p: Paper, most: u64) { p.work = most }
+
+priv fn Paper.spend(mut p: Paper, steps: u64) fails { Bad } {
+    if steps > p.work { fail Bad { why: TOO_MUCH.clone() } }
+    p.work -= steps
+}
+
+/// Adds the change of area that a line causes in one row. `d` is the height it covers there, with its sign, and x goes
+/// from `xa` to `xb` in between.
+@inline(always)
+priv fn add_row(mut row: [f32], xa: f64, xb: f64, d: f64) {
+    let lo = low(xa, xb)
+    let hi = high(xa, xb)
+    let first = lo.to_u64()
+    let end = hi.to_u64()
+    if first == end {
+        // The usual case: within one pixel.
+        let part = (lo + hi) / 2.0 - first.to_f64()
+        row[first] += (d * (1.0 - part)).to_f32()
+        row[first + 1] += (d * part).to_f32()
+        return
+    }
+    // The mean over the line of max(0, u - x), for u at the borders of the pixels, tells the area up to u.
+    let before = 0.0
+    let left = 0.0
+    let k = 0.5 / (hi - lo)
+    let i = first
+    while i <= end {
+        let u = (i + 1).to_f64()
+        let g = if u >= hi { u - (lo + hi) / 2.0 } else { (u - lo) * (u - lo) * k }
+        let area = g - before
+        row[i] += (d * (area - left)).to_f32()
+        left = area
+        before = g
+        i += 1
+    }
+    row[end + 1] += (d * (1.0 - left)).to_f32()
+}
+
+/// `add_row` for a line that may leave the box: what is left of it covers the whole row, what is right of it nothing.
+priv fn add_part(mut row: [f32], xa: f64, xb: f64, d: f64, most: f64) {
+    let lo = low(xa, xb)
+    let hi = high(xa, xb)
+    if lo >= 0.0 && hi <= most {
+        add_row(mut row, lo, hi, d)
+        return
+    }
+    if hi <= 0.0 {
+        row[0] += d.to_f32()
+        return
+    }
+    if lo >= most { return }
+    let before = if lo < 0.0 { -lo / (hi - lo) } else { 0.0 }
+    let after = if hi > most { (hi - most) / (hi - lo) } else { 0.0 }
+    row[0] += (d * before).to_f32()
+    add_row(mut row, high(lo, 0.0), low(hi, most), d * high(1.0 - before - after, 0.0))
+}
+
+/// Draws lines that form closed curves, as far as they lie in the box, which starts at `x`, `y`.
+pub fn Paper.fill(mut p: Paper, lines: [Line], x: i64, y: i64, w: u64, h: u64) -> Mask fails { Bad } {
+    let wide = w + 2
+    if p.sums.len() < wide * h { p.sums = Vec.filled(wide * h, 0.0) } else { for i in 0..wide * h { p.sums[i] = 0.0 } }
+    let ox = x.to_f64()
+    let oy = y.to_f64()
+    let most = w.to_f64()
+    let tall = h.to_f64()
+    for s in lines {
+        if s.y0 == s.y1 { continue }
+        let sign = if s.y1 > s.y0 { 1.0 } else { -1.0 }
+        let (ax, ay, bx, by) = if s.y1 > s.y0 { (s.x0 - ox, s.y0 - oy, s.x1 - ox, s.y1 - oy) } else { (s.x1 - ox, s.y1 - oy, s.x0 - ox, s.y0 - oy) }
+        ay = low(high(ay, 0.0), tall)
+        by = low(high(by, 0.0), tall)
+        if by <= ay { continue }
+        p.spend((by - ay).to_u64() + low(high(ax, bx) - low(ax, bx), most).to_u64() + 1)?
+        let slope = (bx - ax) / (by - ay)
+        let r = ay.to_u64()
+        let from = ay
+        while from < by && r < h {
+            let to = low((r + 1).to_f64(), by)
+            add_part(mut p.sums.items.slice_mut(r * wide, (r + 1) * wide), ax + (from - ay) * slope, ax + (to - ay) * slope, sign * (to - from), most)
+            from = to
+            r += 1
+        }
+    }
+    let px: Vec<u8> = Vec.filled(w * h, 0)
+    for r in 0..h {
+        let row = p.sums.view_of()[r * wide..(r + 1) * wide]
+        let sum: f32 = 0.0
+        for i in 0..w {
+            sum += row[i]
+            let c = if sum < 0.0 { -sum } else { sum }
+            px[r * w + i] = ((if c < 1.0 { c } else { 1.0 }) * 255.0 + 0.5).to_u8()
+        }
+    }
+    Mask { x, y, w, h, px: move px }
+}
+
+/// Widens a mask by `r` pixels all around with round corners. `lines` are the lines of the mask, and the mask must have
+/// room for them. The coverage follows from the distance between the middle of a pixel and the nearest line.
+pub fn Paper.widen(mut p: Paper, lines: [Line], mut m: Mask, r: f64) fails { Bad } {
+    if r <= 0.0 || m.w == 0 || m.h == 0 { return }
+    let reach = r + 0.5
+    let none = (reach * reach).to_f32()
+    if p.far.len() < m.w * m.h { p.far = Vec.filled(m.w * m.h, none) } else { for i in 0..m.w * m.h { p.far[i] = none } }
+    let ox = m.x.to_f64() + 0.5
+    let oy = m.y.to_f64() + 0.5
+    for s in lines {
+        let ax = s.x0 - ox
+        let ay = s.y0 - oy
+        let dx = s.x1 - s.x0
+        let dy = s.y1 - s.y0
+        let len = dx * dx + dy * dy
+        let per = if len > 0.0 { 1.0 / len } else { 0.0 }
+        let (l, t) = (low(ax, ax + dx) - reach, low(ay, ay + dy) - reach)
+        let (e, b) = (high(ax, ax + dx) + reach, high(ay, ay + dy) + reach)
+        let i0 = high(std.f64.ceil(l), 0.0).to_u64()
+        let i1 = std.num.min((high(e, -1.0) + 1.0).to_u64(), m.w)
+        let j1 = std.num.min((high(b, -1.0) + 1.0).to_u64(), m.h)
+        let j = high(std.f64.ceil(t), 0.0).to_u64()
+        if i0 < i1 && j < j1 { p.spend((i1 - i0) * (j1 - j))? }
+        while j < j1 && i0 < i1 {
+            near_row(mut p.far.items.slice_mut(j * m.w + i0, j * m.w + i1), i0.to_f64() - ax, j.to_f64() - ay, dx, dy, per)
+            j += 1
+        }
+    }
+    cover_near(p.far.view_of()[0..m.w * m.h], reach.to_f32(), mut m.px)
+}
+
+/// Raises each pixel to the coverage that follows from the square of its distance: full up to half a pixel before the end
+/// of `reach`, none beyond it. Everything stays between 0 and 255.5.
+@overflow(wrap)
+priv fn cover_near(far: [f32], reach: f32, mut px: [u8]) {
+    let n = px.len()
+    let d = far[0..n]
+    for i in 0..n {
+        let c = reach - std.f32.sqrt(d[i])
+        c = if c < 0.0 { 0.0 } else if c > 1.0 { 1.0 } else { c }
+        let v = (c * 255.0 + 0.5).to_i32()
+        let old = px[i].to_i32()
+        px[i] = (if v > old { v } else { old }).to_u8()
+    }
+}
+
+/// Lowers each value to the square of the distance from a pixel to a line. `x`, `y` lead from the start of the line to the
+/// first pixel; `per` is 1 / the square of the line's length. The only whole number counts the pixels of a row.
+@overflow(wrap)
+priv fn near_row(mut row: [f32], x: f64, y: f64, dx: f64, dy: f64, per: f64) {
+    let (fx, fy, gx, gy, k) = (x.to_f32(), y.to_f32(), dx.to_f32(), dy.to_f32(), per.to_f32())
+    let i: u32 = 0
+    for v in mut row {
+        let px = fx + i.to_f32()
+        let t = (px * gx + fy * gy) * k
+        t = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t }
+        let ex = px - t * gx
+        let ey = fy - t * gy
+        let d = ex * ex + ey * ey
+        v = if d < v { d } else { v }
+        i += 1
+    }
+}

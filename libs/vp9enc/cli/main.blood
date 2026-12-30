@@ -1,0 +1,213 @@
+/// The bbvp9enc command.
+namespace vp9enc.cli
+
+priv const USAGE: str = """
+    bbvp9enc [--size WxH --fps N[/D]] [--quality Q | --bitrate B] [--speed S] [--gop N] [--sound FILE.opus]
+             [--tile-columns N] [--threads N] [--colour C] [--full-range] IN -o OUT
+        IN is raw 4:2:0 video with 8 bits, plain or as Y4M; - is the standard input. Y4M brings its size and frame rate along.
+        OUT ends with .webm, .mkv, .mp4 or .ivf; - is the standard output, as WebM.
+        --quality: from 1, very good and large, to 63; 32 if nothing is said.
+        --bitrate: bits per second to aim at, such as 2M or 800k.
+        --speed: from 0, slow and small, to 9; 5 if nothing is said.
+        --gop: the most pictures from one key picture to the next, 256 if nothing is said. New scenes begin with one anyway.
+        --sound: an Ogg Opus file that goes into the WebM file.
+        --tile-columns: from 0 to 6; the picture is cut into so many times two columns that decoders can work on side by side.
+        --colour: what the numbers stand for, 709, 601, 2020 or unknown, which is what the file says if nothing is said.
+        --full-range: samples use all values from 0 to 255. Y4M files can say that themselves.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        vp9enc.Bad { why } => {
+            if why != "" { std.sys.Stdio.eprintln("bbvp9enc: $why") }
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x > 0xFFFF_FFFF { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+/// A bit rate such as 5000000, 5000k or 5M.
+priv fn bits(s: str) -> u64 fails { Usage } {
+    if s.ends_with("k") { return number(s[0..s.len() - 1])? * 1000 }
+    if s.ends_with("M") { return number(s[0..s.len() - 1])? * 1_000_000 }
+    number(s)?
+}
+
+/// The matrix as the format numbers it.
+priv fn colour(s: str) -> u64 fails { Usage } { if s == "709" { 2 } else if s == "601" { 1 } else if s == "2020" { 5 } else if s == "unknown" { 0 } else { fail Usage {} } }
+
+/// What the command line says.
+priv struct Wish {
+    input: str = ""
+    output: str = ""
+    recon: str = ""
+    sound: str = ""
+    colours: Option<u64> = .None
+    full_range: bool = false
+    size: Option<(u64, u64)> = .None
+    fps: Option<(u64, u64)> = .None
+    quality: Option<u64> = .None
+    bitrate: Option<u64> = .None
+    speed: u64 = 5
+    gop: u64 = 256
+    threads: u64 = 0
+    tiles: Option<u64> = .None
+}
+
+priv fn Wish.read(args: Vec<str>) -> Wish fails { Usage } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--full-range" {
+            w.full_range = true
+            i += 1
+        } else if a == "-o" || a.starts_with("--") {
+            if i + 1 == args.len() { fail Usage {} }
+            let v = args[i + 1].clone()
+            if a == "-o" { w.output = v.clone() } else if a == "--size" { w.size = .Some(two(v, "x", false)?) } else if a == "--fps" { w.fps = .Some(two(v, "/", true)?) }
+            else if a == "--quality" { w.quality = .Some(number(v)?) } else if a == "--bitrate" { w.bitrate = .Some(bits(v)?) } else if a == "--speed" { w.speed = number(v)? } else if a == "--gop" { w.gop = number(v)? }
+            else if a == "--threads" { w.threads = number(v)? } else if a == "--recon" { w.recon = v.clone() } else if a == "--sound" { w.sound = v.clone() } else if a == "--colour" { w.colours = .Some(colour(v)?) } else if a == "--tile-columns" { w.tiles = .Some(number(v)?) }
+            else { fail Usage {} }
+            i += 2
+        } else {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            i += 1
+        }
+    }
+    if w.input == "" || w.output == "" || (w.quality is .Some(_) && w.bitrate is .Some(_)) { fail Usage {} }
+    w
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, vp9enc.Bad } {
+    let w = Wish.read(args)?
+    if w.threads == 0 { w.threads = std.tasks.Tasks.width() }
+    if w.input != "-" && w.input == w.output { fail vp9enc.Bad { why: "input and output are the same file" } }
+    let f = h264enc.Feed.open(w.input) catch { h264enc.Bad { why } => fail same(why) }
+    let r = try from_pipe(w, mut f)
+    f.close()
+    r?
+}
+
+/// What reading refused, as an error of this tool.
+priv fn same(why: str) -> vp9enc.Bad { vp9enc.Bad { why: why.clone() } }
+
+priv fn from_pipe(w: Wish, mut f: h264enc.Feed) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { vp9enc.Bad } {
+    let d = f.line() catch { h264enc.Bad { why } => fail same(why) }
+    let h = h264enc.Header {}
+    let y4m = h264enc.is_y4m(d)
+    if y4m { h = h264enc.Header.read(d) catch { h264enc.Bad { why } => fail same(why) } }
+    if w.size is .Some((a, b)) {
+        if y4m && (a != h.width || b != h.height) { fail vp9enc.Bad { why: "the file says that its size is ${h.width}x${h.height}" } }
+        h.width = a
+        h.height = b
+    }
+    if w.fps is .Some((a, b)) {
+        h.rate = a
+        h.per = b
+    }
+    if h.width == 0 { fail vp9enc.Bad { why: "plain video needs --size" } }
+    if h.rate == 0 || h.per == 0 { fail vp9enc.Bad { why: "--fps is needed" } }
+    f.pass(h.length)
+    let o = vp9enc.Options { width: h.width, height: h.height, rate: h.rate, per: h.per, quality: w.quality ?? 32, bitrate: w.bitrate, gop: w.gop, speed: w.speed, threads: w.threads, tile_cols: w.tiles, keep: w.recon != "",
+        colours: vp9enc.Colours { space: w.colours ?? 0, full_range: h.full_range || w.full_range },
+    }
+    encode(w, h, move o, mut f, y4m)?
+}
+
+/// Encodes everything with as many threads as were asked for.
+priv fn encode(w: Wish, h: h264enc.Header, move o: vp9enc.Options, mut f: h264enc.Feed, y4m: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { vp9enc.Bad } {
+    let size = o.size()?
+    let out = vp9enc.Output.open(w.output, vp9enc.Film { size, rate: o.rate, per: o.per, across: h.across, down: h.down, colours: o.colours }, w.sound)?
+    let recon: Option<std.os.Fd> = if w.recon == "" { .None } else { (try std.sys.Fs.open(w.recon, .ReadWriteCreateTrunc)).ok() }
+    let crew = vp9enc.Crew.new()
+    let e = vp9enc.Encoder.new(move o, size)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work(size) }) } }
+        let r = try pictures(mut e, crew, mut f, y4m, mut out, recon)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.close(crew)
+    crew.close()
+    if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // Also after a failure: what came before it can be played.
+    let s = try out.close()
+    r?
+    s?
+}
+
+priv fn pictures(mut e: vp9enc.Encoder, crew: vp9enc.Crew, mut f: h264enc.Feed, y4m: bool, mut out: vp9enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { vp9enc.Bad } {
+    let size = e.size.bytes()
+    let some = false
+    let wrong: Option<str> = .None
+    loop {
+        if y4m {
+            let head = f.line() catch { h264enc.Bad { why } => fail same(why) }
+            if head.is_empty() { break }
+            match try h264enc.after_frame_line(head, 0) {
+                .Ok(n) => f.pass(n),
+                .Err(h264enc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        let d = f.see(size) catch { h264enc.Bad { why } => fail same(why) }
+        if d.is_empty() && !y4m { break }
+        if d.len() < size {
+            if some { wrong = .Some("the last picture is not complete") }
+            break
+        }
+        e.push(crew, d[0..size])?
+        f.pass(size)
+        some = true
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    e.end(crew)
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail vp9enc.Bad { why: why.clone() } }
+    if !some { fail vp9enc.Bad { why: "the input has not even one picture" } }
+}
+
+priv fn write_ready(mut e: vp9enc.Encoder, crew: vp9enc.Crew, all: bool, mut out: vp9enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { vp9enc.Bad } {
+    while e.pull(crew, all) is .Some(p) {
+        out.add(p)?
+        if recon is .Some(fd) {
+            let b = std.bytes.Bytes.new()
+            e.look(p.id, mut b)
+            std.sys.Fs.write_all(fd, b) catch { x => fail vp9enc.said(x) }
+        }
+    }
+}

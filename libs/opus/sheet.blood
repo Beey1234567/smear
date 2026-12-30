@@ -1,0 +1,93 @@
+/// The work on a run of packets, from symbols to samples, in a form that can be handed from step to step.
+namespace opus
+
+/// How a bridge is joined to the sound: a change from it to the start of the frame, for frames of 2.5 ms a shorter one, or a
+/// change to it at the end.
+@derive(Copy, Eq)
+enum Joint { Start, Short, End }
+
+@derive(Copy)
+struct Join { joint: Joint, at: u64, bridge: u64 }
+
+pub struct Sheet {
+    /// The CELT layer at first, everything after [[Sheet.mix]]: 16-bit scale, not cut off at its ends.
+    pub left: Vec<f32> = []
+    pub right: Vec<f32> = []
+    /// Samples so far.
+    pub made: u64 = 0
+    steps: Vec<Step> = []
+    recipes: Vec<Recipe> = []
+    pulses: Vec<i16> = []
+    /// Middle and side of all steps, then left and right at twice the rate, with eight samples of before each.
+    voiced: Vec<i16> = []
+    double: Vec<i16> = []
+    /// How much of these is in use. They only grow, and are used again.
+    pulses_end: u64 = 0
+    voiced_end: u64 = 0
+    double_end: u64 = 0
+    /// Sound of 5 ms for changes of the mode, in two channels.
+    bridges: Vec<[f32; 480]> = []
+    joins: Vec<Join> = []
+}
+
+pub fn Sheet.clear(mut s: Sheet) {
+    s.made = 0
+    s.steps.clear()
+    s.recipes.clear()
+    s.pulses_end = 0
+    s.voiced_end = 0
+    s.double_end = 0
+    s.bridges.clear()
+    s.joins.clear()
+}
+
+/// Makes `v` at least `len` long.
+fn stretch<T: std.Clone>(mut v: Vec<T>, len: u64, x: T) { while v.len() < len { v.push(x.clone()) } }
+
+/// Makes room for `n` more samples, which start silent.
+fn Sheet.grow(mut s: Sheet, n: u64) -> u64 {
+    let at = s.made
+    s.made += n
+    stretch(mut s.left, s.made, 0.0)
+    stretch(mut s.right, s.made, 0.0)
+    std.slice.fill(mut s.left.items.slice_mut(at, s.made), 0.0)
+    std.slice.fill(mut s.right.items.slice_mut(at, s.made), 0.0)
+    at
+}
+
+/// Adds the SILK layer, whose samples are ready at twice the rate, and joins the bridges.
+@overflow(wrap)
+pub fn Sheet.mix(mut s: Sheet, t: Turns, outs: u64) {
+    let from: u64 = 0
+    for k in 0..s.steps.len() {
+        let p = s.steps[k]
+        let len = 5 * p.rate * (if p.ms == 10 { 2u64 } else { 4 })
+        let size = 8 + 2 * len
+        let l = s.double.view_of()[from..from + size]
+        if p.bridge {
+            interpolate(p.rate, l, len, mut s.bridges[p.at][0..240], 0, p.most)
+            if outs == 2 { interpolate(p.rate, s.double.view_of()[from + size..from + 2 * size], len, mut s.bridges[p.at][240..480], 0, p.most) }
+        } else {
+            interpolate(p.rate, l, len, mut s.left.items.slice_mut(p.at, p.at + p.most), 0, p.most)
+            if outs == 2 { interpolate(p.rate, s.double.view_of()[from + size..from + 2 * size], len, mut s.right.items.slice_mut(p.at, p.at + p.most), 0, p.most) }
+        }
+        from += size * outs
+    }
+    for k in 0..s.joins.len() {
+        let j = s.joins[k]
+        let at = j.at
+        if j.joint == .Start {
+            for i in 0..SHORT {
+                s.left[at + i] = s.bridges[j.bridge][i]
+                s.right[at + i] = s.bridges[j.bridge][240 + i]
+            }
+        }
+        let first: u64 = if j.joint == .Start { at + SHORT } else { at }
+        let source: u64 = if j.joint == .Short { 0 } else { SHORT }
+        for i in 0..SHORT {
+            let w = if j.joint == .End { 1.0 - t.power[i] } else { t.power[i] }
+            s.left[first + i] = w * s.left[first + i] + (1.0 - w) * s.bridges[j.bridge][source + i]
+            s.right[first + i] = w * s.right[first + i] + (1.0 - w) * s.bridges[j.bridge][240 + source + i]
+        }
+    }
+}

@@ -1,0 +1,121 @@
+/// Tests of films of every kind, raw video, subtitles, servers and the screen, as far as they need no ffmpeg.
+namespace dropin
+
+test "titles with simple marks come out in every form" {
+    let b = bits_of("<i>a</i> b\n<font color=\"#ff8000\">c</font>", false)?
+    assert written(b, .Srt) == "<i>a</i> b\r\n<font color=\"#ff8000\">c</font>"
+    assert written(b, .Vtt) == "<i>a</i> b\nc"
+    assert written(b, .Ass) == "{\\i1}a{\\i0} b\\N{\\c&H80FF&}c{\\c}"
+    // A sample of tx3g: length, text, and one record for the first letter.
+    let s = sample_of(b)?
+    assert s.view_of()[0..7] == [0u8, 5, 97, 32, 98, 10, 99]
+    assert s.len() == 7 + 22 && s[7 + 9] == 1 && s[7 + 13] == 1 && s[7 + 16] == 2
+}
+
+test "titles with anything else are left to ffmpeg" {
+    for t in ["", " a", "a ", "a\n\nb", "{\\an8}a", "a\\Nb", "<i>a", "a</i>", "<i>a<b>b</i></b>", "<br>a", "<font face=\"x\">a</font>", "<font color=\"red\">a</font>", "a <b", "a\tb\r"] { assert (try bits_of(t, false)).is_err() }
+    for t in ["a &amp; b", "<c.red>a</c>", "a > b", "<font color=\"#ff8000\">c</font>"] { assert (try bits_of(t, true)).is_err() }
+    assert (try sample_of(bits_of("<i>a <b>b</b></i>", false)?)).is_err()
+}
+
+test "times of titles" {
+    assert stamp(3_723_004, .Srt) == "01:02:03,004" && stamp(3_723_004, .Vtt) == "01:02:03.004" && stamp(62_004, .Vtt) == "01:02.004" && stamp(3_723_010, .Ass) == "1:02:03.01"
+    let one: Vec<Words> = [Words { from: 3989, to: 4324, bits: [.Words { text: "x" }] }]
+    // The begin and the length are rounded in ASS, not the end.
+    assert script_of(one, .Ass).0.ends_with("Dialogue: 0,0:00:03.99,0:00:04.33,Default,,0,0,0,,x\r\n")
+    assert script_of(one, .Srt).0 == "1\n00:00:03,989 --> 00:00:04,324\nx\n\n" && script_of(one, .Vtt).0 == "WEBVTT\n\n00:03.989 --> 00:04.324\nx\n"
+}
+
+test "titles become a track of MP4 with empty samples between them" {
+    let m = mp4.Movie { size: 0, brand: 0, timescale: 1000, head: std.bytes.Bytes.new() }
+    let all: Vec<Words> = [Words { from: 500, to: 900, bits: bits_of("a", false)? }, Words { from: 900, to: 1000, bits: bits_of("b", false)? }]
+    let (t, held) = add_track(mut m, Track { all, language: packed("eng")?, codec: .Srt }, true, 1)?
+    assert [p.duration for p in t.packets] == [500_000u64, 400_000, 100_000, 0] && [p.size for p in t.packets] == [2u64, 3, 3, 2] && held.len() == 10
+    assert m.tracks.len() == 1 && mp4.language(m.tracks[0].language) == "eng"
+    let over: Vec<Words> = [Words { from: 0, to: 900, bits: bits_of("a", false)? }, Words { from: 800, to: 1000, bits: bits_of("b", false)? }]
+    assert (try add_track(mut m, Track { all: over, language: 0, codec: .Srt }, true, 1)).is_err()
+    assert (try packed("en")).is_err() && (try packed("ENG")).is_err()
+}
+
+test "the first bytes of VP9 tell size, depth and colours" {
+    // Mark 2, profile 0, no repetition, key picture, shown, not resilient; the code; BT.709 in the narrow range; 320x180.
+    let l = Looks.of_vp9([0x82, 0x49, 0x83, 0x42, 0x40, 0x13, 0xF0, 0x0B, 0x30, 0, 0, 0])?
+    assert l.width == 320 && l.height == 180 && l.matrix == 1 && l.full == .Some(false) && l.samples == "yuv420p" && l.depth()? == (8, false)
+    assert (try Looks.of_vp9([0u8; 12])).is_err() && (try Looks.of_vp9([])).is_err()
+    for n in 0..40u64 {
+        let d: Vec<u8> = Vec.filled(n, 0x0A)
+        let _ = try Looks.of_av1(d)
+    }
+}
+
+test "the step of a film in Matroska is one of the usual rates" {
+    assert step_of(41_708_333) == (1001, 24000) && step_of(33_366_666) == (1001, 30000) && step_of(40_000_000) == (1, 25) && step_of(33_333_333) == (33_333_333, 1_000_000_000)
+}
+
+test "samples of ten bits become pixels" {
+    let s = Sheet { w: 2, h: 2, grain: .Planar, depth: 10 }
+    assert s.rare() && s.bytes() == 12
+    let src = std.bytes.Bytes.new()
+    for v in [64u64, 940, 504, 64, 512, 512] { src.push_u16_le(v.to_u16()) }
+    let p = Press.new(s, Finish { paper: .Plain, w: 2, h: 2, pixels: .Bgra })?
+    let out = std.bytes.Bytes.new()
+    provide { std.tasks.PoolTasks } { p.make(src.view_of(), mut out)? }
+    assert out.view_of() == [0u8, 0, 0, 255, 255, 255, 255, 255, 128, 128, 128, 255, 0, 0, 0, 255]
+    let own = Press.new(s, Finish { paper: .Plain, w: 2, h: 2, framed: true })?
+    provide { std.tasks.PoolTasks } { own.make(src.view_of(), mut out)? }
+    assert out.len() == 18
+    assert out.view_of()[0..6] == b"FRAME\n"
+    assert out.view_of()[6..] == src.view_of()
+    assert Finish { paper: .Plain, w: 2, h: 2, framed: true }.each(s) == 18
+}
+
+test "parts of a file on a server are asked for together when the gaps are small" {
+    assert joined_parts([(900_000, 10), (0, 100), (50_000, 100)], 1_000_000) == [(0u64, 50_100u64), (900_000, 10)]
+    // Beyond the end nothing is asked for.
+    assert joined_parts([(90, 100), (200, 5)], 100) == [(90u64, 10u64)]
+    let many: Vec<(u64, u64)> = [(i * 300_000, 1000) for i in 0..100u64]
+    assert joined_parts(many, 100_000_000).len() == 1
+}
+
+test "addresses that are odd go to ffmpeg" {
+    provide { std.sys.Host } {
+        check_address("http://127.0.0.1:8123/a.mp4?x=1")?
+        for a in ["http://me:secret@host/a.mp4", "http://host/a b.mp4", "http://host/ä.mp4", "http://host/a|b"] { assert (try check_address(a)).is_err() }
+    }
+}
+
+test "a place on the screen" {
+    let c = Command.read(line("-f x11grab -framerate 30 -video_size 640x360 -draw_mouse 0 -i :0.0+100,50 -frames:v 1 o.png"))?
+    let s = Spot.take(mut c.inputs[0])?
+    assert s.name == ":0.0" && s.x == 100 && s.y == 50 && s.size == .Some((640, 360)) && s.rate.n == 30 && !s.pointer
+    let d = Command.read(line("-f x11grab -i :0+x -frames:v 1 o.png"))?
+    assert (try Spot.take(mut d.inputs[0])).is_err()
+}
+
+test "subtitles are taken along only when somebody says how" {
+    let kinds: Vec<Vec<Kind>> = [[.Video, .Audio, .Text]]
+    let c = Command.read(line("-i a.mp4 -c copy o.mp4"))?
+    assert choose_with(mut c.outputs[0], kinds, false)?.len() == 2
+    assert choose_with(mut c.outputs[0], kinds, true)?.len() == 3
+    let d = Command.read(line("-i a.mp4 -map 0:s:0 -c copy o.mp4"))?
+    assert choose_with(mut d.outputs[0], kinds, false)? == [Stream { input: 0, number: 2 }]
+    assert (try choose(mut d.outputs[0], kinds)).is_err()
+    let e = Command.read(line("-i a.mp4 -c copy -c:s mov_text -metadata:s:s:1 language=fra o.mp4"))?
+    assert languages_of(mut e.outputs[0], 2)? == [Option<str>.None, .Some("fra")]
+}
+
+test "the shape of a pixel follows the size of the picture" {
+    // As ffmpeg writes them for the same sizes.
+    assert new_pixel([1, 1], 640, 426, 100, 67) == [1072u64, 1065]
+    assert new_pixel([300, 300], 320, 200, 100, 63) == [126u64, 125]
+    assert new_pixel([0, 0], 640, 426, 100, 67) == [0u64, 0]
+    let big = new_pixel([1, 1], 1919, 1079, 1277, 719)
+    assert big == [1379761u64, 1377883]
+    assert near_fraction((big[0], big[1]), 65535) == (24245, 24212)
+    assert near_fraction((2, 4), 65535) == (1, 2)
+    let s = Sheet { w: 2, h: 2, grain: .Rgb }
+    let p = Press.new(s, Finish { paper: .Png, w: 2, h: 2, pixel: [224, 225] })?
+    let out = std.bytes.Bytes.new()
+    provide { std.tasks.PoolTasks } { p.make([0u8; 12], mut out)? }
+    assert std.bytes.eq(out.view_of()[33..54], b"\x00\x00\x00\x09pHYs\x00\x00\x00\xE0\x00\x00\x00\xE1\x00\xCC\x43\xFF\x1D")
+}

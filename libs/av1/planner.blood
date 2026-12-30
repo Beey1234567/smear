@@ -1,0 +1,249 @@
+/// Reads the headers of a stream in order and settles everything that follows from them: which pictures a frame needs, which
+/// pictures are kept, and what is shown when. What takes time is left to jobs.
+namespace av1
+
+/// A frame to decode.
+pub struct Job {
+    pub id: u64
+    priv frame: Frame
+    priv own: std.sync.Shared<Picture>
+    /// The pictures it refers to, by reference; none at all for a frame that needs no others.
+    priv refs: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+    /// Where the data of each tile begins and ends.
+    priv tiles: Vec<u64> = []
+    /// The frame's number, for messages.
+    priv number: u64
+    /// The same picture with film grain, when it is shown at once.
+    priv noisy: Option<std.sync.Shared<Picture>> = .None
+    priv grain: Grain = Grain {}
+    /// Only adds film grain to the only reference, a picture that was decoded before.
+    priv only_grain: bool = false
+}
+
+/// A picture to show.
+pub struct Shown {
+    priv picture: std.sync.Shared<Picture>
+    /// Its frame. When `grain` is on, grain still has to be added.
+    priv frame: Option<Frame>
+    /// How many frames come before this in the stream: all of them have to be right for this to be shown.
+    priv after: u64
+    priv grain: Grain
+    priv depth: u64
+    priv time: Option<i64>
+}
+
+pub struct Planner {
+    priv sequence: Option<Sequence> = .None
+    /// What the eight slots hold.
+    priv known: Vec<Option<Header>> = [.None, .None, .None, .None, .None, .None, .None, .None]
+    priv slots: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+    /// The frame whose tiles are being collected.
+    priv header: Option<Header> = .None
+    priv tiles: Vec<u64> = []
+    /// How many jobs there were, and how many of them were frames.
+    priv count: u64 = 0
+    priv frames: u64 = 0
+    pub jobs: Vec<Job> = Vec.new_linear()
+    pub shows: Vec<Shown> = Vec.new_linear()
+    /// With layers only the last picture of a temporal unit is shown; it waits here until the unit is over.
+    priv waiting: Vec<Shown> = Vec.new_linear()
+}
+
+pub fn Planner.new() -> Planner {
+    let p = Planner {}
+    for _ in 0..8 { p.slots.push_linear(.None) }
+    p
+}
+
+/// How many frames may be decoded at once, so that they need about a gigabyte at most: this matters only for pictures much larger than 4K.
+pub fn Planner.most_ahead(p: Planner) -> u64 {
+    let .Some(s) = p.sequence else { return 4 }
+    std.num.max(1_000_000_000 / (std.num.min(s.wide * s.high, MOST_SAMPLES) * if s.depth > 8 { 3 } else { 2 }), 4)
+}
+
+pub fn Job.close(move j: Job, s: Shelf) {
+    let Job { own, refs, noisy, .. } = move j
+    s.drop_picture(move own)
+    if move noisy is .Some(h) { s.drop_picture(move h) }
+    refs.drain_with { move r => if move r is .Some(h) { s.drop_picture(move h) } }
+}
+
+pub fn Shown.close(move x: Shown, s: Shelf) {
+    let Shown { picture, .. } = move x
+    s.drop_picture(move picture)
+}
+
+pub fn Planner.close(move p: Planner, s: Shelf) {
+    let Planner { slots, jobs, shows, waiting, .. } = move p
+    slots.drain_with { move r => if move r is .Some(h) { s.drop_picture(move h) } }
+    jobs.drain_with { move j => j.close(s) }
+    shows.drain_with { move x => x.close(s) }
+    waiting.drain_with { move x => x.close(s) }
+}
+
+/// Takes one unit of the stream (open_bitstream_unit).
+pub fn Planner.take(mut p: Planner, d: [u8], x: Obu, shelf: Shelf) fails { Bad } {
+    if x.fresh { p.end_unit() }
+    if x.kind == 8 { fail Bad { why: "lists of tiles (large scale tile coding) are not supported" } }
+    if x.kind == 1 {
+        let r = Reader.new(x.from, x.to)
+        let s = Sequence.read(d, mut r)?
+        if p.header is .Some(_) { fail Bad { why: "tiles of a frame are missing" } }
+        p.sequence = .Some(s)
+        return
+    }
+    if x.kind != 3 && x.kind != 4 && x.kind != 6 && x.kind != 7 { return }
+    let .Some(s) = p.sequence else { fail Bad { why: "the stream has a frame before its first sequence header" } }
+    if s.layers != 0 && x.layered && (s.layers >> x.temporal & 1 == 0 || s.layers >> (x.spatial + 8) & 1 == 0) { return }
+    let r = Reader.new(x.from, x.to)
+    if x.kind == 7 { return }
+    if x.kind == 3 || x.kind == 6 {
+        if p.header is .Some(_) {
+            // A copy of the header that is there already.
+            if x.kind == 3 { return }
+            fail Bad { why: "tiles of a frame are missing" }
+        }
+        match read_header(d, mut r, s, x.temporal, x.spatial, mut p.known)? {
+            .Again { slot } => {
+                if x.kind == 6 { fail Bad { why: "the stream is damaged: tiles for a picture that is only shown again" } }
+                p.again(s, slot, x.moment, shelf)?
+                return
+            }
+            .Frame { header } => {
+                p.header = .Some(header.clone())
+                p.tiles.clear()
+            }
+        }
+        if x.kind == 3 { return }
+        r.align()
+    }
+    p.group(d, mut r, x)?
+    let all = if p.header is .Some(h) { p.tiles.len() == 2 * h.tile_cols * h.tile_rows } else { false }
+    if all { p.finish(s, x.moment, shelf)? }
+}
+
+/// tile_group_obu (5.11.1).
+priv fn Planner.group(mut p: Planner, d: [u8], mut r: Reader, x: Obu) fails { Bad } {
+    let .Some(h) = p.header else { fail Bad { why: "the stream has tiles without a frame" } }
+    let all = h.tile_cols * h.tile_rows
+    let (from, to) = (0u64, all - 1)
+    if all > 1 {
+        if r.flag(d)? {
+            from = r.bits(d, h.tile_bits)?
+            to = r.bits(d, h.tile_bits)?
+        }
+    }
+    if from * 2 != p.tiles.len() || to < from || to >= all { fail Bad { why: "tiles of a frame are missing" } }
+    r.align()
+    let at = r.at / 8
+    for i in from..to + 1 {
+        let size: u64 = 0
+        if i == to {
+            size = x.to - at
+        } else {
+            if h.size_bytes > x.to - at { fail Bad { why: CUT_OFF } }
+            for k in 0..h.size_bytes { size |= d[at + k].to_u64() << (8 * k) }
+            size += 1
+            at += h.size_bytes
+        }
+        if size == 0 || size > x.to - at { fail Bad { why: "a tile is longer than its data" } }
+        p.tiles.push(at)
+        p.tiles.push(at + size)
+        at += size
+    }
+}
+
+/// All tiles of the frame are there: makes a job of it and updates the slots (7.20).
+priv fn Planner.finish(mut p: Planner, s: Sequence, m: Moment, shelf: Shelf) fails { Bad } {
+    let taken = std.mem.take(mut p.header)
+    let .Some(h) = move taken else { return }
+    let shape = Shape { wide: h.full, high: h.high, deep: s.depth > 8, grey: s.grey }
+    let own = std.sync.Shared.new(Picture.new(p.count, shape))
+    let refs = Vec.new_linear<Option<std.sync.Shared<Picture>>>()
+    let fits = true
+    if !h.intra {
+        for i in 0..7 {
+            let r: Option<std.sync.Shared<Picture>> = if p.slots[h.refs[i]] is .Some(k) { .Some(k.share()) } else { .None }
+            if r is .Some(k) { k.with { q => if q.shape.deep != shape.deep || q.shape.grey != shape.grey { fits = false } } } else { fits = false }
+            refs.push_linear(move r)
+        }
+    }
+    for i in 0..8u64 {
+        if h.refresh >> i & 1 == 0 { continue }
+        let old = std.mem.replace(mut p.slots[i], .Some(own.share()))
+        if move old is .Some(k) { shelf.drop_picture(move k) }
+        p.known[i] = .Some(h.clone())
+    }
+    let tiles = std.mem.take(mut p.tiles)
+    let j = Job { id: p.count, number: p.frames, frame: Frame { s, h: h.clone() }, own: own.share(), refs: move refs, tiles: move tiles }
+    let shown: Option<Shown> = if h.show && h.grain.on && s.layers == 0 && !m.hidden {
+        let n = std.sync.Shared.new(Picture.new(p.count, shape))
+        let none = std.mem.replace(mut j.noisy, .Some(n.share()))
+        if move none is .Some(k) { shelf.drop_picture(move k) }
+        j.grain = h.grain
+        .Some(Shown { picture: move n, frame: .None, after: 0, grain: Grain {}, depth: s.depth, time: m.time })
+    } else if h.show {
+        .Some(Shown { picture: own.share(), frame: .Some(j.frame.clone()), after: 0, grain: h.grain, depth: s.depth, time: m.time })
+    } else {
+        .None
+    }
+    shelf.drop_picture(move own)
+    p.jobs.push_linear(move j)
+    p.count += 1
+    p.frames += 1
+    if move shown is .Some(x) { p.show(move x, s, m, shelf) }
+    if !fits { fail Bad { why: "a frame refers to a picture of another kind" } }
+}
+
+/// Shows the picture in a slot again; a key frame then takes all slots (7.21).
+priv fn Planner.again(mut p: Planner, s: Sequence, slot: u64, m: Moment, shelf: Shelf) fails { Bad } {
+    let share: Option<std.sync.Shared<Picture>> = if p.slots[slot] is .Some(k) { .Some(k.share()) } else { .None }
+    let .Some(h) = move share else { fail Bad { why: MISSING } }
+    let known: Option<Header> = p.known[slot].clone()
+    let .Some(k) = move known else {
+        shelf.drop_picture(move h)
+        fail Bad { why: MISSING }
+    }
+    if k.kind == KEY {
+        for i in 0..8u64 {
+            if i == slot { continue }
+            let old = std.mem.replace(mut p.slots[i], .Some(h.share()))
+            if move old is .Some(q) { shelf.drop_picture(move q) }
+            p.known[i] = .Some(k.clone())
+        }
+    }
+    p.show(Shown { picture: move h, frame: .Some(Frame { s, h: k.clone() }), after: 0, grain: k.grain, depth: s.depth, time: m.time }, s, m, shelf)
+}
+
+priv fn Planner.show(mut p: Planner, move x: Shown, s: Sequence, m: Moment, shelf: Shelf) {
+    if m.hidden {
+        x.close(shelf)
+        return
+    }
+    if s.layers == 0 {
+        p.give(move x)
+        return
+    }
+    while (try p.waiting.pop_linear()).ok() is .Some(old) { old.close(shelf) }
+    p.waiting.push_linear(move x)
+}
+
+/// A temporal unit is over.
+pub fn Planner.end_unit(mut p: Planner) { while (try p.waiting.pop_linear()).ok() is .Some(x) { p.give(move x) } }
+
+/// Puts a picture into the list, after a job that adds its film grain, if it still needs one.
+priv fn Planner.give(mut p: Planner, move x: Shown) {
+    if x.grain.on {
+        let frame: Option<Frame> = std.mem.take(mut x.frame)
+        if move frame is .Some(f) {
+            let own = std.sync.Shared.new(Picture.new(p.count, x.picture.with { q => q.shape }))
+            let old = std.mem.replace(mut x.picture, own.share())
+            let refs = Vec.new_linear<Option<std.sync.Shared<Picture>>>()
+            refs.push_linear(.Some(move old))
+            p.jobs.push_linear(Job { id: p.count, number: p.frames, frame: move f, own: move own, refs: move refs, grain: x.grain, only_grain: true })
+            p.count += 1
+        }
+    }
+    x.after = p.count
+    p.shows.push_linear(move x)
+}

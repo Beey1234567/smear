@@ -1,0 +1,314 @@
+/// From the pixels of a screen or a camera to planar 4:2:0 with 8 bits, as the encoder takes it.
+namespace capture
+
+/// How red, green and blue become luma and colour differences: whole numbers times 2^15, for blue, red and green. Written out for
+/// samples from 16 to 235 and 240 (Rec. ITU-R BT.709 and BT.601), see [[Mixer.of]].
+@derive(Copy)
+pub struct Mixer {
+    /// Blue and red by turns, and green and nothing by turns, as [[std.simd.i16x16.madd]] takes them.
+    luma: [i16; 3]
+    cb: [i16; 3]
+    cr: [i16; 3]
+}
+
+/// The factors for BT.709, or for BT.601. They are rounded so that those of luma add up to 219/255 and the others to nothing: then grey
+/// stays exactly grey.
+pub fn Mixer.of(hd: bool) -> Mixer {
+    let (kr, kb): (f64, f64) = if hd { (0.2126, 0.0722) } else { (0.299, 0.114) }
+    let one: f64 = 32768.0
+    let (y, c): (f64, f64) = (219.0 / 255.0, 224.0 / 255.0)
+    let blue = (kb * y * one).round().to_i64()
+    let red = (kr * y * one).round().to_i64()
+    let all = (y * one).round().to_i64()
+    let half = (0.5 * c * one).round().to_i64()
+    let cb_red = (-kr / (2.0 * (1.0 - kb)) * c * one).round().to_i64()
+    let cr_blue = (-kb / (2.0 * (1.0 - kr)) * c * one).round().to_i64()
+    Mixer {
+        luma: [blue.to_i16(), red.to_i16(), (all - blue - red).to_i16()],
+        cb: [half.to_i16(), cb_red.to_i16(), (0 - half - cb_red).to_i16()],
+        cr: [cr_blue.to_i16(), half.to_i16(), (0 - half - cr_blue).to_i16()],
+    }
+}
+
+/// Luma of one pixel, and colour differences from the sums over four pixels: what [[Mixer.rows]] must give.
+pub fn Mixer.luma_of(m: Mixer, b: i64, g: i64, r: i64) -> i64 {
+    (m.luma[0].to_i64() * b + m.luma[1].to_i64() * r + m.luma[2].to_i64() * g + (16 << 15) + (1 << 14)) >> 15
+}
+
+pub fn Mixer.tint_of(m: Mixer, b: i64, g: i64, r: i64) -> (i64, i64) {
+    let more: i64 = (128 << 17) + (1 << 16)
+    ((m.cb[0].to_i64() * b + m.cb[1].to_i64() * r + m.cb[2].to_i64() * g + more) >> 17, (m.cr[0].to_i64() * b + m.cr[1].to_i64() * r + m.cr[2].to_i64() * g + more) >> 17)
+}
+
+/// The two factors that go with a pair, eight times.
+@inline(always)
+priv fn pair(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
+
+@inline(always)
+priv fn words(v: simd<u32, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn dwords(v: simd<i16, 16>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn unsigned(v: simd<i32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// Every fourth byte of a vector half, from the first, second, third and last on.
+priv const BY_FOUR: [u8; 32] = [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+/// The same with the two in the middle of each four changed.
+priv const BY_FOUR_CROSSED: [u8; 32] = [0, 8, 4, 12, 1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15, 0, 8, 4, 12, 1, 9, 5, 13, 2, 10, 6, 14, 3, 11, 7, 15]
+/// Of each eight bytes, the two pairs in the middle change places.
+priv const PAIRS: [u8; 32] = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15, 0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+
+/// Four vectors of numbers from 0 to 255 as bytes in their order.
+@inline(always)
+priv fn gather(v: [simd<u32, 8>; 4], order: [u8; 32]) -> simd<u8, 32> {
+    let mixed = v[0] | (v[1] << std.simd.u32x8.splat(8)) | (v[2] << std.simd.u32x8.splat(16)) | (v[3] << std.simd.u32x8.splat(24))
+    let t: [u8; 32] = [0; 32]
+    mixed.store(mut t, 0)
+    std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(order)).store(mut t, 0)
+    let q = std.simd.u32x8.load(t, 0).to_array()
+    std.simd.u32x8.from_array([q[0], q[4], q[1], q[5], q[2], q[6], q[3], q[7]]).store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Converts 32 pixels of two rows, at `at` in `a` and `b`. Without overflow checks: a factor is below 2^15, samples are at most 255 and sums of
+/// four at most 1020, and the factors of a result with the same sign add up to less than 2^15; so every sum stays below 2^26.
+@inline(always)
+@overflow(wrap)
+priv fn Mixer.block(m: Mixer, a: [u8], b: [u8], at: u64, mut y0: [u8; 32], mut y1: [u8; 32], mut uv: [u8; 32]) {
+    let low = std.simd.u32x8.splat(0xFF00FF)
+    let eight = std.simd.u32x8.splat(8)
+    let shift = std.simd.i32x8.splat(15)
+    let base = std.simd.i32x8.splat((16 << 15) + (1 << 14))
+    let (l1, l2) = (pair(m.luma[0], m.luma[1]), pair(m.luma[2], 0))
+    let zero = std.simd.u32x8.splat(0)
+    let (first, second) = ([zero, zero, zero, zero], [zero, zero, zero, zero])
+    let (blue_red, green) = ([zero, zero, zero, zero], [zero, zero, zero, zero])
+    for k in 0..4u64 {
+        let p = std.simd.u32x8.load(a, at + 32 * k)
+        let q = std.simd.u32x8.load(b, at + 32 * k)
+        let (p1, p2) = (words(p & low), words((p >> eight) & low))
+        let (q1, q2) = (words(q & low), words((q >> eight) & low))
+        first[k] = unsigned((p1.madd(l1) + p2.madd(l2) + base) >> shift)
+        second[k] = unsigned((q1.madd(l1) + q2.madd(l2) + base) >> shift)
+        blue_red[k] = dwords(p1.wrapping_add(q1))
+        green[k] = dwords(p2.wrapping_add(q2))
+    }
+    gather(first, BY_FOUR).store(mut y0, 0)
+    gather(second, BY_FOUR).store(mut y1, 0)
+    let shift = std.simd.i32x8.splat(17)
+    let base = std.simd.i32x8.splat((128 << 17) + (1 << 16))
+    let r = [zero, zero, zero, zero]
+    for k in 0..2u64 {
+        let s1 = words(neighbours(blue_red[2 * k], blue_red[2 * k + 1]))
+        let s2 = words(neighbours(green[2 * k], green[2 * k + 1]))
+        r[k] = unsigned((s1.madd(pair(m.cb[0], m.cb[1])) + s2.madd(pair(m.cb[2], 0)) + base) >> shift)
+        r[k + 2] = unsigned((s1.madd(pair(m.cr[0], m.cr[1])) + s2.madd(pair(m.cr[2], 0)) + base) >> shift)
+    }
+    gather(r, BY_FOUR_CROSSED).swizzle(std.simd.u8x32.from_array(PAIRS)).store(mut uv, 0)
+}
+
+/// Sums of neighbouring numbers: 0 and 1 of p, 0 and 1 of q, 2 and 3 of p and so on. Each number is two of 16 bits that do not overflow.
+@inline(always)
+@overflow(wrap)
+priv fn neighbours(p: simd<u32, 8>, q: simd<u32, 8>) -> simd<u32, 8> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let even = std.simd.u32x8.from_array([a[0], b[0], a[2], b[2], a[4], b[4], a[6], b[6]])
+    let odd = std.simd.u32x8.from_array([a[1], b[1], a[3], b[3], a[5], b[5], a[7], b[7]])
+    even + odd
+}
+
+/// Where the rows of a picture go in planar 4:2:0.
+@derive(Copy)
+pub struct Place { pub y0: u64, pub y1: u64, pub u: u64, pub v: u64 }
+
+/// The place of rows `row` and `row + 1` in a picture of this size; both are even.
+pub fn Place.of(width: u64, height: u64, row: u64) -> Place {
+    let luma = width * height
+    Place { y0: row * width, y1: (row + 1) * width, u: luma + row / 2 * (width / 2), v: luma + luma / 4 + row / 2 * (width / 2) }
+}
+
+/// Converts two rows of `n` pixels, stored as blue, green, red and an unused byte. `n` is even.
+@inline(never)
+pub fn Mixer.rows(m: Mixer, a: [u8], b: [u8], n: u64, mut out: [u8], to: Place) {
+    let (y0, y1, uv): ([u8; 32], [u8; 32], [u8; 32]) = ([0; 32], [0; 32], [0; 32])
+    let x: u64 = 0
+    while x + 32 <= n {
+        m.block(a, b, 4 * x, mut y0, mut y1, mut uv)
+        std.simd.u8x32.load(y0, 0).store(mut out, to.y0 + x)
+        std.simd.u8x32.load(y1, 0).store(mut out, to.y1 + x)
+        std.simd.u8x16.load(uv, 0).store(mut out, to.u + x / 2)
+        std.simd.u8x16.load(uv, 16).store(mut out, to.v + x / 2)
+        x += 32
+    }
+    if x < n {
+        let (c, d): ([u8; 128], [u8; 128]) = ([0; 128], [0; 128])
+        let k = 4 * (n - x)
+        let _ = std.slice.copy_bytes(mut c[0..k], a[4 * x..4 * n])
+        let _ = std.slice.copy_bytes(mut d[0..k], b[4 * x..4 * n])
+        m.block(c, d, 0, mut y0, mut y1, mut uv)
+        for i in 0..n - x {
+            out[to.y0 + x + i] = y0[i]
+            out[to.y1 + x + i] = y1[i]
+        }
+        for i in 0..(n - x) / 2 {
+            out[to.u + x / 2 + i] = uv[i]
+            out[to.v + x / 2 + i] = uv[16 + i]
+        }
+    }
+}
+
+/// Draws the part of the pointer that lies in row `y` of the screen over pixels `from` up to `from + row.len() / 4` of that row.
+pub fn Pointer.draw(p: Pointer, y: i64, from: i64, mut row: [u8]) {
+    let line = y - p.y
+    if line < 0 || line >= p.height.to_i64() { return }
+    let n = (row.len() / 4).to_i64()
+    for i in 0..p.width.to_i64() {
+        let x = p.x + i - from
+        if x < 0 || x >= n { continue }
+        let s = 4 * (line * p.width.to_i64() + i).to_u64()
+        let opaque = p.pixels[s + 3].to_u64()
+        if opaque == 0 { continue }
+        for c in 0..3u64 {
+            let t = 4 * x.to_u64() + c
+            row[t] = std.num.min(p.pixels[s + c].to_u64() + (row[t].to_u64() * (255 - opaque) + 127) / 255, 255).to_u8()
+        }
+    }
+}
+
+/// How the pictures of a camera are stored, by the names that V4L2 has for them.
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Luma and colour differences by turns, 4:2:2.
+    Yuyv
+    Uyvy
+    /// A plane of luma, and one with both colour differences by turns.
+    Nv12
+    Nv21
+    /// Three planes, Cb or Cr first.
+    Yu12
+    Yv12
+    /// Blue, green, red and an unused byte.
+    Bgrx
+    /// Red, green, blue; or blue, green, red.
+    Rgb
+    Bgr
+    /// Luma only.
+    Grey
+    /// Every picture a JPEG image.
+    Jpeg
+}
+
+/// All kinds with their codes of four letters.
+pub const KINDS: [(str, Kind); 14] = [
+    ("YU12", .Yu12), ("NV12", .Nv12), ("YV12", .Yv12), ("NV21", .Nv21), ("YUYV", .Yuyv), ("UYVY", .Uyvy), ("MJPG", .Jpeg), ("JPEG", .Jpeg),
+    ("XR24", .Bgrx), ("AR24", .Bgrx), ("BGR4", .Bgrx), ("RGB3", .Rgb), ("BGR3", .Bgr), ("GREY", .Grey),
+]
+
+/// The bytes that a row must have at least, and those of a picture whose rows are `line` bytes apart.
+pub fn Kind.row(k: Kind, width: u64) -> u64 {
+    match k {
+        .Yuyv | .Uyvy => width * 2
+        .Bgrx => width * 4
+        .Rgb | .Bgr => width * 3
+        .Nv12 | .Nv21 | .Yu12 | .Yv12 | .Grey | .Jpeg => width
+    }
+}
+
+pub fn Kind.size(k: Kind, line: u64, height: u64) -> u64 {
+    match k {
+        .Nv12 | .Nv21 | .Yu12 | .Yv12 => line * height + line * height / 2
+        _ => line * height
+    }
+}
+
+/// Converts a picture of a camera whose rows are `line` bytes apart. `out` gets planar 4:2:0. Fails if there are too few bytes. JPEG images
+/// have a way of their own, [[unpack]].
+pub fn Kind.convert(k: Kind, m: Mixer, d: [u8], line: u64, width: u64, height: u64, mut out: [u8]) fails { Bad } {
+    if line < k.row(width) || d.len() < k.size(line, height) || out.len() != width * height * 3 / 2 || width % 2 != 0 || height % 2 != 0 {
+        fail Bad { why: "a picture of the camera is not complete" }
+    }
+    let luma = width * height
+    let (cb, cr) = (luma, luma + luma / 4)
+    let half = width / 2
+    match k {
+        .Yu12 | .Yv12 => {
+            for y in 0..height { let _ = std.slice.copy_bytes(mut out[y * width..(y + 1) * width], d[y * line..y * line + width]) }
+            // The rows of the other planes are half as far apart.
+            let first = line * height
+            let second = first + line / 2 * (height / 2)
+            let (u, v) = if k == .Yu12 { (first, second) } else { (second, first) }
+            for y in 0..height / 2 {
+                let _ = std.slice.copy_bytes(mut out[cb + y * half..cb + (y + 1) * half], d[u + y * (line / 2)..u + y * (line / 2) + half])
+                let _ = std.slice.copy_bytes(mut out[cr + y * half..cr + (y + 1) * half], d[v + y * (line / 2)..v + y * (line / 2) + half])
+            }
+        }
+        .Nv12 | .Nv21 => {
+            for y in 0..height { let _ = std.slice.copy_bytes(mut out[y * width..(y + 1) * width], d[y * line..y * line + width]) }
+            let (u, v): (u64, u64) = if k == .Nv12 { (0, 1) } else { (1, 0) }
+            for y in 0..height / 2 {
+                let row = d[line * (height + y)..line * (height + y) + width]
+                for x in 0..half {
+                    out[cb + y * half + x] = row[2 * x + u]
+                    out[cr + y * half + x] = row[2 * x + v]
+                }
+            }
+        }
+        .Yuyv | .Uyvy => {
+            let (l, c): (u64, u64) = if k == .Yuyv { (0, 1) } else { (1, 0) }
+            for y in 0..height {
+                let row = d[y * line..y * line + 2 * width]
+                let to = y * width
+                for x in 0..width { out[to + x] = row[2 * x + l] }
+            }
+            for y in 0..height / 2 {
+                let a = d[2 * y * line..2 * y * line + 2 * width]
+                let b = d[(2 * y + 1) * line..(2 * y + 1) * line + 2 * width]
+                for x in 0..half {
+                    out[cb + y * half + x] = ((a[4 * x + c].to_u32() + b[4 * x + c].to_u32() + 1) >> 1).to_u8()
+                    out[cr + y * half + x] = ((a[4 * x + c + 2].to_u32() + b[4 * x + c + 2].to_u32() + 1) >> 1).to_u8()
+                }
+            }
+        }
+        .Bgrx => {
+            for y in 0..height / 2 {
+                let at = 2 * y * line
+                m.rows(d[at..at + 4 * width], d[at + line..at + line + 4 * width], width, mut out, Place.of(width, height, 2 * y))
+            }
+        }
+        .Rgb | .Bgr => {
+            let (r, b): (u64, u64) = if k == .Rgb { (0, 2) } else { (2, 0) }
+            let two: [Vec<u8>; 2] = [Vec.zeroed_u8(4 * width), Vec.zeroed_u8(4 * width)]
+            for y in 0..height / 2 {
+                for i in 0..2u64 {
+                    let row = d[(2 * y + i) * line..(2 * y + i) * line + 3 * width]
+                    for x in 0..width {
+                        two[i][4 * x] = row[3 * x + b]
+                        two[i][4 * x + 1] = row[3 * x + 1]
+                        two[i][4 * x + 2] = row[3 * x + r]
+                    }
+                }
+                m.rows(two[0], two[1], width, mut out, Place.of(width, height, 2 * y))
+            }
+        }
+        .Grey => {
+            for y in 0..height { let _ = std.slice.copy_bytes(mut out[y * width..(y + 1) * width], d[y * line..y * line + width]) }
+            for i in luma..out.len() { out[i] = 128 }
+        }
+        .Jpeg => fail Bad { why: "a JPEG image is not converted here" }
+    }
+}

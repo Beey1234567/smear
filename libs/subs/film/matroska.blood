@@ -1,0 +1,25 @@
+/// Subtitles of Matroska and WebM (RFC 9559 and "Matroska Media Container Codec Specifications", "Subtitle Codecs").
+namespace subs.film
+
+fn matroska_tracks(f: mkv.File) -> Vec<Track> {
+    let out: Vec<Track> = []
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        if t.kind != mkv.TITLES { continue }
+        let codec = if t.codec_id == "S_ASS" { "ass" } else if t.codec_id == "S_SSA" { "ssa" } else if t.codec_id == "S_TEXT/ASCII" { "subrip" } else if t.codec_id.starts_with("D_WEBVTT/") { "webvtt" } else if t.codec_id == "S_TEXT/USF" { "usf" } else if t.codec_id == "S_HDMV/TEXTST" { "hdmv_text_subtitle" } else { mkv.codec_name(t) }
+        let kind: Kind = if mkv.is_text(t) { .Text } else if t.codec_id == "S_HDMV/PGS" || t.codec_id == "S_VOBSUB" { .Pictures } else { .Other }
+        out.push(Track {
+            index: i, id: t.number, codec: move codec, kind, language: if t.language == "" { "und" } else { t.language.clone() }, name: t.name.clone(),
+            main: t.main, forced: t.forced, closed: t.closed.clone(),
+        })
+    }
+    out
+}
+
+/// When the first picture or sound is shown, on the clock of the file.
+fn beginning(f: mkv.File) -> i64 fails { mp4.Bad } {
+    let first: Option<i64> = .None
+    for t in f.tracks { if t.first is .Some(x) { first = .Some(std.num.min(x, first ?? x)) } }
+    // A sound that begins before zero does so because its decoder drops the start.
+    std.num.max(mkv.nanos(first ?? 0, f.tick)?, 0)
+}

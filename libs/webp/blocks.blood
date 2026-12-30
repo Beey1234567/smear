@@ -1,0 +1,174 @@
+/// The transforms of VP8 with vectors, four blocks of 4x4 side by side: lane b * 4 + x is column x of block b.
+///
+/// RFC 6386 gives only the way back (section 14); the way there is its transpose, scaled so that both together change nothing.
+/// Differences of samples are at most 255 in size, and no sum below leaves 16 bits, see [[forward]].
+namespace webp
+
+@inline(always)
+pub fn words(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The upper halves of the products of 16 bit numbers, one by one. The compiler makes one instruction of the loop.
+@inline(always)
+@overflow(wrap)
+pub fn high(v: simd<i16, 16>, k: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    let b = k.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16u64 { r[i] = ((a[i].to_i32() * b[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// x * sqrt(2) * cos(pi / 8) and x * sqrt(2) * sin(pi / 8), rounded as section 14.4 says. 35468 is 65536 - 30068.
+@inline(always)
+@overflow(wrap)
+priv fn cos_part(v: simd<i16, 16>) -> simd<i16, 16> { v + high(v, words(20091)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sin_part(v: simd<i16, 16>) -> simd<i16, 16> { v + high(v, words(-30068)) }
+
+priv const GAP: u8 = 128
+
+/// Turns the four blocks. The shuffles are written out here: as functions they are not always put in the place of their call, and
+/// this is the busiest place of the writer.
+@inline(always)
+pub fn turn(r: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let t: [u8; 128] = [0; 128]
+    for i in 0..4u64 { r[i].store(mut t, i * 32) }
+    // Numbers of two vectors by turns: from their low halves, and from their high halves.
+    let (l0, l1) = (std.simd.u8x16.from_array([0, 1, GAP, GAP, 2, 3, GAP, GAP, 4, 5, GAP, GAP, 6, 7, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, 0, 1, GAP, GAP, 2, 3, GAP, GAP, 4, 5, GAP, GAP, 6, 7]))
+    let (h0, h1) = (std.simd.u8x16.from_array([8, 9, GAP, GAP, 10, 11, GAP, GAP, 12, 13, GAP, GAP, 14, 15, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, 8, 9, GAP, GAP, 10, 11, GAP, GAP, 12, 13, GAP, GAP, 14, 15]))
+    // The same with pairs of numbers.
+    let (m0, m1) = (std.simd.u8x16.from_array([0, 1, 2, 3, GAP, GAP, GAP, GAP, 4, 5, 6, 7, GAP, GAP, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, GAP, GAP, 0, 1, 2, 3, GAP, GAP, GAP, GAP, 4, 5, 6, 7]))
+    let (n0, n1) = (std.simd.u8x16.from_array([8, 9, 10, 11, GAP, GAP, GAP, GAP, 12, 13, 14, 15, GAP, GAP, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, GAP, GAP, 8, 9, 10, 11, GAP, GAP, GAP, GAP, 12, 13, 14, 15]))
+    // The low halves of two vectors side by side, and the high ones.
+    let (p0, p1) = (std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, GAP, GAP, GAP, GAP, GAP, GAP, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, GAP, GAP, GAP, GAP, GAP, GAP, 0, 1, 2, 3, 4, 5, 6, 7]))
+    let (q0, q1) = (std.simd.u8x16.from_array([8, 9, 10, 11, 12, 13, 14, 15, GAP, GAP, GAP, GAP, GAP, GAP, GAP, GAP]), std.simd.u8x16.from_array([GAP, GAP, GAP, GAP, GAP, GAP, GAP, GAP, 8, 9, 10, 11, 12, 13, 14, 15]))
+    let o: [u8; 128] = [0; 128]
+    for h in 0..2u64 {
+        let k = h * 16
+        let (a, b) = (std.simd.u8x16.load(t, k), std.simd.u8x16.load(t, 32 + k))
+        let (c, d) = (std.simd.u8x16.load(t, 64 + k), std.simd.u8x16.load(t, 96 + k))
+        let (e, f) = (a.swizzle(l0) | b.swizzle(l1), c.swizzle(l0) | d.swizzle(l1))
+        let (g, i) = (a.swizzle(h0) | b.swizzle(h1), c.swizzle(h0) | d.swizzle(h1))
+        let (p, q) = (e.swizzle(m0) | f.swizzle(m1), e.swizzle(n0) | f.swizzle(n1))
+        let (s, u) = (g.swizzle(m0) | i.swizzle(m1), g.swizzle(n0) | i.swizzle(n1))
+        (p.swizzle(p0) | s.swizzle(p1)).store(mut o, k)
+        (p.swizzle(q0) | s.swizzle(q1)).store(mut o, 32 + k)
+        (q.swizzle(p0) | u.swizzle(p1)).store(mut o, 64 + k)
+        (q.swizzle(q0) | u.swizzle(q1)).store(mut o, 96 + k)
+    }
+    [std.simd.i16x16.load(o, 0), std.simd.i16x16.load(o, 32), std.simd.i16x16.load(o, 64), std.simd.i16x16.load(o, 96)]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn forward_pass(x: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let (a, b) = (x[0] + x[3], x[1] + x[2])
+    let (c, d) = (x[1] - x[2], x[0] - x[3])
+    [a + b, cos_part(d) + sin_part(c), a - b, sin_part(d) - cos_part(c)]
+}
+
+/// Coefficients of four blocks from the rows of differences; the rows of the result are those of the coefficients.
+/// Differences are taken 8 times, for more exact products: the first coefficient is then at most 16 * 255 * 8 = 32640, all
+/// others are smaller. In the end half of the sum is wanted, so 16 has to be divided out.
+@inline(always)
+@overflow(wrap)
+pub fn forward(rows: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let three = words(3)
+    let t = turn([rows[0] << three, rows[1] << three, rows[2] << three, rows[3] << three])
+    let v = forward_pass(turn(forward_pass(t)))
+    let four = words(4)
+    // Adding 8 to 32640 fits as well.
+    let half = words(8)
+    [(v[0] + half) >> four, (v[1] + half) >> four, (v[2] + half) >> four, (v[3] + half) >> four]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn back_pass(x: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let (a, b) = (x[0] + x[2], x[0] - x[2])
+    let c = sin_part(x[1]) - cos_part(x[3])
+    let d = cos_part(x[1]) + sin_part(x[3])
+    [a + d, b + c, b - c, a - d]
+}
+
+/// The way back: rows of differences from rows of coefficients, exactly as section 14.4 does it.
+@inline(always)
+@overflow(wrap)
+pub fn back(v: [simd<i16, 16>; 4]) -> [simd<i16, 16>; 4] {
+    let t = turn(back_pass(v))
+    t[0] = t[0] + words(4)
+    let r = turn(back_pass(t))
+    let three = words(3)
+    [r[0] >> three, r[1] >> three, r[2] >> three, r[3] >> three]
+}
+
+/// The Walsh-Hadamard transform of the first coefficients of sixteen blocks, scaled for [[walsh_back]].
+@overflow(wrap)
+pub fn walsh(v: [i16; 16]) -> [i16; 16] {
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let k = i * 4
+        let (a, b) = (v[k].to_i32() + v[k + 3].to_i32(), v[k + 1].to_i32() + v[k + 2].to_i32())
+        let (c, d) = (v[k + 1].to_i32() - v[k + 2].to_i32(), v[k].to_i32() - v[k + 3].to_i32())
+        t[k] = a + b
+        t[k + 1] = c + d
+        t[k + 2] = a - b
+        t[k + 3] = d - c
+    }
+    let r: [i16; 16] = [0; 16]
+    for i in 0..4u64 {
+        let (a, b) = (t[i] + t[12 + i], t[4 + i] + t[8 + i])
+        let (c, d) = (t[4 + i] - t[8 + i], t[i] - t[12 + i])
+        r[i] = ((a + b + 1) >> 1).to_i16()
+        r[4 + i] = ((c + d + 1) >> 1).to_i16()
+        r[8 + i] = ((a - b + 1) >> 1).to_i16()
+        r[12 + i] = ((d - c + 1) >> 1).to_i16()
+    }
+    r
+}
+
+/// Steps for the sixteen places of a block, and what quantizing needs: 65536 / step, and what is added before.
+@derive(Copy)
+pub struct Scale { step: [i16; 16], part: [i16; 16], more: [i16; 16] }
+
+/// `dc_round` and `ac_round` say how much of a step is added before it is cut off, in 1/256.
+@overflow(wrap)
+pub fn Scale.of(dc: i32, ac: i32, dc_round: i32, ac_round: i32) -> Scale {
+    let s = Scale { step: [ac.to_i16(); 16], part: [(65536 / ac).to_i16(); 16], more: [((ac * ac_round) >> 8).to_i16(); 16] }
+    s.step[0] = dc.to_i16()
+    s.part[0] = (65536 / dc).to_i16()
+    s.more[0] = ((dc * dc_round) >> 8).to_i16()
+    s
+}
+
+/// One row of a scale for four blocks.
+@inline(always)
+priv fn row_of_four(v: [i16; 16], y: u64) -> simd<i16, 16> {
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16u64 { r[i] = v[y * 4 + (i & 3)] }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The rows of a scale for four blocks.
+@derive(Copy)
+pub struct Wide { step: [simd<i16, 16>; 4], part: [simd<i16, 16>; 4], more: [simd<i16, 16>; 4] }
+
+pub fn Scale.wide(s: Scale) -> Wide {
+    Wide {
+        step: [row_of_four(s.step, 0), row_of_four(s.step, 1), row_of_four(s.step, 2), row_of_four(s.step, 3)],
+        part: [row_of_four(s.part, 0), row_of_four(s.part, 1), row_of_four(s.part, 2), row_of_four(s.part, 3)],
+        more: [row_of_four(s.more, 0), row_of_four(s.more, 1), row_of_four(s.more, 2), row_of_four(s.more, 3)],
+    }
+}
+
+/// Levels from coefficients. A step is at least 4, so a part is at most 16384, and a coefficient with what is added stays below
+/// 2^14 + 157: the product is what is wanted, up to a rounding that no reader notices.
+@inline(always)
+@overflow(wrap)
+pub fn levels_of(v: simd<i16, 16>, part: simd<i16, 16>, more: simd<i16, 16>) -> simd<i16, 16> {
+    let sign = v >> words(15)
+    let size = (v ^ sign) - sign
+    (high(size + more, part) ^ sign) - sign
+}

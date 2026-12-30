@@ -1,0 +1,423 @@
+/// One-pass loudnorm. Work in 100 ms steps on the input, then apply the gain and limit peaks
+/// on the interpolated 192 kHz signal. Only the gain history grows with the duration.
+namespace dropin
+
+const NORM_RATE: u64 = 192000
+const HOP: u64 = NORM_RATE / 10
+const MS: u64 = NORM_RATE / 1000
+const SLICE: u64 = MS / 4
+const ATTACK: u64 = 10 * MS / SLICE
+const RELEASE: u64 = 100 * MS / SLICE
+
+@derive(Copy)
+pub struct Norm { target: f64 = -24.0, range: f64 = 7.0, peak: f64 = -2.0 }
+
+fn norm_settings(value: str) -> Norm fails { Hand } {
+    let n = Norm {}
+    if value == "" { return n }
+    for field in value.split(":") {
+        let (key, v) = split_at(field, "=")
+        if key == "linear" && (v == "true" || v == "false") { continue }
+        let b: [u8] = v
+        if b.is_empty() || b.len() > 24 { fail hand("loudnorm option '$field'") }
+        for c in b { if (c < '0' || c > '9') && c != '.' && c != '-' { fail hand("loudnorm option '$field'") } }
+        let x = std.num.parse_f64(v) catch { _ => fail hand("loudnorm option '$field'") }
+        if (key == "I" || key == "i") && x >= -70.0 && x <= -5.0 { n.target = x }
+        else if (key == "LRA" || key == "lra") && x >= 1.0 && x <= 50.0 { n.range = x }
+        else if (key == "TP" || key == "tp") && x >= -9.0 && x <= 0.0 { n.peak = x }
+        else { fail hand("loudnorm option '$field'") }
+    }
+    n
+}
+
+/// R128 integrated loudness of a growing prefix. Each bin represents 0.1 LU.
+/// Absolute gating happens on entry. The relative gate follows the running mean.
+priv struct Histogram { count: Vec<u64>, energy: Vec<f64>, sum: f64 = 0.0, blocks: u64 = 0 }
+
+priv fn Histogram.new() -> Histogram {
+    let e: Vec<f64> = []
+    for i in 0..1000u64 { e.push(loud.energy(-69.95 + i.to_f64() * 0.1)) }
+    Histogram { count: Vec.filled(e.len(), 0), energy: move e }
+}
+
+priv fn Histogram.add(mut h: Histogram, mean: f64) {
+    if mean < loud.energy(-70.0) { return }
+    let i = std.num.min(((loud.lufs(mean) + 70.0) * 10.0).to_u64(), h.count.len() - 1)
+    h.count[i] += 1
+    h.sum = h.sum + h.energy[i]
+    h.blocks += 1
+}
+
+priv fn Histogram.gated(h: Histogram) -> (f64, f64) {
+    if h.blocks == 0 { return (loud.energy(-70.0), -70.0) }
+    let gate = h.sum / h.blocks.to_f64() * 0.1
+    let sum = h.sum
+    let blocks = h.blocks
+    for j in 0..h.energy.len() {
+        if h.energy[j] >= gate { break }
+        sum = sum - h.energy[j] * h.count[j].to_f64()
+        blocks -= h.count[j]
+    }
+    (gate, loud.lufs(sum / blocks.to_f64()))
+}
+
+priv fn recent(e: [f64], end: u64, count: u64) -> f64 {
+    let sum = 0.0
+    for i in end - count..end { sum = sum + e[i] }
+    sum / count.to_f64()
+}
+
+/// The first three seconds set the initial gain. Each following step compares the
+/// three-second short-term loudness with the gated integral so far. Inside the requested
+/// range the integral controls gain. Outside it the short-term value pulls it back.
+priv fn norm_gains(n: Norm, e: [f64], total: u64) -> Vec<f32> {
+    let weights: Vec<f64> = []
+    let sum = 0.0
+    for i in 0..21u64 {
+        let x = (i.to_f64() - 10.0) / 3.5
+        let w = std.f64.exp(-0.5 * x * x)
+        weights.push(w)
+        sum = sum + w
+    }
+    for w in mut weights { w = w / sum }
+    let heard: Vec<f64> = []
+    let h = Histogram.new()
+    let raw: Vec<f64> = []
+    let started = false
+    let quiet = loud.energy(-70.0)
+    for j in 4..e.len() + 1 {
+        h.add(recent(e, j, 4))
+        if j < 30 { continue }
+        let short = recent(e, j, 30)
+        if j == 30 {
+            started = short >= quiet
+            raw.push(if started { loud.from_db(n.target - loud.lufs(short)) } else { 1.0 })
+            continue
+        }
+        let (gate, level) = h.gated()
+        let g = raw[raw.len() - 1]
+        if !started {
+            // On an initially silent track, ease the gain up until the output
+            // reaches the target. Include silence before the first sound.
+            let k = j - 30
+            let old = smoothed(raw, weights, k)
+            let new = smoothed(raw, weights, k + 1)
+            let gain = old * 0.6 + new * 0.4
+            heard.push(e[k] * gain * gain)
+            if short >= quiet { g = g * 1.0058 }
+            if heard.len() >= 30 && recent(heard, heard.len(), 30) >= loud.energy(n.target) { started = true }
+        }
+        if started && short >= gate && short >= quiet {
+            let s = loud.lufs(short)
+            let half = n.range * 0.5
+            g = loud.from_db(n.target - s + std.f64.max(-half, std.f64.min(half, s - level)))
+        }
+        raw.push(g)
+    }
+    // Short files use a single gain, subsequently capped to fit the highest peak.
+    if raw.is_empty() {
+        if h.blocks == 0 { return [1.0e20] }
+        let (_, level) = h.gated()
+        return [loud.from_db(n.target - level).to_f32()]
+    }
+    // A Gaussian with sigma 350 ms, applied in amplitude. The three-second input
+    // lookahead is partly spent smoothing and delaying the control signal.
+    let gains: Vec<f32> = []
+    let extra: u64 = if total % HOP == 0 { 0 } else { 1 }
+    for k in 0..raw.len() + 2 + extra { gains.push(smoothed(raw, weights, k).to_f32()) }
+    gains
+}
+
+priv fn smoothed(raw: [f64], weights: [f64], k: u64) -> f64 {
+    let v = 0.0
+    for i in 0..21u64 {
+        let at = if k + i < 31 { 0 } else { k + i - 31 }
+        v = v + raw[at] * weights[i]
+    }
+    v
+}
+
+/// A straight ramp in amplitude. Use the absolute position for every sample so rounding
+/// is independent of where a worker started.
+priv fn norm_ramp(mut x: [f32], start: f32, end: f32, offset: u64, span: u64) {
+    let step = (end - start) / span.to_f32()
+    for i in 0..x.len() { x[i] = x[i] * (start + (offset + i).to_f32() * step) }
+}
+
+priv fn apply_gains(mut x: [f32], first: u64, gains: [f32], hold: u64) {
+    let i: u64 = 0
+    let delay = 10 * MS
+    while i < x.len() {
+        let pos = first + i
+        if pos >= hold {
+            let g = gains[gains.len() - 1]
+            for k in i..x.len() { x[k] = x[k] * g }
+            break
+        }
+        if pos < delay {
+            let end = std.num.min(delay - first, x.len())
+            for k in i..end { x[k] = x[k] * gains[0] }
+            i = end
+            continue
+        }
+        let j = (pos - delay) / HOP
+        let offset = (pos - delay) % HOP
+        let end = std.num.min(std.num.min(hold - first, x.len()), i + HOP - offset)
+        norm_ramp(mut x[i..end], gains[j], gains[j + 1], offset, HOP)
+        i = end
+    }
+}
+
+/// Analyse after interpolation, so both the meter and the limiter see intersample
+/// peaks and the roll-off near Nyquist. K-weight eight two-hop stretches together.
+/// The preceding hop lets the filters settle by over 200 dB.
+const BATCH: u64 = loud.LANES * 2 * HOP
+
+priv struct Survey { block: u64, energy: Vec<f64>, peaks: Vec<f32> }
+
+priv fn survey(c: loud.Curve, block: u64, planes: Vec<Vec<f32>>, gap: u64, count: u64, mut lanes: Vec<f64>) -> Survey {
+    let energy: Vec<f64> = Vec.filled(count / HOP, 0.0)
+    let peaks: Vec<f32> = Vec.filled((count + SLICE - 1) / SLICE, 0.0)
+    for x in planes {
+        let memory = loud.Memory.empty()
+        for t in 0..3u64 {
+            for lane in 0..loud.LANES {
+                let j = lane * 2 + t
+                let at = j * HOP + gap
+                if at < HOP || at > gap + count {
+                    for i in 0..HOP { lanes[i * loud.LANES + lane] = 0.0 }
+                } else {
+                    for i in 0..HOP { lanes[i * loud.LANES + lane] = x[at - HOP + i].to_f64() + 1.0e-30 }
+                }
+            }
+            let e = loud.filter(c, lanes, mut memory)
+            if t > 0 {
+                for lane in 0..loud.LANES {
+                    let j = lane * 2 + t - 1
+                    if j < energy.len() { energy[j] = energy[j] + e[lane] / HOP.to_f64() }
+                }
+            }
+        }
+        for i in 0..peaks.len() {
+            let v = peaks[i]
+            for j in i * SLICE..std.num.min((i + 1) * SLICE, count) { v = std.f32.max(v, x[j + gap].abs()) }
+            peaks[i] = v
+        }
+    }
+    Survey { block, energy, peaks }
+}
+
+priv struct Envelope { gains: Vec<f32>, hold: u64, limit: Vec<f32>, onset: f32 = 1.0 }
+
+priv fn gain_at(gains: [f32], hold: u64, pos: u64) -> f32 {
+    if pos >= hold { return gains[gains.len() - 1] }
+    if pos <= 10 * MS { return gains[0] }
+    let t = pos - 10 * MS
+    let j = t / HOP
+    gains[j] + (gains[j + 1] - gains[j]) * (t % HOP).to_f32() / HOP.to_f32()
+}
+
+priv fn release(mut limit: Vec<f32>, last: u64, low: f32) {
+    let end = std.num.min(limit.len(), last + 1 + RELEASE)
+    for j in last + 1..end { limit[j] = low + (1.0 - low) * (j - last - 1).to_f32() / RELEASE.to_f32() }
+}
+
+/// Both channels follow the same gain. A peak attacks over 10 ms and releases over
+/// 100 ms. A second peak during the release keeps the reduction in force, or deepens
+/// it. Bound both ends of each 0.25 ms interval to keep every sample within the ceiling.
+priv fn envelope(n: Norm, energy: [f64], peaks: [f32], total: u64) -> Envelope fails { Hand } {
+    for v in peaks { if !(v <= 1.0e9) { fail hand("loudnorm sample over 180 dB") } }
+    for v in energy { if !(v <= 1.0e19) { fail hand("invalid loudnorm energy") } }
+    let gains = norm_gains(n, energy, total)
+    let top = loud.from_db(n.peak).to_f32()
+    if gains.len() == 1 {
+        let p: f32 = 0.0
+        for v in peaks { p = std.f32.max(p, v) }
+        gains[0] = if p == 0.0 { 1.0 } else { std.f32.min(gains[0], top / p) }
+        return Envelope { gains, hold: 0, limit: [] }
+    }
+    let hold = total - 29 * HOP
+    // A peak already inside the lookahead when the file starts cannot have a
+    // preceding attack. The first lookahead is attenuated before the limiter starts.
+    let initial: f32 = 0.0
+    for i in 0..ATTACK { initial = std.f32.max(initial, peaks[i] * gains[0]) }
+    let onset: f32 = if initial > top { top / initial } else { 1.0 }
+    let limit: Vec<f32> = []
+    let last: u64 = 0
+    let low: f32 = 1.0
+    let at_hold: f32 = 1.0
+    let left = gains[0]
+    for i in 0..peaks.len() {
+        let right = gain_at(gains, hold, (i + 1) * SLICE)
+        let high = std.f32.max(left, right)
+        if i * SLICE < hold && (i + 1) * SLICE >= hold {
+            high = std.f32.max(high, gain_at(gains, hold, hold - 1))
+            if !limit.is_empty() && i <= last + RELEASE { at_hold = low }
+        }
+        left = right
+        let peak = if i == 0 { initial } else if i < ATTACK { 0.0 } else { peaks[i] * high }
+        if peak <= top { continue }
+        let g = top / peak
+        if limit.is_empty() || i > last + RELEASE {
+            if limit.is_empty() { limit = Vec.filled(peaks.len() + 1, 1.0) }
+            else { release(mut limit, last, low) }
+            for j in 0..std.num.min(i + 1, ATTACK) {
+                limit[i - j] = std.f32.min(limit[i - j], g + (1.0 - g) * j.to_f32() / ATTACK.to_f32())
+            }
+            low = g
+            at_hold = 1.0
+        } else {
+            // The reference can hard-clip a sustained overload across its final
+            // flush. Let it handle that case if limiting instead would cost >0.5 dB.
+            if at_hold < 1.0 && i * SLICE >= hold + HOP && g < at_hold * 0.94406 {
+                fail hand("sustained overload through the loudnorm tail")
+            }
+            let end = std.f32.min(low, g)
+            for j in last + 1..i { limit[j] = low + (end - low) * (j - last - 1).to_f32() / (i - last - 1).to_f32() }
+            low = end
+        }
+        limit[i] = low
+        limit[i + 1] = low
+        last = i
+    }
+    if !limit.is_empty() { release(mut limit, last, low) }
+    Envelope { gains, hold, limit, onset }
+}
+
+priv fn render(curve: Envelope, start: u64, mut x: [f32]) {
+    apply_gains(mut x, start, curve.gains, curve.hold)
+    if curve.limit.is_empty() { return }
+    if start == 0 && curve.onset < 1.0 {
+        for j in 0..10 * MS { x[j] = x[j] * curve.onset }
+    }
+    let base = start / SLICE
+    for i in 0..(x.len() + SLICE - 1) / SLICE {
+        let a = curve.limit[base + i]
+        let b = curve.limit[base + i + 1]
+        if a == 1.0 && b == 1.0 { continue }
+        let end = std.num.min((i + 1) * SLICE, x.len())
+        norm_ramp(mut x[i * SLICE..end], a, b, 0, SLICE)
+    }
+}
+
+priv struct NormPlan {
+    wav: resample.Wav, to: resample.Format, shape: resample.Shape,
+    filter: resample.Filter<f32>, meter: loud.Curve, total: u64,
+}
+
+priv struct NormWorker {
+    lanes: Vec<f64>, parts: Vec<Survey>,
+    raw: std.bytes.Bytes, made: std.bytes.Bytes, plane: Vec<f32>, out: Vec<Vec<f32>>,
+    room: resample.Room<f32>, line: Vec<f32>, failed: bool = false,
+}
+
+priv fn NormWorker.new(p: NormPlan) -> NormWorker {
+    let span = std.num.min(p.total, BATCH + HOP)
+    let (lo, hi) = p.shape.span(0, span)
+    let len = (hi - lo).to_u64() + 2
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..p.to.channels { out.push(Vec.filled(span, 0.0)) }
+    NormWorker {
+        lanes: Vec.filled(HOP * loud.LANES, 0.0), parts: [],
+        raw: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), plane: Vec.filled(len, 0.0),
+        out: move out, room: resample.new_room<f32>(p.shape, len), line: Vec.filled(p.shape.taps, 0.0),
+    }
+}
+
+priv fn norm_block(p: NormPlan, input: std.os.Fd, output: std.os.Fd, header: u64, start: u64, curve: Envelope, mut w: NormWorker) -> bool needs { std.sys.Fs } {
+    let measure = curve.gains.is_empty()
+    let first = if measure && start > 0 { start - HOP } else { start }
+    let stop = std.num.min(start + BATCH, p.total)
+    let count = stop - first
+    let (lo, hi) = p.shape.span(first, count)
+    let len = (hi - lo).to_u64()
+    let from = if lo < 0 { 0 } else { lo.to_u64() }
+    let to = std.num.min(p.wav.frames, hi.to_u64())
+    let gap = (from.to_i64() - lo).to_u64()
+    let size = p.wav.f.frame()
+    resample.read_piece(input, p.wav.data_at + from * size, (to - from) * size, mut w.raw) catch { _ => return false }
+    if w.raw.len() != (to - from) * size { return false }
+    let n = gap + to - from
+    for ch in 0..p.to.channels {
+        let g: [f64; 2] = if ch == 0 { [1.0, 0.0] } else { [0.0, 1.0] }
+        resample.mix_in<f32>(p.wav.f, w.raw.view_of(), g[0..p.to.channels], mut w.plane.items.slice_mut(gap, n))
+        // Mirror the signal at the ends of the file.
+        for i in 0..gap { w.plane[i] = w.plane[2 * gap - i] }
+        for i in n..len { w.plane[i] = w.plane[2 * n - 1 - i] }
+        resample.run<f32, resample.F8>(p.shape, p.filter, first, mut w.plane.items.slice_mut(0, len), mut w.out[ch].items.slice_mut(0, count), mut w.room, mut w.line)
+    }
+    if measure {
+        let part = survey(p.meter, start / BATCH, w.out, start - first, stop - start, mut w.lanes)
+        w.parts.push(move part)
+        return true
+    }
+    for x in mut w.out { render(curve, start, mut x.items.slice_mut(0, count)) }
+    let bytes = (stop - start) * p.to.frame()
+    w.made.resize(bytes, 0)
+    for ch in 0..p.to.channels {
+        resample.put<f32>(p.to, w.out[ch].view_of()[start - first..stop - first], ch, start, false, mut w.made.slice_mut(0, bytes))
+    }
+    let done: u64 = 0
+    while done < bytes {
+        let wrote = std.sys.Fs.write_at(output, header + start * p.to.frame() + done, w.made.view_of()[done..]) catch { _ => return false }
+        if wrote == 0 { return false }
+        done += wrote
+    }
+    true
+}
+
+fn normalize(m: Middle, n: Norm, g: Goal, path: str) -> Middle needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let f = m.wav.f
+    if m.wav.frames < 64 { fail hand("too few samples for loudnorm") }
+    let input = std.sys.Fs.open(m.path, .Read) catch { _ => fail hand("cannot read the input to loudnorm") }
+    defer std.sys.Fs.close_quiet(move input)
+    let width = std.tasks.Tasks.width()
+    let grade = resample.Grade { reach: 16.0, beta: 9.0, halving: 118.0 }
+    let shape = resample.Shape.new(f.rate, NORM_RATE, grade)
+    let filter = resample.interpolator<f32>(shape, grade)
+    let total = shape.count(m.wav.frames)
+    let target: resample.Kind = match g.depth { 16 => .S16, 24 => .S24, _ => .F32 }
+    let to = resample.Format { rate: NORM_RATE, channels: f.channels, kind: target, mask: f.mask }
+    if total * to.frame() >= 4_000_000_000 { fail hand("loudnorm output would exceed the WAV size limit") }
+    let p = NormPlan { wav: m.wav, to, shape: move shape, filter: move filter, meter: loud.bilinear_curve(NORM_RATE), total }
+    let output = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { _ => fail hand("cannot open the loudnorm output") }
+    defer std.sys.Fs.close_quiet(move output)
+    let (head, tail) = resample.wav_header(to, total, false, true)
+    std.sys.Fs.write_all(output, head) catch { _ => fail hand("cannot write the loudnorm header") }
+    let blocks = (total + BATCH - 1) / BATCH
+    let workers: Vec<NormWorker> = []
+    for _ in 0..std.num.min(blocks, width) { workers.push(NormWorker.new(p)) }
+    let empty = Envelope { gains: [], hold: 0, limit: [] }
+    process_norm(p, input, output, head.len(), empty, mut workers)?
+    let order: Vec<(u64, u64)> = Vec.filled(blocks, (0, 0))
+    for i in 0..workers.len() {
+        for j in 0..workers[i].parts.len() { order[workers[i].parts[j].block] = (i, j) }
+    }
+    let energy: Vec<f64> = []
+    let peaks: Vec<f32> = []
+    for a in order {
+        for e in workers[a.0].parts[a.1].energy { energy.push(e) }
+        for v in workers[a.0].parts[a.1].peaks { peaks.push(v) }
+    }
+    for w in mut workers { w.parts.clear() }
+    let curve = envelope(n, energy, peaks, total)?
+    process_norm(p, input, output, head.len(), curve, mut workers)?
+    if !tail.is_empty() {
+        let wrote = std.sys.Fs.write_at(output, head.len() + total * to.frame(), tail) catch { _ => fail hand("cannot finish loudnorm output") }
+        if wrote != tail.len() { fail hand("short write on loudnorm output") }
+    }
+    Middle { path: path.clone(), wav: resample.Wav { f: to, data_at: head.len(), frames: total } }
+}
+
+priv fn process_norm(p: NormPlan, input: std.os.Fd, output: std.os.Fd, header: u64, curve: Envelope, mut workers: Vec<NormWorker>) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let blocks = (p.total + BATCH - 1) / BATCH
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= blocks { break }
+            if !norm_block(p, input, output, header, i * BATCH, curve, mut w[0]) { w[0].failed = true; break }
+        }
+    }
+    for w in workers { if w.failed { fail hand("cannot read or write loudnorm samples") } }
+}

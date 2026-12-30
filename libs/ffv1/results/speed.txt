@@ -1,0 +1,136 @@
+encode crowd_run_10_422: 3.72 times as fast as [ffmpeg -slices 30]
+  bbffv1                                       0.579 s (0.533 to 0.668), cpu 2.18 s, 59 MB, 140947000 bytes
+  ffmpeg -slices 30                            2.154 s (2.100 to 2.263), cpu 7.29 s, 408 MB, 140819568 bytes
+  ffmpeg -slices 16 -coder 2                   2.205 s (2.105 to 2.327), cpu 7.28 s, 406 MB, 139496042 bytes
+  ffmpeg -slices 16 -threads 4                 2.172 s (2.142 to 2.625), cpu 7.18 s, 398 MB, 139496042 bytes
+decode own file crowd_run_10_422: 2.21 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.120 s (1.067 to 1.212), cpu 4.34 s, 71 MB
+  ffmpeg -threads 5                            2.479 s (2.380 to 2.912), cpu 8.89 s, 124 MB
+  ffmpeg -threads 8                            2.477 s (2.344 to 2.616), cpu 8.84 s, 161 MB
+  ffmpeg -threads 4 -thread_type slice         2.588 s (2.471 to 2.767), cpu 8.96 s, 80 MB
+decode ffmpeg's archive file crowd_run_10_422: 2.21 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.037 s (0.968 to 1.280), cpu 3.93 s, 71 MB
+  ffmpeg -threads 5                            2.318 s (2.160 to 2.529), cpu 8.21 s, 127 MB
+  ffmpeg -threads 8                            2.288 s (2.160 to 2.426), cpu 8.20 s, 164 MB
+  ffmpeg -threads 4 -thread_type slice         2.367 s (2.294 to 2.666), cpu 8.21 s, 78 MB
+decode ffmpeg's default file crowd_run_10_422: 1.19 times as fast as [ffmpeg -threads 4 -thread_type slice]
+  bbffv1                                       1.964 s (1.890 to 2.253), cpu 7.20 s, 96 MB
+  ffmpeg -threads 5                            2.391 s (2.352 to 2.494), cpu 8.00 s, 117 MB
+  ffmpeg -threads 8                            2.397 s (2.315 to 2.439), cpu 8.11 s, 150 MB
+  ffmpeg -threads 4 -thread_type slice         2.340 s (2.237 to 2.452), cpu 8.12 s, 77 MB
+encode crowd_run_8_420: 2.50 times as fast as [ffmpeg -slices 4 -threads 4]
+  bbffv1                                       0.656 s (0.607 to 0.701), cpu 2.54 s, 30 MB, 166562821 bytes
+  ffmpeg -slices 4 -threads 4                  1.637 s (1.570 to 1.715), cpu 4.94 s, 374 MB, 165292504 bytes
+  ffmpeg -slices 4 -threads 8                  1.668 s (1.590 to 1.824), cpu 5.03 s, 374 MB, 165292504 bytes
+  ffmpeg -slices 9 -threads 8                  1.664 s (1.624 to 1.758), cpu 4.95 s, 377 MB, 165353645 bytes
+decode own file crowd_run_8_420: 2.09 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.276 s (1.193 to 1.467), cpu 4.98 s, 32 MB
+  ffmpeg -threads 5                            2.687 s (2.521 to 2.858), cpu 9.81 s, 93 MB
+  ffmpeg -threads 8                            2.670 s (2.487 to 2.885), cpu 9.93 s, 112 MB
+  ffmpeg -threads 4 -thread_type slice         2.938 s (2.695 to 3.179), cpu 10.26 s, 65 MB
+decode ffmpeg's archive file crowd_run_8_420: 3.67 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       0.417 s (0.352 to 0.618), cpu 1.55 s, 34 MB
+  ffmpeg -threads 5                            1.593 s (1.435 to 1.774), cpu 5.67 s, 88 MB
+  ffmpeg -threads 8                            1.530 s (1.392 to 1.625), cpu 5.58 s, 106 MB
+  ffmpeg -threads 4 -thread_type slice         1.689 s (1.524 to 2.038), cpu 5.74 s, 65 MB
+decode ffmpeg's default file crowd_run_8_420: 3.47 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       0.433 s (0.392 to 0.568), cpu 1.55 s, 446 MB
+  ffmpeg -threads 5                            1.586 s (1.506 to 1.638), cpu 5.24 s, 83 MB
+  ffmpeg -threads 8                            1.503 s (1.421 to 1.799), cpu 5.16 s, 101 MB
+  ffmpeg -threads 4 -thread_type slice         1.570 s (1.500 to 1.693), cpu 5.28 s, 63 MB
+encode park_joy_10_422: 3.52 times as fast as [ffmpeg -slices 30]
+  bbffv1                                       0.581 s (0.532 to 0.657), cpu 2.19 s, 59 MB, 134329027 bytes
+  ffmpeg -slices 30                            2.046 s (1.988 to 2.467), cpu 6.95 s, 407 MB, 134083678 bytes
+  ffmpeg -slices 16 -coder 2                   2.154 s (2.035 to 2.329), cpu 7.05 s, 406 MB, 133042962 bytes
+  ffmpeg -slices 16 -threads 4                 2.191 s (2.043 to 2.338), cpu 7.12 s, 398 MB, 133042962 bytes
+decode own file park_joy_10_422: 2.19 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.007 s (0.970 to 1.254), cpu 3.86 s, 71 MB
+  ffmpeg -threads 5                            2.225 s (2.129 to 2.529), cpu 7.97 s, 149 MB
+  ffmpeg -threads 8                            2.210 s (2.148 to 2.522), cpu 7.92 s, 182 MB
+  ffmpeg -threads 4 -thread_type slice         2.377 s (2.286 to 2.704), cpu 7.96 s, 85 MB
+decode ffmpeg's archive file park_joy_10_422: 2.22 times as fast as [ffmpeg -threads 5]
+  bbffv1                                       1.006 s (0.913 to 1.133), cpu 3.91 s, 71 MB
+  ffmpeg -threads 5                            2.234 s (2.107 to 2.401), cpu 7.98 s, 150 MB
+  ffmpeg -threads 8                            2.237 s (2.129 to 2.323), cpu 7.84 s, 177 MB
+  ffmpeg -threads 4 -thread_type slice         2.411 s (2.292 to 2.706), cpu 8.18 s, 83 MB
+decode ffmpeg's default file park_joy_10_422: 1.15 times as fast as [ffmpeg -threads 4 -thread_type slice]
+  bbffv1                                       2.266 s (2.053 to 2.428), cpu 7.74 s, 95 MB
+  ffmpeg -threads 5                            2.740 s (2.494 to 3.109), cpu 8.72 s, 136 MB
+  ffmpeg -threads 8                            2.642 s (2.503 to 2.785), cpu 8.71 s, 168 MB
+  ffmpeg -threads 4 -thread_type slice         2.603 s (2.418 to 2.725), cpu 8.63 s, 82 MB
+encode park_joy_8_420: 2.44 times as fast as [ffmpeg -slices 4 -threads 4]
+  bbffv1                                       0.672 s (0.626 to 0.801), cpu 2.59 s, 32 MB, 167473955 bytes
+  ffmpeg -slices 4 -threads 4                  1.640 s (1.540 to 1.836), cpu 5.03 s, 374 MB, 166354247 bytes
+  ffmpeg -slices 4 -threads 8                  1.669 s (1.521 to 1.755), cpu 5.13 s, 377 MB, 166354247 bytes
+  ffmpeg -slices 9 -threads 8                  1.740 s (1.584 to 1.912), cpu 5.21 s, 377 MB, 166754626 bytes
+decode own file park_joy_8_420: 2.02 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.370 s (1.296 to 1.535), cpu 5.17 s, 33 MB
+  ffmpeg -threads 5                            2.790 s (2.658 to 2.906), cpu 10.30 s, 102 MB
+  ffmpeg -threads 8                            2.771 s (2.616 to 2.839), cpu 10.25 s, 127 MB
+  ffmpeg -threads 4 -thread_type slice         2.977 s (2.811 to 3.358), cpu 10.34 s, 69 MB
+decode ffmpeg's archive file park_joy_8_420: 4.04 times as fast as [ffmpeg -threads 5]
+  bbffv1                                       0.389 s (0.363 to 0.445), cpu 1.48 s, 29 MB
+  ffmpeg -threads 5                            1.570 s (1.511 to 1.739), cpu 5.62 s, 102 MB
+  ffmpeg -threads 8                            1.579 s (1.479 to 1.712), cpu 5.65 s, 121 MB
+  ffmpeg -threads 4 -thread_type slice         1.724 s (1.579 to 1.976), cpu 5.72 s, 68 MB
+decode ffmpeg's default file park_joy_8_420: 3.50 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       0.458 s (0.441 to 0.559), cpu 1.67 s, 447 MB
+  ffmpeg -threads 5                            1.612 s (1.570 to 1.835), cpu 5.33 s, 94 MB
+  ffmpeg -threads 8                            1.601 s (1.533 to 1.841), cpu 5.44 s, 112 MB
+  ffmpeg -threads 4 -thread_type slice         1.623 s (1.556 to 1.768), cpu 5.46 s, 66 MB
+encode old_town_cross_10_422: 3.68 times as fast as [ffmpeg -slices 30]
+  bbffv1                                       0.675 s (0.600 to 0.796), cpu 2.50 s, 62 MB, 142243370 bytes
+  ffmpeg -slices 30                            2.483 s (2.316 to 2.683), cpu 8.40 s, 408 MB, 141306359 bytes
+  ffmpeg -slices 16 -coder 2                   2.576 s (2.328 to 2.688), cpu 8.55 s, 406 MB, 140081272 bytes
+  ffmpeg -slices 16 -threads 4                 2.594 s (2.327 to 2.805), cpu 8.36 s, 406 MB, 140081272 bytes
+decode own file old_town_cross_10_422: 2.23 times as fast as [ffmpeg -threads 5]
+  bbffv1                                       1.144 s (1.109 to 1.367), cpu 4.43 s, 71 MB
+  ffmpeg -threads 5                            2.549 s (2.423 to 2.713), cpu 9.15 s, 135 MB
+  ffmpeg -threads 8                            2.562 s (2.443 to 2.733), cpu 9.14 s, 180 MB
+  ffmpeg -threads 4 -thread_type slice         2.691 s (2.464 to 2.806), cpu 9.21 s, 86 MB
+decode ffmpeg's archive file old_town_cross_10_422: 2.23 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.176 s (1.099 to 1.220), cpu 4.54 s, 71 MB
+  ffmpeg -threads 5                            2.639 s (2.512 to 2.696), cpu 9.39 s, 130 MB
+  ffmpeg -threads 8                            2.626 s (2.526 to 2.851), cpu 9.37 s, 177 MB
+  ffmpeg -threads 4 -thread_type slice         2.814 s (2.713 to 3.192), cpu 9.55 s, 84 MB
+decode ffmpeg's default file old_town_cross_10_422: 1.16 times as fast as [ffmpeg -threads 4 -thread_type slice]
+  bbffv1                                       2.368 s (2.308 to 2.615), cpu 8.37 s, 96 MB
+  ffmpeg -threads 5                            2.854 s (2.670 to 2.947), cpu 9.30 s, 128 MB
+  ffmpeg -threads 8                            2.771 s (2.666 to 3.067), cpu 9.31 s, 164 MB
+  ffmpeg -threads 4 -thread_type slice         2.756 s (2.701 to 2.946), cpu 9.36 s, 82 MB
+encode old_town_cross_8_420: 2.50 times as fast as [ffmpeg -slices 4 -threads 8]
+  bbffv1                                       0.767 s (0.702 to 0.830), cpu 2.95 s, 30 MB, 159094399 bytes
+  ffmpeg -slices 4 -threads 4                  1.950 s (1.837 to 2.119), cpu 5.60 s, 374 MB, 157393673 bytes
+  ffmpeg -slices 4 -threads 8                  1.916 s (1.851 to 1.995), cpu 5.52 s, 377 MB, 157393673 bytes
+  ffmpeg -slices 9 -threads 8                  1.923 s (1.828 to 2.077), cpu 5.64 s, 377 MB, 157632013 bytes
+decode own file old_town_cross_8_420: 1.93 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       1.521 s (1.443 to 1.620), cpu 5.88 s, 32 MB
+  ffmpeg -threads 5                            3.047 s (2.938 to 3.299), cpu 10.86 s, 91 MB
+  ffmpeg -threads 8                            2.933 s (2.880 to 3.028), cpu 10.79 s, 112 MB
+  ffmpeg -threads 4 -thread_type slice         3.221 s (3.143 to 3.348), cpu 11.09 s, 67 MB
+decode ffmpeg's archive file old_town_cross_8_420: 3.07 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       0.524 s (0.445 to 0.573), cpu 2.00 s, 31 MB
+  ffmpeg -threads 5                            1.675 s (1.568 to 1.851), cpu 5.89 s, 89 MB
+  ffmpeg -threads 8                            1.611 s (1.513 to 1.839), cpu 5.81 s, 111 MB
+  ffmpeg -threads 4 -thread_type slice         1.858 s (1.696 to 2.099), cpu 5.95 s, 66 MB
+decode ffmpeg's default file old_town_cross_8_420: 2.50 times as fast as [ffmpeg -threads 5]
+  bbffv1                                       0.792 s (0.558 to 1.535), cpu 2.13 s, 439 MB
+  ffmpeg -threads 5                            1.981 s (1.712 to 3.278), cpu 5.84 s, 84 MB
+  ffmpeg -threads 8                            2.247 s (1.661 to 3.150), cpu 5.94 s, 102 MB
+  ffmpeg -threads 4 -thread_type slice         2.524 s (1.763 to 3.544), cpu 6.00 s, 65 MB
+sizes crowd_run_8_420: bbffv1 166562821 (1.0000), -slices 16 165946662 (1.0037), -slices 16 -coder 1 167871963 (0.9922), -slices 16 -context 1 168624066 (0.9878), -slices 4 165292504 (1.0077)
+sizes park_joy_8_420: bbffv1 167473955 (1.0000), -slices 16 167108191 (1.0022), -slices 16 -coder 1 168737817 (0.9925), -slices 16 -context 1 170572538 (0.9818), -slices 4 166354247 (1.0067)
+sizes old_town_cross_8_420: bbffv1 159094399 (1.0000), -slices 16 158004413 (1.0069), -slices 16 -coder 1 159292502 (0.9988), -slices 16 -context 1 160501948 (0.9912), -slices 4 157393673 (1.0108)
+sizes crowd_run_10_422: bbffv1 140947000 (1.0000), -slices 16 139496042 (1.0104), -slices 16 -coder 1 139496042 (1.0104), -slices 16 -context 1 147122040 (0.9580), -slices 4 137999059 (1.0214)
+sizes park_joy_10_422: bbffv1 134329027 (1.0000), -slices 16 133042962 (1.0097), -slices 16 -coder 1 133042962 (1.0097), -slices 16 -context 1 140124912 (0.9586), -slices 4 131771698 (1.0194)
+sizes old_town_cross_10_422: bbffv1 142243370 (1.0000), -slices 16 140081272 (1.0154), -slices 16 -coder 1 140081272 (1.0154), -slices 16 -context 1 145340459 (0.9787), -slices 4 138715780 (1.0254)
+sizes ed_8_420: bbffv1 40817554 (1.0000), -slices 16 43635431 (0.9354), -slices 16 -coder 1 41485681 (0.9839), -slices 16 -context 1 43434038 (0.9398), -slices 4 43590124 (0.9364)
+sizes aspen_8_422: bbffv1 41535405 (1.0000), -slices 16 44328161 (0.9370), -slices 16 -coder 1 41089113 (1.0109), -slices 16 -context 1 43622256 (0.9522), -slices 4 44263427 (0.9384)
+sizes boat_10_420: bbffv1 45172626 (1.0000), -slices 16 45369324 (0.9957), -slices 16 -coder 1 45369324 (0.9957), -slices 16 -context 1 46832765 (0.9646), -slices 4 45040312 (1.0029)
+DONE
+decode ffmpeg's default file, 192 frames crowd_run_10_422: 1.03 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       9.344 s (7.843 to 9.626), cpu 33.31 s, 96 MB
+  ffmpeg -threads 5                            10.013 s (8.889 to 10.967), cpu 36.12 s, 120 MB
+  ffmpeg -threads 8                            9.669 s (8.921 to 10.092), cpu 35.62 s, 164 MB
+  ffmpeg -threads 4 -thread_type slice         10.264 s (8.986 to 10.671), cpu 36.57 s, 77 MB
+ALLDONE

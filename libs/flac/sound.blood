@@ -1,0 +1,138 @@
+/// Samples as they lie in files, and as the encoder and the decoder want them: one list of whole numbers for each channel.
+namespace flac
+
+/// One sample of `size` bytes, made signed. Places lie in a buffer, so they do not overflow; samples may lose upper bits only in
+/// [[write_channels]], and there only those of damaged files.
+@inline(always)
+@overflow(wrap)
+priv fn get(b: [u8], at: u64, size: u64) -> i32 {
+    match size {
+        1 => (b[at] ^ 0x80).to_i8().to_i32()
+        2 => std.bytes.load_u16_le(b, at).to_i16().to_i32()
+        3 => ((b[at].to_u32() << 8 | b[at + 1].to_u32() << 16 | b[at + 2].to_u32() << 24).to_i32()) >> 8
+        _ => std.bytes.load_u32_le(b, at).to_i32()
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn take(b: [u8], size: u64, c: u64, channels: u64, mut out: [i32]) {
+    let step = size * channels
+    let from = c * size
+    let n = out.len()
+    if n == 0 { return }
+    let b = b[0..n * step]
+    if size == 3 {
+        // Four bytes at once; behind the last sample there may be no fourth one.
+        for i in 0..n - 1 { out[i] = (std.bytes.load_u32_le(b, i * step + from) << 8).to_i32() >> 8 }
+        out[n - 1] = get(b, (n - 1) * step + from, 3)
+        return
+    }
+    for i in 0..n { out[i] = get(b, i * step + from, size) }
+}
+
+/// Channel `c` of samples from a WAV file; `out` tells how many.
+pub fn read_channel(b: [u8], kind: Kind, c: u64, channels: u64, mut out: [i32]) {
+    match (kind, channels) {
+        (.S16, 1) => take(b, 2, c, 1, mut out)
+        (.S16, 2) => take(b, 2, c, 2, mut out)
+        (.S16, _) => take(b, 2, c, channels, mut out)
+        (.S24, 2) => take(b, 3, c, 2, mut out)
+        (.S24, _) => take(b, 3, c, channels, mut out)
+        (.U8, _) => take(b, 1, c, channels, mut out)
+        (.S32, _) => take(b, 4, c, channels, mut out)
+    }
+}
+
+/// FLAC's checksum is over signed samples, WAV files have unsigned ones when they have 8 bits.
+@overflow(wrap)
+pub fn flip(mut b: [u8]) { for i in 0..b.len() { b[i] = b[i] ^ 0x80 } }
+
+/// How decoded samples lie in the WAV file: `kind` with the lowest `pad` bits zero.
+@derive(Copy)
+pub struct Shape { kind: Kind, pad: u64 }
+
+pub fn shape_of(depth: u64) -> Shape {
+    let kind: Kind = if depth <= 8 { .U8 } else if depth <= 16 { .S16 } else if depth <= 24 { .S24 } else { .S32 }
+    Shape { kind, pad: kind.bytes() * 8 - depth }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put(x: [i32], size: u64, c: u64, channels: u64, pad: i32, mut b: [u8]) {
+    let step = size * channels
+    let from = c * size
+    let n = x.len()
+    assert b.len() == n * step
+    for i in 0..n {
+        let v = x[i] << pad
+        let at = i * step + from
+        match size {
+            1 => { b[at] = v.to_u8() ^ 0x80 }
+            2 => std.bytes.store_u16_le_slice(mut b, at, v.to_u16())
+            3 => {
+                b[at] = v.to_u8()
+                b[at + 1] = (v >> 8).to_u8()
+                b[at + 2] = (v >> 16).to_u8()
+            }
+            _ => std.bytes.store_u32_le_slice(mut b, at, v.to_u32())
+        }
+    }
+}
+
+/// Two channels of 16 bits at once, the usual case.
+@overflow(wrap)
+priv fn put_pair(l: [i32], r: [i32], mut b: [u8]) requires r.len() == l.len() && b.len() == l.len() * 4 {
+    for i in 0..l.len() { std.bytes.store_u32_le_slice(mut b, i * 4, (l[i].to_u32() & 0xFFFF) | (r[i].to_u32() << 16)) }
+}
+
+/// Two channels of 24 bits: eight bytes at once, of which the last two are written over by the next pair.
+@overflow(wrap)
+priv fn put_pair_24(l: [i32], r: [i32], mut b: [u8]) requires r.len() == l.len() && b.len() == l.len() * 6 && l.len() > 1 {
+    let n = l.len()
+    for i in 0..n - 1 { std.bytes.store_u64_le_slice(mut b, i * 6, (l[i].to_u32() & 0xFF_FFFF).to_u64() | (r[i].to_u32() & 0xFF_FFFF).to_u64() << 24) }
+    let at = (n - 1) * 6
+    std.bytes.store_u32_le_slice(mut b, at, (l[n - 1].to_u32() & 0xFF_FFFF) | r[n - 1].to_u32() << 24)
+    std.bytes.store_u16_le_slice(mut b, at + 4, (r[n - 1] >> 8).to_u16())
+}
+
+/// Puts `n` samples of all channels into `b`, which has room for exactly these.
+pub fn write_channels(plane: [Vec<i32>], n: u64, channels: u64, s: Shape, mut b: [u8]) {
+    let pad = s.pad.to_i32()
+    if s.kind == .S16 && channels == 2 && pad == 0 { return put_pair(plane[0].view_of()[0..n], plane[1].view_of()[0..n], mut b) }
+    if s.kind == .S24 && channels == 2 && pad == 0 && n > 1 { return put_pair_24(plane[0].view_of()[0..n], plane[1].view_of()[0..n], mut b) }
+    for c in 0..channels {
+        let x = plane[c].view_of()[0..n]
+        match (s.kind, channels) {
+            (.S16, 1) => put(x, 2, c, 1, pad, mut b)
+            (.S16, _) => put(x, 2, c, channels, pad, mut b)
+            (.S24, 2) => put(x, 3, c, 2, pad, mut b)
+            (.S24, _) => put(x, 3, c, channels, pad, mut b)
+            (.U8, _) => put(x, 1, c, channels, pad, mut b)
+            (.S32, _) => put(x, 4, c, channels, pad, mut b)
+        }
+    }
+}
+
+/// Turns the bytes of a WAV file into those that the MD5 is over: signed, and in the lower bits (RFC 9639, 8.2).
+@overflow(wrap)
+pub fn for_md5(mut b: [u8], s: Shape) {
+    if s.kind == .U8 { flip(mut b) }
+    if s.pad == 0 { return }
+    let pad = s.pad.to_i32()
+    let size = s.kind.bytes()
+    for i in 0..b.len() / size {
+        let at = i * size
+        match size {
+            1 => { b[at] = (b[at].to_i8().to_i32() >> pad).to_u8() }
+            2 => std.bytes.store_u16_le_slice(mut b, at, (get(b, at, 2) >> pad).to_u16())
+            3 => {
+                let v = get(b, at, 3) >> pad
+                b[at] = v.to_u8()
+                b[at + 1] = (v >> 8).to_u8()
+                b[at + 2] = (v >> 16).to_u8()
+            }
+            _ => std.bytes.store_u32_le_slice(mut b, at, (get(b, at, 4) >> pad).to_u32())
+        }
+    }
+}

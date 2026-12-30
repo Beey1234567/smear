@@ -1,0 +1,276 @@
+namespace vorbis
+
+/// Runs the tool in memory; the exit status.
+priv fn tool(a: Vec<str>) -> u8 needs { std.sys.Fs, std.tasks.Tasks } { provide { std.sys.Stdio.Null } { run(a, 4) } }
+
+/// The number after the four bytes `name` in the header, for example the length of the sound.
+priv fn data_at(w: [u8]) -> u64 { std.bytes.find(w, 12, w.len(), b"data") + 8 }
+
+priv fn value(w: [u8], at: u64) -> f32 { std.f32.from_bits(std.bytes.load_u32_le(w, at)) }
+
+test "made-up streams of all kinds sound as with libvorbis, for any cut and any number of threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for i in 0..KNOWN {
+            let k = known(i)
+            std.sys.Fs.write("in", k.bytes)?
+            assert tool(["decode", "in", "--format", "f32", "--threads", "1", "-o", "a.wav"]) == 0
+            let w = std.sys.Fs.read("a.wav")?
+            let at = data_at(w)
+            assert w.len() == at + k.samples * k.channels * 4
+            for v in k.values { assert (value(w, at + 4 * (v.0 * k.channels + v.1)) - v.2).abs() < 0.00003 }
+            for block in ["1", "777", "5000", "1000000"] {
+                assert tool(["decode", "in", "--format", "f32", "--threads", "3", "--block", block.clone(), "-o", "b.wav"]) == 0
+                assert std.sys.Fs.read("b.wav")? == w
+            }
+            // The other formats are the same numbers, rounded.
+            assert tool(["decode", "in", "-o", "b.wav"]) == 0
+            let s = std.sys.Fs.read("b.wav")?
+            let to = data_at(s)
+            assert s.len() == to + k.samples * k.channels * 2
+            for n in 0..k.samples * k.channels {
+                let x = std.f32.min(std.f32.max(value(w, at + 4 * n) * 32768.0, -32768.0), 32767.0)
+                assert (std.bytes.load_u16_le(s, to + 2 * n).to_i16().to_f32() - x).abs() <= 0.5
+            }
+        }
+    }
+}
+
+/// Where the pages of a file start.
+priv fn page_starts(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 27 <= b.len() {
+        out.push(at)
+        let n: u64 = b[at + 26].to_u64()
+        let size = 27 + n
+        for i in 0..n { size += b[at + 27 + i].to_u64() }
+        at += size
+    }
+    out
+}
+
+test "a page that is damaged or missing leaves silence, and what follows keeps its place" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let found: u64 = 0
+        for i in 0..KNOWN {
+            let k = known(i)
+            let starts = page_starts(k.bytes)
+            let frame = 4 * k.channels
+            std.sys.Fs.write("in", k.bytes)?
+            assert tool(["decode", "in", "--format", "f32", "-o", "a.wav"]) == 0
+            let whole = std.sys.Fs.read("a.wav")?
+            let at = data_at(whole)
+            for p in 3..std.num.max(starts.len(), 4) - 1 {
+                let before = std.bytes.load_u64_le(k.bytes, starts[p - 1] + 6)
+                let here = std.bytes.load_u64_le(k.bytes, starts[p] + 6)
+                let next = std.bytes.load_u64_le(k.bytes, starts[p + 1] + 6)
+                // Only pages of a stream that begins at 0, and no packets that go from page to page.
+                if before > here || here > next || next > k.samples || k.bytes[starts[p + 1] + 5] & 3 != 0 || k.bytes[starts[p] + 5] & 3 != 0 { continue }
+                for way in 0..2u64 {
+                    let b = k.bytes.clone()
+                    if way == 0 {
+                        std.bytes.set_byte(mut b, starts[p + 1] - 1, b[starts[p + 1] - 1] ^ 16)
+                    } else {
+                        let rest = b.view_of()[starts[p + 1]..].to_vec()
+                        b.truncate(starts[p])
+                        b.push_bytes(rest)
+                    }
+                    std.sys.Fs.write("in", b)?
+                    assert tool(["decode", "in", "--format", "f32", "--block", "300", "--threads", "3", "-o", "b.wav"]) == 0
+                    let got = std.sys.Fs.read("b.wav")?
+                    if got.len() != whole.len() { continue }
+                    // Up to the page all is there. Behind it the first packet has nothing to go on from.
+                    assert std.bytes.eq(whole.view_of()[0..at + before * frame], got.view_of()[0..at + before * frame])
+                    assert std.bytes.eq(whole.view_of()[at + next * frame..], got.view_of()[at + next * frame..])
+                    for i in at + before * frame..at + here * frame { assert got[i] == 0 }
+                    found += 1
+                }
+            }
+        }
+        assert found >= 4
+    }
+}
+
+test "streams one after another are joined, or one is chosen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let a = known(3)
+        let b = known(0)
+        std.sys.Fs.write("in", a.bytes)?
+        assert tool(["decode", "in", "-o", "all.wav"]) == 0
+        let all = std.sys.Fs.read("all.wav")?
+        let head = data_at(all)
+        let at = head
+        let n: u64 = 1
+        while tool(["decode", "in", "--stream", "$n", "-o", "one.wav"]) == 0 {
+            let one = std.sys.Fs.read("one.wav")?
+            assert std.bytes.eq(one.view_of()[head..], all.view_of()[at..at + one.len() - head])
+            at += one.len() - head
+            n += 1
+        }
+        assert n > 2 && at == all.len()
+        // Another number of channels does not fit into the same file.
+        let both = a.bytes.clone()
+        both.push_bytes(b.bytes)
+        std.sys.Fs.write("in", both)?
+        assert tool(["decode", "in", "-o", "no.wav"]) == 1 && !std.sys.Fs.exists("no.wav")?
+        assert tool(["decode", "in", "--stream", "$n", "-o", "one.wav"]) == 0
+        assert data_at(std.sys.Fs.read("one.wav")?) + b.samples * b.channels * 2 == std.sys.Fs.read("one.wav")?.len()
+    }
+}
+
+/// The three headers of a stream whose second and third one share the second page.
+priv fn headers(b: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let starts = page_starts(b)
+    let first = b[starts[0] + 28..starts[1]].to_vec()
+    let n = b[starts[1] + 26].to_u64()
+    let body = starts[1] + 27 + n
+    // The second header is shorter than 255 bytes.
+    (first, b[body + b[starts[1] + 27].to_u64()..starts[2]].to_vec())
+}
+
+priv fn setup_fault(head: Head, b: [u8]) -> str {
+    let c = b.to_vec()
+    for _ in 0..GUARD { c.push(0xFF) }
+    try {
+        let _ = read_setup(head, c, b.len())?
+        ""
+    } catch { Bad { why } => why }
+}
+
+test "a setup that is cut off anywhere, or changed, is refused or read, and nothing else happens" {
+    for i in 0..KNOWN {
+        let (first, third) = headers(known(i).bytes)
+        let head = read_head(first)?
+        assert setup_fault(head, third) == ""
+        for n in 0..third.len() - 1 { assert setup_fault(head, third.view_of()[0..n]) != "" }
+        let refused: u64 = 0
+        for bit in 56..std.num.min(third.len(), 700) * 8 {
+            let c = third.clone()
+            std.bytes.set_byte(mut c, bit / 8, c[bit / 8] ^ (1u8 << (bit % 8).to_u8()))
+            if setup_fault(head, c) != "" { refused += 1 }
+        }
+        assert refused > 100
+    }
+}
+
+/// Why a first header is refused.
+priv fn head_fault(at: u64, v: u8) -> str {
+    let (first, _) = headers(known(0).bytes)
+    std.bytes.set_byte(mut first, at, v)
+    try {
+        let _ = read_head(first)?
+        ""
+    } catch { Bad { why } => why }
+}
+
+test "first headers that are refused" {
+    assert head_fault(29, 1) == ""
+    assert head_fault(29, 0) == "the first header of the Vorbis stream does not end as it should"
+    assert head_fault(7, 1) == "version 1 of Vorbis; version 0 is the only one"
+    assert head_fault(11, 0) == "a Vorbis stream without channels or without a rate"
+    assert head_fault(11, 9) == "9 channels; 1 to 8 are supported"
+    assert head_fault(28, 0xE8) == "blocks of 2^8 and 2^14 samples; Vorbis has 64 to 8192"
+    assert head_fault(28, 0x89) == "blocks of 2^9 and 2^8 samples; Vorbis has 64 to 8192"
+    assert head_fault(28, 0x85) == "blocks of 2^5 and 2^8 samples; Vorbis has 64 to 8192"
+}
+
+test "the settings of a Matroska track" {
+    let (first, third) = headers(known(0).bytes)
+    let second: Vec<u8> = Vec.filled(300, 3)
+    let b: Vec<u8> = [2, 30, 255, 45]
+    b.push_bytes(first)
+    b.push_bytes(second)
+    b.push_bytes(third)
+    assert read_private(b)?.head == read_head(first)?
+    for n in 0..40u64 { assert (try read_private(b.view_of()[0..n])).is_err() }
+}
+
+/// A codebook with many words in few bytes.
+priv fn large_book(words: u64, dims: u64) -> Vec<u8> {
+    let b: Vec<u8> = b"\x05vorbis\x00".to_vec()
+    let bits: Vec<bool> = []
+    let put: [(u64, u64); 9] = [(0x564342, 24), (dims, 16), (words, 24), (1, 1), (19, 5), (words, 21), (1, 4), (0, 32), (0, 32)]
+    for x in put { for i in 0..x.1 { bits.push(x.0 >> i & 1 == 1) } }
+    for _ in 0..200 { bits.push(false) }
+    let at: u64 = 0
+    while at + 8 <= bits.len() {
+        let v: u64 = 0
+        for i in 0..8u64 { if bits[at + i] { v |= 1u64 << i } }
+        b.push(v.to_u8())
+        at += 8
+    }
+    b
+}
+
+test "a few bytes cannot ask for much memory" {
+    let head = Head { channels: 2, rate: 44100, short: 256, long: 2048 }
+    assert setup_fault(head, large_book(1048576, 65535)) == "the codebooks have more than $MOST_VALUES values"
+    assert setup_fault(head, large_book(16777215, 1)) == "the codebooks have more than $MOST_WORDS words"
+}
+
+test "what is no Vorbis file, and wrong use" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("in", b"OggS and nothing more".to_vec())?
+        assert tool(["decode", "in", "-o", "out"]) == 1 && !std.sys.Fs.exists("out")?
+        std.sys.Fs.write("in", [])?
+        assert tool(["decode", "in", "-o", "out"]) == 1
+        std.sys.Fs.write("in", b"\x1A\x45\xDF\xA3\x80".to_vec())?
+        assert tool(["decode", "in", "-o", "out"]) == 1
+        assert tool(["decode", "missing", "-o", "out"]) == 1
+        assert tool(["decode", "in"]) == 1 && tool(["decode", "in", "-o", "in"]) == 1 && tool(["decode", "in", "-o", "out", "--format", "u8"]) == 1
+        assert tool([]) == 2 && tool(["encode", "in", "-o", "out"]) == 2
+    }
+}
+
+test "every channel of the stream has one place in a WAV file" {
+    for channels in 1..9u64 {
+        let seen: u64 = 0
+        for i in 0..channels { seen |= 1u64 << channel_at(channels, i) }
+        assert seen == (1u64 << channels) - 1
+    }
+}
+
+/// A stream whose rate is another one.
+priv fn with_rate(b: [u8], rate: u32) -> Vec<u8> {
+    let out = b.to_vec()
+    let end = page_starts(b)[1]
+    for i in 0..4u64 {
+        std.bytes.set_byte(mut out, 40 + i, (rate >> (8 * i).to_u32()).to_u8())
+        std.bytes.set_byte(mut out, 22 + i, 0)
+    }
+    let sum = opus.checksum(opus.checksum_tables(), 0, out.view_of()[0..end])
+    for i in 0..4u64 { std.bytes.set_byte(mut out, 22 + i, (sum >> (8 * i).to_u32()).to_u8()) }
+    out
+}
+
+test "any stretch is the same as in the whole, and AAC is the same for any number of threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // The one with a page for each packet has two channels.
+        let k = known(KNOWN - 1)
+        assert k.channels == 2
+        std.sys.Fs.write("in", with_rate(k.bytes, 48000))?
+        let fd = std.sys.Fs.open("in", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let t = Track.new(read_source(fd)?)
+        assert t.samples == k.samples && t.head.rate == 48000 && t.start() == 0
+        let n = k.samples
+        let whole: Vec<f32> = Vec.filled(2 * n, 0.0)
+        let w = Worker.new(2)
+        w.listen(t, fd, 0, n, mut whole.items.slice_mut(0, 2 * n), n)?
+        for v in k.values { assert (whole[v.1 * n + v.0] - v.2).abs() < 0.00003 }
+        for (from, to) in [(0u64, 1u64), (n - 1, n), (4000, 4000), (16383, 16385), (5, 20000), (17000, n)] {
+            let part: Vec<f32> = Vec.filled(2 * n, 9.0)
+            w.listen(t, fd, from, to, mut part.items.slice_mut(0, 2 * n), n)?
+            for c in 0..2u64 { for i in from..to { assert part[c * n + i - from] == whole[c * n + i] } }
+            assert to - from == n || part[to - from] == 9.0
+        }
+        let a = to_aac(t, fd, 128000, 1)?
+        let b = to_aac(t, fd, 128000, 3)?
+        assert a.bytes == b.bytes && a.sizes == b.sizes && a.samples == n && a.sizes.len() == n / 1024 + 2 && a.setup == [0x11, 0x90]
+        // Other rates have no place there.
+        std.sys.Fs.write("other", with_rate(k.bytes, 32000))?
+        let other = std.sys.Fs.open("other", .Read)?
+        defer std.sys.Fs.close_quiet(move other)
+        assert (try to_aac(Track.new(read_source(other)?), other, 128000, 1)).is_err()
+    }
+}

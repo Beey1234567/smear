@@ -1,0 +1,834 @@
+/// The rest of the first pass: references and motion, palettes, transform sizes, transform blocks and restoration units.
+///
+/// Calculated without overflow checks: places in a picture have at most 14 bits, colours 10, and counts and contexts are smaller than the tables
+/// they are used for. Every access to memory is checked all the same.
+namespace av1
+
+/// ref_count_ctx: whether the neighbours use fewer, as many or more of `a` than of `b`.
+@inline
+priv fn weigh(a: u8, b: u8) -> u64 { if a < b { 0 } else if a == b { 1 } else { 2 } }
+
+/// read_ref_frames (5.11.25).
+@overflow(wrap)
+pub fn Parser.references(mut p: Parser, d: [u8], h: Header, mut b: Block) {
+    let g = b.segment.to_u64()
+    if b.skip_mode {
+        b.ref0 = h.skip_refs[0]
+        b.ref1 = h.skip_refs[1]
+        return
+    }
+    if h.segments.on {
+        if h.segments.has[g] >> 5 & 1 == 1 {
+            b.ref0 = h.segments.value[g * 8 + 5].to_i8()
+            return
+        }
+        if h.segments.has[g] >> 6 != 0 {
+            b.ref0 = 1
+            return
+        }
+    }
+    let n = p.uses
+    let pair = false
+    if h.pairs && std.num.min(WIDE4[b.size.to_u64()], HIGH4[b.size.to_u64()]) >= 2 {
+        let ctx = p.pair_context()
+        pair = p.a.two(d, mut p.cdf, P_PAIR_USE + ctx * 4) == 1
+    }
+    // The contexts have the names of the syntax elements they were made for.
+    let comp_ref = weigh(n[1] + n[2], n[3] + n[4])
+    let comp_ref_p1 = weigh(n[1], n[2])
+    let comp_ref_p2 = weigh(n[3], n[4])
+    let comp_bwdref = weigh(n[5] + n[6], n[7])
+    let comp_bwdref_p1 = weigh(n[5], n[6])
+    let single_ref_p1 = weigh(n[1] + n[2] + n[3] + n[4], n[5] + n[6] + n[7])
+    if pair {
+        let ctx = p.kind_context()
+        if p.a.two(d, mut p.cdf, P_PAIR_KIND + ctx * 4) == 0 {
+            // Both in the same direction.
+            if p.a.two(d, mut p.cdf, P_ONE_WAY + single_ref_p1 * 12) == 1 {
+                b.ref0 = 5
+                b.ref1 = 7
+                return
+            }
+            b.ref0 = 1
+            b.ref1 = 2
+            if p.a.two(d, mut p.cdf, P_ONE_WAY + weigh(n[2], n[3] + n[4]) * 12 + 4) == 1 {
+                b.ref1 = if p.a.two(d, mut p.cdf, P_ONE_WAY + comp_ref_p2 * 12 + 8) == 1 { 4 } else { 3 }
+            }
+            return
+        }
+        if p.a.two(d, mut p.cdf, P_PAIR_REF + comp_ref * 12) == 0 {
+            b.ref0 = if p.a.two(d, mut p.cdf, P_PAIR_REF + comp_ref_p1 * 12 + 4) == 1 { 2 } else { 1 }
+        } else {
+            b.ref0 = if p.a.two(d, mut p.cdf, P_PAIR_REF + comp_ref_p2 * 12 + 8) == 1 { 4 } else { 3 }
+        }
+        if p.a.two(d, mut p.cdf, P_PAIR_BACK + comp_bwdref * 8) == 0 {
+            b.ref1 = if p.a.two(d, mut p.cdf, P_PAIR_BACK + comp_bwdref_p1 * 8 + 4) == 1 { 6 } else { 5 }
+        } else {
+            b.ref1 = 7
+        }
+        return
+    }
+    if p.a.two(d, mut p.cdf, P_ONE_REF + single_ref_p1 * 24) == 1 {
+        if p.a.two(d, mut p.cdf, P_ONE_REF + comp_bwdref * 24 + 4) == 0 {
+            b.ref0 = if p.a.two(d, mut p.cdf, P_ONE_REF + comp_bwdref_p1 * 24 + 20) == 1 { 6 } else { 5 }
+        } else {
+            b.ref0 = 7
+        }
+    } else if p.a.two(d, mut p.cdf, P_ONE_REF + comp_ref * 24 + 8) == 1 {
+        b.ref0 = if p.a.two(d, mut p.cdf, P_ONE_REF + comp_ref_p2 * 24 + 16) == 1 { 4 } else { 3 }
+    } else {
+        b.ref0 = if p.a.two(d, mut p.cdf, P_ONE_REF + comp_ref_p1 * 24 + 12) == 1 { 2 } else { 1 }
+    }
+}
+
+/// The context of comp_mode.
+pub fn Parser.pair_context(p: Parser) -> u64 {
+    let (u, l) = (p.up, p.side)
+    let (u_back, l_back) = (u.ref0 >= 5, l.ref0 >= 5)
+    if p.has_up && p.has_left {
+        if u.ref1 <= 0 && l.ref1 <= 0 { return if u_back != l_back { 1 } else { 0 } }
+        if u.ref1 <= 0 { return if u_back || u.ref0 <= 0 { 3 } else { 2 } }
+        if l.ref1 <= 0 { return if l_back || l.ref0 <= 0 { 3 } else { 2 } }
+        return 4
+    }
+    if p.has_up { return if u.ref1 > 0 { 3 } else if u_back { 1 } else { 0 } }
+    if p.has_left { return if l.ref1 > 0 { 3 } else if l_back { 1 } else { 0 } }
+    1
+}
+
+/// The context of comp_ref_type.
+pub fn Parser.kind_context(p: Parser) -> u64 {
+    let (u, l) = (p.up, p.side)
+    let (u_pair, l_pair) = (p.has_up && u.ref0 > 0 && u.ref1 > 0, p.has_left && l.ref0 > 0 && l.ref1 > 0)
+    let u_one = u_pair && (u.ref0 >= 5) == (u.ref1 >= 5)
+    let l_one = l_pair && (l.ref0 >= 5) == (l.ref1 >= 5)
+    if p.has_up && u.ref0 > 0 && p.has_left && l.ref0 > 0 {
+        let same: u64 = if (u.ref0 >= 5) == (l.ref0 >= 5) { 1 } else { 0 }
+        if !u_pair && !l_pair { return 1 + 2 * same }
+        if !u_pair { return if l_one { 3 + same } else { 1 } }
+        if !l_pair { return if u_one { 3 + same } else { 1 } }
+        if !u_one && !l_one { return 0 }
+        if !u_one || !l_one { return 2 }
+        return if (u.ref0 == 5) == (l.ref0 == 5) { 4 } else { 3 }
+    }
+    if p.has_up && p.has_left {
+        if u_pair { return if u_one { 3 } else { 1 } }
+        if l_pair { return if l_one { 3 } else { 1 } }
+        return 2
+    }
+    if u_pair { return if u_one { 4 } else { 0 } }
+    if l_pair { return if l_one { 4 } else { 0 } }
+    2
+}
+
+/// inter_block_mode_info (5.11.23).
+@overflow(wrap)
+pub fn Parser.inter_block(mut p: Parser, d: [u8], f: Frame, mut o: Plan, mut b: Block) {
+    let h = f.h
+    p.references(d, h, mut b)
+    if b.ref0 <= 0 {
+        // Only a segment can ask for that; it is not allowed for a block that is predicted from others.
+        p.fault = true
+        return
+    }
+    let pair = b.ref1 > 0
+    p.find_vectors(h, o, b)
+    let g = h.segments.has[b.segment.to_u64()]
+    if b.skip_mode {
+        b.mode = NEAREST_NEAREST
+    } else if h.segments.on && g >> 6 != 0 {
+        b.mode = GLOBAL
+    } else if pair {
+        let map: [u64; 15] = [0, 1, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7]
+        let ctx = map[(p.near.ref_context >> 1) * 5 + std.num.min(p.near.new_context, 4)]
+        b.mode = NEAREST_NEAREST + p.a.symbol(d, mut p.cdf, P_PAIR_MODE + ctx * 16, 8).to_u8()
+    } else if p.a.two(d, mut p.cdf, P_NEW_MV + p.near.new_context * 4) == 0 {
+        b.mode = NEW
+    } else if p.a.two(d, mut p.cdf, P_ZERO_MV + p.near.zero_context * 4) == 0 {
+        b.mode = GLOBAL
+    } else {
+        b.mode = if p.a.two(d, mut p.cdf, P_REF_MV + p.near.ref_context * 4) == 0 { NEAREST } else { NEAR }
+    }
+    let at: u64 = 0
+    let near = b.mode == NEAR || b.mode == NEAR_NEAR || b.mode == NEAR_NEW || b.mode == NEW_NEAR
+    if b.mode == NEW || b.mode == NEW_NEW || near {
+        let from: u64 = if near { 1 } else { 0 }
+        at = from
+        for i in from..from + 2 {
+            if p.near.count <= i + 1 { continue }
+            if p.a.two(d, mut p.cdf, P_DRL + p.near.context(i) * 4) == 0 {
+                at = i
+                break
+            }
+            at = i + 1
+        }
+    }
+    p.assign(d, h, mut b, at)
+    if p.fault { return }
+    p.blend_mode(d, f, mut b)
+    p.motion_mode(d, f, mut o, mut b)
+    p.pair_type(d, f, mut b)
+    p.filters(d, f, o, mut b)
+}
+
+/// assign_mv (5.11.26); `at` is RefMvIdx.
+@overflow(wrap)
+pub fn Parser.assign(mut p: Parser, d: [u8], h: Header, mut b: Block, at: u64) {
+    // get_mode for both lists, from NEARESTMV on: 0 nearest, 1 near, 2 global, 3 new.
+    let first: [u64; 12] = [0, 1, 2, 3, 0, 1, 0, 3, 1, 3, 2, 3]
+    let second: [u64; 12] = [0, 0, 0, 0, 0, 1, 3, 0, 3, 1, 2, 3]
+    let k = b.mode.to_u64() - NEAREST.to_u64()
+    let (x, y) = (first[k], second[k])
+    for list in 0..if b.ref1 > 0 { 2u64 } else { 1 } {
+        let kind = if list == 0 { x } else { y }
+        let i = if kind == 0 || (kind == 3 && p.near.count <= 1) { 0 } else { at }
+        let m = if kind == 2 { p.near.global[list] } else if list == 0 { p.near.a[i] } else { p.near.b[i] }
+        if kind == 3 { m = p.read_vector(d, h, m, 0) }
+        if abs(m.y().to_i64()) >= 16384 || abs(m.x().to_i64()) >= 16384 { p.fault = true }
+        if list == 0 { b.mv0 = m } else { b.mv1 = m }
+    }
+}
+
+/// read_interintra_mode (5.11.28).
+@overflow(wrap)
+pub fn Parser.blend_mode(mut p: Parser, d: [u8], f: Frame, mut b: Block) {
+    let size = b.size.to_u64()
+    if b.skip_mode || !f.s.blend || b.ref1 > 0 || size < 3 || size > 9 { return }
+    let ctx = SIZE_GROUP[size].to_u64() - 1
+    if p.a.two(d, mut p.cdf, P_BLEND_USE + ctx * 4) == 0 { return }
+    b.blend_mode = p.a.four(d, mut p.cdf, P_BLEND_MODE + ctx * 8).to_u8()
+    b.ref1 = 0
+    b.pair = BLEND
+    b.blend_wedge = p.a.two(d, mut p.cdf, P_BLEND_WEDGE + size * 4) == 1
+    if b.blend_wedge {
+        b.wedge = p.a.symbol(d, mut p.cdf, P_WEDGE + size * 24, 16).to_u8()
+        b.pair = WEDGE
+    }
+}
+
+/// read_motion_mode (5.11.27).
+@overflow(wrap)
+pub fn Parser.motion_mode(mut p: Parser, d: [u8], f: Frame, mut o: Plan, mut b: Block) {
+    let h = f.h
+    let size = b.size.to_u64()
+    if b.skip_mode || !h.motion_modes || std.num.min(WIDE4[size], HIGH4[size]) < 2 { return }
+    if !h.whole_mv && (b.mode == GLOBAL || b.mode == GLOBAL_GLOBAL) && h.gm_kind[b.ref0.to_u64()] > 1 { return }
+    if b.ref1 != -1 || !p.has_overlap(h, o, b) { return }
+    p.find_samples(h, o, b)
+    if h.whole_mv || p.near.sample_count == 0 || !h.warp || h.is_scaled(b.ref0.to_u64() - 1) {
+        b.motion = p.a.two(d, mut p.cdf, P_OBMC_USE + size * 4).to_u8()
+    } else {
+        b.motion = p.a.symbol(d, mut p.cdf, P_MOTION_MODE + size * 4, 3).to_u8()
+    }
+    if b.motion == WARPED {
+        b.warp = o.warps.len().to_u32()
+        o.warps.push(p.near.fit(b))
+    }
+}
+
+/// is_scaled for reference `i`, counted from 0.
+pub fn Header.is_scaled(h: Header, i: u64) -> bool { h.scale_x(i) != 16384 || h.scale_y(i) != 16384 }
+
+/// How large a reference is compared to this frame, in 1/16384.
+pub fn Header.scale_x(h: Header, i: u64) -> u64 { ((h.ref_wide[i] << 14) + h.wide / 2) / h.wide }
+pub fn Header.scale_y(h: Header, i: u64) -> u64 { ((h.ref_high[i] << 14) + h.high / 2) / h.high }
+
+/// read_compound_type (5.11.29).
+@overflow(wrap)
+pub fn Parser.pair_type(mut p: Parser, d: [u8], f: Frame, mut b: Block) {
+    b.group = 0
+    b.near_pair = 1
+    if b.skip_mode || b.ref1 <= 0 { return }
+    let (u, l) = (p.up, p.side)
+    let size = b.size.to_u64()
+    if f.s.masks {
+        let ctx: u64 = 0
+        if p.has_up { ctx = if u.ref1 > 0 { u.group.to_u64() } else if u.ref0 == 7 { 3 } else { 0 } }
+        if p.has_left { ctx += if l.ref1 > 0 { l.group.to_u64() } else if l.ref0 == 7 { 3 } else { 0 } }
+        b.group = p.a.two(d, mut p.cdf, P_GROUP + std.num.min(ctx, 5) * 4).to_u8()
+    }
+    if b.group == 0 {
+        if !f.s.distance { return }
+        let before = abs(f.s.apart(f.h.orders[b.ref0.to_u64()], f.h.order))
+        let after = abs(f.s.apart(f.h.orders[b.ref1.to_u64()], f.h.order))
+        let ctx: u64 = if before == after { 3 } else { 0 }
+        if p.has_up { ctx += if u.ref1 > 0 { u.near_pair.to_u64() } else if u.ref0 == 7 { 1 } else { 0 } }
+        if p.has_left { ctx += if l.ref1 > 0 { l.near_pair.to_u64() } else if l.ref0 == 7 { 1 } else { 0 } }
+        b.near_pair = p.a.two(d, mut p.cdf, P_DISTANCE + ctx * 4).to_u8()
+        if b.near_pair == 0 { b.pair = DISTANCE }
+        return
+    }
+    b.pair = if WEDGE_BITS[size] == 0 { DIFFERENCE } else { p.a.two(d, mut p.cdf, P_MASK_KIND + size * 4).to_u8() }
+    if b.pair == WEDGE { b.wedge = p.a.symbol(d, mut p.cdf, P_WEDGE + size * 24, 16).to_u8() }
+    b.sign = p.a.bool(d).to_u8()
+}
+
+/// The interpolation filters of a block.
+@overflow(wrap)
+pub fn Parser.filters(mut p: Parser, d: [u8], f: Frame, o: Plan, mut b: Block) {
+    let h = f.h
+    if h.filter != 4 {
+        b.filter_y = h.filter
+        b.filter_x = h.filter
+        return
+    }
+    // needs_interp_filter
+    let large = std.num.min(WIDE4[b.size.to_u64()], HIGH4[b.size.to_u64()]) >= 2
+    let needed = if b.skip_mode || b.motion == WARPED {
+        false
+    } else if large && b.mode == GLOBAL {
+        h.gm_kind[b.ref0.to_u64()] == 1
+    } else if large && b.mode == GLOBAL_GLOBAL {
+        h.gm_kind[b.ref0.to_u64()] == 1 || h.gm_kind[b.ref1.to_u64()] == 1
+    } else {
+        true
+    }
+    if !needed { return }
+    for way in 0..if f.s.dual { 2u64 } else { 1 } {
+        let (u, l) = (3u64, 3u64)
+        if p.has_left && (p.side.ref0 == b.ref0 || p.side.ref1 == b.ref0) { l = (if way == 0 { p.side.filter_y } else { p.side.filter_x }).to_u64() }
+        if p.has_up && (p.up.ref0 == b.ref0 || p.up.ref1 == b.ref0) { u = (if way == 0 { p.up.filter_y } else { p.up.filter_x }).to_u64() }
+        let ctx = (way * 2 + if b.ref1 > 0 { 1 } else { 0 }) * 4
+        ctx += if l == u { l } else if l == 3 { u } else if u == 3 { l } else { 3 }
+        let x = p.a.symbol(d, mut p.cdf, P_INTERP + ctx * 4, 3).to_u8()
+        if way == 0 { b.filter_y = x } else { b.filter_x = x }
+    }
+    if !f.s.dual { b.filter_x = b.filter_y }
+}
+
+/// palette_mode_info (5.11.46). The colours go to `o.words`: Y, then U, then V.
+@overflow(wrap)
+pub fn Parser.palettes(mut p: Parser, d: [u8], f: Frame, mut o: Plan, mut b: Block) {
+    let size = b.size.to_u64()
+    let ctx = (WIDE4_LOG[size] + HIGH4_LOG[size]).to_u64() - 2
+    if b.mode == DC {
+        let near = (if p.up.palette > 0 { 1u64 } else { 0 }) + (if p.side.palette > 0 { 1 } else { 0 })
+        if p.a.two(d, mut p.cdf, P_PAL_Y + (ctx * 3 + near) * 4) == 1 {
+            let n = p.a.symbol(d, mut p.cdf, P_PAL_Y_SIZE + ctx * 8, 7) + 2
+            b.palette = n.to_u8()
+            let c = p.colours(d, o, b, n, false)
+            for i in 0..n { o.words.push(c[i].to_u32()) }
+        }
+    }
+    if !b.colour || b.uv_mode != DC { return }
+    if p.a.two(d, mut p.cdf, P_PAL_UV + (if b.palette > 0 { 4u64 } else { 0 })) == 0 { return }
+    let n = p.a.symbol(d, mut p.cdf, P_PAL_UV_SIZE + ctx * 8, 7) + 2
+    b.uv_palette = n.to_u8()
+    let u = p.colours(d, o, b, n, true)
+    for i in 0..n { o.words.push(u[i].to_u32()) }
+    let depth = p.depth
+    if p.a.bool(d) == 0 {
+        for _ in 0..n { o.words.push(p.a.literal(d, depth).to_u32()) }
+        return
+    }
+    let bits = depth - 4 + p.a.literal(d, 2)
+    let all = 1i64 << depth.to_i64()
+    let v = p.a.literal(d, depth).to_i64()
+    o.words.push(v.to_u32())
+    for _ in 1..n {
+        let x = p.a.literal(d, bits).to_i64()
+        if x != 0 { if p.a.bool(d) == 1 { x = 0 - x } }
+        v += x
+        if v < 0 { v += all }
+        if v >= all { v -= all }
+        v = std.num.clamp(v, 0, all - 1)
+        o.words.push(v.to_u32())
+    }
+}
+
+/// The colours of a palette of Y or U, in rising order.
+@overflow(wrap)
+pub fn Parser.colours(mut p: Parser, d: [u8], o: Plan, b: Block, n: u64, chroma: bool) -> [u64; 8] {
+    // get_palette_cache: the colours of the neighbours, merged. Those above are not used across rows of 64 samples.
+    let (u, l) = (p.up, p.side)
+    let (u_n, l_n) = if chroma { (u.uv_palette.to_u64(), l.uv_palette.to_u64()) } else { (u.palette.to_u64(), l.palette.to_u64()) }
+    let u_at = u.at.to_u64() + if chroma { u.palette.to_u64() } else { 0 }
+    let l_at = l.at.to_u64() + if chroma { l.palette.to_u64() } else { 0 }
+    if b.row & 15 == 0 || !p.has_up { u_n = 0 }
+    let near: [u64; 17] = [0; 17]
+    let count: u64 = 0
+    let (i, j) = (0u64, 0u64)
+    while i < u_n || j < l_n {
+        let x = if i < u_n { o.words[u_at + i].to_u64() } else { 1_000_000 }
+        let y = if j < l_n { o.words[l_at + j].to_u64() } else { 1_000_000 }
+        let v = std.num.min(x, y)
+        if x <= y { i += 1 }
+        if y <= x { j += 1 }
+        if count == 0 || near[count - 1] != v {
+            near[count] = v
+            count += 1
+        }
+    }
+    let c: [u64; 8] = [0; 8]
+    let k: u64 = 0
+    for m in 0..count {
+        if k >= n { break }
+        if p.a.bool(d) == 1 {
+            c[k] = near[m]
+            k += 1
+        }
+    }
+    if k < n {
+        c[k] = p.a.literal(d, p.depth)
+        k += 1
+        let bits: u64 = 0
+        if k < n { bits = p.depth - 3 + p.a.literal(d, 2) }
+        let all = 1u64 << p.depth
+        let least: u64 = if chroma { 0 } else { 1 }
+        while k < n {
+            c[k] = std.num.min(c[k - 1] + p.a.literal(d, bits) + least, all - 1)
+            bits = std.num.min(bits, ceil_log(all - c[k] - least))
+            k += 1
+        }
+    }
+    for x in 1..n {
+        let y = x
+        while y > 0 && c[y - 1] > c[y] {
+            let t = c[y]
+            c[y] = c[y - 1]
+            c[y - 1] = t
+            y -= 1
+        }
+    }
+    c
+}
+
+/// palette_tokens (5.11.49) for Y, or for U and V.
+@overflow(wrap)
+pub fn Parser.palette_map(mut p: Parser, d: [u8], f: Frame, mut o: Plan, b: Block, chroma: bool) {
+    let (wide, high) = (WIDE4[b.size.to_u64()].to_u64() * 4, HIGH4[b.size.to_u64()].to_u64() * 4)
+    let across = std.num.min(wide, (f.h.cols - b.col.to_u64()) * 4)
+    let down = std.num.min(high, (f.h.rows - b.row.to_u64()) * 4)
+    let n = b.palette.to_u64()
+    let at = P_PAL_Y_2
+    if chroma {
+        n = b.uv_palette.to_u64()
+        at = P_PAL_UV_2
+        wide = wide >> 1
+        high = high >> 1
+        across = across >> 1
+        down = down >> 1
+        if wide < 4 {
+            wide += 2
+            across += 2
+        }
+        if high < 4 {
+            high += 2
+            down += 2
+        }
+    }
+    // The tables for two and three colours take four numbers for each context, the others eight, and eight colours sixteen.
+    let starts: [u64; 7] = [0, 20, 40, 80, 120, 160, 200]
+    at += starts[n - 2]
+    let step: u64 = if n <= 3 { 4 } else if n < 8 { 8 } else { 16 }
+    p.map[0] = p.a.below(d, n).to_u8()
+    for i in 1..down + across - 1 {
+        let j = std.num.min(i, across - 1)
+        let last = if i + 1 > down { i + 1 - down } else { 0 }
+        loop {
+            let y = i - j
+            // get_palette_color_context: the neighbours, by how much they weigh and then by their index, come first.
+            let order: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7]
+            let scores: [u64; 8] = [0; 8]
+            let k = y * 64 + j
+            if j > 0 { scores[p.map[k - 1].to_u64() & 7] += 2 }
+            if j > 0 && y > 0 { scores[p.map[k - 65].to_u64() & 7] += 1 }
+            if y > 0 { scores[p.map[k - 64].to_u64() & 7] += 2 }
+            for m in 0..3u64 {
+                let best = m
+                for q in m + 1..n { if scores[q] > scores[best] { best = q } }
+                let (s, c) = (scores[best], order[best])
+                while best > m {
+                    scores[best] = scores[best - 1]
+                    order[best] = order[best - 1]
+                    best -= 1
+                }
+                scores[m] = s
+                order[m] = c
+            }
+            let hash = scores[0] + scores[1] * 2 + scores[2] * 2
+            let ctx = std.num.max(PALETTE_CONTEXT[std.num.min(hash, 8)], 0).to_u64()
+            p.map[k] = order[p.a.symbol(d, mut p.cdf, at + ctx * step, n)]
+            if j == last { break }
+            j -= 1
+        }
+    }
+    for y in 0..high {
+        let row = std.num.min(y, down - 1) * 64
+        let x: u64 = 0
+        while x < wide {
+            let w: u32 = 0
+            for k in 0..std.num.min(wide - x, 8) { w |= p.map[row + std.num.min(x + k, across - 1)].to_u32() << (k * 4).to_u32() }
+            o.words.push(w)
+            x += 8
+        }
+    }
+}
+
+/// How wide the transform above is, or how high the one on the left (get_above_tx_width, get_left_tx_height).
+@inline
+pub fn Parser.wide_above(p: Parser, b: Block, row: u64, col: u64, o: Plan, cols: u64) -> u64 {
+    if row == b.row.to_u64() {
+        if !p.has_up { return 64 }
+        let q = o.blocks[o.grid[(row - 1) * cols + col].to_u64()]
+        if q.skip && q.inter { return WIDE4[q.size.to_u64()].to_u64() * 4 }
+    }
+    1u64 << TX_WIDE_LOG[p.up_tx[col].to_u64()].to_u64()
+}
+
+@inline
+pub fn Parser.high_left(p: Parser, b: Block, row: u64, col: u64, o: Plan, cols: u64) -> u64 {
+    if col == b.col.to_u64() {
+        if !p.has_left { return 64 }
+        let q = o.blocks[o.grid[row * cols + col - 1].to_u64()]
+        if q.skip && q.inter { return HIGH4[q.size.to_u64()].to_u64() * 4 }
+    }
+    1u64 << TX_HIGH_LOG[p.left_tx[row & 31].to_u64()].to_u64()
+}
+
+/// The square transform size with sides of 4 << `n` samples has the number `n`; this finds the size of 4 << `w` by 4 << `h`.
+priv const TX_OF: [u8; 25] = [0, 5, 13, 0, 0, 6, 1, 7, 15, 0, 14, 8, 2, 9, 17, 0, 16, 10, 3, 11, 0, 0, 18, 12, 4]
+
+/// read_block_tx_size (5.11.16).
+@overflow(wrap)
+pub fn Parser.tx_sizes(mut p: Parser, d: [u8], f: Frame, o: Plan, mut b: Block) {
+    let size = b.size.to_u64()
+    let most = MOST_TX[size].to_u64()
+    // get_tx_size for chroma
+    if b.colour && !b.lossless {
+        let t = MOST_TX[CHROMA_SIZE[size].to_u64()].to_u64()
+        b.uv_tx = if TX_LARGE[t] == 4 { if TX_WIDE_LOG[t] == 4 { 9 } else if TX_HIGH_LOG[t] == 4 { 10 } else { 3 } } else { t.to_u8() }
+    }
+    let (wide, high) = (WIDE4[size].to_u64(), HIGH4[size].to_u64())
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let cols = f.h.cols
+    b.tx = if b.lossless { 0 } else { most.to_u8() }
+    if f.h.tx_select && size > 0 && !b.lossless {
+        if b.inter && !b.skip {
+            let y = row
+            while y < row + high {
+                let x = col
+                while x < col + wide {
+                    p.split(d, o, b, y, x, most, 0, f.h.rows, cols)
+                    x += WIDE4_OF[most].to_u64()
+                }
+                y += HIGH4_OF[most].to_u64()
+            }
+            return
+        }
+        if !b.inter {
+            // tx_depth
+            let u = if !p.has_up { 0 } else if p.up.inter { WIDE4[p.up.size.to_u64()].to_u64() * 4 } else { p.wide_above(b, row, col, o, cols) }
+            let l = if !p.has_left { 0 } else if p.side.inter { HIGH4[p.side.size.to_u64()].to_u64() * 4 } else { p.high_left(b, row, col, o, cols) }
+            let ctx = (if u >= 1u64 << TX_WIDE_LOG[most] { 1u64 } else { 0 }) + (if l >= 1u64 << TX_HIGH_LOG[most] { 1 } else { 0 })
+            let depth = match TX_DEPTH[size] {
+                4 => p.a.symbol(d, mut p.cdf, P_TX_64 + ctx * 4, 3),
+                3 => p.a.symbol(d, mut p.cdf, P_TX_32 + ctx * 4, 3),
+                2 => p.a.symbol(d, mut p.cdf, P_TX_16 + ctx * 4, 3),
+                _ => p.a.symbol(d, mut p.cdf, P_TX_8 + ctx * 4, 2),
+            }
+            for _ in 0..depth { b.tx = TX_SPLIT[b.tx.to_u64()] }
+        }
+    }
+    std.slice.fill(mut p.up_tx.slice_mut(col, col + wide), b.tx)
+    for i in 0..high { p.left_tx[(row + i) & 31] = b.tx }
+}
+
+/// The sides of transform sizes in units of 4 samples.
+priv const WIDE4_OF: [u8; 19] = [1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16]
+priv const HIGH4_OF: [u8; 19] = [1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4]
+
+/// read_var_tx_size (5.11.17).
+@overflow(wrap)
+pub fn Parser.split(mut p: Parser, d: [u8], o: Plan, b: Block, row: u64, col: u64, t: u64, depth: u64, rows: u64, cols: u64) {
+    if row >= rows || col >= cols { return }
+    let (wide, high) = (WIDE4_OF[t].to_u64(), HIGH4_OF[t].to_u64())
+    if t != 0 && depth < 2 {
+        let size = b.size.to_u64()
+        let u: u64 = if p.wide_above(b, row, col, o, cols) < wide * 4 { 1 } else { 0 }
+        let l: u64 = if p.high_left(b, row, col, o, cols) < high * 4 { 1 } else { 0 }
+        let most = std.num.min(std.num.max(WIDE4_LOG[size], HIGH4_LOG[size]), 4).to_u64()
+        let ctx = (if TX_LARGE[t].to_u64() != most { 3u64 } else { 0 }) + (4 - most) * 6 + u + l
+        if p.a.two(d, mut p.cdf, P_TX_SPLITS + ctx * 4) == 1 {
+            let sub = TX_SPLIT[t].to_u64()
+            let y: u64 = 0
+            while y < high {
+                let x: u64 = 0
+                while x < wide {
+                    p.split(d, o, b, row + y, col + x, sub, depth + 1, rows, cols)
+                    x += WIDE4_OF[sub].to_u64()
+                }
+                y += HIGH4_OF[sub].to_u64()
+            }
+            return
+        }
+    }
+    for y in 0..high {
+        let at = ((row + y) & 31) * 32 + (col & 31)
+        paint(mut p.sizes, at, wide, t.to_u8())
+        p.left_tx[(row + y) & 31] = t.to_u8()
+    }
+    std.slice.fill(mut p.up_tx.slice_mut(col, col + wide), t.to_u8())
+}
+
+/// residual (5.11.34) without the pictures. Returns how many transform blocks it describes.
+@overflow(wrap)
+pub fn Parser.residual(mut p: Parser, d: [u8], f: Frame, mut o: Plan, b: Block) -> u32 {
+    let size = b.size.to_u64()
+    let (wide, high) = (WIDE4[size].to_u64(), HIGH4[size].to_u64())
+    let count: u32 = 0
+    let varies = b.inter && !b.lossless && f.h.tx_select && size > 0
+    let y: u64 = 0
+    while y < high {
+        let x: u64 = 0
+        while x < wide {
+            for c in 0..if b.colour { 3u64 } else { 1 } {
+                let less: u64 = if c == 0 { 0 } else { 1 }
+                let (w, n) = ((std.num.min(wide, 16) + less) >> less, (std.num.min(high, 16) + less) >> less)
+                if c == 0 && varies {
+                    p.tree(d, f, mut o, b, y, x, w, n, mut count)
+                    continue
+                }
+                let t = (if c == 0 { b.tx } else { b.uv_tx }).to_u64()
+                let i: u64 = 0
+                while i < n {
+                    let j: u64 = 0
+                    while j < w {
+                        p.transform(d, f, mut o, b, c, t, (y >> less) + i, (x >> less) + j, mut count)
+                        j += WIDE4_OF[t].to_u64()
+                    }
+                    i += HIGH4_OF[t].to_u64()
+                }
+            }
+            x += 16
+        }
+        y += 16
+    }
+    count
+}
+
+/// transform_tree (5.11.36); places and sizes are in units of 4 samples, places within the block.
+@overflow(wrap)
+pub fn Parser.tree(mut p: Parser, d: [u8], f: Frame, mut o: Plan, b: Block, y: u64, x: u64, wide: u64, high: u64, mut count: u32) {
+    let (row, col) = (b.row.to_u64() + y, b.col.to_u64() + x)
+    if row >= f.h.rows || col >= f.h.cols { return }
+    let t = p.sizes[(row & 31) * 32 + (col & 31)].to_u64()
+    if wide <= WIDE4_OF[t].to_u64() && high <= HIGH4_OF[t].to_u64() {
+        p.transform(d, f, mut o, b, 0, TX_OF[floor_log(wide) * 5 + floor_log(high)].to_u64(), y, x, mut count)
+        return
+    }
+    let (w, n) = (if wide >= high { wide / 2 } else { wide }, if high >= wide { high / 2 } else { high })
+    let i: u64 = 0
+    while i < high {
+        let j: u64 = 0
+        while j < wide {
+            p.tree(d, f, mut o, b, y + i, x + j, w, n, mut count)
+            j += w
+        }
+        i += n
+    }
+}
+
+/// get_tx_set.
+@inline
+priv fn tx_set(t: u64, inter: bool, few: bool) -> u64 {
+    let (small, large) = (TX_SMALL[t], TX_LARGE[t])
+    if large > 3 { return 0 }
+    if inter { return if few || large == 3 { 3 } else if small == 2 { 2 } else { 1 } }
+    if large == 3 { 0 } else if few || small == 2 { 2 } else { 1 }
+}
+
+/// The part of transform_block (5.11.35) that reads: whether there are coefficients, the kind of transform, the coefficients.
+@overflow(wrap)
+pub fn Parser.transform(mut p: Parser, d: [u8], f: Frame, mut o: Plan, b: Block, c: u64, t: u64, y: u64, x: u64, mut count: u32) {
+    let h = f.h
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let (row, col) = ((b.row.to_u64() >> less) + y, (b.col.to_u64() >> less) + x)
+    let (rows, cols) = (h.rows >> less, h.cols >> less)
+    if row >= rows || col >= cols { return }
+    let (wide, high) = (WIDE4_OF[t].to_u64(), HIGH4_OF[t].to_u64())
+    let (to_row, to_col) = (std.num.min(row + high, rows), std.num.min(col + wide, cols))
+    let mask = 31 >> less
+    let size = b.size.to_u64()
+
+    // What the neighbours had: the largest sum of levels, and the signs of the first coefficients.
+    let (u, l, any_u, any_l) = (0u8, 0u8, 0u8, 0u8)
+    let signs: i64 = 0
+    for v in p.up_level[c].view_of()[col..to_col] {
+        any_u |= v
+        u = std.num.max(u, v & 63)
+        signs += SIGN_OF[(v >> 6).to_u64()]
+    }
+    let first = row & mask
+    for v in p.left_level[c][first..first + to_row - row] {
+        any_l |= v
+        l = std.num.max(l, v & 63)
+        signs += SIGN_OF[(v >> 6).to_u64()]
+    }
+    p.dc_context = if signs < 0 { 1 } else if signs > 0 { 2 } else { 0 }
+    let ctx: u64 = 0
+    if c == 0 {
+        let (low, top) = (std.num.min(u, l), std.num.max(u, l))
+        ctx = if WIDE4[size].to_u64() == wide && HIGH4[size].to_u64() == high {
+            0
+        } else if top == 0 {
+            1
+        } else if low == 0 {
+            if top > 3 { 3 } else { 2 }
+        } else if top <= 3 {
+            4
+        } else if low <= 3 {
+            5
+        } else {
+            6
+        }
+    } else {
+        let whole = CHROMA_SIZE[size].to_u64()
+        ctx = 7 + (if any_u != 0 { 1u64 } else { 0 }) + (if any_l != 0 { 1 } else { 0 })
+        if WIDE4[whole].to_u64() * HIGH4[whole].to_u64() > wide * high { ctx += 3 }
+    }
+    let square = (TX_SMALL[t].to_u64() + TX_LARGE[t].to_u64() + 1) >> 1
+    let empty = p.a.two(d, mut p.cdf, P_ALL_ZERO + (square * 13 + ctx) * 4) == 1
+    let kind: u64 = 0
+    let after: u8 = 0
+    if !empty {
+        kind = if c == 0 { p.tx_kind(d, h, b, t) } else { p.chroma_kind(h, b, t, row, col) }
+    }
+    // Only chroma of inter blocks asks for the kind again.
+    if c == 0 && b.inter { for i in row..to_row { paint(mut p.kinds, (i & 31) * 32 + (col & 31), to_col - col, kind.to_u8()) } }
+    let w = c | (t << 2) | (kind << 7) | (x << 11) | (y << 16) | (if empty { 0u64 } else { 1 << 21 })
+    o.words.push(w.to_u32())
+    count += 1
+    if !empty {
+        let matrix = NO_MATRIX
+        if h.matrices && kind < 9 && h.matrix[c] < 15 && !b.lossless { matrix = (h.matrix[c] * 2 + less) * 3344 + MATRIX_AT[t].to_u64() }
+        after = p.coefficients(d, mut o.words, t, c, kind, p.steps[c], matrix).to_u8()
+    }
+    paint(mut p.up_level[c].slice_mut(col, col + wide), 0, wide, after)
+    paint(mut p.left_level[c][first..first + high], 0, high, after)
+}
+
+/// What dcCategory adds to the sum of signs.
+priv const SIGN_OF: [i64; 4] = [0, -1, 1, 0]
+
+/// transform_type (5.11.47).
+@overflow(wrap)
+pub fn Parser.tx_kind(mut p: Parser, d: [u8], h: Header, b: Block, t: u64) -> u64 {
+    let set = tx_set(t, b.inter, h.few_tx)
+    if set == 0 || h.quantizer(b.segment.to_u64()) == 0 { return 0 }
+    let small = TX_SMALL[t].to_u64()
+    if b.inter {
+        return match set {
+            1 => TX_INTER_1[p.a.symbol(d, mut p.cdf, P_TX_INTER1 + small * 24, 16)].to_u64(),
+            2 => TX_INTER_2[p.a.symbol(d, mut p.cdf, P_TX_INTER2, 12)].to_u64(),
+            _ => if p.a.two(d, mut p.cdf, P_TX_INTER3 + small * 4) == 1 { 0 } else { 9 },
+        }
+    }
+    // Filter_Intra_Mode_To_Intra_Dir
+    let like: [u64; 5] = [0, 1, 2, 6, 0]
+    let way = if b.filter_intra != NO_FILTER { like[b.filter_intra.to_u64()] } else { b.mode.to_u64() }
+    if set == 1 {
+        TX_INTRA_1[p.a.symbol(d, mut p.cdf, P_TX_INTRA1 + (small * 13 + way) * 8, 7)].to_u64()
+    } else {
+        TX_INTRA_2[p.a.symbol(d, mut p.cdf, P_TX_INTRA2 + (small * 13 + way) * 8, 5)].to_u64()
+    }
+}
+
+/// compute_tx_type (5.11.40) for chroma.
+@overflow(wrap)
+pub fn Parser.chroma_kind(p: Parser, h: Header, b: Block, t: u64, row: u64, col: u64) -> u64 {
+    if b.lossless || TX_LARGE[t] > 3 { return 0 }
+    let set = tx_set(t, b.inter, h.few_tx)
+    if b.inter {
+        let y = std.num.max(b.row.to_u64(), row << 1) & 31
+        let x = std.num.max(b.col.to_u64(), col << 1) & 31
+        let kind = p.kinds[y * 32 + x].to_u64()
+        return if TX_IN_INTER[set * 16 + kind] == 1 { kind } else { 0 }
+    }
+    let kind = MODE_TX[b.uv_mode.to_u64()].to_u64()
+    if TX_IN_INTRA[set * 16 + kind] == 1 { kind } else { 0 }
+}
+
+/// read_lr (5.11.57): the restoration units that begin in this superblock.
+@overflow(wrap)
+pub fn Parser.read_units(mut p: Parser, d: [u8], f: Frame, mut o: Plan, row: u64, col: u64, step: u64) {
+    let h = f.h
+    if h.intrabc { return }
+    for c in 0..3u64 {
+        if h.restore[c] == 0 { continue }
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let unit = h.unit[c]
+        let part = 4u64 >> less
+        let from_row = (row * part + unit - 1) / unit
+        let to_row = std.num.min(o.units_high[c], ((row + step) * part + unit - 1) / unit)
+        let (by, of) = if h.full != h.wide { (part * h.denominator, unit * 8) } else { (part, unit) }
+        let from_col = (col * by + of - 1) / of
+        let to_col = std.num.min(o.units_wide[c], ((col + step) * by + of - 1) / of)
+        for y in from_row..std.num.max(to_row, from_row) {
+            for x in from_col..std.num.max(to_col, from_col) { o.units[c][y * o.units_wide[c] + x] = p.read_unit(d, c, h.restore[c]) }
+        }
+    }
+}
+
+/// read_lr_unit (5.11.58).
+@overflow(wrap)
+pub fn Parser.read_unit(mut p: Parser, d: [u8], c: u64, kind: u8) -> Unit {
+    let u = Unit {}
+    u.kind = match kind {
+        1 => p.a.two(d, mut p.cdf, P_WIENER_USE).to_u8(),
+        2 => (p.a.two(d, mut p.cdf, P_SGR_USE) * 2).to_u8(),
+        _ => p.a.symbol(d, mut p.cdf, P_RESTORE, 3).to_u8(),
+    }
+    if u.kind == 1 {
+        let least: [i64; 3] = [-5, -23, -17]
+        let most: [i64; 3] = [10, 8, 46]
+        for i in 0..6u64 {
+            let j = i % 3
+            if j == 0 && c > 0 { continue }
+            let v = p.near_value(d, least[j], most[j] + 1, j + 1, p.wiener[c][i])
+            p.wiener[c][i] = v
+            u.v[i] = v.to_i16()
+        }
+    } else if u.kind == 2 {
+        let set = p.a.literal(d, 4)
+        u.set = set.to_u8()
+        let least: [i64; 2] = [-96, -32]
+        let most: [i64; 2] = [31, 95]
+        for i in 0..2u64 {
+            let v: i64 = 0
+            if SGR_SETS[set * 4 + i * 2] != 0 {
+                v = p.near_value(d, least[i], most[i] + 1, 4, p.guided[c][i])
+            } else if i == 1 {
+                v = std.num.clamp(128 - p.guided[c][0], least[1], most[1])
+            }
+            p.guided[c][i] = v
+            u.v[i] = v.to_i16()
+        }
+    }
+    u
+}
+
+/// decode_signed_subexp_with_ref_bool: a value from `low` up to, but not with, `high`, coded by its distance to `near`.
+@overflow(wrap)
+pub fn Parser.near_value(mut p: Parser, d: [u8], low: i64, high: i64, k: u64, near: i64) -> i64 {
+    let n = (high - low).to_u64()
+    let r = near - low
+    let v: u64 = 0
+    let (i, mk) = (0u64, 0u64)
+    loop {
+        let b = if i > 0 { k + i - 1 } else { k }
+        let a = 1u64 << b
+        if n <= mk + 3 * a {
+            v = p.a.below(d, n - mk) + mk
+            break
+        }
+        if p.a.bool(d) == 0 {
+            v = p.a.literal(d, b) + mk
+            break
+        }
+        i += 1
+        mk += a
+    }
+    let last = n.to_i64() - 1
+    low + if r * 2 <= n.to_i64() { recenter(r, v.to_i64()) } else { last - recenter(last - r, v.to_i64()) }
+}

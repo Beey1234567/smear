@@ -1,0 +1,411 @@
+/// The command `bbcapture`.
+namespace capture.cli
+
+priv const USAGE: str = """
+    bbcapture screen [--size WxH] [--at X,Y] [--fps N[/D]] [--with-sound] [--time T] -o OUT.mp4
+    bbcapture camera [--device /dev/videoN] [--size WxH] [--fps N[/D]] [--format CODE] [--with-sound] [--time T] -o OUT.mp4
+    bbcapture sound [--time T] -o OUT.m4a
+    bbcapture list
+
+    Records until Ctrl-C, or for T seconds. Nothing is recorded unless one of the first three is called, and a line says what it is.
+
+      --size WxH          the part of the screen, or the pictures of the camera; if nothing is said, all of it, or as it is set
+      --at X,Y            where the part of the screen begins (default 0,0)
+      --fps N             at most so many pictures a second (default 30)
+      --time T            seconds, or minutes and seconds such as 10:00
+      --with-sound        records sound as well
+      --sound-device NAME what is recorded; list shows the names. If nothing is said, what the loudspeakers play with the screen,
+                          and the microphone otherwise
+      --sound-bitrate B   48k to 256k (default 128k)
+      --display NAME      the X display (default: DISPLAY)
+      --no-pointer        leaves the pointer out
+      --every             takes every picture, also when the X server says that nothing has changed
+      --quality Q         from 12, very good and large, to 51 (default 28), or --bitrate B: bits per second, such as 5M
+      --gop N             the most pictures from one key picture to the next (default 250)
+      --threads N         threads for encoding (default: the number of processors)
+    """
+
+@derive(Copy)
+priv struct Usage {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, capture.border.Kernel, capture.border.Pulse } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or ended by trouble, 2 wrong use.
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, capture.border.Kernel, capture.border.Pulse } {
+    // A server that closes its connection while something is sent to it must give an error, not end this program.
+    std.sys.Process.ignore_sigpipe()
+    try {
+        let w = Wish.read(args)?
+        if w.what == "list" { list(w)? } else { record(w)? }
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        capture.Bad { why } => {
+            std.sys.Stdio.eprintln("bbcapture: $why")
+            1
+        }
+    }
+}
+
+/// What the command line says.
+priv struct Wish {
+    what: str = ""
+    output: str = ""
+    size: Option<(u64, u64)> = .None
+    x: u64 = 0
+    y: u64 = 0
+    fps: Option<(u64, u64)> = .None
+    /// In ns.
+    time: Option<u64> = .None
+    sound: bool = false
+    device: str = "/dev/video0"
+    format: str = ""
+    sound_device: str = ""
+    sound_bitrate: u64 = 128_000
+    display: str = ""
+    pointer: bool = true
+    every: bool = false
+    quality: Option<u64> = .None
+    bitrate: Option<u64> = .None
+    gop: u64 = 250
+    threads: u64 = 0
+}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x > 0xFFFF_FFFF { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+/// A bit rate such as 5000000, 5000k or 5M.
+priv fn bits(s: str) -> u64 fails { Usage } {
+    if s.ends_with("k") { return number(s[0..s.len() - 1])? * 1000 }
+    if s.ends_with("M") { return number(s[0..s.len() - 1])? * 1_000_000 }
+    number(s)?
+}
+
+/// Seconds such as 90 or 1.5, or 1:30 or 1:00:00, in ns.
+priv fn length(s: str) -> u64 fails { Usage } {
+    let parts = s.split(":")
+    if parts.len() > 3 { fail Usage {} }
+    let whole: u64 = 0
+    for i in 0..parts.len() - 1 { whole = (whole + number(parts[i])?) * 60 }
+    let last = std.num.parse_f64(parts[parts.len() - 1]) catch { _ => fail Usage {} }
+    if !(last >= 0.0 && last < 1.0e8) || whole > 100_000_000 { fail Usage {} }
+    let ns = whole * 1_000_000_000 + (last * 1.0e9).to_u64()
+    if ns == 0 { fail Usage {} }
+    ns
+}
+
+priv fn Wish.read(args: Vec<str>) -> Wish fails { Usage } {
+    if args.is_empty() { fail Usage {} }
+    let w = Wish { what: args[0].clone() }
+    if !(w.what == "screen" || w.what == "camera" || w.what == "sound" || w.what == "list") { fail Usage {} }
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--with-sound" { w.sound = true } else if a == "--no-pointer" { w.pointer = false } else if a == "--every" { w.every = true } else {
+            if i == args.len() { fail Usage {} }
+            let v = args[i].clone()
+            i += 1
+            if a == "-o" { w.output = move v } else if a == "--size" { w.size = .Some(two(v, "x", false)?) } else if a == "--at" {
+                let (x, y) = two(v, ",", false)?
+                w.x = x
+                w.y = y
+            }
+            else if a == "--fps" { w.fps = .Some(two(v, "/", true)?) } else if a == "--time" { w.time = .Some(length(v)?) } else if a == "--device" { w.device = move v }
+            else if a == "--format" { w.format = move v } else if a == "--sound-device" { w.sound_device = move v } else if a == "--sound-bitrate" { w.sound_bitrate = bits(v)? }
+            else if a == "--display" { w.display = move v } else if a == "--quality" { w.quality = .Some(number(v)?) } else if a == "--bitrate" { w.bitrate = .Some(bits(v)?) }
+            else if a == "--gop" { w.gop = number(v)? } else if a == "--threads" { w.threads = number(v)? }
+            else { fail Usage {} }
+        }
+    }
+    if w.what != "list" && w.output == "" { fail Usage {} }
+    if w.quality is .Some(_) && w.bitrate is .Some(_) { fail Usage {} }
+    if w.what == "sound" { w.sound = true }
+    w
+}
+
+/// Shows what can be recorded.
+priv fn list(w: Wish) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock, capture.border.Kernel, capture.border.Pulse } fails { capture.Bad } {
+    let out: Vec<str> = ["Screens:"]
+    let name = if w.display != "" { w.display.clone() } else { std.sys.Env.var("DISPLAY") ?? "" }
+    let opened = try Server.open(name)
+    match move opened {
+        .Ok(s) => {
+            out.push("  $name  ${s.welcome.width}x${s.welcome.height}")
+            let found = try s.monitors()
+            s.close()
+            if found is .Ok(all) { for (name, m) in all { out.push("      $name  --size ${m.width}x${m.height} --at ${m.x},${m.y}") } }
+        }
+        .Err(capture.Bad { why }) => out.push("  none: $why"),
+    }
+    out.push("Cameras:")
+    let all = cameras()
+    if all.is_empty() { out.push("  none") }
+    for x in all { out.push(x.clone()) }
+    out.push("Sound:")
+    let heard = try capture.border.sound_devices()
+    match heard {
+        .Ok(all) => {
+            if all.is_empty() { out.push("  none") }
+            for (name, words) in all { out.push("  $name  $words") }
+        }
+        .Err(capture.Bad { why }) => out.push("  none: $why"),
+    }
+    std.sys.Stdio.write_out(std.text.join(out, "\n")) catch { _ => return }
+    let _ = try std.sys.Stdio.write_out("\n")
+}
+
+/// Where the pictures come from.
+priv linear enum Eye {
+    Screen(Screen)
+    Camera(Webcam)
+    None
+}
+
+priv fn Eye.close(move e: Eye) needs { std.sys.Fs, std.sys.Poll, capture.border.Kernel } {
+    match move e {
+        .Screen(s) => s.close(),
+        .Camera(c) => c.close(),
+        .None => {}
+    }
+}
+
+/// Samples in a second, and channels, of all sound.
+priv const RATE: u64 = 48000
+priv const CHANNELS: u64 = 2
+
+/// Takes sound until all of it up to `over` has come. Says why if the device fails.
+priv fn hear(mut e: capture.border.Ear, studio: capture.Studio, over: std.sync.Atomic<u64>) -> str needs { std.sys.Clock, capture.border.Kernel, capture.border.Pulse } {
+    let raw = std.bytes.Bytes.new()
+    let last = std.sys.Clock.now()
+    loop {
+        let x: Vec<f32> = []
+        let r = try e.take(mut raw, mut x)
+        let now = std.sys.Clock.now()
+        let end = over.load(.Acquire)
+        match r {
+            .Err(capture.Bad { why }) => return why.clone()
+            .Ok(.Some(time)) => {
+                studio.send(.Sound { x: move x, end: time })
+                last = now
+                // What a loudspeaker plays is known a little before it sounds, so the time can be ahead of the clock.
+                if time >= end && now >= end { return "" }
+            }
+            .Ok(.None) => if now > last + 100_000_000 {
+                studio.send(.Quiet(now))
+                last = now
+            }
+        }
+        // What was recorded before the end can take this long to arrive.
+        if now > end.saturating_add(400_000_000) { return "" }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+}
+
+priv fn record(w: Wish) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, capture.border.Kernel, capture.border.Pulse } fails { capture.Bad } {
+    let threads = std.num.clamp(if w.threads == 0 { std.tasks.Tasks.width() } else { w.threads }, 1, 64)
+    let (rate, per) = w.fps ?? (30, 1)
+    if rate == 0 || per == 0 || rate / per > 1000 || per / rate > 1000 { fail capture.Bad { why: "a rate of $rate/$per pictures in a second cannot be used" } }
+    if w.sound && (w.sound_bitrate < 48_000 || w.sound_bitrate > 256_000) { fail capture.Bad { why: "--sound-bitrate must be from 48k to 256k" } }
+    // Signals are caught from here on, so that none can leave half a file.
+    let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Quit]) catch { e => fail capture.Bad { why: "cannot wait for Ctrl-C: ${e.kind}" } }
+    let r = try with_signals(w, signals, threads, capture.simple_rate(rate, per))
+    let _ = try std.sys.Signals.close(move signals)
+    r?
+}
+
+priv fn with_signals(w: Wish, signals: std.sys.SignalWatcher, threads: u64, rate: (u64, u64)) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, capture.border.Kernel, capture.border.Pulse } fails { capture.Bad } {
+    // The devices first: a wrong name must not cost the file that is there already.
+    let eye = if w.what == "screen" {
+        let name = if w.display != "" { w.display.clone() } else { std.sys.Env.var("DISPLAY") ?? "" }
+        Eye.Screen(Screen.open(name, w.size, (w.x, w.y), w.pointer, w.every)?)
+    } else if w.what == "camera" { Eye.Camera(Webcam.open(w.device, w.size, w.fps, w.format)?) } else { Eye.None }
+    let found = try open_ear(w)
+    match move found {
+        .Ok(ear) => shoot(w, signals, threads, rate, move eye, move ear)?
+        .Err(capture.Bad { why }) => {
+            eye.close()
+            fail capture.Bad { why: why.clone() }
+        }
+    }
+}
+
+/// The device for sound, if sound is wanted.
+priv fn open_ear(w: Wish) -> Option<capture.border.Ear> needs { std.sys.Env, std.sys.Clock, capture.border.Pulse } fails { capture.Bad } {
+    if !w.sound { return .None }
+    let device = if w.sound_device != "" { w.sound_device.clone() } else if w.what == "screen" { "@DEFAULT_MONITOR@" } else { "@DEFAULT_SOURCE@" }
+    // For tests only: the server is asked for another rate than the one that is assumed, as if the clock of the device were wrong.
+    let asked = std.num.parse_u64(std.sys.Env.var("BBCAPTURE_TEST_RATE") ?? "") ?? RATE
+    .Some(capture.border.Ear.open(device, RATE, asked, CHANNELS)?)
+}
+
+/// Takes pictures until `over`, and gives the device back.
+priv fn see(move e: Eye, studio: capture.Studio, rate: (u64, u64), start: u64, over: std.sync.Atomic<u64>) -> Seen needs { std.sys.Stdio, std.tasks.Tasks, std.sys.Fs, std.sys.Poll, std.sys.Clock, capture.border.Kernel } {
+    let seen = match move e {
+        .Screen(s) => {
+            let seen = s.watch(studio, rate.0, rate.1, start, over)
+            s.close()
+            seen
+        }
+        .Camera(c) => {
+            let seen = c.watch(studio, start, over)
+            c.close()
+            seen
+        }
+        .None => Seen {}
+    }
+    if seen.why != "" { studio.stop.store(true, .Release) }
+    seen
+}
+
+priv fn hear_and_close(move ear: Option<capture.border.Ear>, studio: capture.Studio, over: std.sync.Atomic<u64>) -> str needs { std.sys.Clock, capture.border.Kernel, capture.border.Pulse } {
+    let .Some(e) = move ear else { return "" }
+    let why = hear(mut e, studio, over)
+    e.close()
+    if why != "" { studio.stop.store(true, .Release) }
+    why
+}
+
+/// Seconds with one digit behind the point.
+priv fn seconds(ns: u64) -> str { "${ns / 1_000_000_000}.${ns / 100_000_000 % 10}" }
+
+/// What the pictures are like, and in words what is recorded.
+priv struct About { width: u64 = 0, height: u64 = 0, hd: bool = true, full: bool = false, rate: (u64, u64), what: str = "" }
+
+priv fn about(eye: Eye, rate: (u64, u64), every: bool) -> About {
+    match eye {
+        .Screen(s) => {
+            let v = s.view()
+            let what = "the screen, ${v.width}x${v.height} from ${v.x},${v.y} on, at most ${show_rate(rate)} pictures a second"
+            if !s.is_told() && !every { what.push(" (the X server does not say when something changes, so each is taken)") }
+            About { width: v.width, height: v.height, hd: is_hd(v.width, v.height), rate, what }
+        }
+        .Camera(c) => {
+            let real = (c.rate, c.per)
+            About {
+                width: c.look.width, height: c.look.height, hd: c.look.hd, full: c.look.full, rate: real,
+                what: "the camera '${c.name}', ${c.look.width}x${c.look.height} as ${capture.letters(c.look.code)}, ${show_rate(real)} pictures a second",
+            }
+        }
+        .None => About { rate }
+    }
+}
+
+/// Records from open devices.
+priv fn shoot(w: Wish, signals: std.sys.SignalWatcher, threads: u64, asked: (u64, u64), move eye: Eye, move ear: Option<capture.border.Ear>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.tasks.Tasks, capture.border.Kernel, capture.border.Pulse } fails { capture.Bad } {
+    let About { width, height, hd, full, rate, what } = about(eye, asked, w.every)
+    if ear is .Some(e) {
+        if what != "" { what.push(", and ") }
+        what.push("sound from ${e.device()}")
+    }
+    let some = width > 0
+    let film: Option<h264enc.Options> = if some {
+        .Some(h264enc.Options { width, height, rate: rate.0, per: rate.1, quality: w.quality ?? 28, bitrate: w.bitrate, gop: w.gop, threads })
+    } else { .None }
+    // What the encoder does not take has to be said before the old file is gone.
+    let wrong: str = ""
+    if film is .Some(f) { try { let _ = f.shape()? } catch { h264enc.Bad { why } => { wrong = why.clone() } } }
+    let opened: Result<std.os.Fd, capture.Bad> = if wrong != "" { .Err(capture.Bad { why: wrong.clone() }) } else {
+        let r = try std.sys.Fs.open(w.output, .ReadWriteCreateTrunc)
+        match move r {
+            .Ok(fd) => .Ok(move fd)
+            .Err(e) => .Err(capture.Bad { why: "cannot write ${w.output}: ${e.kind}" }),
+        }
+    }
+    let fd = match move opened {
+        .Ok(fd) => move fd
+        .Err(capture.Bad { why }) => {
+            eye.close()
+            if move ear is .Some(e) { e.close() }
+            fail capture.Bad { why: why.clone() }
+        }
+    }
+    let has_sound = ear is .Some(_)
+    std.sys.Stdio.eprintln("bbcapture: recording $what, to ${w.output}. ${if w.time is .Some(t) { "It ends after ${seconds(t)} s or with Ctrl-C." } else { "Ctrl-C ends it." }}")
+    let studio = capture.Studio.new(width * height * 3 / 2, threads)
+    let start = std.sys.Clock.now()
+    let limit = if w.time is .Some(t) { start + t } else { std.u64.MAX }
+    let over = std.sync.Atomic.new(limit)
+    let tone: Option<capture.Tones> = if has_sound { .Some(capture.Tones { rate: RATE, channels: CHANNELS, bitrate: w.sound_bitrate }) } else { .None }
+    let o = capture.Options { film: move film, hd, full, tone, start }
+    // A task cannot be given a device directly, so each takes its own out of a box.
+    let (eye_box, ear_box) = (std.sync.Mutex.new(move eye), std.sync.Mutex.new(move ear))
+    let (made, seen, heard) = scope {
+        let writer = fork { try capture.record(o, studio, fd) }
+        let eyes = fork { see(eye_box.with { mut e => std.mem.replace(mut e, .None) }, studio, rate, start, over) }
+        let ears = fork { hear_and_close(ear_box.with { mut e => std.mem.replace(mut e, .None) }, studio, over) }
+        // Until the time is over, a signal comes, or one of the others gives up.
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= over.load(.Acquire) { break }
+            if studio.stop.load(.Acquire) {
+                over.store(std.num.min(now, limit), .Release)
+                break
+            }
+            let signal = try std.sys.Signals.wait(signals, .Some(std.num.min(limit.saturating_sub(now), 50_000_000)))
+            if signal is .Ok(.Some(_)) {
+                over.store(std.num.min(std.sys.Clock.now(), limit), .Release)
+                break
+            }
+        }
+        let seen = std.tasks.Task.join_ok(move eyes)
+        let heard = std.tasks.Task.join_ok(move ears)
+        let pace = capture.Pace { rate: rate.0, per: rate.1, start }
+        let end = over.load(.Acquire)
+        // The file ends with the frame that is shown at the end, or with the last picture.
+        let frames = if some { std.num.max(pace.frame_at(end - 1) + 1, seen.frames) } else { 0 }
+        let samples = if some { frames / rate.0 * rate.1 * RATE + frames % rate.0 * rate.1 * RATE / rate.0 } else { (end - start) / 1_000_000_000 * RATE + (end - start) % 1_000_000_000 * RATE / 1_000_000_000 }
+        studio.send(.End { frames, samples })
+        (std.tasks.Task.join_ok(move writer), seen, heard)
+    }
+    studio.close()
+    std.sync.Mutex.into_inner(move eye_box).close()
+    if std.sync.Mutex.into_inner(move ear_box) is .Some(e) { e.close() }
+    std.sys.Fs.close(move fd) catch { _ => {} }
+    let r = match made {
+        .Ok(r) => r
+        .Err(capture.Bad { why }) => {
+            // Not even its start could be written.
+            let s = try std.sys.Fs.stat(w.output)
+            if s is .Ok(x) { if x.kind is .File && x.len == 0 { std.sys.Fs.remove(w.output) ?? () } }
+            fail capture.Bad { why: "${w.output}: $why" }
+        }
+    }
+    let line = "bbcapture: ${seconds(std.num.min(over.load(.Acquire), std.sys.Clock.now()).saturating_sub(start))} s, ${r.bytes} bytes"
+    if some { line.push(", ${r.pictures} pictures in ${r.frames} frames") }
+    if seen.busy > 0 { line.push(", ${seen.busy} left out because the encoder was too slow") }
+    if r.doubled > 0 { line.push(", ${r.doubled} left out because their time already had one") }
+    if seen.silent > 1_500_000_000 { line.push(", the ${if w.what == "camera" { "camera" } else { "X server" }} was silent for up to ${seconds(seen.silent)} s") }
+    if seen.note != "" { line.push(", ${seen.note}") }
+    if seen.lost > 0 { line.push(", ${seen.lost} lost or damaged by the camera") }
+    if has_sound { line.push(", sound off by at most ${show_ms(r.drift)} ms, ${r.filled * 1000 / RATE} ms of silence put in, ${r.dropped * 1000 / RATE} ms left out") }
+    std.sys.Stdio.eprintln(line)
+    if some && r.pictures == 0 && r.why == "" && seen.why == "" {
+        if !has_sound {
+            let s = try std.sys.Fs.stat(w.output)
+            if s is .Ok(x) { if x.kind is .File { std.sys.Fs.remove(w.output) ?? () } }
+        }
+        fail capture.Bad { why: "not one picture came${if seen.note != "" { ": ${seen.note}" } else { "" }}${if has_sound { "; the file has the sound only" } else { ", so there is no file" }}" }
+    }
+    for why in [r.why, seen.why, heard] { if why != "" { fail capture.Bad { why: "it ended early, and the file goes up to there: $why" } } }
+}
+
+priv fn show_rate(r: (u64, u64)) -> str { if r.1 == 1 { "${r.0}" } else { "${r.0}/${r.1}" } }
+
+priv fn show_ms(x: f64) -> str { "${(x * 10.0).round().to_u64() / 10}.${(x * 10.0).round().to_u64() % 10}" }

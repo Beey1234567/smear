@@ -1,0 +1,99 @@
+/// Logo and text: composed once into the planes that the kernels blend with every frame.
+namespace smear
+
+/// Premultiplied 8 bit RGBA, R'G'B' as in sRGB files. Values are used as BT.709 R'G'B' unchanged.
+pub struct Image { pub width: u64, pub height: u64, pub rgba: Vec<u8> }
+
+pub fn Image.blank(width: u64, height: u64) -> Image {
+    Image { width, height, rgba: Vec.filled<u8>(width * height * 4, 0) }
+}
+
+pub fn Image.from_png(path: str) -> Image needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    let name = std.ffi.CStr.from_str(path)?
+    let size: Vec<i32> = [0, 0]
+    let none: Vec<u8> = []
+    check(Native.png_load(name, mut size, mut none))?
+    let img = Image.blank(size[0].to_u64(), size[1].to_u64())
+    check(Native.png_load(name, mut size, mut img.rgba))?
+    img
+}
+
+pub fn Image.from_text(text: str, font: str, points: f64, rgb: u32) -> Image needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    let line = std.ffi.CStr.from_str(text)?
+    let name = std.ffi.CStr.from_str(font)?
+    let size: Vec<i32> = [0, 0]
+    let none: Vec<u8> = []
+    check(Native.text_draw(line, name, points, rgb, mut size, mut none))?
+    let img = Image.blank(size[0].to_u64(), size[1].to_u64())
+    check(Native.text_draw(line, name, points, rgb, mut size, mut img.rgba))?
+    img
+}
+
+/// Draws `top` over the image with its corner at (x, y). A negative coordinate counts from the
+/// right or bottom edge. The picture has to fit.
+pub fn Image.draw(mut base: Image, top: Image, x: i64, y: i64) -> () fails { Error } {
+    let bw = base.width.to_i64()
+    let bh = base.height.to_i64()
+    let tw = top.width.to_i64()
+    let th = top.height.to_i64()
+    let left = if x < 0 { bw - tw + x } else { x }
+    let upper = if y < 0 { bh - th + y } else { y }
+    if left < 0 || upper < 0 || left + tw > bw || upper + th > bh {
+        fail Error { message: "a ${tw}x${th} picture at $x,$y does not fit into ${bw}x${bh}" }
+    }
+    for row in 0..top.height {
+        for col in 0..top.width {
+            let s = (row * top.width + col) * 4
+            let d = ((upper.to_u64() + row) * base.width + left.to_u64() + col) * 4
+            let keep = 255 - top.rgba[s + 3].to_u64()
+            for c in 0u64..4 {
+                let under = (base.rgba[d + c].to_u64() * keep + 127) / 255
+                base.rgba[d + c] = std.num.min(top.rgba[s + c].to_u64() + under, 255).to_u8()
+            }
+        }
+    }
+}
+
+pub struct OverlayPlanes { pub luma: Vec<u16>, pub chroma: Vec<u16> }
+
+priv fn unorm16(x: f64) -> u16 { std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 65535.0).to_u16() }
+
+/// Converts to video range BT.709: per luma pixel (alpha * Y, 1 - alpha), per left-sited 4:2:0
+/// chroma sample (alpha * Cb, alpha * Cr, 1 - alpha, 0).
+pub fn Image.planes(img: Image) -> OverlayPlanes {
+    let w = img.width
+    let h = img.height
+    let luma: Vec<u16> = Vec.with_capacity(w * h * 2)
+    for i in 0..w * h {
+        let r = img.rgba[i * 4].to_f64() / 255.0
+        let g = img.rgba[i * 4 + 1].to_f64() / 255.0
+        let b = img.rgba[i * 4 + 2].to_f64() / 255.0
+        let a = img.rgba[i * 4 + 3].to_f64() / 255.0
+        luma.push(unorm16((16.0 * a + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)) / 255.0))
+        luma.push(unorm16(1.0 - a))
+    }
+    let chroma: Vec<u16> = Vec.with_capacity(w * h)
+    let sum: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    for cy in 0..h / 2 {
+        for cx in 0..w / 2 {
+            let x = cx * 2
+            let left = if x == 0 { 0 } else { x - 1 }
+            let right = std.num.min(x + 1, w - 1)
+            for c in 0u64..4 {
+                let total = 0u64
+                for row in 0u64..2 {
+                    let at = (cy * 2 + row) * w
+                    total += img.rgba[(at + left) * 4 + c].to_u64() + 2 * img.rgba[(at + x) * 4 + c].to_u64()
+                        + img.rgba[(at + right) * 4 + c].to_u64()
+                }
+                sum[c] = total.to_f64() / 8.0 / 255.0
+            }
+            let y = 0.2126 * sum[0] + 0.7152 * sum[1] + 0.0722 * sum[2]
+            chroma.push(unorm16((128.0 * sum[3] + 224.0 * (sum[2] - y) / 1.8556) / 255.0))
+            chroma.push(unorm16((128.0 * sum[3] + 224.0 * (sum[0] - y) / 1.5748) / 255.0))
+            chroma.push(unorm16(1.0 - sum[3]))
+            chroma.push(0)
+        }
+    }
+    OverlayPlanes { luma, chroma }
+}

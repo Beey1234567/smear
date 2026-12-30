@@ -1,0 +1,172 @@
+/// The way of bbh264enc --final.
+namespace h264enc.cli
+
+/// Where the pictures come from: a file of some length behind a header of some length, or a pipe.
+@derive(Copy)
+priv struct Tape {
+    length: u64
+    at: u64
+    y4m: bool
+}
+
+/// Encodes everything for a file that is kept. With a bit rate or a size the file is looked at from beginning to end first; what comes through a pipe
+/// cannot be.
+priv fn film(w: Wish, move aim: h264enc.Aim, shape: h264enc.Shape, file: Option<std.os.Fd>, tape: Tape, mut feed: h264enc.Feed) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264enc.Bad } {
+    aim.check()?
+    if w.most is .Some(_) && (file is .None || w.output == "-") { fail h264enc.Bad { why: "--max-size needs an input and an output that are files" } }
+    if file is .None || (w.most is .None && w.bitrate is .None) {
+        let _ = roll(w, move aim, shape, file, tape, mut feed, .None, true)?
+        return
+    }
+    let size = shape.frame_size() + (if tape.y4m { 6 } else { 0 })
+    let count = std.num.max((tape.length - std.num.min(tape.at, tape.length)) / size, 1)
+    aim.count = .Some(count)
+    // The lists of an MP4 file take some bytes for each picture, too.
+    let around = 2048 + 24 * count
+    if w.most is .Some(m) {
+        if m < around + 100 * count { fail h264enc.Bad { why: "the video cannot be made as small as $m bytes" } }
+        aim.most = .Some((m - around) / 200 * 199)
+    }
+    let (loads, _) = roll(w, aim.clone(), shape, file, tape, mut feed, .None, false)?
+    if w.bitrate is .Some(b) {
+        // One pass is nearly always enough. If the rate is missed by more than 3 % a second one aims beside it by as much, but not where the best or the worst
+        // quality is the reason: then nothing changes.
+        let want = b.to_f64() / 8.0 * count.to_f64() * shape.per.to_f64() / shape.rate.to_f64()
+        let last: f64 = 0.0
+        for _ in 0..3 {
+            let (_, got) = roll(w, aim.clone(), shape, file, tape, mut feed, .Some(loads.clone()), true)?
+            let share = got.to_f64() / want
+            if (share > 0.97 && share < 1.03) || (got.to_f64() / std.num.max(last, 1.0) - 1.0).abs() < 0.005 { return }
+            last = got.to_f64()
+            if aim.bitrate is .Some(x) { aim.bitrate = .Some(std.f64.clamp(x.to_f64() / std.f64.clamp(share, 0.5, 2.0), 1000.0, 1e9).to_u64()) }
+        }
+        return
+    }
+    // The same for a size, only that it may not be exceeded at all.
+    for _ in 0..6 {
+        let _ = roll(w, aim.clone(), shape, file, tape, mut feed, .Some(loads.clone()), true)?
+        let .Some(m) = w.most else { return }
+        let got = (std.sys.Fs.stat(w.output) catch { e => fail h264enc.said(e) }).len
+        if got <= m { return }
+        if aim.most is .Some(x) { aim.most = .Some((x.to_f64() * m.to_f64() / got.to_f64() * 0.99).to_u64()) }
+    }
+    std.sys.Fs.remove(w.output) catch { e => fail h264enc.said(e) }
+    fail h264enc.Bad { why: "the video cannot be made as small as was asked for" }
+}
+
+/// Goes through all pictures once. Without `codes` they are only looked at, and the result tells how hard they are. The other
+/// number is how many bytes the pictures have.
+priv fn roll(w: Wish, move aim: h264enc.Aim, shape: h264enc.Shape, file: Option<std.os.Fd>, tape: Tape, mut feed: h264enc.Feed, loads: Option<Vec<h264enc.Load>>, codes: bool) -> (Vec<h264enc.Load>, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264enc.Bad } {
+    let threads = aim.threads
+    let recon: Option<std.os.Fd> = if w.recon == "" || !codes { .None } else { .Some(std.sys.Fs.open(w.recon, .ReadWriteCreateTrunc) catch { e => fail h264enc.said(e) }) }
+    defer if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // A survey writes nothing.
+    let out = if codes { h264enc.Output.open(w.output)? } else { h264enc.Output.open("-")? }
+    out.film = true
+    out.high = !w.main_profile
+    let studio = h264enc.Studio.new()
+    let film = h264enc.Film.new(move aim, shape)
+    // It may need a higher level than the size alone.
+    let form = film.shape
+    if !codes { film.survey() }
+    if loads is .Some(l) { film.learn(l.clone()) }
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { studio.work(file) }) } }
+        let r = try reel(mut film, studio, file, tape, mut feed, mut out, recon)
+        studio.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    let (found, bytes) = (film.result(), film.bytes)
+    film.finish(studio)
+    studio.close()
+    // Also after a failure: what came before it can be played.
+    let s = try out.close(form)
+    if codes { r? }
+    s?
+    (move found, bytes)
+}
+
+/// Hands in all pictures and writes what comes out.
+priv fn reel(mut film: h264enc.Film, studio: h264enc.Studio, file: Option<std.os.Fd>, tape: Tape, mut feed: h264enc.Feed, mut out: h264enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { h264enc.Bad } {
+    let size = film.shape.frame_size()
+    let at = tape.at
+    let line = std.bytes.Bytes.new()
+    let some = false
+    // What is wrong with the input is told after the pictures before it are written.
+    let wrong: Option<str> = .None
+    if file is .Some(_) && (at > tape.length || tape.length - at < size) { fail h264enc.Bad { why: "the file has not even one picture" } }
+    loop {
+        if file is .Some(fd) {
+            if at >= tape.length { break }
+            if tape.y4m {
+                line.clear()
+                let _ = std.sys.Fs.read_at(fd, at, h264enc.MOST_LINE, mut line) catch { x => fail h264enc.said(x) }
+                match try h264enc.after_frame_line(line, 0) {
+                    .Ok(n) => at += n,
+                    .Err(h264enc.Bad { why }) => {
+                        wrong = .Some(why.clone())
+                        break
+                    }
+                }
+            }
+            if at > tape.length || tape.length - at < size {
+                wrong = .Some("the last picture is not complete")
+                break
+            }
+            film.push(studio, file, h264enc.Still { at: .Some(at) })?
+            at += size
+        } else {
+            if tape.y4m {
+                let head = feed.line()?
+                if head.is_empty() { break }
+                match try h264enc.after_frame_line(head, 0) {
+                    .Ok(n) => feed.pass(n),
+                    .Err(h264enc.Bad { why }) => {
+                        wrong = .Some(why.clone())
+                        break
+                    }
+                }
+            }
+            let d = feed.see(size)?
+            if d.is_empty() && !tape.y4m { break }
+            if d.len() < size {
+                if some { wrong = .Some("the last picture is not complete") }
+                break
+            }
+            film.push(studio, file, h264enc.Still { samples: d[0..size].to_vec() })?
+            feed.pass(size)
+        }
+        some = true
+        take_out(mut film, studio, file, false, mut out, recon)?
+    }
+    take_out(mut film, studio, file, true, mut out, recon)?
+    if wrong is .Some(why) { fail h264enc.Bad { why: why.clone() } }
+    if !some { fail h264enc.Bad { why: "the input has not even one picture" } }
+}
+
+priv fn take_out(mut film: h264enc.Film, studio: h264enc.Studio, file: Option<std.os.Fd>, all: bool, mut out: h264enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { h264enc.Bad } {
+    while film.pull(studio, file, all) is .Some(p) {
+        let slot = film.slot(0)
+        let r: Result<(), h264enc.Bad> = if p.trouble is .Some(why) { .Err(h264enc.Bad { why: why.clone() }) } else { try out.add_shown(p.unit, slot.key, slot.id, film.shape) }
+        if recon is .Some(fd) {
+            let b = std.bytes.Bytes.new()
+            p.picture(film.shape, mut b)
+            let at = slot.id * b.len()
+            let written = try put_at(fd, at, b)
+            if move written is .Err(e) {
+                studio.give_back(move p)
+                fail move e
+            }
+        }
+        studio.give_back(move p)
+        r?
+    }
+}
+
+/// Writes all of `d` at a place of a file.
+priv fn put_at(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { h264enc.Bad } {
+    let done: u64 = 0
+    while done < d.len() { done += std.sys.Fs.write_at(fd, at + done, d[done..]) catch { e => fail h264enc.said(e) } }
+}

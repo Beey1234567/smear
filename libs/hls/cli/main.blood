@@ -1,0 +1,156 @@
+/// The bbhls command.
+namespace hls.cli
+
+priv const USAGE: str = """
+    bbhls make FILE.mp4 [--seconds 6] [--ts | --fmp4] -o DIR
+    bbhls mp4 FILE.ts|PLAYLIST.m3u8 -o OUT.mp4
+    bbhls probe FILE.ts [--packets]
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbhls: $why")
+            1
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbhls: $path: $kind")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    if args.len() < 2 { fail Usage {} }
+    if args[0] == "make" { make(args)? } else if args[0] == "mp4" { record(args)? } else if args[0] == "probe" { probe(args)? } else { fail Usage {} }
+}
+
+/// Fails for a file that cannot be read from start to end, such as a pipe, and returns its size.
+priv fn regular(path: str) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let s = std.sys.Fs.stat(path)?
+    if !(s.kind is .File) { fail mp4.Bad { why: "$path is not a regular file" } }
+    s.len
+}
+
+priv fn probe(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    let file: Option<u64> = .None
+    let packets = false
+    for i in 1..args.len() {
+        if args[i] == "--packets" { packets = true } else if args[i].starts_with("-") || file is .Some(_) { fail Usage {} } else { file = .Some(i) }
+    }
+    let .Some(f) = file else { fail Usage {} }
+    let len = regular(args[f])?
+    for n in hls.print_probe(args[f], len, packets)? { std.sys.Stdio.eprintln(n) }
+}
+
+priv fn record(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    let file: Option<u64> = .None
+    let out: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "-o" {
+            if i + 1 == args.len() || out is .Some(_) { fail Usage {} }
+            out = .Some(i + 1)
+            i += 1
+        } else if args[i].starts_with("-") || file is .Some(_) {
+            fail Usage {}
+        } else {
+            file = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(f) = file else { fail Usage {} }
+    let .Some(o) = out else { fail Usage {} }
+    let len = regular(args[f])?
+    check_target(args[f], args[o])?
+    let listed = is_playlist(args[f])?
+    let list = if listed { hls.Playlist.read(args[f])? } else { hls.Playlist { pieces: [hls.Piece { path: args[f].clone(), len }] } }
+    for p in list.pieces { check_target(p.path, args[o])? }
+    for p in list.starts { check_target(p.path, args[o])? }
+    for n in list.notes { std.sys.Stdio.eprintln(n) }
+    if listed && hls.has_fragments(list)? {
+        let j = hls.gather_fragments(list)?
+        mp4.write_file(j.inputs, j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale, again: list.bytes() }, args[o])?
+        for n in j.notes { std.sys.Stdio.eprintln(n) }
+        std.sys.Stdio.eprintln("${millis(j.length)} s")
+        return
+    }
+    let r = hls.record(list.pieces, args[o])?
+    for n in r.notes { std.sys.Stdio.eprintln(n) }
+    std.sys.Stdio.eprintln("${millis(r.length)} s")
+}
+
+/// Whether a file starts like a playlist, whatever its name is.
+priv fn is_playlist(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 10, mut head)?
+    let d = head.view_of()
+    d.starts_with(b"#EXTM3U") || d.starts_with(b"\xEF\xBB\xBF#EXTM3U")
+}
+
+/// Refuses to write over a file that is being read, also through the name used while writing.
+priv fn check_target(source: str, path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let x = mp4.Input.of(source, fd)?
+    if x.is_at(path) || x.is_at("$path.part") { fail mp4.Bad { why: "writing $path would destroy the input file" } }
+}
+
+priv fn make(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    let file: Option<u64> = .None
+    let out: Option<u64> = .None
+    let nanos: u64 = 6_000_000_000
+    let fragments: Option<bool> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--ts" || args[i] == "--fmp4" {
+            if fragments is .Some(_) { fail Usage {} }
+            fragments = .Some(args[i] == "--fmp4")
+        } else if args[i] == "-o" || args[i] == "--seconds" {
+            if i + 1 == args.len() { fail Usage {} }
+            if args[i] == "-o" { out = .Some(i + 1) } else { nanos = mp4.parse_time(args[i + 1])? }
+            i += 1
+        } else if args[i].starts_with("-") || file is .Some(_) {
+            fail Usage {}
+        } else {
+            file = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(f) = file else { fail Usage {} }
+    let .Some(o) = out else { fail Usage {} }
+    if nanos < 100_000_000 || nanos > 3_600_000_000_000 { fail mp4.Bad { why: "--seconds must be between 0.1 and 3600" } }
+    let _ = regular(args[f])?
+    let fd = std.sys.Fs.open(args[f], .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = mp4.Input.of(args[f], fd)?
+    let movie = mp4.Movie.read(fd)?
+    if mp4.what_is_missing(movie) is .Some(w) { std.sys.Stdio.eprintln("warning: $w") }
+    let made = hls.make(fd, input, movie, nanos, fragments, args[o])?
+    for n in made.notes { std.sys.Stdio.eprintln(n) }
+    std.sys.Stdio.eprintln("${made.segments} segments, ${millis(made.length)} s")
+}
+
+priv fn millis(x: u64) -> str {
+    let part = x % 1000
+    let zeros = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${x / 1000}.$zeros$part"
+}

@@ -1,0 +1,65 @@
+/// Native VP9 and Opus with the WebM writer shared with the standalone encoder.
+namespace dropin
+
+fn vp9_quality(w: Wish, crf: f64) -> (f64, u64) fails { Hand } {
+    if crf < 1.0 || crf > 63.0 || crf.floor() != crf { fail hand("VP9 needs a whole CRF from 1 to 63") }
+    ask(w, "film to vp9")?
+    // Around CRF 30, eight steps finer gives similar size and SSIM to libvpx.
+    // Taper the correction toward both ends to preserve the full quality range.
+    let shift = 8.0 * std.f64.min((crf - 1.0) / 29.0, (63.0 - crf) / 33.0)
+    (crf - shift, 5)
+}
+
+fn webm_opus(path: str, words: Vec<str>, w: Wish) -> (Source, Goal) needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    let s = look_at_sound(path, true)?
+    if s.coding != .Aac || s.channels > 2 || s.odd_places || s.jumps || !s.tags.list.is_empty() || s.tags.odd != "" {
+        fail hand("WebM needs ordinary mono or stereo AAC without additional tags")
+    }
+    let g = Goal { coding: .Opus, rate: 48000, channels: s.channels, depth: 32, bitrate: if s.channels == 1 { 64000 } else { 96000 }, whole_end: whole_aac_packet() }
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        match words[i] {
+            "-b:a" => g.bitrate = rate_of(words[i + 1])?
+            "-ar" => if whole_of(words[i + 1], "the sample rate")? != g.rate { fail hand("WebM Opus needs 48 kHz") }
+            "-ac" => if whole_of(words[i + 1], "the channels")? != g.channels { fail hand("the channel count changes") }
+            _ => fail hand("the sound is changed"),
+        }
+        i += 2
+    }
+    if g.bitrate < 32000 || g.bitrate > 256000 { fail hand("Opus needs 32 to 256 kbit/s") }
+    ask(w, "aac read")?
+    if s.rate != g.rate { ask(w, "sample rate")? }
+    s.check()?
+    (move s, g)
+}
+
+fn pack_vp9(p: Plan, roll: Roll, languages: [u64; 2], sound: str, place: str, mut told: Told) needs { std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    if roll.packets.is_empty() { fail hand("no VP9 frames") }
+    let size = vp9enc.Size.new(p.w, p.h) catch { vp9enc.Bad { why } => fail hand(why) }
+    let film = vp9enc.Film { size, languages, rate: p.rate.n, per: p.rate.per, across: p.pixel[0], down: p.pixel[1], colours: p.vp9_colours()? }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("$place.film")) catch { _ => fail hand("cannot read encoded VP9") }
+    defer std.ReadMap.close(move map) ?? ()
+    let data = map.view_of()
+    if data.len() != roll.bytes { fail hand("incomplete VP9 stream") }
+    let temp = "$place.webm"
+    defer std.sys.Fs.remove(temp) ?? ()
+    let out = vp9enc.Output.open(temp, film, sound) catch { vp9enc.Bad { why } => fail hand(why) }
+    let r = try {
+        let at: u64 = 0
+        for i in 0..roll.packets.len() {
+            let k = roll.packets[i]
+            if k.shown != i || k.size > data.len() - at { fail vp9enc.Bad { why: "invalid VP9 packet" } }
+            let part = std.bytes.Bytes.from_vec(data[at..at + k.size].to_vec())
+            out.add(vp9enc.Packet { number: i, key: k.key, data: move part, id: i })?
+            at += k.size
+        }
+        let (end, bytes) = out.complete_sound()?
+        told.audio = bytes
+        told.until = .Some(end * 1000)
+    }
+    let close = try out.close()
+    if r is .Err(vp9enc.Bad { why }) { fail hand(why) }
+    if close is .Err(vp9enc.Bad { why }) { fail hand(why) }
+    std.sys.Fs.rename(temp, place) catch { _ => fail hand("the WebM file cannot be written") }
+    told.size = size_of_new(place)?
+}

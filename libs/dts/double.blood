@@ -1,0 +1,316 @@
+/// The extension to twice the rate (X96), clause 6.2: differences for the 32 bands of the core and 32 bands above them, coded much like
+/// the core, and a filter bank of 64 bands. Supported is the kind that stands inside core frames.
+///
+/// The document gives the coefficients of the filter (clause D.9) but not its formula. It is that of the 32 bands with twice the
+/// length; ffmpeg's output for single samples in single bands fits to it within 0.0001 steps of 16 bits.
+namespace dts
+
+const WIDE: u64 = 64
+const WIDE_PAST: u64 = 144
+
+/// What is kept of one channel, and its work space: 64 rows each of differences and of what the filter remembers.
+pub struct WideVoice {
+    x: Vec<f32>
+    past: Vec<f32>
+    pub out: Vec<f32>
+    /// Bands whose memory for the prediction is not known, as in [[Voice]].
+    unknown: u64
+}
+
+pub fn WideVoice.new() -> WideVoice { WideVoice { x: Vec.filled(WIDE * ROW, 0.0), past: Vec.filled(WIDE * WIDE_PAST, 0.0), out: Vec.filled(2 * FRAME, 0.0), unknown: 0 } }
+
+/// The header of the extension and the side information of a subframe; 64 places for each channel.
+struct WideSet {
+    first: u64 = 0
+    fine: bool = false
+    bands: [u64; 5] = [0; 5]
+    joint: [u64; 5] = [0; 5]
+    scale_book: [u64; 5] = [0; 5]
+    abits_book: [u64; 5] = [0; 5]
+    choice: [u64; 80] = [0; 80]
+    predicted: [u64; 5] = [0; 5]
+    predictor: [u16; 320] = [0; 320]
+    abits: [u8; 320] = [0; 320]
+    scales: [f32; 320] = [0.0; 320]
+    joint_scales: [f32; 320] = [0.0; 320]
+}
+
+/// Everything X96 needs besides the core.
+pub struct Double {
+    set: WideSet = WideSet {}
+    pub voices: Vec<WideVoice> = []
+    pub low_out: Vec<f32> = []
+    /// The last samples of the LFE channel, for its interpolation.
+    low_past: [f32; 2] = [0.0; 2]
+    /// Cosines for the sums and differences of the transform: 32 rows of 64 for each, with the gain.
+    waves: Vec<f32> = []
+    taps: Vec<f32> = []
+    dice: u64 = 0
+}
+
+pub fn Double.new() -> Double {
+    let d = Double { low_out: Vec.filled(2 * FRAME, 0.0), waves: Vec.filled(4096, 0.0), taps: Vec.filled(2048, 0.0) }
+    for _ in 0..MOST { d.voices.push(WideVoice.new()) }
+    let gain = 2.0 * FULL_BANDS * 0.25
+    for i in 0..32u64 {
+        for j in 0..WIDE {
+            let a = std.f64.cos(((2 * j + 1) * (2 * i + 1)).to_f64() * std.f64.PI / 256.0)
+            let b = std.f64.cos(((2 * j + 1) * (127 - 2 * i)).to_f64() * std.f64.PI / 256.0)
+            d.waves[64 * i + j] = ((a - b) * gain).to_f32()
+            d.waves[2048 + 64 * i + j] = ((a + b) * gain).to_f32()
+        }
+        for a in 0..16u64 {
+            d.taps[32 * i + a] = if a % 2 == 0 { FIR_96[i + 64 * a] } else { -FIR_96[i + 64 * a] }
+            d.taps[32 * i + 16 + a] = -FIR_96[63 - i + 64 * a]
+        }
+    }
+    d
+}
+
+pub fn Double.reset(mut d: Double, inside: bool) {
+    for v in mut d.voices {
+        for i in 0..v.x.len() { v.x[i] = 0.0 }
+        for i in 0..v.past.len() { v.past[i] = 0.0 }
+        v.unknown = if inside { std.u64.MAX } else { 0 }
+    }
+    d.low_past = [0.0; 2]
+}
+
+/// Forgets the differences, after a frame that has none.
+fn Double.silence(mut d: Double) {
+    for v in mut d.voices {
+        for i in 0..v.x.len() { v.x[i] = 0.0 }
+        v.unknown = 0
+    }
+}
+
+pub fn Double.known(d: Double, channels: u64) -> bool {
+    for c in 0..channels { if d.voices[c].unknown != 0 { return false } }
+    true
+}
+
+/// Reads the differences of a frame whose core ends at bit `behind`. `tainted` is set as for the core.
+@overflow(wrap)
+fn Double.read(mut d: Double, t: Tables, h: Head, b: [u8], behind: u64, parts: [u64; 16], subframes: u64, mut tainted: bool) fails { Bad } {
+    if !h.extended || h.extension != 2 { fail wrong("a frame without the extension to twice the rate") }
+    let .Some(place) = find_extension(b, h.size, behind, 2) else { fail wrong("a frame without the extension to twice the rate") }
+    let r = Reader { at: place * 8 + 44, end: h.size * 8 }
+    let revision = take(b, mut r, 4)
+    if revision == 0 || revision > 8 { fail wrong("a newer version of the extension to twice the rate") }
+    d.set.read(b, mut r, revision, h)?
+    for v in mut d.voices {
+        for n in 0..WIDE { for k in 0..4u64 { v.x[ROW * n + 4 + k] = if h.history { v.x[ROW * n + k] } else { 0.0 } } }
+        if !h.history { v.unknown = 0 }
+    }
+    // The numbers for bands without bits; they depend on the frame alone, so that threads do not matter.
+    d.dice = std.bytes.load_u64_be(b, h.size - 8) ^ std.bytes.load_u64_be(b, place + 8) | 1
+    let at: u64 = 0
+    for k in 0..subframes {
+        d.set.side(t, b, mut r, h)?
+        d.samples(t, b, mut r, h, parts[k], at, mut tainted)?
+        at += 8 * parts[k]
+    }
+    for c in 0..h.channels { for n in 0..WIDE { for k in 0..4u64 { d.voices[c].x[ROW * n + k] = d.voices[c].x[ROW * n + HEAD - 4 + h.steps + k] } } }
+}
+
+fn WideSet.read(mut s: WideSet, b: [u8], mut r: Reader, revision: u64, h: Head) fails { Bad } {
+    let n = h.channels
+    s.fine = take(b, mut r, 1) == 1
+    s.first = if revision < 8 { take(b, mut r, 5) } else { 32 }
+    if s.first > 27 && revision < 8 { fail wrong("an extension that begins above band 27") }
+    for c in 0..n { s.bands[c] = take(b, mut r, 6) + 1 }
+    for c in 0..n { s.joint[c] = take(b, mut r, 3) }
+    for c in 0..n { s.scale_book[c] = take(b, mut r, 3) }
+    for c in 0..n { s.abits_book[c] = take(b, mut r, 3) }
+    for a in 2..(if s.fine { 12u64 } else { 8 }) { for c in 0..n { s.choice[16 * c + a] = take(b, mut r, if a == 2 { 1 } else if a < 7 { 2 } else { 3 }) } }
+    if h.crc { r.at += 16 }
+    if r.over() { fail wrong("the extension ends inside its header") }
+    for c in 0..n {
+        if s.bands[c] < 32 { fail wrong("an extension that ends below band 32") }
+        if s.scale_book[c] > 5 { fail wrong("a code book that does not exist") }
+        if s.joint[c] > n || s.joint[c] == c + 1 { fail wrong("joint coding with a channel that does not exist") }
+    }
+}
+
+@overflow(wrap)
+fn WideSet.side(mut s: WideSet, t: Tables, b: [u8], mut r: Reader, h: Head) fails { Bad } {
+    let n = h.channels
+    for c in 0..n {
+        s.predicted[c] = 0
+        for k in s.first..s.bands[c] { s.predicted[c] |= take(b, mut r, 1) << k.to_u32() }
+    }
+    for c in 0..n {
+        for k in s.first..s.bands[c] { if (s.predicted[c] >> k.to_u32() & 1) == 1 { s.predictor[64 * c + k] = take(b, mut r, 12).to_u16() } }
+        if r.over() { fail wrong("the extension ends inside a subframe") }
+    }
+    let most: i32 = if s.fine { 15 } else { 7 }
+    for c in 0..n {
+        let sum: i32 = 0
+        for k in s.first..s.bands[c] {
+            if s.abits_book[c] < 7 {
+                // Of 17 or of 33 values.
+                sum += t.books.read(b, mut r, FIRST_BOOK[if s.fine { 8u64 } else { 6 }] + s.abits_book[c])
+            } else { sum = take(b, mut r, if s.fine { 4 } else { 3 }).to_i32() }
+            if sum < 0 || sum > most { fail wrong("a bit allocation that does not exist") }
+            s.abits[64 * c + k] = sum.to_u8()
+        }
+        if r.over() { fail wrong("the extension ends inside a subframe") }
+    }
+    for c in 0..n {
+        let sum: i32 = 0
+        for k in s.first..s.bands[c] { s.scales[64 * c + k] = scale(t, b, mut r, s.scale_book[c], mut sum)? }
+        if r.over() { fail wrong("the extension ends inside a subframe") }
+    }
+    let books: [u64; 5] = [0; 5]
+    for c in 0..n {
+        if s.joint[c] == 0 { continue }
+        books[c] = take(b, mut r, 3)
+        if books[c] == 7 { fail wrong("a code book that does not exist") }
+    }
+    for c in 0..n {
+        if s.joint[c] == 0 { continue }
+        for k in s.bands[c]..std.num.max(s.bands[s.joint[c] - 1], s.bands[c]) {
+            let v = 64 + if books[c] < 5 { t.books.read(b, mut r, SCALE_BOOKS + books[c]) } else { take(b, mut r, books[c] + 1).to_i32() }
+            if v < 0 || v > 128 { fail wrong("a scale factor that does not exist") }
+            s.joint_scales[64 * c + k] = JOINT[v.to_u64()]
+        }
+        if r.over() { fail wrong("the extension ends inside a subframe") }
+    }
+    if h.crc { r.at += 16 }
+}
+
+@overflow(wrap)
+fn Double.samples(mut d: Double, t: Tables, b: [u8], mut r: Reader, h: Head, parts: u64, from: u64, mut tainted: bool) fails { Bad } {
+    let first = d.set.first
+    let lossless = h.rate_code == 31
+    for c in 0..h.channels {
+        for n in 0..WIDE {
+            let place = ROW * n + HEAD + from
+            let a: u8 = if n < first || n >= d.set.bands[c] { 0 } else { d.set.abits[64 * c + n] }
+            if n < first || n >= d.set.bands[c] || a > 1 {
+                for p in 0..parts { all(0.0).store_slice(mut d.voices[c].x, place + 8 * p) }
+                continue
+            }
+            let f = d.set.scales[64 * c + n]
+            if a == 0 {
+                for k in 0..8 * parts {
+                    d.dice = d.dice * 6364136223846793005 + 1442695040888963407
+                    // From -0.5 to 0.5.
+                    let u = ((d.dice >> 40).to_f32() - 8388608.0) * 0.000000059604644775390625
+                    d.voices[c].x[place + k] = std.f32.floor(u * f + 0.5)
+                }
+                continue
+            }
+            // One vector for two subsubframes: the first 16 numbers of it.
+            let p: u64 = 0
+            while p < parts {
+                let v = take(b, mut r, 10)
+                for k in 0..8 * std.num.min(2, parts - p) { d.voices[c].x[place + 8 * p + k] = std.f32.floor(VECTORS[32 * v + k].to_f32() * f * 0.0625 + 0.5) }
+                p += 2
+            }
+        }
+        if r.over() { fail wrong("the extension ends inside a subframe") }
+    }
+    let q: [i32; 8] = [0; 8]
+    let set = Set { channels: 1 }
+    for p in 0..parts {
+        for c in 0..h.channels {
+            for a in 2..12u64 { set.choice[a - 1] = if a < 8 || d.set.fine { d.set.choice[16 * c + a] } else { 0 } }
+            for n in first..d.set.bands[c] {
+                let a = d.set.abits[64 * c + n].to_u64()
+                if a < 2 { continue }
+                if !set.eight(t, b, mut r, 0, a - 1, mut q) { fail wrong("a block code that does not exist") }
+                let step = (if lossless { STEP_LOSSLESS[a - 1] } else { STEP_LOSSY[a - 1] }).to_f32() * 0.0000002384185791015625
+                whole8(std.simd.i32x8.from_array(q).to_f32() * all(step * d.set.scales[64 * c + n])).store_slice(mut d.voices[c].x, ROW * n + HEAD + from + 8 * p)
+            }
+            if r.over() { fail wrong("the extension ends inside a subframe") }
+        }
+        if (h.checks || p + 1 == parts) && take(b, mut r, 16) != 0xFFFF { fail wrong("the check word behind the samples of the extension is wrong") }
+    }
+    for c in 0..h.channels {
+        for n in first..d.set.bands[c] {
+            if (d.set.predicted[c] >> n.to_u32() & 1) == 0 { continue }
+            if (d.voices[c].unknown >> n.to_u32() & 1) == 1 { tainted = true }
+            predict(d.set.predictor[64 * c + n].to_u64(), mut d.voices[c].x, ROW * n + HEAD + from, 8 * parts)
+        }
+        d.voices[c].unknown = d.voices[c].unknown & d.set.predicted[c]
+    }
+    for c in 0..h.channels {
+        if d.set.joint[c] == 0 { continue }
+        let source = d.set.joint[c] - 1
+        for n in d.set.bands[c]..std.num.max(d.set.bands[source], d.set.bands[c]) {
+            let f = d.set.joint_scales[64 * c + n]
+            d.voices[c].unknown |= d.voices[source].unknown & (1u64 << n.to_u32())
+            for p in 0..parts {
+                let at = ROW * n + HEAD + from + 8 * p
+                let v = whole8(vec(d.voices[source].x, at) * all(f))
+                v.store_slice(mut d.voices[c].x, at)
+            }
+        }
+    }
+}
+
+/// Undoes sums and differences here, too. The memory for the prediction was kept before.
+@overflow(wrap)
+fn Double.apart(mut d: Double, l: u64, r: u64, steps: u64) {
+    for n in 0..WIDE {
+        for k in 0..steps / 8 {
+            let at = ROW * n + HEAD + 8 * k
+            let x = vec(d.voices[l].x, at)
+            let y = vec(d.voices[r].x, at)
+            (x + y).store_slice(mut d.voices[l].x, at)
+            (x - y).store_slice(mut d.voices[r].x, at)
+        }
+    }
+}
+
+/// Adds the bands of the core and makes the sound of channel `c` at twice the rate.
+@overflow(wrap)
+fn Double.sound(mut d: Double, core: Voice, c: u64, steps: u64, quiet: bool) {
+    let sum: [f32; 512] = [0.0; 512]
+    for g in 0..steps / 8 {
+        let t = 8 * g
+        for n in 0..WIDE {
+            let v = vec(d.voices[c].x, ROW * n + HEAD + t)
+            if n < 32 { v = v + vec(core.x, ROW * n + HEAD + t) }
+            v.store_slice(mut sum, 8 * n)
+        }
+        for i in 0..64u64 {
+            let a = all(0.0)
+            for n in 0..WIDE { a = fma(vec(sum, 8 * n), all(d.waves[64 * i + n]), a) }
+            a.store_slice(mut d.voices[c].past, WIDE_PAST * i + 16 + t)
+        }
+        if quiet { continue }
+        let rows: [f32; 512] = [0.0; 512]
+        for i in 0..32u64 {
+            let a = all(0.0)
+            let b = all(0.0)
+            for k in 0..16u64 {
+                // Even ages need the differences, odd ones the sums.
+                let y = vec(d.voices[c].past, WIDE_PAST * (i + 32 * (k & 1)) + 16 + t - k)
+                a = fma(y, all(d.taps[32 * i + k]), a)
+                b = fma(y, all(d.taps[32 * i + 16 + k]), b)
+            }
+            a.store_slice(mut rows, 8 * i)
+            b.store_slice(mut rows, 8 * (63 - i))
+        }
+        for i in 0..64u64 { for k in 0..8u64 { d.voices[c].out[64 * (t + k) + i] = rows[8 * i + k] } }
+    }
+    for i in 0..64u64 { for k in 0..16u64 { d.voices[c].past[WIDE_PAST * i + k] = d.voices[c].past[WIDE_PAST * i + steps + k] } }
+}
+
+/// The LFE channel at twice the rate, clause 6.2.4.7: zeros between the samples and a filter of five taps.
+@overflow(wrap)
+fn Double.low_sound(mut d: Double, low: [f32; 4096], steps: u64) {
+    let n = steps * 32
+    let a = d.low_past[0]
+    let b = d.low_past[1]
+    for i in 0..n {
+        let x = low[i]
+        d.low_out[2 * i] = 0.1255367767634299 * x + 0.7489281704688042 * b + 0.1255367767634299 * a
+        d.low_out[2 * i + 1] = 0.499999138002168 * x + 0.499999138002168 * b
+        a = b
+        b = x
+    }
+    d.low_past = [a, b]
+}

@@ -1,0 +1,377 @@
+/// The memory of one thread that encodes pictures, and how it goes through one.
+namespace av1enc
+
+/// A picture as it comes in: its planes in rows of whole superblocks, whose samples beyond the picture repeat the last ones.
+pub struct Fresh {
+    pub planes: [Vec<u8>; 3] = [[], [], []]
+    pub line: u64 = 0
+    pub small: Small = Small {}
+}
+
+/// Something that a thread makes and others wait for.
+pub struct Later<T> {
+    priv thing: std.sync.Mutex<Option<std.sync.Shared<T>>>
+    priv there: std.sync.Latch
+}
+
+pub struct Worker {
+    pub shape: Shape = Shape { width: 0, height: 0, rate: 1, per: 1, cols: 0, rows: 0, wide: 0, high: 0 }
+    pub room: Room = Room { width: 0, height: 0, line: 0, high: 0 }
+    pub head: Head = Head {}
+    pub plan: Plan = Plan {}
+    pub desk: Desk = Desk.new()
+    pub near: Near = Near {}
+    pub writer: Writer = Writer.new()
+    pub canvas: Canvas = Canvas {}
+    pub marks: Marks = Marks {}
+    pub soft: Soft = Soft {}
+    /// 8 x 8 samples that CDEF makes to compare them.
+    pub taste: Vec<u8> = Vec.zeroed_u8(80)
+    /// The two references: rows of them around the superblock.
+    pub views: [View; 2] = [View {}, View {}]
+    /// How many different references there are.
+    pub refs: u64 = 0
+    /// Whether each reference comes later than this picture.
+    pub later: [bool; 8] = [false; 8]
+    /// The superblock of the source, in rows of 64 for all planes.
+    pub now: [Sheet; 3] = [Sheet {}, Sheet {}, Sheet {}]
+    /// Predictions: from each reference, to compare, and with both in `mixed`; and from [[FINAL]] on those of all planes that are used.
+    pub sheets: [Sheet; 6] = [Sheet {}, Sheet {}, Sheet {}, Sheet {}, Sheet {}, Sheet {}]
+    pub mixed: Sheet = Sheet {}
+    pub trial: Sheet = Sheet {}
+    pub turned: Sheet = Sheet {}
+    pub raw: [Rough; 2] = [Rough {}, Rough {}]
+    pub edges: Edges = Edges {}
+    pub there: There = There {}
+    /// What the luma mode of an intra block costs in a key picture, in 1/16 bits, for each context.
+    pub mode_price: Vec<i32> = mode_prices()
+    /// For inter blocks and then for intra blocks: the quantizer for coefficients that are 0, 1 and 2 bits smaller.
+    pub steps: [Steps; 6] = [Steps {}, Steps {}, Steps {}, Steps {}, Steps {}, Steps {}]
+    /// What a bit is worth: in square errors, and 16 times that in absolute differences.
+    pub lambda: i64 = 1
+    pub price: i32 = 1
+    /// What was found for the squares of the superblock: one of 64 samples, 4 of 32, 16 of 16, 64 of 8, for both references.
+    pub found: [[Motion; 85]; 2] = [[Motion {}; 85]; 2]
+    /// Their motion in whole samples, and in which layer their predictions lie: from each reference and, at 2, from both.
+    pub whole: [[Mv; 85]; 2] = [[Mv {}; 85]; 2]
+    pub from: [[u8; 85]; 3] = [[0; 85]; 3]
+    pub layers: [Layer; 4] = [Layer {}, Layer {}, Layer {}, Layer {}]
+    pub far: Far = Far {}
+    /// For both references and each 16 x 16 samples: the best motion in whole samples, and the absolute differences of the four quarters there and one sample to the left, to the
+    /// right, up and down of it.
+    pub middle: [[Mv; 16]; 2] = [[Mv {}; 16]; 2]
+    pub cross: [Cross; 2] = [Cross {}, Cross {}]
+    /// The transform that [[Worker.choose_transform]] has made already, if [[Worker.is_ready]] says so: what it found, and the error without levels.
+    pub is_ready: bool = false
+    pub ready: Found = Found {}
+    pub ready_whole: i64 = 0
+    pub spare: Desk = Desk.new()
+    pub picks: [Pick; 85] = [Pick {}; 85]
+    pub kept: [Kept; 3] = [Kept {}, Kept {}, Kept {}]
+    /// Where the searches begin, for both references.
+    pub hint: [Mv; 2] = [Mv {}; 2]
+    /// How far a motion may go from this superblock, in whole samples: left, right, up, down; and how far down rows are there.
+    pub limits: [i32; 4] = [0; 4]
+    /// The first column of this superblock, in samples.
+    pub left: i32 = 0
+    pub look_enough: u32 = 0
+    priv known: Vec<Vec<Steps>> = []
+    /// What was read last.
+    pub taken_in: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Whether files shall be smaller at the cost of time.
+    pub careful: bool = false
+    /// How much more each superblock is worth than what it takes itself, see [[Worth]]; empty when that is not known.
+    pub more: Vec<i16> = []
+    /// How deep the picture lies in its group.
+    pub level: u64 = 0
+    /// The quantizer that the numbers above belong to.
+    pub q: u64 = 0
+    pub sure: i32 = 0
+}
+
+/// Samples in rows of 64, with room behind them because whole vectors are read. It is a struct and not an array, because arrays that lie in other arrays are copied for each call.
+pub struct Sheet { pub d: [u8; 4160] = [0; 4160] }
+
+/// The same with 16 bits.
+pub struct Rough { pub d: [i16; 4160] = [0; 4160] }
+
+/// Five times four sums for each 16 x 16 samples of a superblock.
+pub struct Cross { pub d: [[[i32; 4]; 5]; 16] = [[[0; 4]; 5]; 16] }
+
+/// The predictions for one size of squares, at their places in the superblock: from each reference and from both; and how far each is away.
+pub struct Layer { pub guess: [Sheet; 3] = [Sheet {}, Sheet {}, Sheet {}], pub far: [Far; 3] = [Far {}, Far {}, Far {}] }
+
+/// How far a block has moved, in 1/8 samples, and what it costs.
+@derive(Copy)
+pub struct Motion { pub y: i32 = 0, pub x: i32 = 0, pub cost: i32 = 0 }
+
+/// How a square is best predicted.
+@derive(Copy)
+pub struct Pick {
+    /// 0 from the first reference, 1 from the second, 2 from both.
+    pub way: u8 = 0
+    pub split: bool = false
+    /// Whether it was looked at at all.
+    pub weighed: bool = false
+    /// How far the prediction is away, without and with the price of its vectors.
+    pub away: i32 = 0
+    pub cost: i32 = 0
+    pub m0: Mv = Mv {}
+    pub m1: Mv = Mv {}
+}
+
+/// Where in [[Worker.sheets]] the predictions are that are used.
+pub const FINAL: u64 = 3
+
+pub fn Worker.new() -> Worker { Worker {} }
+
+/// The prices of the luma modes of key pictures with the probabilities at the start: 13 for each of 25 contexts.
+priv fn mode_prices() -> Vec<i32> {
+    let v: Vec<i32> = []
+    let odds = first_odds(100)
+    for ctx in 0..25u64 {
+        for m in 0..13u64 {
+            let at = av1.P_KEY_Y_MODE + ctx * 16 + m
+            let p = (if m == 0 { 32768i32 } else { odds[at - 1].to_i32() }) - if m == 12 { 0 } else { odds[at].to_i32() }
+            v.push((16.0f32 * (15.0f32 - std.f32.log2(p.to_f32()))).to_i32())
+        }
+    }
+    v
+}
+
+/// Copies a picture out of `d`, planar 4:2:0, and repeats its last samples.
+@overflow(wrap)
+pub fn Fresh.read(s: Shape, d: [u8]) -> Fresh {
+    let f = Fresh { line: s.wide * 64 }
+    let at: u64 = 0
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let (w, h, line, high) = (s.width >> less, s.height >> less, f.line >> less, s.high * 64 >> less)
+        let v = Vec.zeroed_u8(line * high + 64)
+        for y in 0..high {
+            let to = y * line
+            if y < h {
+                let _ = std.slice.copy_bytes(mut v.slice_mut(to, to + w), d[at..at + w])
+                at += w
+                let last = v[to + w - 1]
+                std.slice.fill(mut v.slice_mut(to + w, to + line), last)
+            } else {
+                v.copy_within(to, to - line, line)
+            }
+        }
+        f.planes[c] = move v
+    }
+    f.small = Small.new(f.planes[0].view_of()[0..f.line * s.high * 64], f.line, s.high * 64)
+    f
+}
+
+pub fn Later.new<T>() -> Later<T> { Later { thing: std.sync.Mutex.new(.None), there: std.sync.Latch.new(1) } }
+
+pub fn Later.give<T>(a: Later<T>, h: std.sync.Shared<T>) {
+    let old = a.thing.with { mut x => std.mem.replace(mut x, .Some(h.share())) }
+    if move old is .Some(o) { o.release() }
+    a.there.count_down()
+}
+
+/// Waits for it.
+pub fn Later.take<T>(a: Later<T>) -> Option<std.sync.Shared<T>> {
+    a.there.wait()
+    a.thing.with { mut x => match x { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+pub fn let_go<T>(move h: std.sync.Shared<Later<T>>) {
+    h.release_with { move a =>
+        let Later { thing, .. } = move a
+        let old = std.sync.Mutex.into_inner(move thing)
+        if move old is .Some(x) { x.release() }
+    }
+}
+
+/// Encodes a picture into `own`, and returns the units of its frame. `refs` are the pictures it refers to, `primary` the one whose probabilities it goes on with.
+pub fn Worker.encode(mut w: Worker, shelf: Shelf, s: Shape, h: Head, fresh: Fresh, seen: Look, own: Picture, refs: [Option<std.sync.Shared<Picture>>], primary: Option<std.sync.Shared<Picture>>) -> Vec<u8> {
+    w.shape = s
+    w.head = h
+    w.room = own.shape
+    w.plan.clear(s)
+    w.canvas.open(s)
+    w.marks.open(s.cols)
+    w.soft.open(s.cols)
+    w.refs = refs.len()
+    for r in 0..w.refs { w.views[r].open(w.room) }
+    for r in 1..8u64 { w.later[r] = !h.key && apart(h.orders[r - 1], h.order) > 0 }
+    w.head.delta_q = w.more.len() == s.wide * s.high
+    w.strengths()
+    w.head.tx_select = true
+    for y in 0..s.high {
+        for r in 0..w.refs {
+            w.views[r].go_to((y * 64).to_i64())
+            if refs[r] is .Some(p) { p.with { q => w.views[r].fetch(q, (y * 64 + 64).to_i64() + NEAR_ROWS + 16) } }
+        }
+        w.sure = NEAR_ROWS.to_i32()
+        for x in 0..s.wide {
+            w.load(fresh, x, y)
+            w.there.clear(y * 16, x * 16, s.rows, s.cols)
+            w.plan.first.push(w.plan.blocks.len().to_u32())
+            let q = if w.head.delta_q { w.share_of(y * s.wide + x) } else { h.q }
+            w.plan.q[y * s.wide + x] = q.to_u8()
+            w.tune(q)
+            w.plan.cdef[y * s.wide + x] = 0
+            if h.key { w.key_block(y * 16, x * 16) } else { w.inter_superblock(refs, seen, y * 16, x * 16) }
+        }
+        w.end_row(shelf, own, fresh, y)
+    }
+    // Now everything is known that the header says.
+    if primary is .Some(p) { p.with { q => q.take_odds(mut w.writer.pen.cdf) } } else { let _ = std.slice.copy_from(mut w.writer.pen.cdf, first_odds(h.q)) }
+    w.writer.start(s, w.head)
+    for y in 0..s.high { w.writer.row(w.plan, s, w.head, y) }
+    w.writer.pen.finish()
+    let last = std.slice.to_vec(w.writer.pen.cdf[0..ROOM])
+    forget_counts(mut last.slice_mut(0, ROOM))
+    own.give_odds(move last)
+    let out: Vec<u8> = []
+    let b = w.head.write(s)
+    b.align()
+    put_unit(mut out, UNIT_FRAME, b.out, w.writer.pen.data())
+    out
+}
+
+/// How many rows below a row of superblocks are fetched at once; more only when a search goes there.
+priv const NEAR_ROWS: i64 = 40
+
+/// Chooses all numbers that follow from the quantizer.
+priv fn Worker.tune(mut w: Worker, q: u64) {
+    if w.q == q { return }
+    w.q = q
+    let (dc, ac) = (av1.DC_STEP[q].to_i64(), av1.AC_STEP[q].to_i64())
+    // The tables of a quantizer are made once.
+    if w.known.is_empty() { for _ in 0..256 { w.known.push([]) } }
+    if w.known[q].is_empty() {
+        for i in 0..3i64 { w.known[q].push(Steps.new(dc, ac, i, 31, 28)) }
+        for i in 0..3i64 { w.known[q].push(Steps.new(dc, ac, i, 32, 30)) }
+    }
+    for i in 0..6u64 { w.steps[i] = w.known[q][i].clone() }
+    // Steps are 8 times as large as in samples. The factors were found by trying.
+    w.lambda = std.num.max(ac * ac * 7 / 6400, 1)
+    w.price = std.num.max((ac * 16 * 22 / 800).to_i32(), 1)
+}
+
+/// How much pictures of each level of a group are usually worth, see [[Worth]].
+priv const USUAL: [i64; 5] = [200, 120, 86, 47, 0]
+
+/// The quantizer for superblock `i`: finer where others follow from it.
+@overflow(wrap)
+priv fn Worker.share_of(w: Worker, i: u64) -> u64 {
+    let sum: i64 = 0
+    for x in w.more { sum += x.to_i64() }
+    let mean = sum / w.more.len().to_i64()
+    // In 1/64 of a doubling of the step.
+    // Pictures that more follows from than usual get finer as a whole, others coarser.
+    let by = (0 - (w.more[i].to_i64() - mean) * 33 - (mean - USUAL[std.num.min(w.level, 4)]) * 30) / 100
+    let want = av1.AC_STEP[w.head.q].to_f32() * std.f32.exp2(by.to_f32() / 64.0)
+    let q = w.head.q
+    while q > 5 && av1.AC_STEP[q].to_f32() > want { q -= 1 }
+    while q < 250 && av1.AC_STEP[q + 1].to_f32() <= want { q += 1 }
+    // The stream has steps of 4.
+    let d = (q.to_i64() - w.head.q.to_i64() + 402) / 4 * 4 - 400
+    std.num.clamp(w.head.q.to_i64() + d, 1 + ((w.head.q.to_i64() - 1) & 3), 255 - ((255 - w.head.q.to_i64()) & 3)).to_u64()
+}
+
+/// Chooses how strong the filters are. That has to be known before the first row is done, so it follows from the quantizer alone.
+@overflow(wrap)
+priv fn Worker.strengths(mut w: Worker) {
+    let ac = av1.AC_STEP[w.head.q].to_i64()
+    let l = std.num.clamp(ac * 80 / 1000, 0, 63).to_u8()
+    w.head.levels = [l, l, l, l]
+    w.head.damping = 3 + std.num.min(w.head.q >> 6, 3)
+    // CDEF is worth its time only where others follow. One of four strengths is chosen for each superblock, see [[Worker.choose_cdef]]; the first is none.
+    if w.is_leaf() { return }
+    w.head.cdef_bits = 2
+    for i in 1..4u64 {
+        let (one, two) = [(8i64, 2i64), (20, 2), (36, 4)][i - 1]
+        let first = std.num.clamp(ac * one / 1000, 0, 15).to_u8()
+        let second = [0u8, 1, 2, 4][std.num.clamp(ac * two / 1000, 0, 3).to_u64()]
+        w.head.cdef[i] = [first, second, first, second]
+    }
+}
+
+/// Takes superblock (x, y) of the source.
+@overflow(wrap)
+priv fn Worker.load(mut w: Worker, f: Fresh, x: u64, y: u64) {
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = f.line >> less
+        let n = 64u64 >> less
+        for i in 0..n {
+            let at = (y * n + i) * line + x * n
+            std.simd.u8x32.load(f.planes[c], at).store(mut w.now[c].d, i * 64)
+            if c == 0 { std.simd.u8x32.load(f.planes[c], at + 32).store(mut w.now[c].d, i * 64 + 32) }
+        }
+    }
+}
+
+/// Ends row `y` of the superblocks: keeps what later ones need, filters, and hands bands over.
+@overflow(wrap)
+priv fn Worker.end_row(mut w: Worker, shelf: Shelf, own: Picture, fresh: Fresh, y: u64) {
+    let s = w.shape
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = w.canvas.line[less]
+        let from = ((TOP + 64 >> less) - 1) * line
+        let _ = std.slice.copy_bytes(mut w.canvas.above[c].slice_mut(0, line), w.canvas.planes[c].view_of()[from..from + line])
+    }
+    for i in w.plan.first[y * s.wide].to_u64()..w.plan.blocks.len() {
+        let b = w.plan.blocks[i]
+        w.marks.note(b)
+    }
+    w.deblock(y * 16)
+    w.marks.go_on()
+    let last = y + 1 == s.high
+    w.hand_over(shelf, own, fresh, y)
+    if last {
+        if own.shape.high > s.high { w.hand_over(shelf, own, fresh, y + 1) }
+        return
+    }
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = w.canvas.line[less]
+        w.canvas.planes[c].copy_within(0, (64 >> less) * line, (TOP >> less) * line)
+    }
+    w.canvas.base += 64
+}
+
+/// Copies band `k` out of the window, filters it once more, and gives it edges.
+@overflow(wrap)
+priv fn Worker.hand_over(mut w: Worker, shelf: Shelf, own: Picture, fresh: Fresh, k: u64) {
+    let r = own.shape
+    let b = shelf.band(r.size())
+    let first = if k == 0 { 0 } else { k * 64 - LIFT }
+    // Blocks of 8 x 8 samples are always whole, also beyond the picture; there is room for them.
+    let end = std.num.min(k * 64 + 64 - LIFT, w.plan.rows * 4)
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = r.line
+        let wide = w.plan.cols * 4 >> less
+        for y in first >> less..std.num.max(end, first) >> less {
+            let at = r.start(c) + (y + (LIFT >> less) - (k * 64 >> less)) * line
+            let place = w.canvas.at(c, 0, y)
+            let _ = std.slice.copy_bytes(mut b.samples.slice_mut(at, at + wide), w.canvas.planes[c].view_of()[place..place + wide])
+        }
+    }
+    if end > first { w.cdef(mut b, fresh, k, first, end) }
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = r.line
+        let edge = if c == 0 { EDGE } else { TINT_EDGE }
+        let wide = r.width >> less
+        for y in first >> less..std.num.max(std.num.min(end, r.height), first) >> less {
+            let at = r.start(c) + (y + (LIFT >> less) - (k * 64 >> less)) * line
+            let (left, right) = (b.samples[at], b.samples[at + wide - 1])
+            std.slice.fill(mut b.samples.slice_mut(at - edge, at), left)
+            // Up to the edge behind whole blocks of 8 x 8 samples.
+            std.slice.fill(mut b.samples.slice_mut(at + wide, at + (w.plan.cols * 4 >> less) + edge), right)
+        }
+    }
+    let h = std.sync.Shared.new(move b)
+    own.publish(k, h)
+    h.release()
+}

@@ -1,0 +1,274 @@
+/// Sound for lost SILK frames, and noise in long gaps.
+///
+/// The RFC leaves this open (section 4.4). The method and its numbers are those of the source listing (PLC.c, CNG.c; copyright
+/// notice in tables.blood): the last voice goes on with its pitch and fades, noise of the usual loudness fills up, and the first
+/// good frame is faded in.
+///
+/// Not only lost packets come here. An encoder with nothing to say, or with too small a constant rate, sends frames of one byte.
+/// So that whole files sound as with libopus, this does what libopus 1.4 does where that is not the listing. It was found by
+/// comparing the output of the two programs, without the source of libopus (docs/opus.md): the gain of the noise and how it is
+/// learned, the noise with its drive in it and before the joint, the sums of energies, and the limits of the filters.
+///
+/// The functions run without overflow checks because the listing counts on arithmetic modulo 2^32. The lag stays between 2 and
+/// 18 ms, and all other places come from the length of a frame.
+namespace opus
+
+/// What is known for the case that the next frame is lost.
+struct Hide {
+    rate: u64 = 0
+    /// The lag, times 256.
+    lag: i32 = 0
+    taps: [i32; 5] = [0; 5]
+    f: [i32; 16] = [0; 16]
+    seed: i32 = 0
+    share: i32 = 0
+    scale: i32 = 0
+    gain: [i32; 2] = [65536; 2]
+    part: u64 = 20
+    parts: u64 = 2
+    energy: i32 = 0
+    shift: i32 = 0
+    was_lost: bool = false
+}
+
+/// Noise like the background between words.
+struct Noise {
+    rate: u64 = 0
+    lsf: [i32; 16] = [0; 16]
+    drive: [i32; 320] = [0; 320]
+    tail: [i32; 16] = [0; 16]
+    gain: i32 = 0
+    seed: i32 = 3176576
+}
+
+fn Voice.hide_reset(mut v: Voice) {
+    if v.hide.rate == v.rate { return }
+    v.hide.lag = (v.len * 128).to_i32()
+    v.hide.gain = [65536; 2]
+    v.hide.part = 20
+    v.hide.parts = 2
+    v.hide.rate = v.rate
+}
+
+/// Remembers pitch, filter and gains of a good frame.
+@overflow(wrap)
+fn Voice.learn(mut v: Voice, p: Plan) {
+    v.hide_reset()
+    let best: i32 = 0
+    v.hide.taps = [0; 5]
+    if v.kind == .Voiced {
+        let last = v.parts - 1
+        for j in 0..v.parts {
+            if (j * v.part).to_i32() >= p.lag[last] { break }
+            let sum: i32 = 0
+            for i in 0..5u64 { sum += p.taps[5 * (last - j) + i] }
+            if sum > best {
+                best = sum
+                v.hide.lag = p.lag[last - j] << 8
+            }
+        }
+        // One tap in the middle, not weaker than 0.7 and not stronger than 0.95.
+        let one = best.to_i16().to_i32()
+        if best < 11469 {
+            one = mul_bb(one, (11469 << 10) / std.num.max(best, 1)) >> 10
+        } else if best > 15565 {
+            one = mul_bb(one, (15565 << 14) / best) >> 14
+        }
+        v.hide.taps[2] = one
+    } else {
+        v.hide.lag = (18 * v.rate * 256).to_i32()
+    }
+    v.hide.f = p.b
+    v.hide.scale = p.scale
+    v.hide.gain = [p.gain[v.parts - 2], p.gain[v.parts - 1]]
+    v.hide.part = v.part
+    v.hide.parts = v.parts
+}
+
+/// The energy of samples divided by 2^shift, with the smallest shift that brings it below 2^29: (energy, shift). Each pair of
+/// samples loses its own low bits.
+///
+/// Samples have 16 bits, so a pair stays within 2^31, and 320 of them far within 64 bits.
+@overflow(wrap)
+fn energy_of(x: [i32], from: u64, len: u64) -> (i32, i32) {
+    let all: u64 = 0
+    for i in 0..len { all += (x[from + i] * x[from + i]).to_u32().to_u64() }
+    let shift: u32 = 0
+    while all >> shift >= 1 << 29 { shift += 1 }
+    let sum: u32 = 0
+    let i: u64 = 0
+    while i + 1 < len {
+        sum += ((x[from + i] * x[from + i]).to_u32() + (x[from + i + 1] * x[from + i + 1]).to_u32()) >> shift
+        i += 2
+    }
+    (sum.to_i32(), shift.to_i32())
+}
+
+/// Makes up a frame: the last voice goes on.
+@overflow(wrap)
+fn Voice.conceal(mut v: Voice, mut p: Plan, mut out: [i32; 322]) {
+    v.hide_reset()
+    if v.fresh { v.hide.f = [0; 16] }
+    let len = v.hide.part
+    let old = [0i32; 160]
+    let first = (v.hide.parts - 2) * len
+    for k in 0..2u64 {
+        let g = v.hide.gain[k] >> 6
+        for i in 0..len { old[k * len + i] = clip16(mul_ww(v.drive[first + k * len + i], g) >> 8) }
+    }
+    let (e1, s1) = energy_of(old, 0, len)
+    let (e2, s2) = energy_of(old, len, len)
+    // The quieter quarter gives the noise.
+    let quiet = (e1 >> std.num.min(s2, 31)) < (e2 >> std.num.min(s1, 31))
+    let stop = (v.hide.parts - (if quiet { 1u64 } else { 0 })) * len
+    let from: u64 = if stop > 128 { stop - 128 } else { 0 }
+    let later = v.lost > 0
+    let voiced = v.kind == .Voiced
+    let fade: i32 = if later { 31130 } else { 32440 }
+    let thin: i32 = if voiced { if later { 26214 } else { 31130 } } else { if later { 29491 } else { 32440 } }
+    widen(mut v.hide.f, v.order, 64881)
+    let f = v.hide.f
+    let share = v.hide.share
+    if !later {
+        share = 16384
+        if voiced {
+            for i in 0..5u64 { share -= v.hide.taps[i] }
+            share = std.num.max(share.to_i16().to_i32(), 3277)
+            share = mul_bb(share, v.hide.scale) >> 14
+        } else {
+            let g = std.num.max(std.num.min(inverse_gain(f, v.order), 1i32 << 27), 1i32 << 22) << 3
+            thin = mul_wb(g, thin) >> 14
+        }
+    }
+    let memory = 20 * v.rate
+    let least = 2 * v.rate
+    let most = 18 * v.rate
+    let lag = std.num.min(std.num.max(shift_round(v.hide.lag, 8), least.to_i32()), most.to_i32()).to_u64()
+    let start = memory - lag - v.order - 2
+    let white: [i32; 320] = [0; 320]
+    whiten(v.past, f, v.order, start, memory, 0, mut white)
+    let long: [i32; 656] = [0; 656]
+    let back = std.num.min(inverse(std.num.max(v.hide.gain[1], 1), 46), std.i32.MAX >> 1)
+    for i in start + v.order..memory { long[i] = mul_wb(back, white[i]) }
+    let seed = v.hide.seed
+    let at = memory
+    for k in 0..v.parts {
+        for i in 0..v.part {
+            // The lag only grows, and slowly, so that all of these places are filled.
+            let x: i32 = 2
+            for t in 0..5u64 { x += mul_wb(long[at + 2 - lag - t], v.hide.taps[t]) }
+            seed = 907633515 + seed * 196314165
+            let pick: u64 = ((seed >> 25) & 127).to_u64()
+            long[at] = (x + mul_wb(v.drive[from + pick], share)) << 2
+            at += 1
+        }
+        for t in 0..5u64 { v.hide.taps[t] = mul_bb(fade, v.hide.taps[t]) >> 15 }
+        share = mul_bb(share, thin) >> 15
+        v.hide.lag = std.num.min(v.hide.lag + mul_wb(v.hide.lag, 655), (most * 256).to_i32())
+        lag = std.num.min(std.num.max(shift_round(v.hide.lag, 8), least.to_i32()), most.to_i32()).to_u64()
+    }
+    let s: [i32; 336] = [0; 336]
+    for i in 0..16u64 { s[i] = v.tail[i] }
+    let g = v.hide.gain[1] >> 6
+    for i in 0..v.len {
+        let x = (v.order / 2).to_i32()
+        for k in 0..v.order { x += mul_wb(s[i + 15 - k], f[k]) }
+        s[i + 16] = add_16(long[memory + i], x)
+        out[2 + i] = clip16(shift_round(mul_ww(s[i + 16], g), 8))
+    }
+    for i in 0..16u64 { v.tail[i] = s[v.len + i] }
+    v.hide.seed = seed
+    v.hide.share = share
+    for k in 0..4u64 { p.lag[k] = lag.to_i32() }
+}
+
+/// Fades the first good frame in when it is louder than the one that was made up.
+@overflow(wrap)
+fn Voice.join(mut v: Voice, mut out: [i32; 322]) {
+    if v.lost > 0 {
+        let (e, s) = energy_of(out, 2, v.len)
+        v.hide.energy = e
+        v.hide.shift = s
+        v.hide.was_lost = true
+        return
+    }
+    if !v.hide.was_lost { return }
+    v.hide.was_lost = false
+    let (now, s) = energy_of(out, 2, v.len)
+    let before = v.hide.energy
+    if s > v.hide.shift { before >>= std.num.min(s - v.hide.shift, 31) } else { now >>= std.num.min(v.hide.shift - s, 31) }
+    if now <= before { return }
+    let lz = leading(before) - 1
+    before <<= std.num.min(lz, 30)
+    now >>= std.num.max(24 - lz, 0)
+    let gain = root(before / std.num.max(now, 1)) << 4
+    let slope = ((65536 - gain) / v.len.to_i32()) << 2
+    for i in 0..v.len {
+        out[2 + i] = mul_ww(gain, out[2 + i])
+        gain += slope
+        if gain > 65536 { break }
+    }
+}
+
+/// The gain of the added noise. The made-up voice holds noise too: twice its power is taken off, so that both together are not
+/// louder than the background was. Loud gains are squared in whole steps of 65536, because the squares need 32 bits.
+///
+/// No sum here leaves 32 bits: the share is at most 2^14 and the gain below 2^31, so `has` is below 2^29. In the first branch
+/// both squares are below 2^30 and 2^26, in the second both are below 2^30 and 2^26 after the shift.
+@overflow(wrap)
+fn Voice.noise_gain(v: Voice) -> i32 {
+    let want = v.noise.gain
+    let has = mul_ww(v.hide.share, v.hide.gain[1])
+    if has >= 1 << 21 || want > 1 << 23 {
+        let a = want >> 16
+        let b = has >> 16
+        return root(a * a - ((b * b) << 5)) << 16
+    }
+    root(mul_ww(want, want) - (mul_ww(has, has) << 5)) << 8
+}
+
+/// Learns the background noise from quiet frames, and adds it to frames that were made up.
+@overflow(wrap)
+fn Voice.comfort(mut v: Voice, p: Plan, mut out: [i32; 322]) {
+    if v.noise.rate != v.rate {
+        let step = 32767 / (v.order.to_i32() + 1)
+        for i in 0..v.order { v.noise.lsf[i] = step * (i.to_i32() + 1) }
+        v.noise.gain = 0
+        v.noise.seed = 3176576
+        v.noise.rate = v.rate
+    }
+    if v.lost == 0 {
+        for i in 0..v.order { v.noise.tail[i] = 0 }
+        if v.kind != .Quiet { return }
+        for i in 0..v.order { v.noise.lsf[i] += mul_wb(v.lsf[i] - v.noise.lsf[i], 16348) }
+        let loud: u64 = 0
+        for k in 1..v.parts { if p.gain[k] > p.gain[loud] { loud = k } }
+        let keep = (v.parts - 1) * v.part
+        for k in 0..keep { v.noise.drive[v.part + keep - 1 - k] = v.noise.drive[keep - 1 - k] }
+        for i in 0..v.part { v.noise.drive[i] = v.drive[loud * v.part + i] }
+        for k in 0..v.parts {
+            v.noise.gain += mul_wb(p.gain[k] - v.noise.gain, 4634)
+            // More than 3 dB above what was just heard: it has become quieter, follow at once.
+            if mul_ww(v.noise.gain, 46396) > p.gain[k] { v.noise.gain = p.gain[k] }
+        }
+        return
+    }
+    let mask: u64 = 255
+    while mask > v.len { mask >>= 1 }
+    let f: [i32; 16] = [0; 16]
+    filter_of(v.noise.lsf, v.order, mut f)
+    let s: [i32; 336] = [0; 336]
+    for i in 0..16u64 { s[i] = v.noise.tail[i] }
+    let g = v.noise_gain() >> 6
+    let seed = v.noise.seed
+    for i in 0..v.len {
+        seed = 907633515 + seed * 196314165
+        let x = (v.order / 2).to_i32()
+        for k in 0..v.order { x += mul_wb(s[i + 15 - k], f[k]) }
+        s[i + 16] = add_16(v.noise.drive[(seed >> 24).to_u64() & mask], x)
+        // Where the filter rings and the gain is large, the product leaves 32 bits; libopus 1.4 keeps the low ones, and so does this.
+        out[2 + i] = clip16(out[2 + i] + clip16(shift_round(mul_ww(s[i + 16], g), 8)))
+    }
+    v.noise.seed = seed
+    for i in 0..16u64 { v.noise.tail[i] = s[v.len + i] }
+}

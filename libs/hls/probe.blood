@@ -1,0 +1,130 @@
+namespace hls
+
+/// Prints what a transport stream has as JSON, in the form of `bbmp4 probe`. All times are in 90 kHz as in the
+/// stream, without the wraps of its clock. Sizes count start codes and ADTS headers; a position is that of the
+/// transport packet in which the PES packet starts.
+pub fn print_probe(path: str, len: u64, packets: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let notes: Vec<str> = []
+    let map = find_map(path, 0, len, mut notes)?
+    let x = new_player([Piece { path: path.clone(), len }], map, true, PIECE)
+    while play(mut x)? {
+        let ready = x.tape.reel.ready(x.tape.out)
+        x.tape.out.forget(ready)
+    }
+    let t = move x.tape
+    let near = NEVER
+    unwrap(mut t.reel.packets, [], near)?
+    if !t.reel.packets.is_empty() { near = t.reel.packets[0].dts }
+    unwrap(mut t.speech.packets, t.speech.voices, near)?
+    notes.append_cloned(faults(t))
+
+    let low = std.i64.MAX
+    let high = std.i64.MIN
+    stretch_over(t.reel.packets, mut low, mut high)
+    stretch_over(t.speech.packets, mut low, mut high)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"brand\":\"mpegts\",\"fragmented\":false,\"incomplete\":false,\"bytes\":")
+    out.push_u64(len)
+    out.push_str(",\"timescale\":90000,\"duration\":")
+    out.push_u64(if high > low { (high - low).to_u64() } else { 0 })
+    out.push_str(",\"tracks\":[")
+    let number: u64 = 0
+    if map.video != NO_PID {
+        let shape = if t.reel.settings.is_empty() { Shape {} } else { t.reel.settings[0].shape }
+        out.push_str("\n{\"track\":0,\"id\":")
+        out.push_u64(map.video)
+        out.push_str(if t.reel.hevc { ",\"type\":\"video\",\"codec\":\"hevc\",\"format\":\"0x24\"" } else { ",\"type\":\"video\",\"codec\":\"h264\",\"format\":\"0x1b\"" })
+        out.push_str(",\"language\":\"und\",\"width\":")
+        out.push_u64(shape.width)
+        out.push_str(",\"height\":")
+        out.push_u64(shape.height)
+        let ticks = length_of(t.reel.packets)
+        let top = t.reel.packets.len() * CLOCK
+        let by = mp4.gcd(top, ticks)
+        out.push_str(",\"frame_rate\":\"")
+        out.push_u64(if ticks == 0 { 0 } else { top / by })
+        out.push_str("/")
+        out.push_u64(if ticks == 0 { 1 } else { ticks / by })
+        out.push_str("\"")
+        put_length(mut out, t.reel.packets)
+        number = 1
+    }
+    if map.audio != NO_PID {
+        if number > 0 { out.push_str(",") }
+        out.push_str("\n{\"track\":")
+        out.push_u64(number)
+        out.push_str(",\"id\":")
+        out.push_u64(map.audio)
+        out.push_str(",\"type\":\"audio\",\"codec\":\"aac\",\"format\":\"0x0f\",\"language\":\"")
+        out.push_str(mp4.language(map.language))
+        let known = !t.speech.voices.is_empty()
+        out.push_str("\",\"sample_rate\":")
+        out.push_u64(if known { RATES[t.speech.voices[0].rate] } else { 0 })
+        out.push_str(",\"channels\":")
+        out.push_u64(if known { SPEAKERS[t.speech.voices[0].channels] } else { 0 })
+        put_length(mut out, t.speech.packets)
+    }
+    out.push_str("\n]")
+    if packets {
+        out.push_str(",\"packets\":[")
+        let first = true
+        put_packets(mut out, t.reel.packets, 0, mut first)?
+        put_packets(mut out, t.speech.packets, number, mut first)?
+        out.push_str("\n]")
+    }
+    out.push_str("}\n")
+    std.sys.Stdio.write_out(out)?
+    notes
+}
+
+/// Widens a range of time so that all packets are in it.
+priv fn stretch_over(list: Vec<mp4.Packet>, mut low: i64, mut high: i64) {
+    for p in list {
+        low = std.num.min(low, p.pts)
+        high = std.num.max(high, p.pts + p.duration.to_i64())
+    }
+}
+
+priv fn length_of(list: Vec<mp4.Packet>) -> u64 {
+    let sum: u64 = 0
+    for p in list { sum += p.duration }
+    sum
+}
+
+/// The fields that all tracks have at the end.
+priv fn put_length(mut out: std.bytes.Bytes, list: Vec<mp4.Packet>) {
+    let ticks = length_of(list)
+    out.push_str(",\"timescale\":90000,\"duration\":")
+    out.push_u64(ticks)
+    out.push_str(",\"seconds\":")
+    out.push_u64(ticks / CLOCK)
+    out.push_str(".")
+    let digits = "${ticks % CLOCK * 100 / 9 + 1_000_000}"
+    out.push_str(digits[1..])
+    out.push_str(",\"packets\":")
+    out.push_u64(list.len())
+    out.push_str(",\"missing\":0}")
+}
+
+priv fn put_packets(mut out: std.bytes.Bytes, list: Vec<mp4.Packet>, track: u64, mut first: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for p in list {
+        out.push_str(if first { "\n{\"track\":" } else { ",\n{\"track\":" })
+        first = false
+        out.push_u64(track)
+        out.push_str(",\"dts\":")
+        out.push_i64(p.dts)
+        out.push_str(",\"pts\":")
+        out.push_i64(p.pts)
+        out.push_str(",\"duration\":")
+        out.push_u64(p.duration)
+        out.push_str(",\"size\":")
+        out.push_u64(p.size)
+        out.push_str(",\"position\":")
+        out.push_u64(p.pos)
+        out.push_str(if p.key { ",\"keyframe\":true,\"hidden\":false}" } else { ",\"keyframe\":false,\"hidden\":false}" })
+        if out.len() >= 262144 {
+            std.sys.Stdio.write_out(out)?
+            out.clear()
+        }
+    }
+}

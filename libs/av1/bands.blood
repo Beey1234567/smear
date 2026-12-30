@@ -1,0 +1,172 @@
+/// Decoded pictures. One thread makes a picture from top to bottom while others already read its finished rows. So it is handed over in
+/// bands of 64 rows that nobody changes any more; a reader gets a share of a band once and then reads plain memory. This is the way of
+/// libs/h264/bands.blood. The thread itself works in a window ([[Worker.image]]) of one row of superblocks.
+///
+/// Calculated without overflow checks: a row has less than 2^16 bytes and a band 128 rows of them.
+namespace av1
+
+/// How many samples more than the picture has each row holds on either side; they repeat the outermost ones.
+priv const EDGE: u64 = 64
+/// The filters still change the last rows of a row of superblocks when the next one comes. So band `k` begins that many rows of luma above
+/// row 64 * k, and half as many of chroma. AV1 is made for this: restoration works in stripes that begin there.
+priv const LIFT: u64 = 8
+
+/// The size of a picture and how its samples are kept.
+@derive(Copy, Eq)
+pub struct Shape {
+    pub wide: u64
+    pub high: u64
+    /// Whether a sample takes two bytes.
+    pub deep: bool
+    pub grey: bool
+}
+
+pub struct Band {
+    /// Rows of Y, then of U, then of V.
+    priv bytes: Vec<u8> = []
+}
+
+/// One picture. It is shared by all that still need it; the last one gives its bands back to the shelf.
+pub struct Picture {
+    /// Its number in decoding order.
+    priv id: u64
+    priv shape: Shape
+    /// What its first pass found that later frames need: the probabilities, which the next frame waits for, and then the maps. The gates open
+    /// when these are there, or when there will be nothing.
+    priv odds: std.sync.Mutex<Option<std.sync.Shared<Vec<i16>>>>
+    priv odds_gate: std.sync.Latch
+    priv kept: std.sync.Mutex<Option<std.sync.Shared<Kept>>>
+    priv kept_gate: std.sync.Latch
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+}
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// More bands than any picture has: nobody has to wait any more.
+priv const ALL_BANDS: u64 = 1_000_000
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+/// The size of plane `c`.
+@inline
+pub fn Shape.plane(s: Shape, c: u64) -> (u64, u64) { if c == 0 { (s.wide, s.high) } else { ((s.wide + 1) >> 1, (s.high + 1) >> 1) } }
+
+/// How many bytes a row of plane `c` takes, with its edges: an odd number of cache lines, so that the rows of a block do not compete for
+/// the same few places in the cache.
+@inline
+@overflow(wrap)
+pub fn Shape.line(s: Shape, c: u64) -> u64 {
+    let n = (if c == 0 { s.wide } else { (s.wide + 1) >> 1 }) + 2 * EDGE
+    (((if s.deep { 2 * n } else { n }) + 63) >> 6 | 1) << 6
+}
+
+/// Where plane `c` begins in a band.
+@inline
+@overflow(wrap)
+pub fn Shape.start(s: Shape, c: u64) -> u64 { if c == 0 { 0 } else { 64 * s.line(0) + (c - 1) * 32 * s.line(1) } }
+
+pub fn Shape.size(s: Shape) -> u64 { if s.grey { 64 * s.line(0) } else { s.start(3) } }
+
+/// How many bands the picture has.
+pub fn Shape.bands(s: Shape) -> u64 { (s.high + LIFT + 63) >> 6 }
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new.
+pub fn Shelf.band(s: Shelf, size: u64) -> Band {
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    if move old is .Some(b) {
+        if b.bytes.len() == size { return move b }
+        // The pictures have another size now, and none of the old bands fits.
+        s.bands.with { mut l => l.clear() }
+    }
+    Band { bytes: Vec.zeroed_u8(size) }
+}
+
+/// Gives a share of a band back.
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) { h.release_with { move b => s.bands.with { mut l => l.push(move b) } } }
+
+/// Gives a share of a picture back.
+pub fn Shelf.drop_picture(s: Shelf, move h: std.sync.Shared<Picture>) {
+    h.release_with { move p =>
+        let Picture { bands, kept, odds, .. } = move p
+        let v = std.sync.Mutex.into_inner(move odds)
+        if move v is .Some(x) { x.release() }
+        let k = std.sync.Mutex.into_inner(move kept)
+        if move k is .Some(x) { x.release() }
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+    }
+}
+
+pub fn Picture.new(id: u64, shape: Shape) -> Picture {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..shape.bands() {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Picture {
+        id, shape, odds: std.sync.Mutex.new(.None), odds_gate: std.sync.Latch.new(1), kept: std.sync.Mutex.new(.None), kept_gate: std.sync.Latch.new(1),
+        bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates,
+    }
+}
+
+/// Gives the probabilities to later frames; none when the first pass failed.
+pub fn Picture.give_odds(p: Picture, move k: Option<std.sync.Shared<Vec<i16>>>) {
+    let old = p.odds.with { mut v => std.mem.replace(mut v, move k) }
+    if move old is .Some(o) { o.release() }
+    p.odds_gate.count_down()
+}
+
+/// Waits for them and gives a share.
+pub fn Picture.odds_share(p: Picture) -> Option<std.sync.Shared<Vec<i16>>> {
+    p.odds_gate.wait()
+    p.odds.with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Gives the maps of the first pass to later frames; none when it failed.
+pub fn Picture.keep(p: Picture, move k: Option<std.sync.Shared<Kept>>) {
+    let old = p.kept.with { mut v => std.mem.replace(mut v, move k) }
+    if move old is .Some(o) { o.release() }
+    p.kept_gate.count_down()
+}
+
+/// Waits for that and gives a share of it.
+pub fn Picture.kept_share(p: Picture) -> Option<std.sync.Shared<Kept>> {
+    p.kept_gate.wait()
+    p.kept.with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Picture.publish(p: Picture, k: u64, b: std.sync.Shared<Band>) {
+    let old = p.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    p.ready.store(k + 1, .Release)
+    p.gates[k].count_down()
+}
+
+/// Says that no more bands come, so that nobody waits for them.
+pub fn Picture.finish(p: Picture) {
+    let from = p.ready.swap(ALL_BANDS, .AcqRel)
+    if from < p.gates.len() { for k in from..p.gates.len() { p.gates[k].count_down() } }
+}
+
+/// Whether band `k` is there, or will never be. Looks for a while.
+pub fn Picture.is_there(p: Picture, k: u64) -> bool {
+    for _ in 0..PATIENCE { if p.ready.load(.Acquire) > k { return true } }
+    false
+}
+
+/// A share of band `k`; waits until it is there. None when making the picture failed.
+pub fn Picture.share(p: Picture, k: u64) -> Option<std.sync.Shared<Band>> {
+    if p.ready.load(.Acquire) <= k { p.gates[k].wait() }
+    p.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}

@@ -1,0 +1,232 @@
+/// A connection to an X server on this machine, over its socket. Every wait has an end.
+namespace capture.cli
+
+pub linear struct Server {
+    priv fd: std.os.Fd
+    priv poller: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent>
+    /// What has come, and how much of it is used up.
+    priv held: std.bytes.Bytes
+    priv used: u64
+    /// Requests that were made so far. The server counts them too, and names them by the lowest 16 bits.
+    priv made: u64
+    priv ids: u64
+    pub out: std.bytes.Bytes
+    pub welcome: capture.Welcome
+    /// The kind of event that says that something was drawn, and the number of the last request that made older ones worthless.
+    pub damage: u64
+    pub since: u64
+    /// Until the recording begins no request may fail. Later only those count whose answer is waited for.
+    pub strict: bool
+    /// The longest time in ns that an answer took during the recording.
+    pub silent: u64
+    /// Whether something was drawn since then, and whether that was most of the screen in one go.
+    pub drawn: bool
+    pub whole: bool
+}
+
+/// How long the server may take for an answer before the recording has begun. Only time that was really spent waiting counts: a program or a machine
+/// that was stopped meanwhile has not waited.
+priv const ANSWER: u64 = 3_000_000_000
+/// The longest single wait.
+priv const SLICE: u64 = 100_000_000
+
+/// What the server says to a request.
+pub enum Reply {
+    Answer(Vec<u8>)
+    /// It refuses, with this error.
+    Refused(u64)
+    /// The recording is over before an answer came.
+    Over
+}
+
+priv fn gone(e: std.sys.IoError) -> capture.Bad { capture.Bad { why: "the X server is gone: ${e.kind}" } }
+
+/// The secret for a display, if there is one to be found.
+priv fn find_cookie(display: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return [] }
+    let d = std.bytes.Bytes.new()
+    let _ = try std.sys.Fs.read_at(fd, 0, 1 << 20, mut d)
+    std.sys.Fs.close_quiet(move fd)
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "" }
+    capture.cookie_of(d, display, std.bytes.of_str(host.trim()))
+}
+
+pub fn Server.open(name: str) -> Server needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let display = capture.Display.read(name)?
+    let cookie = find_cookie(display.number)
+    let fd = std.sys.Unix.connect("/tmp/.X11-unix/X${display.number}") catch { _ => fail capture.Bad { why: "there is no X server for the display '$name'" } }
+    let opened = try std.sys.Poll.open()
+    let poller = match move opened {
+        .Ok(p) => move p
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail gone(e)
+        }
+    }
+    let s = Server {
+        fd: move fd, poller: move poller, events: [], held: std.bytes.Bytes.new(), used: 0, made: 0, ids: 0, out: capture.hello(cookie),
+        welcome: capture.Welcome { base: 0, mask: 0, root: 0, width: 0, height: 0, plain: false }, damage: 0, since: 0, strict: true, silent: 0, drawn: false, whole: false,
+    }
+    let r = try s.greet(display.screen)
+    if r is .Err(capture.Bad { why }) {
+        s.close()
+        fail capture.Bad { why: why.clone() }
+    }
+    move s
+}
+
+priv fn Server.greet(mut s: Server, screen: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    std.sys.Poll.register_fd(mut s.poller, s.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) catch { e => fail gone(e) }
+    s.send(0)?
+    let left = ANSWER
+    while s.held.len() < 8 { s.more(mut left)? }
+    let n = capture.welcome_length(s.held)?
+    while s.held.len() < n { s.more(mut left)? }
+    s.welcome = capture.Welcome.read(s.held.view_of()[0..n], screen)?
+    s.used = n
+}
+
+/// Sends what is in `out`, which are `count` requests.
+pub fn Server.send(mut s: Server, count: u64) needs { std.sys.Fs } fails { capture.Bad } {
+    std.sys.Fs.write_all(s.fd, s.out) catch { e => fail gone(e) }
+    s.out.clear()
+    s.made += count
+}
+
+/// Waits until something comes or the time is over. True if something can be read.
+pub fn Server.wait(mut s: Server, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let now = std.sys.Clock.now()
+    s.events.clear()
+    let n = std.sys.Poll.wait(mut s.poller, mut s.events, .Some(until.saturating_sub(now))) catch { e => fail gone(e) }
+    n > 0
+}
+
+/// Reads what has come. If there is nothing yet, it waits for it, but not longer than one slice, which is taken from `left`.
+priv fn Server.more(mut s: Server, mut left: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    if s.wait(std.sys.Clock.now() + SLICE)? {
+        s.read()?
+        return
+    }
+    if left <= SLICE { fail capture.Bad { why: "the X server does not answer" } }
+    left -= SLICE
+}
+
+/// Reads what is there.
+priv fn Server.read(mut s: Server) needs { std.sys.Fs } fails { capture.Bad } {
+    if s.used > 0 {
+        s.held.consume(s.used)
+        s.used = 0
+    }
+    let n = std.sys.Fs.read_some_max(s.fd, mut s.held, 1 << 16) catch { e => fail gone(e) }
+    if n == 0 { fail capture.Bad { why: "the X server has closed the connection" } }
+}
+
+/// A name for a new thing of this program.
+pub fn Server.id(mut s: Server) -> u64 {
+    s.ids += 1
+    // The bits of the mask lie side by side; its lowest one says where they begin.
+    let low = s.welcome.mask & (0 - s.welcome.mask.to_i64()).to_u64()
+    s.welcome.base | (s.ids * low & s.welcome.mask)
+}
+
+/// Takes note of the messages that have come completely, until an answer or an error for request `wanted`; 0 waits for none.
+/// The result is that answer, if it is there.
+priv fn Server.sift(mut s: Server, wanted: u64) -> Option<Reply> fails { capture.Bad } {
+    loop {
+        let d = s.held.view_of()[s.used..]
+        let .Some((m, n)) = capture.next_message(d)? else { return .None }
+        let number = std.bytes.load_u16_le(d, 2).to_u64()
+        s.used += n
+        match m {
+            .Answer { number: x, .. } => if wanted > 0 && x == wanted & 0xFFFF { return .Some(.Answer(d[0..n].to_vec())) }
+            .Trouble { number: x, code, major, .. } => {
+                if s.strict { fail capture.Bad { why: if code == 8 { "the X server cannot give this part of the screen" } else { "the X server refuses request $major with error $code" } } }
+                if wanted > 0 && x == wanted & 0xFFFF { return .Some(.Refused(code)) }
+            }
+            .Event { kind, wide, high } => {
+                // What was drawn before the last picture was asked for is in that picture.
+                let old = (number + 65536 - (s.since & 0xFFFF)) % 65536 >= 32768
+                if s.damage > 0 && kind == s.damage && !old {
+                    s.drawn = true
+                    if wide * high * 4 >= s.welcome.width * s.welcome.height * 3 { s.whole = true }
+                }
+            }
+        }
+    }
+}
+
+/// Reads whatever is there without waiting for more.
+pub fn Server.listen(mut s: Server) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    if s.wait(std.sys.Clock.now())? { s.read()? }
+    let _ = s.sift(0)?
+}
+
+/// Sends the requests in `out` and waits for the answer to the one that is `back` from the last.
+pub fn Server.ask(mut s: Server, count: u64, back: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    s.send(count)?
+    s.answer(s.made - back)?
+}
+
+/// Waits for the answer to request `number`, before the recording has begun.
+pub fn Server.answer(mut s: Server, number: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let left = ANSWER
+    loop {
+        match s.sift(number)? {
+            .Some(.Answer(d)) => return d.clone()
+            .Some(_) => fail capture.Bad { why: "the X server refuses a request" }
+            .None => s.more(mut left)?,
+        }
+    }
+}
+
+/// Waits for the answer to request `number` during a recording. A server can be busy or stopped for as long as it likes: it is dead only when its
+/// connection is closed. The wait ends with the recording.
+pub fn Server.reply(mut s: Server, number: u64, studio: capture.Studio, over: std.sync.Atomic<u64>) -> Reply needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let begun = std.sys.Clock.now()
+    loop {
+        if s.sift(number)? is .Some(r) {
+            s.silent = std.num.max(s.silent, std.sys.Clock.now().saturating_sub(begun))
+            return r
+        }
+        let now = std.sys.Clock.now()
+        if now >= over.load(.Acquire) || studio.stop.load(.Acquire) {
+            s.silent = std.num.max(s.silent, now.saturating_sub(begun))
+            return .Over
+        }
+        if s.wait(now + SLICE)? { s.read()? }
+    }
+}
+
+/// How many requests were made.
+pub fn Server.count(s: Server) -> u64 { s.made }
+
+pub fn Server.extension(mut s: Server, name: str) -> Option<capture.Extension> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    capture.ask_extension(mut s.out, name)
+    capture.Extension.read(s.ask(1, 0)?)?
+}
+
+pub fn Server.close(move s: Server) needs { std.sys.Fs, std.sys.Poll } {
+    let Server { fd, poller, .. } = move s
+    let _ = try std.sys.Poll.close(mut poller)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The monitors of a screen, with their names.
+pub fn Server.monitors(mut s: Server) -> Vec<(str, capture.Monitor)> needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let out: Vec<(str, capture.Monitor)> = []
+    let .Some(x) = s.extension("RANDR")? else { return out }
+    // The version comes first; lists of monitors are there since 1.5.
+    capture.request(mut s.out, x.code, 0, [1, 5])
+    let v = s.ask(1, 0)?
+    if capture.u32_at(v, 8)? == 1 && capture.u32_at(v, 12)? < 5 { return out }
+    let root = s.welcome.root
+    capture.request(mut s.out, x.code, 42, [root, 1])
+    for m in move capture.Monitor.read_all(s.ask(1, 0)?)? {
+        capture.request(mut s.out, 17, 0, [m.name])
+        let name = capture.atom_name(s.ask(1, 0)?)?
+        out.push((name, move m))
+    }
+    out
+}

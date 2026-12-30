@@ -1,0 +1,158 @@
+/// The headers of frames and pictures, and where the slices are (RDD 36, sections 5.1, 5.2 and 6).
+namespace prores
+
+/// Why a file or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// What a frame header says.
+@derive(Copy)
+pub struct Frame {
+    pub width: u64
+    pub height: u64
+    /// 4:4:4, else 4:2:2.
+    pub full: bool
+    /// 0 progressive, 1 top field first, 2 bottom field first.
+    pub interlace: u64
+    pub aspect: u64
+    pub rate: u64
+    pub primaries: u64
+    pub transfer: u64
+    pub matrix: u64
+    /// Bits of a sample of transparency, 0 without.
+    pub alpha: u64
+    pub luma: [u8; 64]
+    pub chroma: [u8; 64]
+    /// Where the first picture begins, and where the frame ends.
+    priv body: u64
+    priv end: u64
+}
+
+/// One picture of a frame: all of it, or a field.
+@derive(Copy)
+pub struct Picture {
+    /// In macroblocks.
+    wide: u64
+    high: u64
+    /// Rows of samples.
+    rows: u64
+    /// The first row in the frame, and from one row to the next.
+    first: u64
+    stride: u64
+    /// The most macroblocks in a slice as a power of two, and how many slices are in a row.
+    size: u64
+    across: u64
+    /// Where the table of slices is, where the first slice begins, and where the picture ends.
+    table: u64
+    slices: u64
+    end: u64
+}
+
+/// Larger frames are refused, so that a damaged file cannot ask for all memory. ProRes itself allows 65535 both ways.
+pub const MOST_WIDE: u64 = 16384
+pub const MOST_HIGH: u64 = 16384
+pub const MOST_AREA: u64 = 8192 * 8192
+
+priv fn half_at(d: [u8], at: u64) -> u64 { std.bytes.load_u16_be(d, at).to_u64() }
+
+/// Reads the header of the frame that is the whole of `d`.
+pub fn Frame.read(d: [u8]) -> Frame fails { Bad } {
+    if d.len() < 28 { fail Bad { why: "the frame is too short" } }
+    if std.bytes.load_u32_be(d, 4) != 0x69637066 { fail Bad { why: "the frame does not begin as ProRes does" } }
+    let end = std.bytes.load_u32_be(d, 0).to_u64()
+    if end > d.len() || end < 28 { fail Bad { why: "the frame says it has $end bytes, but there are ${d.len()}" } }
+    let size = half_at(d, 8)
+    if size < 20 || size > end - 8 { fail Bad { why: "the frame header has an impossible size" } }
+    let version = half_at(d, 10) & 255
+    if version > 1 { fail Bad { why: "ProRes version $version is not known" } }
+    let (width, height) = (half_at(d, 16), half_at(d, 18))
+    if width == 0 || height == 0 || width > MOST_WIDE || height > MOST_HIGH || width * height > MOST_AREA { fail Bad { why: "frames of ${width}x$height cannot be read" } }
+    let kind = d[20].to_u64()
+    let format = kind >> 6
+    if format < 2 { fail Bad { why: "the frame has an unknown colour format" } }
+    let interlace = (kind >> 2) & 3
+    if interlace == 3 { fail Bad { why: "the frame has an unknown kind of interlacing" } }
+    if interlace != 0 && height < 2 { fail Bad { why: "an interlaced frame has one row only" } }
+    let clear = d[25].to_u64() & 15
+    if clear > 2 { fail Bad { why: "the frame has an unknown kind of transparency" } }
+    // Version 0 should be 4:2:2 without transparency (6.1.1), but ffmpeg's prores_ks writes it for 4:4:4 too, so that is not checked.
+    let flags = d[27].to_u64()
+    let f = Frame {
+        width, height, full: format == 3, interlace, aspect: d[21].to_u64() >> 4, rate: d[21].to_u64() & 15,
+        primaries: d[22].to_u64(), transfer: d[23].to_u64(), matrix: d[24].to_u64(), alpha: clear * 8,
+        luma: [4; 64], chroma: [4; 64], body: 8 + size, end,
+    }
+    let at: u64 = 28
+    if flags & 2 != 0 { f.luma = matrix_at(d, mut at, f.body)? }
+    f.chroma = if flags & 1 != 0 { matrix_at(d, mut at, f.body)? } else { f.luma }
+    f
+}
+
+priv fn matrix_at(d: [u8], mut at: u64, end: u64) -> [u8; 64] fails { Bad } {
+    if end < at + 64 { fail Bad { why: "the frame header is too short for its quantization matrix" } }
+    let out: [u8; 64] = [0; 64]
+    for i in 0..64 {
+        out[i] = d[at + i]
+        if out[i] < 2 || out[i] > 63 { fail Bad { why: "a quantization matrix has the value ${out[i]}" } }
+    }
+    at += 64
+    out
+}
+
+/// How many pictures the frame has.
+pub fn Frame.pictures(f: Frame) -> u64 { if f.interlace == 0 { 1 } else { 2 } }
+
+/// How many slices a row of `wide` macroblocks has, each of 2^`size` at most (6.2).
+pub fn slices_across(wide: u64, size: u64) -> u64 {
+    let rest = wide & ((1u64 << size) - 1)
+    (wide >> size) + std.u64.popcount(rest)
+}
+
+/// Where slice `j` of a row begins, and how many macroblocks it has.
+pub fn slice_at(wide: u64, size: u64, j: u64) -> (u64, u64) {
+    let whole = wide >> size
+    if j < whole { return (j << size, 1u64 << size) }
+    let at = whole << size
+    let rest = wide - at
+    let skip = j - whole
+    for k in 0..size {
+        let n = 1u64 << (size - 1 - k)
+        if rest & n == 0 { continue }
+        if skip == 0 { return (at, n) }
+        skip -= 1
+        at += n
+    }
+    (at, 0)
+}
+
+/// Reads the headers of all pictures of the frame.
+pub fn Frame.layout(f: Frame, d: [u8]) -> [Picture; 2] fails { Bad } {
+    let none = Picture { wide: 0, high: 0, rows: 0, first: 0, stride: 1, size: 0, across: 0, table: 0, slices: 0, end: 0 }
+    let out = [none; 2]
+    let at = f.body
+    for i in 0..f.pictures() {
+        if f.end - at < 8 { fail Bad { why: "a picture is missing" } }
+        let head = d[at].to_u64() >> 3
+        let size = std.bytes.load_u32_be(d, at + 1).to_u64()
+        if head < 8 || size < head || size > f.end - at { fail Bad { why: "a picture has an impossible size" } }
+        let p = none
+        // The first picture is the top field with interlacing 1, the second with 2 (6.2).
+        let bottom = f.interlace != 0 && (i == 0) == (f.interlace == 2)
+        p.stride = f.pictures()
+        p.first = if bottom { 1 } else { 0 }
+        p.rows = if f.interlace == 0 { f.height } else if bottom { f.height / 2 } else { (f.height + 1) / 2 }
+        p.wide = (f.width + 15) / 16
+        p.high = (p.rows + 15) / 16
+        p.size = (d[at + 7].to_u64() >> 4) & 3
+        p.across = slices_across(p.wide, p.size)
+        p.table = at + head
+        p.end = at + size
+        let table = p.across * p.high * 2
+        // Every slice has a header of 6 bytes and three planes of at least one. This also keeps the frame that is made of it in proportion.
+        if table / 2 * 11 > p.end - p.table { fail Bad { why: "the table of slices is cut off" } }
+        p.slices = p.table + table
+        at = p.end
+        out[i] = p
+    }
+    out
+}

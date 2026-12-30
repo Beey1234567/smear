@@ -1,0 +1,247 @@
+/// The whole tool on movies that are made here, in memory: the encoder makes the pictures, and the tables are written by `mp4`.
+namespace convert
+
+/// Pictures of `width` x `height`: a gradient that moves, with a bright square.
+priv fn film(width: u64, height: u64, count: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for n in 0..count {
+        let d: Vec<u8> = Vec.with_capacity(width * height * 3 / 2)
+        for y in 0..height { for x in 0..width { d.push(if x >= 3 * n && x < 3 * n + 24 && y >= 10 && y < 30 { 220 } else { ((x + 2 * y + 4 * n) % 200).to_u8() }) } }
+        for c in 0..2 { for y in 0..height / 2 { for x in 0..width / 2 { d.push((100 + (x + y + n) % 40 + 20 * c).to_u8()) } } }
+        out.push(move d)
+    }
+    out
+}
+
+/// A movie with these pictures at these times (`scale` in a second); the last time is the end. `sound` packets of bytes that no decoder looks at follow. `matrix` turns
+/// the picture.
+priv fn write_movie(path: str, times: Vec<i64>, sound: u64, edits: Vec<mp4.Edit>, matrix: Option<[u8; 36]>, format: str = "avc1", scale: u64 = 600) needs { std.sys.Fs } fails { h264enc.Bad, mp4.Bad, std.sys.IoError } {
+    let count = times.len() - 1
+    let o = h264enc.Options { width: 128, height: 96, rate: 25, quality: 20, gop: 5 }
+    let shape = o.shape()?
+    shape.colour = .Codes(9, 16, 9)
+    let crew = h264enc.Crew.new()
+    let e = h264enc.Encoder.new(move o, shape)
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    let data: Vec<u8> = []
+    let packets: Vec<mp4.Packet> = []
+    let r = try {
+        for p in film(128, 96, count) {
+            e.push(crew, b"", nothing, .Own(p.clone()))?
+            while e.pull(crew, true) is .Some(d) {
+                let i = packets.len()
+                packets.push(mp4.Packet { dts: times[i], pts: times[i], duration: (times[i + 1] - times[i]).to_u64(), size: d.unit.len() + 4, pos: data.len(), key: d.key, entry: 1 })
+                data.push_u32_be(d.unit.len().to_u32())
+                data.append_copy(d.unit.view_of().to_vec())
+                crew.give_back(move d)
+            }
+        }
+    }
+    e.finish(crew)
+    crew.close()
+    r?
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: 128, height: 96, entries: [mp4.video_entry(format, h264enc.setup_box(shape), 128, 96, 0, 0)] }]
+    let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, edits: edits.clone() }]
+    if sound > 0 {
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: 48000, entries: [mp4.aac_entry([0x11, 0x90], 48000, 2)] })
+        let more: Vec<mp4.Packet> = []
+        for i in 0..sound {
+            more.push(mp4.Packet { dts: (i * 1024).to_i64(), pts: (i * 1024).to_i64(), duration: 1024, size: 10 + i, pos: data.len(), key: true, entry: 1 })
+            for _ in 0..10 + i { data.push(i.to_u8()) }
+        }
+        takes.push(mp4.Take { track: 1, packets: move more })
+    }
+    let m = mp4.Movie.made(tracks)
+    if matrix is .Some(x) { for i in 0..36 { m.head.set(m.tracks[0].track_header.at + 40 + i, x[i]) } }
+    mp4.write_file([mp4.Input.held(move data)], m, move takes, mp4.Look { timescale: scale }, path)?
+}
+
+priv fn steady(count: u64) -> Vec<i64> { [(i * 24).to_i64() for i in 0..count + 1] }
+
+/// Runs the tool on the file "in.mp4" and reads what it made. Files in memory cannot be mapped, so the steps of the command are taken one by one.
+priv fn go(args: Vec<str>, path: str) -> mp4.Movie needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, Usage, mp4.Bad, std.sys.IoError } {
+    let all: Vec<str> = ["in.mp4", "-o", path.clone()]
+    for a in args { all.push(a.clone()) }
+    let w = Wish.read(all)?
+    let fd = std.sys.Fs.open("in.mp4", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let x = Input.of(mp4.Movie.read(fd)?, w.window, w.silent)?
+    let j = plan(w, x.picture)?
+    j.threads = std.num.max(w.threads, 1)
+    let made = make(std.sys.Fs.read("in.mp4")?, x, j, path)?
+    let out = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move out)
+    assert made.size == std.sys.Fs.size(out)?
+    mp4.Movie.read(out)?
+}
+
+/// Why something is refused, or nothing when it is not.
+priv fn why_not(args: Vec<str>, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = go(args, path)?
+        ""
+    } catch {
+        Bad { why } => why
+        mp4.Bad { why } => why
+        Usage {} => "usage"
+        std.sys.IoError { path: p, .. } => p
+    }
+}
+
+/// When each packet of a track is shown, in its own units, after its edits.
+priv fn shown(m: mp4.Movie, track: u64) -> Vec<(i64, i64)> fails { mp4.Bad } {
+    let out: Vec<(i64, i64)> = []
+    for x in mp4.plan(m, track)?.parts {
+        let walk = mp4.Samples.new(track)
+        while walk.next(m)? is .Some(p) { if !x.hides(p) { out.push((std.num.max(p.pts, x.from) + x.shift, std.num.min(p.pts + p.duration.to_i64(), x.to) + x.shift)) } }
+    }
+    out
+}
+
+test "times, sound and colours stay, and the bytes do not depend on the threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Pictures that are shown for different times.
+        let times: Vec<i64> = [0, 24, 48, 96, 100, 124, 300, 324, 348, 400]
+        write_movie("in.mp4", times, 30, [], .None)?
+        let m = go(["--height", "48"], "out.mp4")?
+        assert m.tracks.len() == 2
+        assert m.tracks[0].width == 64 && m.tracks[0].height == 48
+        let want: Vec<(i64, i64)> = [(times[i], times[i + 1]) for i in 0..9]
+        assert shown(m, 0)? == want
+        assert shown(m, 1)?.len() == 30
+        let s = h264.Sequence.of_unit(mp4.decoder_settings(m, 0)?[0].view_of()[8..])?
+        assert s.look.primaries == 9 && s.look.transfer == 16 && s.look.matrix == .Some(9)
+        let one = std.sys.Fs.read("out.mp4")?
+        for t in ["2", "4", "7"] {
+            let _ = go(["--height", "48", "--threads", t.clone()], "more.mp4")?
+            assert std.sys.Fs.read("more.mp4")? == one
+        }
+        // The packets of the sound are in it as they were.
+        let old = std.sys.Fs.read("in.mp4")?
+        let fd = std.sys.Fs.open("in.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let before = mp4.Movie.read(fd)?
+        let (a, b) = (mp4.Samples.new(1), mp4.Samples.new(1))
+        while a.next(before)? is .Some(p) {
+            let .Some(q) = b.next(m)? else { fail mp4.Bad { why: "a packet is missing" } }
+            assert old.view_of()[p.pos..p.pos + p.size].to_vec() == one.view_of()[q.pos..q.pos + q.size].to_vec()
+        }
+    }
+}
+
+test "a part of a movie begins and ends where it was asked for" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_movie("in.mp4", steady(20), 40, [], .None)?
+        // From inside of picture 7 to inside of picture 12; one is 0.04 s long.
+        let m = go(["--start", "0.3", "--end", "0.5"], "out.mp4")?
+        assert shown(m, 0)? == [(0, 12), (12, 36), (36, 60), (60, 84), (84, 108), (108, 120)]
+        let s = shown(m, 1)?
+        assert s[0].0 == 0 && s[s.len() - 1].1 == 9600
+        assert why_not(["--start", "5"], "none.mp4") == "there are no pictures between --start and --end"
+        assert !std.sys.Fs.exists("none.mp4")? && !std.sys.Fs.exists("none.mp4.part")?
+    }
+}
+
+test "edit lists: a later start, and two parts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_movie("in.mp4", steady(20), 0, [mp4.Edit { length: 90, start: -1, rate: 0x10000 }, mp4.Edit { length: 48, start: 72, rate: 0x10000 }, mp4.Edit { length: 24, start: 240, rate: 0x10000 }], .None)?
+        let m = go([], "out.mp4")?
+        assert shown(m, 0)? == [(90, 114), (114, 138), (138, 162)]
+    }
+}
+
+test "a rest of a picture that nobody sees is left out" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // In 1/24000 of a second, so that one unit is far below a thousandth: from one unit before picture 2 to one after the start of picture 5.
+        write_movie("in.mp4", [(i * 1000).to_i64() for i in 0..11], 0, [mp4.Edit { length: 3002, start: 1999, rate: 0x10000 }], .None, "avc1", 24000)?
+        assert shown(go([], "out.mp4")?, 0)? == [(0, 1001), (1001, 2001), (2001, 3001)]
+        // A cut right between two pictures.
+        write_movie("in.mp4", [0, 1000, 2000, 3000, 4000], 0, [mp4.Edit { length: 2000, start: 2000, rate: 0x10000 }], .None, "avc1", 24000)?
+        assert shown(go([], "out.mp4")?, 0)? == [(0, 1000), (1000, 2000)]
+        // A tenth of a picture is seen.
+        write_movie("in.mp4", [(i * 1000).to_i64() for i in 0..11], 0, [mp4.Edit { length: 2100, start: 1900, rate: 0x10000 }], .None, "avc1", 24000)?
+        assert shown(go([], "out.mp4")?, 0)? == [(0, 100), (100, 1100), (1100, 2100)]
+    }
+}
+
+test "a turned picture keeps its matrix, and its height is that on the screen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let matrix: [u8; 36] = [0; 36]
+        // A quarter to the right: b = 1, c = -1, moved by the height; the last number is 1 in 1/2^30.
+        for (i, v) in [(1u64, 0x0001_0000u32), (3, 0xFFFF_0000), (6, 96 << 16), (8, 0x4000_0000)] { std.bytes.store_u32_be_slice(mut matrix, 4 * i, v) }
+        write_movie("in.mp4", steady(3), 0, [], .Some(matrix))?
+        let m = go(["--height", "64"], "out.mp4")?
+        assert m.tracks[0].width == 64 && m.tracks[0].height == 48
+        let at = m.tracks[0].track_header.at + 40
+        assert std.bytes.load_u32_be(m.head, at + 4) == 0x0001_0000 && std.bytes.load_u32_be(m.head, at + 12) == 0xFFFF_0000
+        assert std.bytes.load_u32_be(m.head, at + 24) == 48 << 16
+    }
+}
+
+test "a file is never larger than allowed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_movie("in.mp4", steady(60), 20, [], .None)?
+        for most in ["0.012", "0.02", "0.05"] {
+            let m = go(["--max-size", most.clone()], "out.mp4")?
+            assert m.size.to_f64() <= std.num.parse_f64(most)? * 1e6
+        }
+        assert why_not(["--max-size", "0.001"], "none.mp4").starts_with("1000 bytes are not enough")
+        // A file that was there before stays when the new one cannot be made: 4000 bytes are too few even with the coarsest quality.
+        std.sys.Fs.write("old.mp4", [1, 2, 3])?
+        assert why_not(["--max-size", "0.004"], "old.mp4").starts_with("the video cannot be made as small as 4000 bytes")
+        assert std.sys.Fs.read("old.mp4")? == [1, 2, 3]
+        assert !std.sys.Fs.exists("old.mp4.part")?
+        assert !std.sys.Fs.exists("none.mp4")?
+    }
+}
+
+test "final files: times, edits and sound are as they should be, the bytes do not depend on the threads, and a size is kept" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Pictures that are shown for different times, in a movie that begins later, and more of them than are coded together.
+        let times: Vec<i64> = [0, 24, 48, 96, 100, 124, 300, 324, 348, 400, 424, 448, 472, 500, 524, 548, 572, 600]
+        write_movie("in.mp4", times, 30, [], .None)?
+        let m = go(["--height", "48", "--final"], "out.mp4")?
+        let want: Vec<(i64, i64)> = [(times[i], times[i + 1]) for i in 0..17]
+        let got = shown(m, 0)?
+        got.sort_by { a, b => a.0.cmp(b.0) }
+        assert got.len() == 17
+        for i in 0..17 { assert got[i].0 == want[i].0 }
+        assert shown(m, 1)?.len() == 30
+        let one = std.sys.Fs.read("out.mp4")?
+        for t in ["1", "3"] {
+            let _ = go(["--height", "48", "--final", "--threads", t.clone()], "more.mp4")?
+            assert std.sys.Fs.read("more.mp4")? == one
+        }
+        write_movie("in.mp4", steady(60), 20, [mp4.Edit { length: 90, start: -1, rate: 0x10000 }, mp4.Edit { length: 60 * 24, start: 0, rate: 0x10000 }], .None)?
+        let late = shown(go(["--final"], "out.mp4")?, 0)?
+        late.sort_by { a, b => a.0.cmp(b.0) }
+        assert late.len() == 60 && late[0].0 == 90 && late[59].0 == 90 + 59 * 24
+        for most in ["0.02", "0.05"] {
+            let m = go(["--final", "--max-size", most.clone()], "out.mp4")?
+            assert m.size.to_f64() <= std.num.parse_f64(most)? * 1e6
+        }
+        // One picture alone.
+        write_movie("in.mp4", steady(1), 0, [], .None)?
+        assert shown(go(["--final"], "out.mp4")?, 0)?.len() == 1
+    }
+}
+
+test "what cannot be read is refused by name" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        write_movie("in.mp4", steady(2), 0, [], .None, "hvc1")?
+        assert why_not([], "out.mp4") == "the video is hevc, and only H.264 can be read"
+    }
+}
+
+test "command lines" {
+    let wrong: Vec<Vec<str>> = [["in.mp4"], ["-o", "out.mp4"], ["a", "b", "-o", "c"], ["a", "-o", "b", "--height"], ["a", "-o", "b", "--height", "x"], ["a", "-o", "b", "--quality", "20", "--bitrate", "1M"], ["a", "-o", "b", "--max-size", "nan"],
+        ["a", "-o", "b", "--no-sound", "--sound-bitrate", "64k"], ["a", "-o", "b", "--size", "64"]]
+    for a in wrong {
+        let r: Option<Wish> = try Wish.read(a)
+        assert r is .None
+    }
+    let w = Wish.read(["a", "-o", "b", "--bitrate", "1.5M", "--start", "1:02.5", "--size", "640x360"])?
+    assert w.bitrate == .Some(1_500_000) && w.window.from == 62_500_000_000 && w.width == .Some(640) && w.height == .Some(360)
+    assert other_side(1920, 720, 1080) == 1280 && other_side(1920, 480, 1080) == 854 && other_side(16, 16, 16384) == 2
+}

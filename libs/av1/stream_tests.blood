@@ -1,0 +1,277 @@
+/// Whole streams: tiny ones made with aomenc from ffmpeg's drawn test picture `testsrc2` (nothing filmed), what is refused, and damage.
+namespace av1
+
+/// 9 x 7, 8 pictures.
+priv const TINY: str = """
+    444b49460000200041563031090007001e00000001000000080000000000000034000000000000000000000012000a090000000194636be601322510009b801000002010b020
+    f78901aa26d173c0666040647b38f3cd92ec0293f2a421c5cc5c170000000100000000000000120032133003c080000046bc001000002400000800b260170000000200000000
+    0000001200321330040104000046bc001000002400000800a9c01700000003000000000000001200321330060208800046a7001000002400000800a280170000000400000000
+    000000120032133009c40d100046bc001000002400000800b6b016000000050000000000000012003212300a080d180046bc0010000024000008009b16000000060000000000
+    000012003212300c1015a80846af8010000024000008009616000000070000000000000012003212300e201ab81146bc0010000024000008008e
+    """
+
+/// 130 x 34, 4 pictures, tiles beside each other.
+priv const TILES: str = """
+    444b49460000200041563031820022000a00000001000000040000000000000094010000000000000000000012000a0a00000003ac0c26d7cc02328303140031a6060010840a
+    0a8808006801e4dca1fb05bab30391949e3f813d58c0fdbcd9cf82ab47391d975184a34245ec546be457faf45564550c3b572d119d64492edc4912dceb824ac74b0d55c97cbe
+    faf8d5b80b84343002093089f2c7caf6e121995ce605d3b5bbada63291e7f023fa03d99de807c75cb7807cb63dbbeab1bffc0d199f47ee6afd39b1dca35fd3d99c7d645c4f6d
+    86a97312c2a6daf99bf4e5688a99f4191d7df627ea04977855af2afd4281d041f4d112fa68a77de47577a37905a3d97f7af63301fb124d6140b7bbe3531045dcb2c940081f79
+    667e7c5d618c93e0528acb24e70d5f8cabea47683486d4219743fab914866ff1e02e11a9d423b61832bf24b373b4745a19561c00f800ef1b6d56753f6375cd7255ba693cbcb1
+    0e304fc544ceb82e00caf2c2663327f518c97dab0a3da722d5458002f59564f4dda8863d90525cc96d21dbd79bc2f7d85b55181ff1fddcb7c8dbeba74a267607e98e3a5f1084
+    878379423f13c27b3154594c43af005c98ac9b679faf9b7bd7264f3c5e00000001000000000000001200325a3201e040000003618400050840b3b800a0000041db88ffbde738
+    234a161902aa1003a0d3a3fda502ea2ad9c5d0956406d66f82ff3bac4b448646352e72bc5bab4fe94783a169faba22468dce8f753df3dcbe50015e12fc7035025e0000000200
+    0000000000001200325a3202e08200001d860004246102cef80080000041dc95918b9fe6a8da141198c43c780b5b5191f43aa0dff71fd9088a100ff9ae3b339d7125e079b689
+    7cbb54746ff47a62981c27ee65c83aefb1ef785a23eb20e2f840fc8f05db4100000003000000000000001200323d32030102020003619000871800b3be00200000258c7b2cae
+    5214ad00efbe9451a6636823755025f08b698b9c1f8958b83a618c0fc3dfdc86bbc0fc53b8
+    """
+
+/// 34 x 50, 5 pictures, 10 bits, film grain.
+priv const GRAIN: str = """
+    444b49460000200041563031220032000a00000001000000050000000000000092010000000000000000000012000a0a00000002ac389b5f3818328103140031400010a48a0a
+    8c0b615e400c1fec020040ff4020040ff40f84818380817d887d876981678076866f7cb5a4857b6f88c2808080808080808080808080808080808080808080808080ff808080
+    808080808080808080808080808080808080808080ff480c0804060402dda82aa2e8477d92c587ebca237c0395056262b4f1f1654e7747236e8278d9721f08fb924375595092
+    184741dac073e5cc065379c1a9d1222c3422a6f173957999628525f01bc2650e636e23aac92595251a5f622b2f91a6f4d32d21fd966246ea61d1b2978cef75a71d5e46f49f0e
+    a5476e629d7714b6c9994d32ddd51da79cf538428eb09df193547bda2f1620a074a4c27ab6a0a41c5a7242d5ae86a5ee62e548582a01666f2fa7d8515d4b47b873b84d9bdbf9
+    889fa6583d6861cdcaf7c609dc8185dd17ea2cb94bf1a331fab3511d9627d8d04f28cfbf73b2ce584ef075adb49d1eefae522db183214863d28c1c563e3becc1d7b2871e068e
+    c9eb82479760dd23298aff1f1aefb70b30cf9ad9565248635f8097000000010000000000000012003292013201e04000000364002062551477d804037bc920060ff60100207f
+    a0100207fa07c240c1c040bec43ec3b4c0b3c03b4337be5ad242bdb7c4614040404040404040404040404040404040404040404040407fc04040404040404040404040404040
+    4040404040404040407fa406040203020100dd97b3241df0cdfe0b727e6dcb9dcf997de3904b69e232981dc45c0f0286c2770000000200000000000000120032733302008200
+    0006cd8000028000008072c66400c1fec020040ff4020040ff40f84818380817d887d876981678076866f7cb5a4857b6f88c2808080808080808080808080808080808080808
+    080808080ff808080808080808080808080808080808080808080808080ff480c080406040207f808b00000003000000000000001200328601320301044000036d0000400414
+    77c80403b09d20060ff60100207fa0100207fa07c240c1c040bec43ec3b4c0b3c03b4337be5ad242bdb7c4614040404040404040404040404040404040404040404040407fc0
+    40404040404040404040404040404040404040404040407fa406040203020100dd4a838d9b35391a93f7b193a78a6f197b2460770000000400000000000000120032733204e2
+    068800036d000001400000403cb0720060ff60100207fa0100207fa07c240c1c040bec43ec3b4c0b3c03b4337be5ad242bdb7c46140404040404040404040404040404040404
+    04040404040407fc040404040404040404040404040404040404040404040407fa406040203020109910
+    """
+
+/// 48 x 32, 5 pictures, each scaled up from a narrower one.
+priv const SCALED: str = """
+    444b49460000200041563031300020000a0000000100000005000000000000004a010000000000000000000012000a0a00000002a5ff76bee01032b902140010e00000404c60
+    40f034de344167bd996f77d5c30217b81aacd9ab111ec743fcab7bbe098ff3476e30b0e5e278db682a8f81e646c86d9009e0955bf808986dee3337ed6c9f66e3e93c87d46f7b
+    ff79de13eaca99b1aea52277022921cb1cf5a72cd57824a9b7ddb613e1a25702388669add58b0e582403c170751c1328b01cbe373ab9d2f0aae9245b1fbbae20432be6683177
+    8b46e544e2449bb62fa2bbdca02608c66f58518f73141e9d2457ac9e3dd012e898e0b38c34611d62129e30bd26e14b55d80578170686e1b4824d2ba9fa1494d99769e4563597
+    47e83e26113f80cbfbc99a02173681a5c47dd35c55551514562c967be09f2dc89549c42bbe1b755c5ca61977e25f694dab5574f45b29ad8af362d53eddb8b10f458e5e30b322
+    ccfa2814dc341a6cf05ae1426c42f0e0d55efa6290df225f180000000100000000000000120032143301e040000060ee4000002c000c2400fffe40c024000000020000000000
+    00001200322032020082000061dc80001001858071848000ffff1c624305f978ab892744d7b11c00000003000000000000001200321833030104400063b9000020010b000309
+    00ffff2fe766be641c0000000400000000000000120032183204e206880061dc80001000858001848000ffffff2c8a23
+    """
+
+/// The bytes of one of these IVF files.
+priv fn bytes_from(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (v, n) = (0u8, 0u64)
+    for b in std.bytes.of_str(s) {
+        let x = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else { continue }
+        v = (v & 15) * 16 + x
+        n += 1
+        if n % 2 == 0 { out.push(v) }
+    }
+    out
+}
+
+/// What came out of a stream: how many pictures, their size, the FNV-1a sum of all bytes, and the message.
+@derive(Eq)
+priv struct Outcome { pictures: u64 = 0, wide: u64 = 0, high: u64 = 0, sum: u64 = 0xCBF2_9CE4_8422_2325, why: str = "" }
+
+@overflow(wrap)
+priv fn Outcome.add(mut o: Outcome, f: Image) {
+    let bytes = std.bytes.Bytes.new()
+    f.write(mut bytes)
+    o.pictures += 1
+    o.wide = f.width
+    o.high = f.height
+    for i in 0..bytes.len() { o.sum = (o.sum ^ bytes.byte(i).to_u64()) * 0x100_0000_01B3 }
+}
+
+priv fn show(d: [u8], threads: u64, lax: bool) -> Outcome needs { std.tasks.Tasks } {
+    let out = Outcome {}
+    let opened = try Units.plain(d)
+    match move opened {
+        .Ok(units) => {
+            let crew = Crew.new(threads)
+            crew.lax = lax
+            let v = Video.new(move units, Options { threads })
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                loop {
+                    match try v.next(crew, d) {
+                        .Ok(.Some(f)) => {
+                            out.add(f)
+                            crew.give_back(move f)
+                        }
+                        .Ok(.None) => break
+                        .Err(Bad { why }) => {
+                            out.why = why.clone()
+                            break
+                        }
+                    }
+                }
+                crew.stop()
+                tasks.drain_with { move t => t.join_ok() }
+            }
+            v.close(crew)
+            crew.close()
+        }
+        .Err(Bad { why }) => { out.why = why.clone() }
+    }
+    out
+}
+
+test "tiny streams give the samples that libaom gives, with any number of threads" {
+    provide { std.tasks.PoolTasks } {
+        // The sums are of what aomdec wrote.
+        let all = [
+            (TINY, 9u64, 7u64, 8u64, 0x831E202410AB54C5u64),
+            (TILES, 130u64, 34u64, 4u64, 0x9945A4BE8728D403u64),
+            (GRAIN, 34u64, 50u64, 5u64, 0xA4A3AD896D6431A4u64),
+            (SCALED, 48u64, 32u64, 5u64, 0xED02177965D7359Eu64),
+        ]
+        for (text, wide, high, pictures, sum) in all {
+            let d = bytes_from(text)
+            for threads in [1u64, 2, 3, 8] { assert show(d, threads, false) == Outcome { pictures, wide, high, sum, why: "" } }
+        }
+    }
+}
+
+test "a stream that is cut off gives what came before" {
+    provide { std.tasks.PoolTasks } {
+        for text in [TINY, GRAIN] {
+            let d = bytes_from(text)
+            let all = show(d, 1, false).pictures
+            for n in 0..d.len() {
+                // Only between two frames of the file nobody can see that something is missing.
+                let x = show(d[0..n], 1, false)
+                assert x.pictures < all
+            }
+        }
+    }
+}
+
+test "any changed bit is survived, with the same result for one thread and for three" {
+    provide { std.tasks.PoolTasks } {
+        for text in [TINY, TILES, GRAIN, SCALED] {
+            let d = bytes_from(text)
+            for i in 32 * 8..d.len() * 8 {
+                // Every bit of the first headers, and some of the others.
+                if i % 7 != 0 && i > 1000 { continue }
+                let e = d.clone()
+                e[i / 8] = e[i / 8] ^ (1u8 << (i % 8).to_u8())
+                let x = show(e, 1, i % 2 == 0)
+                assert x.pictures <= 8
+                if i % 5 == 0 { assert show(e, 3, i % 2 == 0) == x }
+            }
+        }
+    }
+}
+
+/// Writes the bits of headers.
+priv struct Pen { out: Vec<u8> = [], held: u64 = 0, count: u64 = 0 }
+
+priv fn Pen.bits(mut p: Pen, n: u64, x: u64) {
+    for i in 0..n {
+        p.held = p.held * 2 + ((x >> (n - 1 - i)) & 1)
+        p.count += 1
+        if p.count == 8 {
+            p.out.push(p.held.to_u8())
+            p.held = 0
+            p.count = 0
+        }
+    }
+}
+
+/// Closes a unit of this kind, shorter than 128 bytes, and appends it with its size.
+priv fn Pen.close(mut p: Pen, kind: u64, mut out: Vec<u8>) {
+    p.bits(1, 1)
+    while p.count != 0 { p.bits(1, 0) }
+    out.push((kind << 3 | 2).to_u8())
+    out.push(p.out.len().to_u8())
+    out.push_bytes(p.out)
+    p.out.clear()
+}
+
+/// What a sequence header says that the tests change.
+priv struct Opening { profile: u64 = 0, wide: u64 = 64, high: u64 = 64, rgb: bool = false, ids: u64 = 0 }
+
+/// A temporal delimiter and a sequence header without any tools.
+priv fn start_stream(f: Opening) -> Vec<u8> {
+    let out: Vec<u8> = [0x12, 0]
+    let p = Pen {}
+    p.bits(3, f.profile)
+    // No still picture, no timing, no delays, one operating point.
+    p.bits(4, 0)
+    p.bits(5, 0)
+    p.bits(17, 0)
+    p.bits(4, 15)
+    p.bits(4, 15)
+    p.bits(16, f.wide - 1)
+    p.bits(16, f.high - 1)
+    p.bits(1, if f.ids > 0 { 1 } else { 0 })
+    if f.ids > 0 { p.bits(7, f.ids) }
+    // Blocks of 64, and none of the tools up to order hints; then the choices for screens, both made by frames.
+    p.bits(3, 0)
+    p.bits(5, 0)
+    p.bits(2, 3)
+    p.bits(3, 0)
+    p.bits(2, 0)
+    if f.rgb {
+        p.bits(1, 1)
+        p.bits(24, 0x01_0D_00)
+    } else {
+        p.bits(1, 0)
+        p.bits(4, 0)
+    }
+    p.bits(1, 0)
+    p.close(1, mut out)
+    out
+}
+
+/// Appends a frame header that begins with `first`, four bits, and goes on with zeros.
+priv fn frame_header(first: u64, zeros: u64, mut out: Vec<u8>) {
+    let p = Pen {}
+    p.bits(4, first)
+    for _ in 0..zeros { p.bits(1, 0) }
+    p.close(3, mut out)
+}
+
+test "forms that are not supported are refused by name" {
+    provide { std.tasks.PoolTasks } {
+        let cases = [
+            (Opening { profile: 1 }, "4:4:4 video (high profile) is not supported"),
+            (Opening { profile: 2 }, "video of the professional profile (4:2:2 or 12 bits) is not supported"),
+            (Opening { profile: 5 }, "profile 5 is not defined"),
+            (Opening { rgb: true }, "RGB video (4:4:4) is not supported"),
+            (Opening { ids: 127 }, "frame numbers in the stream are too long"),
+        ]
+        for (f, why) in cases { assert show(start_stream(f), 1, false).why == why }
+        let d = start_stream(Opening {})
+        // A list of tiles.
+        for b in [0x42u8, 1, 128] { d.push(b) }
+        assert show(d, 1, false).why == "lists of tiles (large scale tile coding) are not supported"
+        assert show([1, 2, 3, 4], 1, false).why == "this is not an MP4, IVF or AV1 file"
+        assert show([], 1, false).why == "this is not an MP4, IVF or AV1 file"
+    }
+}
+
+test "frames that cannot be decoded are told before any memory is taken for them" {
+    provide { std.tasks.PoolTasks } {
+        // 0b0001 is a key frame that is shown.
+        let d = start_stream(Opening { wide: 65536, high: 65536 })
+        frame_header(0b0001, 40, mut d)
+        assert show(d, 1, false).why == "pictures of 65536 x 65536 are larger than level 6.2 allows"
+        d = start_stream(Opening { wide: 16384, high: 2177 })
+        frame_header(0b0001, 40, mut d)
+        assert show(d, 1, false).why == "pictures of 16384 x 2177 are larger than level 6.2 allows"
+        // A frame that needs others, and a picture to show again, in a stream that has none.
+        for first in [0b0011u64, 0b1010] {
+            d = start_stream(Opening {})
+            frame_header(first, 80, mut d)
+            assert show(d, 1, false).why == "a frame refers to a picture that the stream does not have"
+        }
+        assert show([0x12, 0, 0x1A, 1, 0x80], 1, false).why == "the stream has a frame before its first sequence header"
+        // A header without tiles at the end of the file.
+        d = start_stream(Opening {})
+        frame_header(0b0001, 200, mut d)
+        assert show(d, 1, false).why == "the stream ends inside a frame"
+    }
+}

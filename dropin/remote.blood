@@ -1,0 +1,400 @@
+/// Files on servers as input. The layer `net.Far` puts them behind the calls for local files, so every job can read their headers. What a job needs of the rest is known from the headers, and is
+/// asked for in as few questions as possible: copying reads it straight from the server, all others from a local file with holes, in which only those parts are filled.
+///
+/// Nothing here speaks TLS: the program would not start on a system without that library. For `https:` a second program does the job: see [[pass_to_twin]].
+namespace dropin
+
+/// The file with the parts of a remote one, in a folder that goes away with the job.
+pub struct Partly { pub path: str, pub folder: str }
+
+/// Checks an address before anything is sent anywhere.
+pub fn check_address(url: str) needs { std.sys.Env } fails { Hand } {
+    let b: [u8] = url
+    for c in b { if c <= ' ' || c >= 127 || c == '@' || c == '\\' || c == '\'' || c == '|' { fail hand("the address has letters or a name in it that are not known here") } }
+    // ffmpeg asks these servers instead.
+    for k in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"] { if (std.sys.Env.var(k) ?? "") != "" { fail hand("$k is set") } }
+}
+
+/// Makes a local file as large as the remote one and fills these parts of it.
+pub fn fetch_parts(name: str, parts: Vec<(u64, u64)>) -> Partly needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, net.Web } fails { Hand } {
+    let folder = hidden_folder("far")?
+    let r = try fill(name, parts, "$folder/in")
+    if r is .Err(Hand { why }) {
+        std.sys.Fs.remove_tree(folder) ?? ()
+        fail hand(why)
+    }
+    Partly { path: "$folder/in", folder }
+}
+
+pub fn Partly.forget(p: Partly) needs { std.sys.Fs } { std.sys.Fs.remove_tree(p.folder) ?? () }
+
+/// Bytes of one read. A part of the plan is never smaller than that when it can be larger.
+priv const GULP: u64 = 1_048_576
+
+priv fn fill(name: str, parts: Vec<(u64, u64)>, path: str) needs { std.sys.Fs, std.tasks.Tasks, net.Web } fails { Hand } {
+    let (far, input) = open_plain(name)?
+    defer std.sys.Fs.close_quiet(move far)
+    let near = std.sys.Fs.open(path, .ReadWriteCreateNew) catch { _ => fail hand("there is no room to keep an input") }
+    defer std.sys.Fs.close_quiet(move near)
+    std.sys.Fs.truncate(near, input.size) catch { _ => fail hand("there is no room to keep an input") }
+    let all = joined_parts(parts, input.size)
+    // What lies between the parts is read and not kept, so that the file takes no more room than what is needed.
+    let wanted = parts.clone()
+    wanted.sort_by { a, b => a.0.cmp(b.0) }
+    wanted = close_gaps(wanted, input.size, 4096)
+    let k: u64 = 0
+    let helpers = net.connections(all, std.num.min(std.tasks.Tasks.width(), 8))
+    net.Web.expect(name, all, helpers)
+    let r = scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..helpers { hands.push_linear(fork { net.Web.help() }) }
+        let r = try {
+            for (at, len) in all {
+                let done: u64 = 0
+                while done < len {
+                    let b = piece(far, at + done, std.num.min(len - done, GULP))?
+                    if b.is_empty() { fail hand("$name ends too early") }
+                    let (from, to) = (at + done, at + done + b.len())
+                    while k < wanted.len() && wanted[k].0 + wanted[k].1 <= from { k += 1 }
+                    let i = k
+                    while i < wanted.len() && wanted[i].0 < to {
+                        let (lo, hi) = (std.num.max(wanted[i].0, from), std.num.min(wanted[i].0 + wanted[i].1, to))
+                        if hi > lo { let _ = std.sys.Fs.write_at(near, lo, b.view_range(lo - from, hi - from)) catch { _ => fail hand("there is no room to keep an input") } }
+                        i += 1
+                    }
+                    done += b.len()
+                }
+            }
+        }
+        net.Web.rest()
+        hands.drain_with { move h => h.join_ok() }
+        r
+    }
+    r?
+}
+
+/// Parts in rising order. Gaps that take less time to load than another question costs are closed: many parts with small gaps, such as the sound between the pictures of a film, become few.
+fn joined_parts(parts: Vec<(u64, u64)>, size: u64) -> Vec<(u64, u64)> {
+    let all = parts.clone()
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out = close_gaps(all, size, 65_536)
+    // On a line of 100 Mbit/s, 20 ms are 250 KB; with many parts the questions one after the other are what takes the time.
+    if out.len() > 6 { out = close_gaps(out, size, 1_048_576) }
+    if out.len() > 40 { out = close_gaps(out, size, 8_388_608) }
+    out
+}
+
+priv fn close_gaps(all: Vec<(u64, u64)>, size: u64, gap: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for (at, len) in all {
+        if at >= size || len == 0 { continue }
+        let end = std.num.min(at.saturating_add(len), size)
+        let n = out.len()
+        if n > 0 && at <= out[n - 1].0 + out[n - 1].1 + gap { out[n - 1].1 = std.num.max(out[n - 1].0 + out[n - 1].1, end) - out[n - 1].0 } else { out.push((at, end - at)) }
+    }
+    out
+}
+
+/// What of an MP4 file is no picture and no sound, and so is needed in any case.
+priv fn headers_of(m: mp4.Movie) -> Vec<(u64, u64)> { [(0, std.num.max(m.type_size, 4096)), (m.moov_at, m.moov_size)] }
+
+/// Brings what a job with sound needs of a remote file: of a film its headers and its sound, and any other file whole.
+pub fn fetch_sound(name: str) -> Partly needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, net.Web } fails { Hand } {
+    let kind = container_of(name)?
+    if kind == .Playlist || kind == .Transport || kind == .Matroska { fail hand("sound out of such a file on a server") }
+    if kind != .Movie {
+        let (fd, input) = open_plain(name)?
+        std.sys.Fs.close_quiet(move fd)
+        return fetch_parts(name, [(0, input.size)])?
+    }
+    let (m, _) = open_movie(name)?
+    let parts = headers_of(m)
+    for i in 0..m.tracks.len() { if kind_of(m.tracks[i]) == .Audio { for q in lane_of(m, Stream { input: 0, number: i })?.packets { parts.push((q.pos, q.size)) } } }
+    fetch_parts(name, parts)?
+}
+
+/// Brings the headers of a film and the pictures that are shown up to a time, with what they lean on. `parts` are the places of those packets.
+pub fn fetch_pictures(name: str, m: mp4.Movie, parts: Vec<(u64, u64)>) -> Partly needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks, net.Web } fails { Hand } {
+    let all = headers_of(m)
+    for x in parts { all.push(x) }
+    fetch_parts(name, all)?
+}
+
+/// No servers: for commands whose files are all here.
+pub layer Nowhere: net.Web {
+    fn name(_url: str) -> str fails { net.Bad } { fail net.Bad { why: "there is no network here" } }
+    fn expect(_name: str, _parts: Vec<(u64, u64)>, _helpers: u64) {}
+    fn help() {}
+    fn rest() {}
+    fn fault() -> Option<str> { .None }
+}
+
+/// The program that does the same and speaks TLS. It lies beside this one.
+priv const TWIN: str = "smear-tls"
+
+/// What it answers when it can start.
+pub const HELLO: str = "-smear_hello"
+
+/// Puts the twin in the place of this process for a command with an address of the kind `https:`. Comes back with the reason when there is none, or when it cannot start: it needs OpenSSL 3.
+pub fn pass_to_twin(args: Vec<std.bytes.Bytes>, say: bool) -> Hand needs { std.sys.Fs, dropin.system.Kernel } {
+    let own = std.sys.Fs.read_link("/proc/self/exe") catch { _ => return hand("this program does not know where it lies") }
+    let path = "${split_path(own).0}$TWIN"
+    if !(std.sys.Fs.exists(path) ?? false) { return hand("the program for https addresses, $TWIN, does not lie beside this one") }
+    if dropin.system.run_quietly(path, HELLO) != 0 { return hand("$TWIN cannot start here; it needs OpenSSL 3") }
+    let all: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(path))]
+    for a in args { all.push(a.clone()) }
+    if say { all.push(std.bytes.Bytes.from_vec(std.bytes.of_str(SAY))) }
+    let e = dropin.system.replace_by(path, all)
+    hand("$TWIN cannot start: $e")
+}
+
+/// Writes a movie whose packets may lie on servers. Those of the first such input are asked for together, by several threads when that pays; the others are read as they come.
+pub fn save_movie(move inputs: Vec<mp4.Input>, m: mp4.Movie, move takes: Vec<mp4.Take>, look: mp4.Look, place: str) needs { std.sys.Fs, std.tasks.Tasks, mp4.Blocks, net.Web } fails { mp4.Bad, std.sys.IoError } {
+    for i in 0..inputs.len() {
+        if !net.is_address(inputs[i].path) { continue }
+        let parts: Vec<(u64, u64)> = []
+        for t in takes {
+            let from: u64 = 0
+            // Without origins all packets are of the first input.
+            let list: Vec<mp4.Origin> = if t.origins.is_empty() { [mp4.Origin { input: 0, until: t.packets.len() }] } else { t.origins.clone() }
+            for o in list {
+                if o.input == i { for k in from..std.num.min(o.until, t.packets.len()) { parts.push((t.packets[k].pos, t.packets[k].size)) } }
+                from = o.until
+            }
+        }
+        let size = inputs[i].size
+        let name = inputs[i].path.clone()
+        // An error of the file system has no words from the server; those stand in `net.Web.fault`.
+        let all = joined_parts(parts, size)
+        let helpers = net.connections(all, std.num.min(std.tasks.Tasks.width(), 8))
+        net.Web.expect(name, all, helpers)
+        let why = ""
+        scope {
+            let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..helpers { hands.push_linear(fork { net.Web.help() }) }
+            try { mp4.write_file(inputs, m, move takes, look, place)? } catch {
+                mp4.Bad { why: w } => why = w
+                std.sys.IoError { .. } => why = net.Web.fault() ?? "the output cannot be written"
+            }
+            net.Web.rest()
+            hands.drain_with { move h => h.join_ok() }
+        }
+        if why != "" { fail mp4.Bad { why } }
+        return
+    }
+    mp4.write_file_wide(inputs, m, move takes, look, place)?
+}
+
+/// How a server is waited for. The first question is asked once: when there is no answer, ffmpeg asks right away. Once a server has sent something, a connection that breaks is worth more tries.
+layer Trust(met: std.sync.Shared<std.sync.Atomic<bool>>): net.Rules {
+    fn limits() -> net.Limits { net.Limits { patience: net.Patience {}, tries: if std.sync.Shared.with(met, { a => std.sync.Atomic.load(a, .Acquire) }) { 3u64 } else { 0 } } }
+}
+
+/// The most bytes and pieces of a finished playlist that are brought here before it is copied.
+priv const MOST_LIST: u64 = 20_000_000_000
+priv const MOST_PIECES: u64 = 20_000
+priv const LONGEST_PIECE: u64 = 1_000_000_000
+
+/// Reads a playlist and says whether it is finished. One that names versions of the same film is ffmpeg's: it takes the best by rules of its own and tells about all.
+///
+/// The last value says that it came from outside of this machine and the local network. Then its pieces must be there too: a file from outside must not make this program ask servers inside.
+fn read_listing(url: str) -> (net.Place, net.Listing, bool) needs { net.Online } fails { Hand } {
+    try {
+        let b = std.bytes.Bytes.new()
+        let r = net.load(net.Place.parse(url)?, false, 10_000_000, mut b)?
+        let l = net.Listing.parse(b)?
+        if !l.versions.is_empty() || !l.sounds.is_empty() { fail hand("the playlist names several versions of the film") }
+        if l.parts.is_empty() || l.parts.len() > MOST_PIECES { fail hand("the playlist names no pieces or very many") }
+        for p in l.parts { if p.start is .Some(_) || p.range is .Some(_) || p.gap || p.breaks { fail hand("the playlist has pieces of a rare kind") } }
+        (r.place.clone(), move l, r.outside)
+    } catch {
+        net.Bad { why } => fail hand(why)
+        _ => ?
+    }
+}
+
+/// Brings a finished playlist and its pieces here. The new playlist has the same words, but every piece is a file beside it. Gives its path, and the names that ffmpeg would tell for the pieces.
+priv fn fetch_list(place: net.Place, l: net.Listing, outside: bool, folder: str) -> str needs { std.sys.Fs, std.tasks.Tasks, net.Online } fails { Hand } {
+    let list = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${l.target}\n#EXT-X-MEDIA-SEQUENCE:${l.first}\n"
+    for i in 0..l.parts.len() { list.push("#EXTINF:${fixed(l.parts[i].length.to_f64() / 1000.0, 6)},\n$i.ts\n") }
+    list.push("#EXT-X-ENDLIST\n")
+    let next = std.sync.Atomic.new(0u64)
+    let trouble = std.sync.Mutex.new("")
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min(std.num.clamp(std.tasks.Tasks.width(), 1, 4), l.parts.len()) {
+            hands.push_linear(fork {
+                loop {
+                    let i = std.sync.Atomic.fetch_add(next, 1, .Relaxed)
+                    if i >= l.parts.len() || trouble.with({ mut t => t != "" }) { break }
+                    let why = ""
+                    try {
+                        let b = std.bytes.Bytes.new()
+                        let _ = net.load(place.join(l.parts[i].uri)?, outside, LONGEST_PIECE, mut b)?
+                        std.sys.Fs.write("$folder/$i.ts", b.into_vec())?
+                    } catch {
+                        net.Bad { why: w } => why = w
+                        std.sys.IoError { .. } => why = "there is no room to keep an input"
+                    }
+                    if why != "" { trouble.with { mut t => if t == "" { t = why.clone() } } }
+                }
+            })
+        }
+        hands.drain_with { move h => h.join_ok() }
+    }
+    let why = std.sync.Mutex.into_inner(move trouble)
+    if why != "" { fail hand(why) }
+    std.sys.Fs.write("$folder/list.m3u8", std.bytes.of_str(list).view_of().to_vec()) catch { _ => fail hand("there is no room to keep an input") }
+    "$folder/list.m3u8"
+}
+
+/// What a recording gave: a file with a transport stream, and why it ended early, if it did.
+pub struct Reel { pub path: str, pub why: str = "" }
+
+/// Records a live playlist into one transport stream, from the third piece from the end on, as ffmpeg does, until `long` thousandths of a second are there, the stream ends or somebody stops it.
+///
+/// Its first pieces are gone from the server soon, so nobody can begin anew later. That is why one piece is brought and turned into MP4 first: only a stream that passes that is recorded here.
+fn record_live(url: str, place: net.Place, l: net.Listing, outside: bool, long: Option<u64>, folder: str) -> Reel needs { std.sys.Fs, std.sys.Signals, std.tasks.Tasks, net.Online } fails { Hand } {
+    try {
+        let b = std.bytes.Bytes.new()
+        let i = l.parts.len().saturating_sub(3)
+        let _ = net.load(place.join(l.parts[i].uri)?, outside, LONGEST_PIECE, mut b)?
+        let first = "$folder/first.ts"
+        let n = b.len()
+        std.sys.Fs.write(first, b.into_vec())?
+        if container_of(first)? != .Transport { fail hand("the pieces of the live stream are no transport streams") }
+        let r = hls.record([hls.Piece { path: first.clone(), len: n }], "$folder/first.mp4")?
+        if !r.notes.is_empty() { fail hand(r.notes[0]) }
+        let (m, _) = open_movie("$folder/first.mp4")?
+        if m.tracks.len() != 2 { fail hand("the live stream does not have a picture and sound") }
+    } catch {
+        net.Bad { why } => fail hand(why)
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("there is no room to keep an input")
+        _ => ?
+    }
+    let out = "$folder/live.ts"
+    try {
+        provide { Keys } {
+            let t = net.follow(url, out, net.Wanted { length: long, threads: std.num.min(std.tasks.Tasks.width(), 4) })?
+            let why = ""
+            for n in t.notes { why.push("smear: $n\n") }
+            Reel { path: move out, why: move why }
+        }
+    } catch {
+        net.Bad { why } => fail hand(why)
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+}
+
+/// Ctrl-C and the usual signal to end stop a recording, and what is there is kept, as ffmpeg does it.
+layer Keys: net.Stop needs { std.sys.Signals } fails { std.sys.IoError } {
+    let w: std.sys.SignalWatcher = watch_keys()?
+    defer let_go(move w)
+    fn asked() -> bool { (std.sys.Signals.try_recv(w) ?? .None).is_some() }
+}
+
+priv fn let_go(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { w.close() ?? () }
+
+priv fn watch_keys() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Int, .Term])? }
+
+/// The environment with another folder for files that are only needed for a while: one that is removed even when this process ends in the middle.
+layer Within(room: str): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> { if name == "TMPDIR" { .Some(room.clone()) } else { std.sys.Env.var(name) } }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { std.sys.Env.var_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+/// The work for a command with addresses among its inputs. The names of the command stand in the texts; the work itself goes by the names that this program gives.
+pub fn far_work(mut c: Command, s: Setting, format: str, place: str, room: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure, std.tasks.Tasks, dropin.system.Kernel } fails { Hand } {
+    let folders: Vec<str> = []
+    // A live recording ends in good order when somebody stops it. Every other job just ends.
+    let listed = ending_of(split_at(c.inputs[0].name, "?").0) == "m3u8"
+    if listed { dropin.system.hold_signals(true) }
+    let met = std.sync.Shared.new_atomic(false)
+    let r = provide { Within(room), net.Pool.Live, Trust(met), net.Far, mp4.Blocks.No } { try inner_work(mut c, s, format, place, met, mut what, mut batch, mut folders, mut pulse) }
+    std.sync.Shared.release_atomic(move met)
+    for f in folders { std.sys.Fs.remove_tree(f) ?? () }
+    r?
+}
+
+priv fn inner_work(mut c: Command, s: Setting, format: str, place: str, met: std.sync.Shared<std.sync.Atomic<bool>>, mut what: str, mut batch: Option<Batch>, mut folders: Vec<str>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web, net.Online } fails { Hand } {
+    let w = s.wish
+    for x in c.inputs { if net.is_address(x.name) { check_address(x.name)? } }
+    let url = c.inputs[0].name.clone()
+    let copied = format == "mp4" && c.outputs[0].copies("v") && c.outputs[0].copies("a")
+    if ending_of(split_at(url, "?").0) == "m3u8" {
+        if !copied || c.inputs.len() != 1 { fail hand("a playlist on a server for something else than a copy") }
+        ask(w, "far playlist")?
+        return list_work(mut c, url, met, format, place, mut what, mut folders, mut pulse)?
+    }
+    let sound = match format { "mp4" | "mov" | "ipod" | "image2" | "gif" | "rawvideo" | "yuv4mpegpipe" | "hls" => false, _ => true }
+    for i in 0..c.inputs.len() {
+        if !net.is_address(c.inputs[i].name) { continue }
+        let given = c.inputs[i].name.clone()
+        let name = net.Web.name(given) catch { net.Bad { why } => fail hand(why) }
+        std.sync.Shared.with(met, { a => std.sync.Atomic.store(a, true, .Release) })
+        pulse.m.alias.push((name.clone(), given))
+        let kind = container_of(name)?
+        if kind == .Playlist || kind == .Transport || kind == .Matroska || Script.of_format(format) is .Some(_) || format == "hls" || format == "webm" { fail hand("such a file on a server") }
+        if sound || (format == "ipod" && !c.outputs[0].copies("a")) {
+            let p = fetch_sound(name)?
+            folders.push(p.folder.clone())
+            pulse.m.alias.push((p.path.clone(), pulse.m.alias[pulse.m.alias.len() - 1].1.clone()))
+            name = p.path.clone()
+        }
+        c.inputs[i].name = name
+    }
+    ask(w, "far file")?
+    work(mut c, s, format, place, mut what, mut batch, mut pulse)?
+}
+
+/// Copies a playlist on a server: a finished one is brought here whole, a live one is recorded.
+priv fn list_work(mut c: Command, url: str, met: std.sync.Shared<std.sync.Atomic<bool>>, format: str, place: str, mut what: str, mut folders: Vec<str>, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web, net.Online } fails { Hand } {
+    let (at, l, outside) = read_listing(url)?
+    std.sync.Shared.with(met, { a => std.sync.Atomic.store(a, true, .Release) })
+    let folder = hidden_folder("far")?
+    folders.push(folder.clone())
+    if l.ended {
+        dropin.system.hold_signals(false)
+        for x in ["ss", "t", "to"] { if c.inputs[0].has(x) || c.outputs[0].has(x) { fail hand("a part of a playlist") } }
+        let total: u64 = 0
+        for p in l.parts { total = total.saturating_add(p.length) }
+        c.inputs[0].name = fetch_list(at, l, outside, folder)?
+        // The text names the playlist, and its pieces beside it.
+        pulse.m.alias.push(("$folder/list.m3u8", url.clone()))
+        for i in 0..l.parts.len() { pulse.m.alias.push(("$folder/$i.ts'", "${(at.join(l.parts[i].uri) catch { net.Bad { why } => fail hand(why) }).shown()}'")) }
+        ask_copy(mut c)?
+        what = "remuxed from a playlist"
+        pulse.eager = true
+        let told = transport_job(mut c, true, format, place, pulse)?
+        for (own, given) in pulse.m.alias { told.more = told.more.replace("'$own", "'$given") }
+        return told
+    }
+    if pulse.m.info { fail hand("a live stream is not described here; with -v warning it is recorded") }
+    let s = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if s.seek is .Some(_) || s.skip is .Some(_) { fail hand("-ss for a live stream") }
+    ask_copy(mut c)?
+    if c.leftover() is .Some(x) { fail hand("$x is not used for live streams here") }
+    let reel = record_live(url, at, l, outside, if s.long is .Some(us) { .Some(us / 1000 + 1000) } else { .None }, folder)?
+    what = "recorded"
+    if reel.why != "" && pulse.m.warnings { std.sys.Stdio.write_err_bytes(reel.why) ?? () }
+    c.inputs[0].name = reel.path.clone()
+    if s.long is .None { return transport_job(mut c, false, format, place, pulse)? }
+    // First everything that came, then the part that was asked for.
+    let whole = "$folder/whole.mp4"
+    let _ = transport_job(mut c, false, format, whole, pulse)?
+    let cut = Command { inputs: [Part { name: whole, given: [] }], outputs: [Part { name: c.outputs[0].name.clone(), given: [Given { name: "t", streams: "", value: "${fixed(((s.long ?? 0).to_f64()) / 1e6, 6)}", written: "-t" }] }] }
+    copy_movie(mut cut, format, place, pulse, true)?
+}
+
+/// The codec options of a copy count as used; that they say `copy` was asked before.
+priv fn ask_copy(mut c: Command) fails { Hand } {
+    for k in ["v", "a"] { let _ = c.outputs[0].take_for("c", k) }
+    if c.outputs[0].take("movflags", "") is .Some(f) { if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") } }
+}

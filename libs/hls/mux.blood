@@ -1,0 +1,177 @@
+namespace hls
+
+/// Transport packets (ITU-T H.222.0, 2.4.3) have this size, with a header of four bytes.
+pub const PACKET: u64 = 188
+priv const ROOM: u64 = 184
+
+// Where the parts of our streams are.
+priv const MAP_PID: u64 = 0x1000
+priv const VIDEO_PID: u64 = 0x100
+priv const AUDIO_PID: u64 = 0x101
+
+/// Ticks in a second for all times in a transport stream.
+pub const CLOCK: u64 = 90000
+/// Times have 33 bits.
+pub const WRAP: u64 = 0x2_0000_0000
+
+/// CRC of the tables (H.222.0, Annex A), four bits at a time.
+priv const CRC: [u32; 16] = [
+    0x0000_0000, 0x04C1_1DB7, 0x0982_3B6E, 0x0D43_26D9, 0x1304_76DC, 0x17C5_6B6B, 0x1A86_4DB2, 0x1E47_5005,
+    0x2608_EDB8, 0x22C9_F00F, 0x2F8A_D6D6, 0x2B4B_CB61, 0x350C_9B64, 0x31CD_86D3, 0x3C8E_A00A, 0x384F_BDBD,
+]
+
+pub fn crc(d: [u8]) -> u32 {
+    let x: u32 = 0xFFFF_FFFF
+    for b in d {
+        let v: u32 = b.to_u32()
+        x = (x << 4) ^ CRC[((x >> 28) ^ (v >> 4)) & 15]
+        x = (x << 4) ^ CRC[((x >> 28) ^ v) & 15]
+    }
+    x
+}
+
+/// Writes one program with a picture, a sound or both. The bytes gather in `out`.
+pub struct Mux {
+    pub out: std.bytes.Bytes
+    has_video: bool
+    has_audio: bool
+    /// The next number of a packet in each stream: tables, picture, sound.
+    pat: u64 = 0
+    map: u64 = 0
+    video: u64 = 0
+    audio: u64 = 0
+}
+
+/// One table in a packet of its own.
+priv fn put_table(mut out: std.bytes.Bytes, pid: u64, mut number: u64, body: [u8]) {
+    let start = out.len()
+    out.push_u32_be((0x4740_0010 | pid << 8 | number).to_u32())
+    number = (number + 1) & 15
+    out.push_byte(0)
+    out.push_bytes(body)
+    out.push_u32_be(crc(body))
+    out.resize(start + PACKET, 0xFF)
+}
+
+/// The tables that name the program and its streams. Every segment starts with them.
+pub fn Mux.tables(mut x: Mux) {
+    // Program 1 has its map at MAP_PID.
+    put_table(mut x.out, 0, mut x.pat, b"\x00\xb0\x0d\x00\x01\xc1\x00\x00\x00\x01\xf0\x00")
+    let map = std.bytes.Bytes.new()
+    let streams: u64 = (if x.has_video { 1 } else { 0 }) + (if x.has_audio { 1 } else { 0 })
+    map.push_byte(2)
+    map.push_u16_be((0xB000 | 13 + 5 * streams).to_u16())
+    map.push_u16_be(1)
+    map.push_byte(0xC1)
+    map.push_u16_be(0)
+    // The clock comes with the picture, or with the sound if there is none.
+    map.push_u16_be((0xE000 | (if x.has_video { VIDEO_PID } else { AUDIO_PID })).to_u16())
+    map.push_u16_be(0xF000)
+    if x.has_video { put_stream(mut map, 0x1B, VIDEO_PID) }
+    if x.has_audio { put_stream(mut map, 0x0F, AUDIO_PID) }
+    put_table(mut x.out, MAP_PID, mut x.map, map)
+}
+
+priv fn put_stream(mut map: std.bytes.Bytes, kind: u8, pid: u64) {
+    map.push_byte(kind)
+    map.push_u16_be((0xE000 | pid).to_u16())
+    map.push_u16_be(0xF000)
+}
+
+/// A time of 33 bits in the five bytes of a PES header, with four marking bits.
+priv fn put_time(mut out: std.bytes.Bytes, mark: u64, t: u64) {
+    out.push_byte((mark << 4 | ((t >> 30) & 7) << 1 | 1).to_u8())
+    out.push_u16_be((((t >> 15) & 0x7FFF) << 1 | 1).to_u16())
+    out.push_u16_be(((t & 0x7FFF) << 1 | 1).to_u16())
+}
+
+/// A PES header (H.222.0, 2.4.3.6) for `size` bytes that follow, or zero for a picture of any length.
+pub fn put_pes_header(mut out: std.bytes.Bytes, id: u8, size: u64, pts: u64, dts: u64) {
+    let both = pts != dts
+    let more: u64 = if both { 10 } else { 5 }
+    out.push_bytes(b"\x00\x00\x01")
+    out.push_byte(id)
+    out.push_u16_be((if size == 0 { 0 } else { size + 3 + more }).to_u16())
+    // The data starts with a start code or an ADTS header.
+    out.push_byte(0x84)
+    out.push_byte(if both { 0xC0 } else { 0x80 })
+    out.push_byte(more.to_u8())
+    put_time(mut out, if both { 3 } else { 2 }, pts & (WRAP - 1))
+    if both { put_time(mut out, 1, dts & (WRAP - 1)) }
+}
+
+/// The clock in the adaptation field: 33 bits of 90 kHz, six bits set, nine bits of 27 MHz.
+priv fn put_clock(mut out: std.bytes.Bytes, t: u64) {
+    let x = t & (WRAP - 1)
+    out.push_u32_be((x >> 1).to_u32())
+    out.push_u16_be(((x & 1) << 15 | 0x7E00).to_u16())
+}
+
+/// A packet that only carries the clock. It does not count in the numbers of its stream.
+pub fn Mux.clock(mut x: Mux, t: u64) {
+    let start = x.out.len()
+    let pid = if x.has_video { VIDEO_PID } else { AUDIO_PID }
+    let last = ((if x.has_video { x.video } else { x.audio }) + 15) & 15
+    x.out.push_u32_be((0x4700_0020 | pid << 8 | last).to_u32())
+    x.out.push_byte(183)
+    x.out.push_byte(0x10)
+    put_clock(mut x.out, t)
+    x.out.resize(start + PACKET, 0xFF)
+}
+
+/// Writes one PES packet, whose content is `head` and then `body`. `key` marks a place to start.
+pub fn Mux.pes(mut x: Mux, video: bool, head: [u8], body: [u8], clock: Option<u64>, key: bool) {
+    let number = if video { x.video } else { x.audio }
+    let pid: u64 = if video { VIDEO_PID } else { AUDIO_PID }
+    let total = head.len() + body.len()
+    x.out.reserve((total / ROOM + 2) * PACKET)
+    // Bytes that are written, counted over head and body.
+    let at: u64 = 0
+    while at < total || at == 0 {
+        let field: u64 = 0
+        let ticks: Option<u64> = .None
+        if at == 0 {
+            ticks = clock
+            field = if clock is .Some(_) { 8 } else if key { 2 } else { 0 }
+        }
+        let left = total - at
+        // A last packet that is not full gets a longer adaptation field.
+        if left < ROOM - field { field = ROOM - left }
+        let start: u64 = if at == 0 { 0x40_0000 } else { 0 }
+        x.out.push_u32_be((0x4700_0000 | start | pid << 8 | (if field > 0 { 0x30 } else { 0x10 }) | number).to_u32())
+        number = (number + 1) & 15
+        if field > 0 {
+            let from = x.out.len()
+            x.out.push_byte((field - 1).to_u8())
+            if field > 1 {
+                x.out.push_byte((if at == 0 && key { 0x40u8 } else { 0 }) | (if ticks is .Some(_) { 0x10u8 } else { 0 }))
+                if ticks is .Some(t) { put_clock(mut x.out, t) }
+                x.out.resize(from + field, 0xFF)
+            }
+        }
+        let n = ROOM - field
+        let done: u64 = 0
+        if at < head.len() {
+            done = std.num.min(n, head.len() - at)
+            x.out.push_bytes(head[at..at + done])
+        }
+        if done < n {
+            let from = at + done - head.len()
+            x.out.push_bytes(body[from..from + n - done])
+        }
+        at += n
+        // The rest of a large picture fills its packets completely.
+        if at >= head.len() {
+            let from = at - head.len()
+            while body.len() - from >= ROOM {
+                x.out.push_u32_be((0x4700_0010 | pid << 8 | number).to_u32())
+                number = (number + 1) & 15
+                x.out.push_bytes(body[from..from + ROOM])
+                from += ROOM
+            }
+            at = from + head.len()
+        }
+        if total == 0 { break }
+    }
+    if video { x.video = number } else { x.audio = number }
+}

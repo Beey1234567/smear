@@ -1,0 +1,659 @@
+{
+ "inputs": 39,
+ "runs": 81,
+ "accepted": 30,
+ "bad": [],
+ "seconds": 28.7,
+ "slowest_s": 2.227,
+ "most_bytes": 201490432,
+ "rows": [
+  {
+   "input": "hostile/boxes.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.089,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/boxes.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.087,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/boxes.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.09,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/empty_units.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.002,
+   "bytes": 12935168,
+   "message": "bbhls: the picture at byte 36 has more than 32 empty NAL units"
+  },
+  {
+   "input": "hostile/empty_units.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.003,
+   "bytes": 12935168,
+   "message": "bbhls: a segment would be larger than 1 GiB"
+  },
+  {
+   "input": "hostile/empty_units.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.003,
+   "bytes": 12935168,
+   "message": "bbhls: the picture at byte 36 has more than 32 empty NAL units"
+  },
+  {
+   "input": "hostile/false_keys_large.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 2.221,
+   "bytes": 12935168,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/false_keys_large.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.397,
+   "bytes": 12935168,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/false_keys_large.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.223,
+   "bytes": 171003904,
+   "message": "bbhls: the picture at byte 36 has more than 32 empty NAL units"
+  },
+  {
+   "input": "hostile/false_keys.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.318,
+   "bytes": 12935168,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/false_keys.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.355,
+   "bytes": 12935168,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/false_keys.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.232,
+   "bytes": 171012096,
+   "message": "bbhls: the picture at byte 36 has more than 32 empty NAL units"
+  },
+  {
+   "input": "hostile/items.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.284,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/items.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.2,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/items.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.2,
+   "bytes": 12935168,
+   "message": "bbhls: there is no moov box: not an MP4 or MOV file, or one that was not finished"
+  },
+  {
+   "input": "hostile/jumps.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.23,
+   "bytes": 77168640,
+   "message": ""
+  },
+  {
+   "input": "hostile/jumps.ts",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.286,
+   "bytes": 102137856,
+   "message": "1580476.088 s"
+  },
+  {
+   "input": "hostile/large_sets.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.02,
+   "bytes": 12935168,
+   "message": "bbhls: the stream would need more than 512 MiB for its clock and for decoder settings"
+  },
+  {
+   "input": "hostile/large_sets.mp4",
+   "command": "make --fmp4",
+   "exit": 0,
+   "seconds": 0.095,
+   "bytes": 12935168,
+   "message": "1000 segments, 100.000 s"
+  },
+  {
+   "input": "hostile/large_sets.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.009,
+   "bytes": 13066240,
+   "message": "bbhls: the stream would need more than 512 MiB for its clock and for decoder settings"
+  },
+  {
+   "input": "hostile/lost.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.059,
+   "bytes": 19955712,
+   "message": "warning: 5796 bytes are no complete transport packets and were skipped"
+  },
+  {
+   "input": "hostile/lost.ts",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.07,
+   "bytes": 20152320,
+   "message": "0.040 s"
+  },
+  {
+   "input": "hostile/many_segments.mp4",
+   "command": "make --ts",
+   "exit": 0,
+   "seconds": 1.562,
+   "bytes": 13066240,
+   "message": "19500 segments, 1950.000 s"
+  },
+  {
+   "input": "hostile/many_segments.mp4",
+   "command": "make --fmp4",
+   "exit": 0,
+   "seconds": 1.421,
+   "bytes": 15818752,
+   "message": "19500 segments, 1950.000 s"
+  },
+  {
+   "input": "hostile/many_segments.mp4",
+   "command": "make, long",
+   "exit": 0,
+   "seconds": 0.03,
+   "bytes": 15912960,
+   "message": "1 segments, 1950.000 s"
+  },
+  {
+   "input": "hostile/new_settings.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.102,
+   "bytes": 48005120,
+   "message": ""
+  },
+  {
+   "input": "hostile/new_settings.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.017,
+   "bytes": 30961664,
+   "message": "bbhls: the settings of the picture change more than 64 times"
+  },
+  {
+   "input": "often/boxes.m3u8",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.204,
+   "bytes": 15912960,
+   "message": "bbhls: there is no moov box in hostile/often/only_boxes.mp4"
+  },
+  {
+   "input": "often/breaks.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 2.036,
+   "bytes": 66289664,
+   "message": "4000.000 s"
+  },
+  {
+   "input": "often/files.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 2.119,
+   "bytes": 70287360,
+   "message": "2.105 s"
+  },
+  {
+   "input": "often/heads_large.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.05,
+   "bytes": 44855296,
+   "message": "1.200 s"
+  },
+  {
+   "input": "often/heads.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.564,
+   "bytes": 26898432,
+   "message": "3.000 s"
+  },
+  {
+   "input": "often/heads_many.m3u8",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.981,
+   "bytes": 15912960,
+   "message": "bbhls: the initialization segments are used too often: together they are larger than 256 MiB"
+  },
+  {
+   "input": "often/large_allowed.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.04,
+   "bytes": 19955712,
+   "message": "0.022 s"
+  },
+  {
+   "input": "often/large.m3u8",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.698,
+   "bytes": 19623936,
+   "message": "bbhls: the playlist names the same bytes again and again: its segments are 940075200000 bytes, its files 9400752"
+  },
+  {
+   "input": "often/lines.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.198,
+   "bytes": 32997376,
+   "message": "0.040 s"
+  },
+  {
+   "input": "often/long.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.038,
+   "bytes": 45056000,
+   "message": "0.040 s"
+  },
+  {
+   "input": "often/ranges.m3u8",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 2.227,
+   "bytes": 66224128,
+   "message": "2.105 s"
+  },
+  {
+   "input": "often/tags.m3u8",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.674,
+   "bytes": 29138944,
+   "message": "bbhls: the playlist has more than 100000 #EXT-X-MAP lines"
+  },
+  {
+   "input": "hostile/one_long_segment.mp4",
+   "command": "make --ts",
+   "exit": 0,
+   "seconds": 0.425,
+   "bytes": 147419136,
+   "message": "1 segments, 14933.333 s"
+  },
+  {
+   "input": "hostile/one_long_segment.mp4",
+   "command": "make --fmp4",
+   "exit": 0,
+   "seconds": 0.143,
+   "bytes": 91254784,
+   "message": "1 segments, 14933.333 s"
+  },
+  {
+   "input": "hostile/one_long_segment.mp4",
+   "command": "make, long",
+   "exit": 0,
+   "seconds": 0.372,
+   "bytes": 147419136,
+   "message": "1 segments, 14933.333 s"
+  },
+  {
+   "input": "hostile/one_picture.ts",
+   "command": "probe",
+   "exit": 1,
+   "seconds": 0.086,
+   "bytes": 106213376,
+   "message": "bbhls: a picture is larger than 32 MiB, which is not supported"
+  },
+  {
+   "input": "hostile/one_picture.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.068,
+   "bytes": 106196992,
+   "message": "bbhls: a picture is larger than 32 MiB, which is not supported"
+  },
+  {
+   "input": "hostile/pauses_many_keys.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.025,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/pauses_many_keys.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.022,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/pauses_many_keys.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.289,
+   "bytes": 32141312,
+   "message": "bbhls: the stream would need more than 512 MiB for its clock and for decoder settings"
+  },
+  {
+   "input": "hostile/pauses.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.116,
+   "bytes": 99708928,
+   "message": "bbhls: a segment would last too long; keyframes are too rare"
+  },
+  {
+   "input": "hostile/pauses.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.109,
+   "bytes": 44986368,
+   "message": "bbhls: a segment would have more than 750000 packets of a track; keyframes are too rare"
+  },
+  {
+   "input": "hostile/pauses.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.115,
+   "bytes": 99774464,
+   "message": "bbhls: a segment would last too long; keyframes are too rare"
+  },
+  {
+   "input": "hostile/same_key.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.085,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/same_key.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.086,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/same_key.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.006,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/same_place.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.005,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/same_place.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.008,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/same_place.mp4",
+   "command": "make, long",
+   "exit": 1,
+   "seconds": 0.005,
+   "bytes": 15912960,
+   "message": "bbhls: the packets overlap: together they are larger than the file"
+  },
+  {
+   "input": "hostile/small_frames.ts",
+   "command": "probe",
+   "exit": 1,
+   "seconds": 0.111,
+   "bytes": 154562560,
+   "message": "bbhls: the stream has more than 1500000 packets, which is not supported"
+  },
+  {
+   "input": "hostile/small_frames.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.122,
+   "bytes": 154828800,
+   "message": "bbhls: the stream has more than 1500000 packets, which is not supported"
+  },
+  {
+   "input": "hostile/small_keys.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.12,
+   "bytes": 15912960,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/small_keys.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.148,
+   "bytes": 15912960,
+   "message": "bbhls: more than 400000 packets are called keyframes and are none"
+  },
+  {
+   "input": "hostile/small_keys.mp4",
+   "command": "make, long",
+   "exit": 0,
+   "seconds": 1.148,
+   "bytes": 175271936,
+   "message": "1 segments, 1400.000 s"
+  },
+  {
+   "input": "hostile/small_pictures.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.653,
+   "bytes": 140144640,
+   "message": ""
+  },
+  {
+   "input": "hostile/small_pictures.ts",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.302,
+   "bytes": 140275712,
+   "message": "16.673 s"
+  },
+  {
+   "input": "hostile/small_sound.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.021,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/small_sound.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.024,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/small_sound.mp4",
+   "command": "make, long",
+   "exit": 0,
+   "seconds": 0.17,
+   "bytes": 47673344,
+   "message": "9 segments, 29866.667 s"
+  },
+  {
+   "input": "hostile/sound_first.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.399,
+   "bytes": 128352256,
+   "message": ""
+  },
+  {
+   "input": "hostile/sound_first.ts",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 0.542,
+   "bytes": 201490432,
+   "message": "21.355 s"
+  },
+  {
+   "input": "hostile/start_codes.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 1.325,
+   "bytes": 58425344,
+   "message": ""
+  },
+  {
+   "input": "hostile/start_codes.ts",
+   "command": "mp4",
+   "exit": 0,
+   "seconds": 1.099,
+   "bytes": 58228736,
+   "message": "0.040 s"
+  },
+  {
+   "input": "hostile/sync_bytes.ts",
+   "command": "probe",
+   "exit": 0,
+   "seconds": 0.025,
+   "bytes": 20017152,
+   "message": "warning: 72 bytes are no complete transport packets and were skipped"
+  },
+  {
+   "input": "hostile/sync_bytes.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.024,
+   "bytes": 20148224,
+   "message": "bbhls: the stream has no packet that can be used"
+  },
+  {
+   "input": "hostile/tables.ts",
+   "command": "probe",
+   "exit": 1,
+   "seconds": 0.06,
+   "bytes": 15912960,
+   "message": "bbhls: hostile/tables.ts has no table of its streams in the first 8 MiB"
+  },
+  {
+   "input": "hostile/tables.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.051,
+   "bytes": 15912960,
+   "message": "bbhls: hostile/tables.ts has no table of its streams in the first 8 MiB"
+  },
+  {
+   "input": "hostile/tiny_pictures.ts",
+   "command": "probe",
+   "exit": 1,
+   "seconds": 0.155,
+   "bytes": 173563904,
+   "message": "bbhls: the stream has more than 1500000 packets, which is not supported"
+  },
+  {
+   "input": "hostile/tiny_pictures.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.166,
+   "bytes": 173568000,
+   "message": "bbhls: the stream has more than 1500000 packets, which is not supported"
+  },
+  {
+   "input": "hostile/too_many_segments.mp4",
+   "command": "make --ts",
+   "exit": 1,
+   "seconds": 0.015,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/too_many_segments.mp4",
+   "command": "make --fmp4",
+   "exit": 1,
+   "seconds": 0.024,
+   "bytes": 15912960,
+   "message": "bbhls: there would be more than 20000 segments; use a larger --seconds"
+  },
+  {
+   "input": "hostile/too_many_segments.mp4",
+   "command": "make, long",
+   "exit": 0,
+   "seconds": 0.396,
+   "bytes": 46866432,
+   "message": "28 segments, 100000.000 s"
+  },
+  {
+   "input": "hostile/zeros.ts",
+   "command": "probe",
+   "exit": 1,
+   "seconds": 0.11,
+   "bytes": 106262528,
+   "message": "bbhls: a picture is larger than 32 MiB, which is not supported"
+  },
+  {
+   "input": "hostile/zeros.ts",
+   "command": "mp4",
+   "exit": 1,
+   "seconds": 0.088,
+   "bytes": 106196992,
+   "message": "bbhls: a picture is larger than 32 MiB, which is not supported"
+  }
+ ]
+}

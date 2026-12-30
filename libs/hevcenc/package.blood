@@ -1,0 +1,11 @@
+/// Encodes raw 4:2:0 pictures with 8 or 10 bits as HEVC (H.265), on all cores.
+Package {
+    name: "hevcenc"
+    entry: "hevcenc.cli.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler, .Process]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        // The decoder, for the tests.
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

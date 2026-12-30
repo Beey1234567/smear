@@ -1,0 +1,91 @@
+/// Merging two downloads or fixing a single M4A download. All samples live in fragments after
+/// an empty movie header. No other job may assume that these are flat tables.
+namespace dropin
+
+/// What the movie header of a fragmented download does not say.
+@derive(Copy)
+pub struct Fragments {
+    bytes: u64
+    ticks: u64
+    step: u64
+    start: u64
+    shown: u64
+    last: i64
+}
+
+/// One AAC track, optionally preceded by one H.264 track, played from the beginning.
+fn merge_scale(movies: Vec<mp4.Movie>, picks: Vec<Stream>, format: str) -> u64 fails { Hand } {
+    let no = hand("only separate H.264 and AAC fragments can be merged here")
+    if format != "mp4" || movies.is_empty() || movies.len() > 2 || picks.len() != movies.len() { fail no }
+    for i in 0..picks.len() { if picks[i].input != i || picks[i].number != 0 { fail no } }
+    for m in movies {
+        if !m.has_moofs || !m.fragmented || m.tracks.len() != 1 { fail no }
+        let t = m.tracks[0]
+        if t.samples != 0 || t.fragment_samples == 0 || t.fragment_samples > mp4.MOST || t.timescale == 0 { fail no }
+        if t.edits.len() > 1 || (!t.edits.is_empty() && (t.edits[0].start < 0 || t.edits[0].length != 0)) { fail no }
+    }
+    let a = movies[movies.len() - 1].tracks[0]
+    if a.handler != mp4.AUDIO || a.format != mp4.tag("mp4a") || a.codec != "aac" || a.timescale != a.sample_rate { fail no }
+    if movies.len() == 1 { return a.timescale }
+    let v = movies[0].tracks[0]
+    if v.handler != mp4.VIDEO || v.format != mp4.tag("avc1") { fail no }
+    // Keep the end of each edit exact, including a short last packet of sound.
+    let scale = v.timescale / mp4.gcd(v.timescale, a.timescale) * a.timescale
+    if scale > 100_000_000 { fail no }
+    scale
+}
+
+/// Flatten only contiguous, constant-rate streams. An open edit may remove
+/// decoder delay. With no edit, ffmpeg subtracts the first picture's PTS.
+fn fragmented_track(m: mp4.Movie, track: u64, timescale: u64) -> (mp4.Take, Fragments) fails { Hand } {
+    let t = m.tracks[0]
+    let video = t.handler == mp4.VIDEO
+    let bad = hand("the fragments have discontinuities or unusual timing")
+    try {
+        let entries = mp4.sample_entries(m, 0)?
+        if entries.len() != 1 || entries[0].kind != t.format { fail bad }
+        if !video {
+            let settings = mp4.decoder_settings(m, 0)?
+            if settings.len() != 1 || settings[0].len() < 2 || settings[0][0] >> 3 != 2 { fail hand("the fragments are not plain AAC-LC") }
+        }
+        let packets: Vec<mp4.Packet> = []
+        // B pictures can arrive out of display order. A duplicate in the middle
+        // can hide a missing picture even when the overall duration matches.
+        let seen = Vec.filled<u8>(if video { t.fragment_samples } else { 0 }, 0)
+        let walk = mp4.Samples.new(0)
+        let (ticks, bytes, step, first, high, end) = (0u64, 0u64, 0u64, 0i64, 0i64, m.moov_at + m.moov_size)
+        while walk.next(m)? is .Some(k) {
+            if k.entry != 1 || k.size == 0 || k.pos < end || k.duration == 0 || k.dts != ticks.to_i64() || k.pts < k.dts { fail bad }
+            if packets.is_empty() {
+                if !k.key || k.pts > t.timescale.to_i64() { fail bad }
+                first = k.pts
+                step = k.duration
+            }
+            if video {
+                if k.duration != step || k.pts < first || (k.pts - first).to_u64() % step != 0 { fail bad }
+                let slot = (k.pts - first).to_u64() / step
+                if slot >= seen.len() || seen[slot] != 0 { fail bad }
+                seen[slot] = 1
+            } else if !k.key || k.pts != k.dts || k.duration > 1024 || (k.duration != 1024 && packets.len() + 1 < t.fragment_samples) { fail bad }
+            high = std.num.max(high, k.pts + k.duration.to_i64())
+            ticks += k.duration
+            end = k.pos + k.size
+            bytes += k.size
+            packets.push(k)
+        }
+        if packets.len() != t.fragment_samples || high - first != ticks.to_i64() { fail bad }
+        let edit = if t.edits.is_empty() { 0 } else { t.edits[0].start }
+        if video && edit != 0 && edit != first { fail bad }
+        if !video && edit != 0 && edit != 1024 { fail bad }
+        let start = if video { first } else { edit }
+        if start >= high { fail bad }
+        let shown = (high - start).to_u64()
+        let length = mp4.time(mp4.scale(shown, timescale, t.timescale)?)?.to_u64()
+        let last = mp4.time(mp4.scale((packets[packets.len() - 1].pts - start).to_u64(), 1_000_000, t.timescale)?)?
+        let take = mp4.Take { track, packets: move packets, edits: [mp4.Edit { length, start, rate: 0x10000 }] }
+        (move take, Fragments { bytes, ticks, step, start: if video { (first - edit).to_u64() } else { 0 }, shown, last })
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        _ => ?
+    }
+}

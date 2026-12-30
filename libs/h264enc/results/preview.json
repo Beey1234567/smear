@@ -1,0 +1,179 @@
+{
+ "runs": 5,
+ "clips": {
+  "crowd_run_4k": {
+   "ffmpeg ultrafast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset ultrafast -y OUT",
+    "median": 3.08121802200003,
+    "min": 2.959182091999537,
+    "max": 3.58406064600058,
+    "bytes": 13482891,
+    "runs": [
+     2.959182091999537,
+     3.08121802200003,
+     3.58406064600058,
+     3.0573692390007636,
+     3.2029339109994908
+    ]
+   },
+   "ffmpeg superfast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset superfast -y OUT",
+    "median": 3.387566393999805,
+    "min": 3.178226932999678,
+    "max": 4.414470969000831,
+    "bytes": 5903058,
+    "runs": [
+     3.178226932999678,
+     3.387566393999805,
+     4.414470969000831,
+     3.285326700000951,
+     3.6540013090016146
+    ]
+   },
+   "ffmpeg and bbh264enc": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f yuv4mpegpipe -strict -1 - | bbh264enc - -o OUT",
+    "median": 3.1033112320001237,
+    "min": 2.9469568130007247,
+    "max": 3.720867943000485,
+    "bytes": 13542466,
+    "runs": [
+     2.9469568130007247,
+     2.9956270579987176,
+     3.720867943000485,
+     3.1033112320001237,
+     3.3728443130003143
+    ]
+   },
+   "ffmpeg without encoding": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f null -",
+    "median": 2.791278897000666,
+    "min": 2.3907263969995256,
+    "max": 2.838711038999463,
+    "bytes": 0,
+    "runs": [
+     2.3907263969995256,
+     2.791278897000666,
+     2.7837923529987165,
+     2.838711038999463,
+     2.81458111900065
+    ]
+   }
+  },
+  "in_to_tree_4k": {
+   "ffmpeg ultrafast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset ultrafast -y OUT",
+    "median": 2.955852611999944,
+    "min": 2.8128581129985832,
+    "max": 3.155945784999858,
+    "bytes": 3897628,
+    "runs": [
+     2.955852611999944,
+     2.9715292140008387,
+     2.8128581129985832,
+     3.155945784999858,
+     2.9506178079991514
+    ]
+   },
+   "ffmpeg superfast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset superfast -y OUT",
+    "median": 3.3425723779982945,
+    "min": 3.230731941999693,
+    "max": 3.815708377998817,
+    "bytes": 3480177,
+    "runs": [
+     3.815708377998817,
+     3.3425723779982945,
+     3.230731941999693,
+     3.260124566999366,
+     3.799094073998276
+    ]
+   },
+   "ffmpeg and bbh264enc": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f yuv4mpegpipe -strict -1 - | bbh264enc - -o OUT",
+    "median": 2.8382705180010817,
+    "min": 2.71250674699877,
+    "max": 3.1918149899993296,
+    "bytes": 3041688,
+    "runs": [
+     3.1918149899993296,
+     2.8309383250016253,
+     3.14687631400011,
+     2.71250674699877,
+     2.8382705180010817
+    ]
+   },
+   "ffmpeg without encoding": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f null -",
+    "median": 2.523747777000608,
+    "min": 2.428648594999686,
+    "max": 2.8677936860003683,
+    "bytes": 0,
+    "runs": [
+     2.6474004250012513,
+     2.428648594999686,
+     2.8677936860003683,
+     2.4818285849996755,
+     2.523747777000608
+    ]
+   }
+  },
+  "old_town_4k": {
+   "ffmpeg ultrafast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset ultrafast -y OUT",
+    "median": 2.808256229000108,
+    "min": 2.7348231630003283,
+    "max": 3.1168883249993087,
+    "bytes": 4758681,
+    "runs": [
+     3.057009635000213,
+     2.7348231630003283,
+     3.1168883249993087,
+     2.808256229000108,
+     2.7351747259999684
+    ]
+   },
+   "ffmpeg superfast": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -c:v libx264 -preset superfast -y OUT",
+    "median": 2.953077848000248,
+    "min": 2.9154395579989796,
+    "max": 3.0969350350005698,
+    "bytes": 2192318,
+    "runs": [
+     3.018973891999849,
+     2.932662845001687,
+     3.0969350350005698,
+     2.953077848000248,
+     2.9154395579989796
+    ]
+   },
+   "ffmpeg and bbh264enc": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f yuv4mpegpipe -strict -1 - | bbh264enc - -o OUT",
+    "median": 2.6547216050003044,
+    "min": 2.6237262260001444,
+    "max": 2.704332411998621,
+    "bytes": 2734733,
+    "runs": [
+     2.6547216050003044,
+     2.6496531020002294,
+     2.704332411998621,
+     2.6555598359991563,
+     2.6237262260001444
+    ]
+   },
+   "ffmpeg without encoding": {
+    "command": "ffmpeg -v error -nostdin -i IN -vf scale=1920:1080:flags=bilinear -f null -",
+    "median": 2.4590506229997118,
+    "min": 2.397909969000466,
+    "max": 2.5011434919997555,
+    "bytes": 0,
+    "runs": [
+     2.483981279998261,
+     2.5011434919997555,
+     2.4590506229997118,
+     2.4416712549991644,
+     2.397909969000466
+    ]
+   }
+  }
+ }
+}

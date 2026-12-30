@@ -1,0 +1,269 @@
+/// The bbhevcenc command.
+namespace hevcenc.cli
+
+priv const USAGE: str = """
+    bbhevcenc [--size WxH --fps N[/D] --depth 10] [--quality Q | --bitrate B] [--speed 1|2|3] [--gop N] [--threads N] [--colour C] [--full-range] IN -o OUT
+        IN is raw 4:2:0 video with 8 or 10 bits (two bytes for each sample), plain or as Y4M; - is the standard input. Y4M brings its size, depth and frame
+        rate along. OUT is an MP4 file or, with the ending .hevc, .h265 or .265, a stream with start codes; - is the standard output, as a stream.
+        --quality: from 8, very good and large, to 51; 28 if nothing is said. --bitrate: bits per second, such as 5M or 800k.
+        --speed: 1 for the smallest files, which is the usual, to 3 for the shortest time.
+        --gop: the most pictures from one key frame to the next, 250 if nothing is said.
+        --colour: what the numbers stand for, 709, 601, pal or unknown; if nothing is said, what players assume for the size.
+        --full-range: samples use all values. Y4M files can say that themselves.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        hevcenc.Bad { why } => {
+            if why != "" { std.sys.Stdio.eprintln("bbhevcenc: $why") }
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x > 0xFFFF_FFFF { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+/// A bit rate such as 5000000, 5000k or 5M.
+priv fn bits(s: str) -> u64 fails { Usage } {
+    if s.ends_with("k") { return number(s[0..s.len() - 1])? * 1000 }
+    if s.ends_with("M") { return number(s[0..s.len() - 1])? * 1_000_000 }
+    number(s)?
+}
+
+priv fn colour(s: str) -> hevcenc.Colour fails { Usage } {
+    if s == "709" { return .Bt709 }
+    if s == "601" { return .Bt601 }
+    if s == "pal" { return .Bt470 }
+    if s == "unknown" { return .Unknown }
+    fail Usage {}
+}
+
+/// What the command line says.
+priv struct Wish {
+    input: str = ""
+    output: str = ""
+    recon: str = ""
+    size: Option<(u64, u64)> = .None
+    fps: Option<(u64, u64)> = .None
+    quality: Option<u64> = .None
+    bitrate: Option<u64> = .None
+    depth: u64 = 0
+    gop: u64 = 250
+    threads: u64 = 0
+    colour: Option<hevcenc.Colour> = .None
+    full_range: bool = false
+    speed: u64 = 1
+}
+
+priv fn Wish.read(args: Vec<str>) -> Wish fails { Usage } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--full-range" {
+            w.full_range = true
+            i += 1
+        } else if a == "-o" || a.starts_with("--") {
+            if i + 1 == args.len() { fail Usage {} }
+            let v = args[i + 1].clone()
+            if a == "-o" { w.output = v.clone() } else if a == "--size" { w.size = .Some(two(v, "x", false)?) } else if a == "--fps" { w.fps = .Some(two(v, "/", true)?) }
+            else if a == "--quality" { w.quality = .Some(number(v)?) } else if a == "--bitrate" { w.bitrate = .Some(bits(v)?) } else if a == "--depth" { w.depth = number(v)? }
+            else if a == "--gop" { w.gop = number(v)? } else if a == "--threads" { w.threads = number(v)? } else if a == "--recon" { w.recon = v.clone() }
+            else if a == "--colour" { w.colour = .Some(colour(v)?) }
+            else if a == "--speed" { w.speed = number(v)? }
+            else { fail Usage {} }
+            i += 2
+        } else {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            i += 1
+        }
+    }
+    if w.input == "" || w.output == "" || (w.quality is .Some(_) && w.bitrate is .Some(_)) { fail Usage {} }
+    w
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { Usage, hevcenc.Bad } {
+    let w = Wish.read(args)?
+    if w.threads == 0 { w.threads = std.tasks.Tasks.width() }
+    if w.input != "-" && (w.input == w.output || w.input == hevcenc.names(w.output).1) { fail hevcenc.Bad { why: "input and output are the same file" } }
+    let f = hevcenc.Feed.open(w.input)?
+    let r = try from(w, mut f)
+    f.close()
+    r?
+}
+
+/// What the video is like, from the command line and a Y4M header.
+priv fn plan(w: Wish, d: [u8]) -> (hevcenc.Options, hevcenc.Shape, u64, bool) fails { hevcenc.Bad } {
+    let h = hevcenc.Header {}
+    let y4m = hevcenc.is_y4m(d)
+    if y4m { h = hevcenc.Header.read(d)? }
+    if w.size is .Some((a, b)) {
+        if y4m && (a != h.width || b != h.height) { fail hevcenc.Bad { why: "the file says that its size is ${h.width}x${h.height}" } }
+        h.width = a
+        h.height = b
+    }
+    if w.fps is .Some((a, b)) {
+        h.rate = a
+        h.per = b
+    }
+    if w.depth != 0 {
+        if y4m && w.depth != h.depth { fail hevcenc.Bad { why: "the file says that its samples have ${h.depth} bits" } }
+        h.depth = w.depth
+    }
+    if h.width == 0 { fail hevcenc.Bad { why: "plain video needs --size" } }
+    if h.rate == 0 { fail hevcenc.Bad { why: "--fps is needed" } }
+    let o = hevcenc.Options { width: h.width, height: h.height, depth: h.depth, rate: h.rate, per: h.per, quality: w.quality ?? 28, bitrate: w.bitrate, gop: w.gop, threads: w.threads, speed: w.speed }
+    let s = o.shape()?
+    s.full_range = h.full_range || w.full_range
+    if w.colour is .Some(c) { s.colour = c }
+    s.set_pixel(h.across, h.down)
+    (move o, s, h.length, y4m)
+}
+
+/// Encodes everything with as many threads as were asked for.
+priv fn from(w: Wish, mut f: hevcenc.Feed) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { hevcenc.Bad } {
+    let (o, shape, at, y4m) = plan(w, f.line()?)?
+    f.pass(at)
+    let recon: Option<std.os.Fd> = if w.recon == "" { .None } else { .Some(std.sys.Fs.open(w.recon, .ReadWriteCreateTrunc) catch { e => fail hevcenc.said(e) }) }
+    let opened = try hevcenc.Output.open(w.output)
+    let out = match move opened {
+        .Ok(x) => move x
+        .Err(x) => {
+            if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            fail move x
+        }
+    }
+    // Before there are threads: they do not get these signals then.
+    let watch = std.sync.Channel.unbounded<std.sys.SignalWatcher>()
+    if out.part != "" { if (try std.sys.Signals.open([.Int, .Term, .Hup])).ok() is .Some(s) { send_quiet(watch, move s) } }
+    watch.close()
+    let part = out.part.clone()
+    let done = std.sync.Atomic.new(false)
+    let some = false
+    let crew = hevcenc.Crew.new()
+    let e = hevcenc.Encoder.new(move o, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work() }) } }
+        tasks.push_linear(fork { stop_when_told(watch, part, done) })
+        let r = try pictures(mut e, crew, mut f, y4m, mut out, recon, mut some)
+        done.store(true, .Release)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // Also after a failure: what came before it can be played.
+    watch.close_drain { move s => std.sys.Signals.close(move s) ?? () }
+    let s = try out.close(shape, some)
+    r?
+    s?
+}
+
+/// Hands on what tells of signals.
+priv fn send_quiet(c: std.sync.Channel<std.sys.SignalWatcher>, move s: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    match c.send(move s) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => std.sys.Signals.close(move item) ?? (),
+        .Err(.Closed { item }) => std.sys.Signals.close(move item) ?? (),
+    }
+}
+
+/// How long, in billionths of a second, one look for signals takes, and so the most that the end of a run waits for it.
+priv const LOOK: u64 = 4_000_000
+
+/// Ends the program when it is told to (Ctrl-C, SIGTERM, SIGHUP), also while it waits for input, and leaves nothing of the unfinished file.
+priv fn stop_when_told(watch: std.sync.Channel<std.sys.SignalWatcher>, part: str, done: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Signals, std.sys.Process } {
+    let .Some(s) = (try watch.recv()).ok() else { return }
+    while !done.load(.Acquire) {
+        let x = std.sys.Signals.wait(s, .Some(LOOK)) catch { _ => break }
+        let number: u8 = match x {
+            .Some(.Int) => 2
+            .Some(.Term) => 15
+            .Some(_) => 1
+            .None => continue
+        }
+        std.sys.Fs.remove(part) ?? ()
+        std.sys.Process.exit(128 + number)
+    }
+    std.sys.Signals.close(move s) ?? ()
+}
+
+/// Encodes what comes in until it ends. `some` says whether there was a picture.
+priv fn pictures(mut e: hevcenc.Encoder, crew: hevcenc.Crew, mut f: hevcenc.Feed, y4m: bool, mut out: hevcenc.Output, recon: Option<std.os.Fd>, mut some: bool) needs { std.sys.Fs, std.sys.Stdio } fails { hevcenc.Bad } {
+    let size = e.shape.frame_size()
+    // What is wrong with the input is told after the pictures before it are written.
+    let wrong: Option<str> = .None
+    loop {
+        if y4m {
+            let head = f.line()?
+            if head.is_empty() { break }
+            match try hevcenc.after_frame_line(head, 0) {
+                .Ok(n) => f.pass(n),
+                .Err(hevcenc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        let d = f.see(size)?
+        if d.is_empty() && !y4m { break }
+        if d.len() < size {
+            wrong = .Some("the last picture is not complete")
+            break
+        }
+        e.push(crew, d[0..size])?
+        f.pass(size)
+        some = true
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    e.end(crew)
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail hevcenc.Bad { why: why.clone() } }
+    if !some { fail hevcenc.Bad { why: "the input has not even one picture" } }
+}
+
+/// Writes what is done. The pictures of `recon` come in the order in which they are coded, so each goes to its place.
+priv fn write_ready(mut e: hevcenc.Encoder, crew: hevcenc.Crew, all: bool, mut out: hevcenc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { hevcenc.Bad } {
+    while e.pull(crew, all) is .Some(p) {
+        let r = try out.add(p.unit, p.key, p.place, e.shape)
+        let q: Result<(), hevcenc.Bad> = if recon is .Some(fd) {
+            let b = std.bytes.Bytes.new()
+            p.picture(e.shape, mut b)
+            try hevcenc.put_at(fd, p.place * e.shape.frame_size(), b)
+        } else { .Ok(()) }
+        crew.give_back(move p)
+        r?
+        q?
+    }
+}

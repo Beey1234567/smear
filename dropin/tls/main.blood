@@ -1,0 +1,18 @@
+/// `smear-tls`: started by `smear` in its own place when an input has an address of the kind `https:`.
+namespace dropin.tls
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Unix.Live, std.sys.SystemProcess, std.tasks.PoolTasks,
+        dropin.system.Kernel, mp4.disk.Kernel, mp4.disk.Linux, net.tls.OpenSsl
+    } {
+        try {
+            provide { net.tls.Live(.None) } { dropin.run(std.os.args_bytes(), true) }
+        } catch {
+            net.Bad { why } => {
+                std.sys.Stdio.eprintln("smear: $why")
+                1
+            }
+        }
+    }
+}

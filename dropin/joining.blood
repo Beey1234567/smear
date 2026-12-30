@@ -1,0 +1,584 @@
+/// Packets out of other containers, out of several files, and into streams for the web: Matroska, transport streams, playlists and lists of files to MP4, and
+/// MP4 to HLS and to raw AAC. The work is that of the packages mkv, hls and mp4; here is what their results must have in common with those of ffmpeg.
+namespace dropin
+
+/// Opens a plain file and tells what mp4 has to know about it.
+fn open_plain(path: str) -> (std.os.Fd, mp4.Input) needs { std.sys.Fs } fails { Hand } {
+    let s = if net.is_address(path) { std.sys.Fs.stat(path) catch { _ => fail hand("$path cannot be read") } } else { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => fail hand("$path cannot be read") } }
+    if s.kind != .File { fail hand("$path is not a plain file") }
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail hand("$path cannot be read") }
+    let input = mp4.Input.of(path, fd) catch { _ => {
+        std.sys.Fs.close_quiet(move fd)
+        fail hand("$path cannot be read")
+    } }
+    (move fd, move input)
+}
+
+/// The first bytes of a file.
+pub fn first_bytes(path: str, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Hand } {
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    piece(fd, 0, n)?
+}
+
+/// What an input is, by its first bytes.
+@derive(Copy, Eq)
+pub enum Container { Movie, Matroska, Transport, Playlist, Other }
+
+pub fn container_of(path: str) -> Container needs { std.sys.Fs } fails { Hand } {
+    let b = first_bytes(path, 752)?
+    let d = b.view_of()
+    if d.len() > 16 && std.bytes.eq(d[4..8], b"ftyp") { return .Movie }
+    if d.len() > 16 && std.bytes.load_u32_be(d, 0) == 0x1A45DFA3 { return .Matroska }
+    if d.len() > 16 && std.bytes.eq(d[0..7], b"#EXTM3U") { return .Playlist }
+    if d.len() == 752 && d[0] == 0x47 && d[188] == 0x47 && d[376] == 0x47 && d[564] == 0x47 { return .Transport }
+    .Other
+}
+
+priv const SEGMENT: u64 = 0x18538067
+priv const TAGS: u64 = 0x1254C367
+
+/// All elements inside of one, given as the bytes and the place where it begins and ends.
+priv fn elements(d: [u8], from: u64, to: u64) -> Vec<mkv.Element> {
+    let out: Vec<mkv.Element> = []
+    let at = from
+    while at < to && out.len() < 10_000 {
+        let .Some(e) = mkv.element_at(d, at) else { break }
+        if !e.fits(to) { break }
+        at = e.end()
+        out.push(e)
+    }
+    out
+}
+
+/// The metadata for the whole of a Matroska file (RFC 9559, 5.1.8). Goes from one outer element to the next.
+priv fn tags_of_matroska(fd: std.os.Fd, size: u64, title: str) -> Tags needs { std.sys.Fs } fails { Hand } {
+    let t = Tags {}
+    if title != "" { t.add(.Title, title) }
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < size {
+        n += 1
+        if n > 200_000 { fail hand("the input has very many parts") }
+        let h = piece(fd, at, 16)?
+        h.resize(16, 0)
+        let .Some(e) = mkv.element_at(h.view_of(), 0) else { fail hand("the input has parts that are not known here") }
+        if e.id == SEGMENT {
+            at += e.at
+            continue
+        }
+        if e.unknown || e.size > size - at { fail hand("the input has parts of unknown length") }
+        // Roles of tracks: for people who hear or see badly, the original language, a commentary (RFC 9559, 5.1.4.1.6 to 5.1.4.1.11).
+        if e.id == 0x1654AE6B && e.size <= MOST_TAGS {
+            let b = piece(fd, at + e.at, e.size)?
+            let d = b.view_of()
+            for x in elements(d, 0, d.len()) {
+                if x.id != 0xAE { continue }
+                for y in elements(d, x.at, x.end()) { if y.id >= 0x55AB && y.id <= 0x55AF && y.size > 0 { for z in d[y.at..y.end()] { if z != 0 { fail hand("a track of the input has a role of its own") } } } }
+            }
+        }
+        if e.id == TAGS {
+            if e.size > MOST_TAGS { fail hand("the input has very long tags") }
+            let b = piece(fd, at + e.at, e.size)?
+            read_matroska_tags(b.view_of(), mut t)
+        }
+        at += e.at + e.size
+    }
+    t
+}
+
+priv fn read_matroska_tags(d: [u8], mut t: Tags) {
+    for tag in elements(d, 0, d.len()) {
+        if tag.id != 0x7373 { continue }
+        // Tags for a single track, chapter or attachment have a number in their target.
+        let whole = true
+        for x in elements(d, tag.at, tag.end()) {
+            if x.id != 0x63C0 { continue }
+            for y in elements(d, x.at, x.end()) { if y.id == 0x63C5 || y.id == 0x63C9 || y.id == 0x63C4 || y.id == 0x63C6 { for z in d[y.at..y.end()] { if z != 0 { whole = false } } } }
+        }
+        if !whole { continue }
+        for x in elements(d, tag.at, tag.end()) {
+            if x.id != 0x67C8 { continue }
+            let (name, text) = ("", "")
+            for y in elements(d, x.at, x.end()) {
+                if y.id == 0x45A3 { name = t.words(d[y.at..y.end()]) }
+                if y.id == 0x4487 { text = t.words(d[y.at..y.end()]) }
+            }
+            let known: Option<Name> = .None
+            for n in names() { if n.3 == name { known = .Some(n.0) } }
+            if name == "PART_NUMBER" { known = .Some(.Track) }
+            if name == "DATE_RELEASED" { known = .Some(.Date) }
+            if name == "ENCODER" || name.starts_with("MAJOR_BRAND") || name.starts_with("MINOR_VERSION") || name.starts_with("COMPATIBLE_BRANDS") || name == "DURATION" { continue }
+            if known is .Some(k) { t.add(k, text) } else { t.odd = "the tag $name" }
+        }
+    }
+}
+
+/// Matroska or WebM to MP4 or MOV.
+pub fn matroska_job(mut c: Command, format: str, place: str, p: Pulse, texts: bool) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+    let path = c.inputs[0].name.clone()
+    if format == "ipod" { fail hand("Matroska to M4A") }
+    if texts && format != "mp4" { fail hand("subtitles in a file of the kind $format") }
+    for g in c.inputs[0].given { fail hand("${g.written} is not used for this here") }
+    // Asked before a long file is read.
+    for x in ["ss", "t", "to"] { if c.outputs[0].has(x) { fail hand("a part of a Matroska file is copied") } }
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let f = mkv.File.read(fd, .Storable)?
+        if f.incomplete || f.damaged > 0 || f.another { fail hand("the input is damaged or cut off") }
+        if f.chapters || !f.attachments.is_empty() { fail hand("the input has chapters or attached files") }
+        let tags = tags_of_matroska(fd, input.size, f.title)?
+        if tags.odd != "" { fail hand("the input has ${tags.odd}") }
+        let kinds: Vec<Kind> = [if t.kind == 1 { Kind.Video } else if t.kind == 2 { Kind.Audio } else if t.kind == 17 { Kind.Text } else { Kind.Other } for t in f.tracks]
+        let picks = choose_with(mut c.outputs[0], [kinds.clone()], texts)?
+        let words: Vec<u64> = [i for i in 0..picks.len() if kinds[picks[i].number] == .Text]
+        if !texts && !words.is_empty() { fail hand("subtitles would be copied into MP4") }
+        let named = if texts { languages_of(mut c.outputs[0], words.len())? } else { [] }
+        let double = if texts { double_codec(c.outputs[0], words) } else { "" }
+        if c.leftover() is .Some(x) { fail hand("$x is not used for this here") }
+        for x in picks {
+            if kinds[x.number] == .Text { continue }
+            let c = f.tracks[x.number].codec
+            check_format([if c == .Opus { "Opus" } else if c == .Flac { "fLaC" } else if c == .Vp9 { "vp09" } else if c == .Av1 { "av01" } else { "" }], format)?
+        }
+        // ffmpeg counts from the first packet of all streams, also of those that are left out.
+        // Subtitles count in no way: their first one is never the first of all.
+        let others: u64 = 0
+        for t in f.tracks { if t.kind != 17 { others += 1 } }
+        if picks.len() - words.len() != others { fail hand("not every stream of the input is wanted") }
+        let web = f.kind == "webm" && f.tracks.len() == 2 && f.tracks[0].codec == .Vp9 && f.tracks[1].codec == .Opus
+        let pages: Vec<Page> = if p.m.info || web { [page_of_matroska(path, f, fd, input.size)?] } else { [] }
+        // The package takes every track, so the others are taken out.
+        let some: Vec<mkv.Track> = []
+        let written: Vec<Track> = []
+        for x in picks {
+            if kinds[x.number] == .Text {
+                let t = read_track(path, .Some(x.number), true, false)?
+                let own = f.tracks[x.number].language.clone()
+                let chosen = named[written.len()].clone()
+                let language: str = if chosen is .Some(y) { y.clone() } else if own == "und" { "" } else { own }
+                written.push(Track { all: t.all.clone(), language: packed(language)?, codec: t.codec })
+                if f.tracks[x.number].name != "" { fail hand("a track of the input has a name") }
+                continue
+            }
+            if f.tracks[x.number].kind == 0 { fail hand("a track is wanted twice") }
+            some.push(std.mem.replace(mut f.tracks[x.number], mkv.Track {}))
+        }
+        f.tracks = move some
+        for t in f.tracks { if t.name != "" { fail hand("a track of the input has a name") } }
+        let clocks: Vec<WebTrack> = []
+        if web {
+            if texts || picks[0].number != 0 || f.beside || f.tick != 1_000_000 || f.begin != .Some(0) { fail hand("unsupported WebM copy timing") }
+            clocks.push(web_blocks(f, 0, true)?)
+            clocks.push(web_blocks(f, 1, false)?)
+            f.tracks[0].name = "VideoHandler"
+            f.tracks[1].name = "SoundHandler"
+            for i in 0..2u64 {
+                for (name, value) in pages[0].lines[i].tags {
+                    if name.upper() == "HANDLER_NAME" { f.tracks[i].name = value.clone() }
+                }
+            }
+        }
+        let new = mkv.convert(mut f)?
+        if !new.notes.is_empty() { fail hand(new.notes[0]) }
+        if web {
+            web_picture_tags(mut new.movie, pages[0].lines[0])?
+            new.timescale = 1000
+            new.movie.timescale = 1000
+            // Older muxers shift both tracks past the negative Opus PTS.
+            // Current muxers leave video at zero and put the delay in an edit.
+            let delay = mp4.scale(clocks[1].delay, 1, 1_000_000)?
+            let legacy = older_avformat()
+            web_copy_time(mut new.takes[0], clocks[0], 16, if legacy { delay } else { 0 })?
+            web_copy_time(mut new.takes[1], clocks[1], 48, 0, if legacy { 0 } else { delay })?
+        }
+        let user = tags.for_movie()
+        new.movie.user = mp4.Span { at: new.movie.head.len(), len: user.len() }
+        new.movie.head.push_bytes(user)
+        new.movie.brand = mp4.tag(if format == "mov" { "qt  " } else { "isom" })
+        let told = told_of(new.takes, new.movie, format)
+        let some_takes = std.mem.take(mut new.takes)
+        if texts && new.timescale % 1000 != 0 { fail hand("the times of the input are very fine") }
+        let copied: Vec<Option<mp4.Take>> = []
+        for x in picks { copied.push(if kinds[x.number] == .Text { .None } else { some_takes.try_remove(0) }) }
+        let files: Vec<mp4.Input> = [move input]
+        let takes = add_words(mut new.movie, mut files, move copied, written, mut told)?
+        for t in mut takes { if t.origins.len() > 0 { for e in mut t.edits { e.length *= new.timescale / 1000 } } }
+        told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", double, named)
+        save_movie(move files, new.movie, move takes, mp4.Look { timescale: new.timescale, titles: true }, place)?
+        told.size = size_of_new(place)?
+        told
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+}
+
+pub fn size_of_new(place: str) -> Option<u64> needs { std.sys.Fs } fails { Hand } { .Some((std.sys.Fs.stat(place) catch { _ => fail hand("the output cannot be written") }).len) }
+
+/// Sizes and length of what is written.
+priv fn told_of(takes: Vec<mp4.Take>, m: mp4.Movie, format: str) -> Told {
+    let told = Told { format: format.clone() }
+    for t in takes {
+        let size: u64 = 0
+        for p in t.packets { size += p.size }
+        if m.tracks[t.track].handler == mp4.VIDEO { told.video += size } else { told.audio += size }
+        if t.packets.is_empty() { continue }
+        let p = t.packets[t.packets.len() - 1]
+        let rate = if t.rate > 0 { t.rate } else { m.tracks[t.track].timescale }
+        let us = mp4.scale(std.num.max(p.pts - t.packets[0].dts, 0).to_u64(), 1_000_000, std.num.max(rate, 1)) ?? 0
+        // A track that begins later than the other has an empty edit in front.
+        if t.edits.len() > 1 && t.edits[0].start < 0 { us += mp4.scale(t.edits[0].length, 1_000_000, std.num.max(m.timescale, 1)) ?? 0 }
+        told.until = .Some(std.num.max(told.until ?? 0, us))
+    }
+    told
+}
+
+priv fn opening(list: str, piece: str, by: str) -> str { "[$by @ 0x0] Opening '${split_path(list).0}${split_path(piece).1}' for reading\n" }
+
+/// A transport stream, or the files of a playlist, to MP4.
+pub fn transport_job(mut c: Command, listed: bool, format: str, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+    let path = c.inputs[0].name.clone()
+    if format != "mp4" { fail hand("a transport stream goes into MP4 only") }
+    // The packets of AAC lose their heads in any case.
+    let bare = c.outputs[0].has("bsf")
+    if c.outputs[0].take("bsf", "a") is .Some(b) { if b != "aac_adtstoasc" { fail hand("-bsf:a $b") } }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for this here") }
+    try {
+        // The pieces of a playlist are read too.
+        let list = if listed { hls.Playlist.read(path)? } else { hls.Playlist { pieces: [hls.Piece { path: path.clone(), len: std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.len }] } }
+        if !list.notes.is_empty() { fail hand(list.notes[0]) }
+        for x in list.pieces { check_apart(x.path, c.outputs[0].name)? }
+        for x in list.pieces { if x.breaks { fail hand("times begin anew inside of the input") } }
+        if listed {
+            if !list.starts.is_empty() || hls.has_fragments(list)? { fail hand("the playlist names pieces in MP4") }
+            let text = std.sys.Fs.read_text(path) catch { _ => fail hand("the playlist cannot be read") }
+            if !text.contains("#EXT-X-ENDLIST") { fail hand("the playlist may still grow") }
+        }
+        let reads = ""
+        if listed && p.m.info {
+            let (page, front) = page_of_playlist(path, list)?
+            let next: u64 = if p.eager && list.pieces.len() > 1 { 2 } else { 1 }
+            if next == 2 { front.push(opening(path, list.pieces[1].path, "hls")) }
+            let _ = say_copy(p, [move page], [Stream { input: 0, number: 0 }, Stream { input: 0, number: 1 }], format, c.outputs[0].name, .None, front, "")
+            for i in next..list.pieces.len() { reads.push(opening(path, list.pieces[i].path, if next == 2 { "http" } else { "hls" })) }
+        }
+        let r = hls.record(list.pieces, place)?
+        if !r.notes.is_empty() { fail hand(r.notes[0]) }
+        let (m, _) = open_movie(place)?
+        // Without a picture or without sound it could also be a stream that was passed over.
+        if m.tracks.len() != 2 { fail hand("the input does not have a picture and sound") }
+        // ffmpeg looks for streams in the first seconds only and leaves out one that begins later.
+        let begins = [lane_of(m, Stream { input: 0, number: i })? for i in 0..2u64]
+        let apart = begins[0].begin.to_f64() / begins[0].scale.to_f64() - begins[1].begin.to_f64() / begins[1].scale.to_f64()
+        if std.f64.abs(apart) > 1.0 { fail hand("one stream of the input begins much later than the other") }
+        let told = Told { format: format.clone(), until: .Some(r.length * 1000), size: size_of_new(place)?, more: move reads }
+        told.video = packets_of(m, 0)?
+        // Each packet of AAC had a head of seven bytes, which ffmpeg counts unless it was told to take them off.
+        told.audio = packets_of(m, 1)? + (if bare { 0 } else { 7 * mp4.count(m, 1) })
+        if !listed {
+            told.frames = .Some(mp4.count(m, 0))
+            if p.m.info {
+                let .Some(last) = r.last_audio else { fail hand("the sound does not follow an exact transport clock") }
+                let page = page_of_transport(path, list.pieces[0].len, begins, last)?
+                let _ = say_copy(p, [move page], [Stream { input: 0, number: 0 }, Stream { input: 0, number: 1 }], format, c.outputs[0].name, .None, "", "")
+            }
+        }
+        told
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+}
+
+/// Bytes of all packets of a track.
+fn packets_of(m: mp4.Movie, track: u64) -> u64 fails { mp4.Bad } {
+    let size: u64 = 0
+    let walk = mp4.Samples.new(track)
+    while walk.next(m)? is .Some(x) { size += x.size }
+    size
+}
+
+/// The files of a list for `-f concat`: lines with the word file, a name that may stand in single quotes, and remarks.
+priv fn read_list(path: str, any: bool) -> Vec<str> needs { std.sys.Fs } fails { Hand } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail hand("the list $path cannot be read") }
+    let (folder, _) = split_path(path)
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let l = line.trim()
+        if l == "" || l.starts_with("#") || l == "ffconcat version 1.0" { continue }
+        if !l.starts_with("file ") { fail hand("the list has the line '$l'") }
+        let name = l[5..].trim()
+        let quoted = name.len() > 2 && name.starts_with("'") && name.ends_with("'")
+        if quoted { name = name[1..name.len() - 1].clone() }
+        let c: [u8] = name
+        for x in c { if x == '\'' || x == '\\' || x < 32 || (x == ' ' && !quoted) { fail hand("the list has the line '$l'") } }
+        if !is_plain(name) || name == "" { fail hand("the list names $name") }
+        if !any { for x in c { if !((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '.' || x == '_' || x == '-' || x == '/') || c[0] == '/' || c[0] == '.' { fail hand("ffmpeg may call the name $name unsafe") } } }
+        out.push(if name.starts_with("/") { name } else { "$folder$name" })
+    }
+    if out.is_empty() { fail hand("the list names no file") }
+    if out.len() > 1000 { fail hand("the list names very many files") }
+    out
+}
+
+/// Several MP4 files one after the other.
+pub fn concat_job(mut c: Command, format: str, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+    let kind = c.inputs[0].take("f", "") ?? ""
+    if kind != "concat" { fail hand("the format $kind is given for the input") }
+    let safe = c.inputs[0].take("safe", "") ?? "1"
+    if safe != "0" && safe != "1" { fail hand("-safe $safe") }
+    if format == "ipod" { fail hand("files are joined to M4A") }
+    let paths = read_list(c.inputs[0].name, safe == "0")?
+    if c.leftover() is .Some(x) { fail hand("$x is not used for joining here") }
+    let pages: Vec<Page> = []
+    let taken: Vec<Stream> = []
+    for i in 0..paths.len() {
+        check_apart(paths[i], c.outputs[0].name)?
+        let (m, input) = open_as_written(paths[i])?
+        let kinds = [kind_of(t) for t in m.tracks]
+        let picks = choose_all(kinds)?
+        check_movie(m, [x.number for x in picks], true)?
+        check_format([mp4.tag_text(m.tracks[x.number].format) for x in picks], format)?
+        if p.m.info && i == 0 {
+            pages.push(page_of_list(c.inputs[0].name, m, paths[0], input.size)?)
+            taken = picks.clone()
+        }
+        if start_of(m)? != 0.0 { fail hand("${paths[i]} does not begin at zero") }
+        // ffmpeg plays what a later file hides. The start that a decoder of sound needs is short; more than that would be another film.
+        for x in picks {
+            // The package mp4 joins by the times in the files, ffmpeg by its own.
+            let gap = gap_of(m, x.number) catch { mp4.Bad { why } => fail hand("${paths[i]}: $why") }
+            if kind_of(m.tracks[x.number]) == .Video && gap != 0 { fail hand("${paths[i]} was cut between two pictures") }
+            let l = lane_of(m, x)?
+            if l.more && l.kind == .Video { fail hand("the pictures of ${paths[i]} go on behind the end of the edit list") }
+            if l.hides_much() { fail hand("${paths[i]} hides a part of its packets") }
+        }
+    }
+    try {
+        let j = mp4.join(paths)?
+        if !j.notes.is_empty() { fail hand(j.notes[0]) }
+        j.movie.brand = mp4.tag(if format == "mov" { "qt  " } else { "isom" })
+        let told = told_of(j.takes, j.movie, format)
+        told.until = .Some(j.length * 1000)
+        told.heads = say_copy(p, move pages, taken, format, c.outputs[0].name, .None, "", "")
+        save_movie(std.mem.take(mut j.inputs), j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale }, place)?
+        told.size = size_of_new(place)?
+        told
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+}
+
+/// One picture and one sound track at most, and nothing else.
+priv fn choose_all(kinds: Vec<Kind>) -> Vec<Stream> fails { Hand } {
+    let none = Part { name: "", given: [] }
+    choose(mut none, [kinds.clone()])?
+}
+
+/// A new folder beside the output for files that belong together, and the names that they will have.
+pub struct Batch {
+    pub folder: str
+    pub list: Vec<(str, Place)> = []
+    /// These are all files; there is none under the name of the output itself.
+    pub only: bool = false
+}
+
+pub fn Batch.new(place: str) -> Batch needs { std.sys.Fs } fails { Hand } {
+    std.sys.Fs.make_dir_all("$place.d") catch { _ => fail hand("the folder of the output cannot be written") }
+    Batch { folder: "$place.d" }
+}
+
+/// Another file: it is made as `leaf` in the folder and becomes `name`. ffmpeg writes over old ones without a question.
+pub fn Batch.add(mut b: Batch, leaf: str, name: str) needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    let p = Place.of(name, .Some(true))?
+    p.temp = "${b.folder}/$leaf"
+    b.list.push((leaf.clone(), move p))
+}
+
+/// Gives all files their names.
+pub fn Batch.keep(b: Batch) needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } { for x in b.list { x.1.keep()? } }
+
+pub fn Batch.forget(b: Batch) needs { std.sys.Fs } { std.sys.Fs.remove_tree(b.folder) ?? () }
+
+/// A name with a number in it, such as `a%03d.ts`, for the number `n`. Nothing when there is no such place in the name or something else with a percent sign.
+pub fn numbered(name: str, n: u64) -> Option<str> {
+    let (before, rest) = split_at(name, "%")
+    if rest == "" { return .None }
+    let b: [u8] = rest
+    let i: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+    if i >= b.len() || b[i] != 'd' || i > 2 || (i > 0 && b[0] != '0') { return .None }
+    let long = if i == 2 { (b[1] - '0').to_u64() } else { 0 }
+    if i == 1 { return .None }
+    let after = rest[i + 1..].clone()
+    if after.contains("%") { return .None }
+    let digits = "$n"
+    let zeros = ""
+    for _ in std.num.min(digits.len(), long)..long { zeros.push("0") }
+    .Some("$before$zeros$digits$after")
+}
+
+/// MP4 to a playlist and transport streams.
+pub fn hls_job(mut c: Command, place: str, p: Pulse) -> (Told, Batch) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel } fails { Hand } {
+    let out = c.outputs[0].name.clone()
+    let seconds = c.outputs[0].take("hls_time", "") ?? "2"
+    let us = micros_of(seconds)?
+    let kind = c.outputs[0].take("hls_playlist_type", "") ?? ""
+    let most = c.outputs[0].take("hls_list_size", "")
+    // Without either, only the last five pieces stand in the list.
+    if kind != "vod" && !(kind == "" && most == .Some("0")) { fail hand("the playlist would not name every piece") }
+    if kind == "vod" && most is .Some(n) { if n != "0" { fail hand("-hls_list_size $n") } }
+    if (c.outputs[0].take("hls_segment_type", "") ?? "mpegts") != "mpegts" { fail hand("the pieces are not transport streams") }
+    if c.outputs[0].take("start_number", "") is .Some(n) { if n != "0" { fail hand("-start_number $n") } }
+    if us == 0 { fail hand("-hls_time $seconds") }
+    if ending_of(out) != "m3u8" { fail hand("the playlist is called $out") }
+    let pattern = c.outputs[0].take("hls_segment_filename", "") ?? "${out[..out.len() - 5]}%d.ts"
+    let (folder, leaf) = split_path(pattern)
+    // Names in the playlist are relative to it.
+    if folder != split_path(out).0 || folder.contains("%") { fail hand("the pieces lie in another folder than the playlist") }
+    let (m, input) = open_movie(c.inputs[0].name)?
+    let kinds = [kind_of(t) for t in m.tracks]
+    let picks = choose(mut c.outputs[0], [kinds.clone()])?
+    let all: u64 = 0
+    for k in kinds { if k != .Other { all += 1 } }
+    if picks.len() != all { fail hand("not every stream of the input is wanted") }
+    if picks.len() > 2 || picks.is_empty() || kinds[picks[0].number] != .Video ||
+       (picks.len() == 2 && kinds[picks[1].number] != .Audio) { fail hand("HLS needs video first, then optional audio") }
+    check_movie(m, [x.number for x in picks], true)?
+    let pages: Vec<Page> = if p.m.info { [page_of_movie(c.inputs[0].name, m, input.size)?] } else { [] }
+    let film = false
+    for x in picks {
+        if m.tracks[x.number].codec == "h264" { film = true } else if m.tracks[x.number].codec != "aac" { fail hand("the input has ${m.tracks[x.number].codec}") }
+    }
+    if !film { fail hand("the input has no H.264") }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for HLS here") }
+    if start_of(m)? != 0.0 { fail hand("the input does not begin at zero") }
+    let b = Batch.new(place)?
+    let r = try {
+        let (fd, _) = open_plain(input.path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for x in picks {
+            let l = lane_of(m, x)?
+            if l.more && l.kind == .Video { fail hand("the pictures of the input go on behind the end of its edit list") }
+            if l.kind == .Video && l.is_uneven() { fail hand("pieces of a film with pictures at uneven times") }
+            // ffmpeg puts it into the pieces, where it is seen, and counts their lengths from there.
+            if l.hides_much() { fail hand("the input hides a part of its packets") }
+        }
+        let heads = say_copy(p, move pages, picks, "hls", c.outputs[0].name, .Some(Rate { n: 90000 }), "", "")
+        let made = hls.make(fd, input, m, us * 1000, .Some(false), b.folder, true) catch {
+            mp4.Bad { why } => fail hand(why)
+            std.sys.IoError { .. } => fail hand("the output cannot be written")
+        }
+        if !made.notes.is_empty() { fail hand(made.notes[0]) }
+        let list = std.sys.Fs.read_text("${b.folder}/index.m3u8") catch { _ => fail hand("the output cannot be written") }
+        // The longest piece in whole seconds. A half goes to the even number, as in ffmpeg.
+        let longest: u64 = 1
+        for line in list.lines() {
+            if !line.starts_with("#EXTINF:") { continue }
+            let long = line[8..].clone()
+            let us = micros_of(split_at(long, ",").0)?
+            let whole = us / 1_000_000
+            let rest = us % 1_000_000
+            longest = std.num.max(longest, if rest > 500_000 || (rest == 500_000 && whole % 2 == 1) { whole + 1 } else { whole })
+        }
+        let (text, writes) = ("", "")
+        let i: u64 = 0
+        for line in list.lines() {
+            if line == "#EXT-X-INDEPENDENT-SEGMENTS" || (kind == "" && line.starts_with("#EXT-X-PLAYLIST-TYPE")) || line == "" { continue }
+            if line.starts_with("#EXT-X-TARGETDURATION") { text.push("#EXT-X-TARGETDURATION:$longest") } else if line.starts_with("#") { text.push(line) } else {
+                let .Some(name) = numbered(leaf, i) else { fail hand("the pieces are called $leaf") }
+                check_apart(input.path, "$folder$name")?
+                b.add(line, "$folder$name")?
+                // Programs that upload the pieces wait for these lines. A list that grows is written after each piece.
+                writes.push("[hls @ 0x0] Opening '$folder$name' for writing\n")
+                if kind != "vod" { writes.push("[hls @ 0x0] Opening '$out.tmp' for writing\n") }
+                text.push(name)
+                i += 1
+            }
+            text.push("\n")
+        }
+        std.sys.write_text("${b.folder}/index.m3u8", text) catch { _ => fail hand("the output cannot be written") }
+        let told = Told { format: "hls", until: .Some(made.length * 1000), more: move writes, heads }
+        for x in picks {
+            let l = lane_of(m, x)?
+            let size: u64 = 0
+            for k in l.packets { size += k.size }
+            if l.kind == .Video { told.video += size } else { told.audio += size }
+        }
+        told
+    }
+    // The playlist itself has the name that the main program checks.
+    let end = try {
+        let told = r?
+        std.sys.Fs.rename("${b.folder}/index.m3u8", place) catch { _ => fail hand("the output cannot be written") }
+        told
+    }
+    if end is .Err(_) { b.forget() }
+    (end?, move b)
+}
+
+/// The sound of an MP4 file as raw AAC with a head for each packet (ISO/IEC 13818-7, 6.2).
+pub fn adts_job(mut c: Command, place: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    let (m, input) = open_movie(c.inputs[0].name)?
+    let kinds = [kind_of(t) for t in m.tracks]
+    if !c.outputs[0].has("map") { for k in mut kinds { if k == .Other { k = .Video } } }
+    let pick: Option<u64> = .None
+    if c.outputs[0].has("map") {
+        for x in choose(mut c.outputs[0], [kinds.clone()])? {
+            if kinds[x.number] != .Audio || pick is .Some(_) { fail hand("raw AAC holds one stream of sound") }
+            pick = .Some(x.number)
+        }
+    } else {
+        for name in ["vn", "sn", "dn"] { let _ = c.outputs[0].take(name, "") }
+        for i in 0..kinds.len() {
+            if kinds[i] != .Audio { continue }
+            if pick is .Some(_) { fail hand("there are several streams of a kind to choose from") }
+            pick = .Some(i)
+        }
+    }
+    let .Some(k) = pick else { fail hand("the input has no sound") }
+    check_movie(m, [k], false)?
+    if c.leftover() is .Some(x) { fail hand("$x is not used for copying sound here") }
+    if start_of(m)? != 0.0 { fail hand("the input does not begin at zero") }
+    let s = aac.read_track(m, k) catch {
+        aac.Refused { why } => fail hand(why)
+        mp4.Bad { why } => fail hand(why)
+    }
+    if p.m.info { let _ = say_copy(p, [page_of_movie(c.inputs[0].name, m, input.size)?], [Stream { input: 0, number: k }], "adts", c.outputs[0].name, .None, "", "") }
+    let (fd, _) = open_plain(input.path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let to = std.sys.Fs.open(place, .ReadWriteCreateTrunc) catch { _ => fail hand("the output cannot be written") }
+    defer std.sys.Fs.close_quiet(move to)
+    let told = Told { format: "adts" }
+    let out = std.bytes.Bytes.new()
+    try {
+        for i in 0..s.place.len() {
+            let n = s.size[i].to_u64()
+            // The head counts itself in 13 bits.
+            if n + 7 > 8191 { fail hand("a packet is too long for raw AAC") }
+            // Sync word, MPEG-4, no sum; AAC-LC, rate, channels; length; no buffer told; one block.
+            let head: u64 = 0xFFF1 << 40 | 1 << 38 | s.rate_index << 34 | s.channels << 30 | (n + 7) << 13 | 0x7FF << 2
+            for b in 0..7u64 { out.push_byte((head >> (48 - 8 * b)).to_u8()) }
+            let begin = out.len()
+            while out.len() < begin + n { if std.sys.Fs.read_at(fd, s.place[i] + out.len() - begin, begin + n - out.len(), mut out)? == 0 { fail hand("the input is cut off") } }
+            told.audio += n
+            if out.len() > 1_000_000 {
+                std.sys.Fs.write_all(to, out.view_of())?
+                out.clear()
+            }
+        }
+        std.sys.Fs.write_all(to, out.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+    told.until = .Some(s.place.len() * 1_024_000_000 / s.rate)
+    told.size = size_of_new(place)?
+    told
+}

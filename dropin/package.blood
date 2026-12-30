@@ -1,0 +1,43 @@
+/// One program that takes the command line of ffmpeg: what the packages here do well they do, and everything else goes to the installed ffmpeg.
+Package {
+    name: "dropin"
+    entry: "dropin.main"
+    deps: [
+        Dep { name: "vorbis", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "ac3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "dts", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "convert", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "vp9", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "av1", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "titles", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "prores", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "hevcenc", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "vp9enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "av1enc", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "scale", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "jpeg", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "webp", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "frames", caps: [.Fs, .Stdio, .Env, .Scheduler, .Process] }
+        Dep { name: "gif", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "edit", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "hls", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "flac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp3", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "sound", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "loud", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "net", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "probe", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "mp4.disk", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "dropin.system", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+    ]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process]
+}

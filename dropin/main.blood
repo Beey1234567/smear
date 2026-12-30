@@ -1,0 +1,372 @@
+/// The program: reads the command line of ffmpeg, does what it can do well, and gives everything else to ffmpeg.
+namespace dropin
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Unix.Live, std.sys.SystemProcess, std.tasks.PoolTasks, dropin.system.Kernel, mp4.disk.Kernel, mp4.disk.Linux, net.Secure.No } { if is_probe() { probe.run(std.os.args_bytes()) } else { run(std.os.args_bytes(), false) } }
+}
+
+/// Whether this program was called by the name `ffprobe` or `smear-probe`, as through a link of that name. Then it takes the command line of ffprobe.
+priv fn is_probe() -> bool needs { std.sys.Env } {
+    let .Some(name) = std.os.argv0_bytes() else { return false }
+    let d = name.view_of()
+    let at = d.len()
+    while at > 0 && d[at - 1] != '/' { at -= 1 }
+    std.bytes.eq(d[at..], b"ffprobe") || std.bytes.eq(d[at..], b"smear-probe")
+}
+
+/// The option that ffmpeg does not have. It tells who does the job, as SMEAR_SAY=1 does.
+pub const SAY: str = "-smear_say"
+
+/// `tls` says that this is the program that can open addresses of the kind `https:`.
+pub fn run(move given: Vec<std.bytes.Bytes>, tls: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
+    let s = Setting.read()
+    // The words for ffmpeg are the very bytes that came in, without our own option.
+    let args: Vec<std.bytes.Bytes> = []
+    for a in move given { if a.view_of() == std.bytes.of_str(SAY).view_of() { s.say = true } else { args.push(move a) } }
+    if tls && args.len() == 1 && args[0].view_of() == std.bytes.of_str(HELLO).view_of() { return 0 }
+    let r = try prepare(s, args, tls)
+    match move r {
+        .Ok(x) => watch(s, args, move x)
+        .Err(Hand { why }) => hand_over(s, args, why)
+    }
+}
+
+/// A command that may be for us, before any input was opened.
+priv struct Ready {
+    c: Command
+    m: Manner
+    format: str
+    place: Place
+    kept: Kept
+    begun: u64
+    /// There is an address of a server among the inputs.
+    far: bool = false
+}
+
+/// The status with which the child says that ffmpeg should do the job.
+priv const NOT_OURS: i32 = 3
+
+/// Does the job in a process of its own and looks after it. Whatever happens there, nothing is left behind, and ffmpeg can still do the whole job in this process.
+priv fn watch(s: Setting, args: Vec<std.bytes.Bytes>, move x: Ready) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } {
+    let .Some(broom) = dropin.system.Broom.new() else {
+        x.place.sweep()
+        x.kept.forget()
+        dropin.system.leave(0)
+        return 0
+    }
+    let note = dropin.system.Note.new()
+    let .Some(end) = dropin.system.split() else {
+        let r = try do_it(s, mut x, note)
+        match move r {
+            .Ok(what) => {
+                if s.say { std.sys.Stdio.eprintln("smear: done by smear: $what") }
+                dropin.system.leave(0)
+            }
+            .Err(Hand { why }) => {
+                note.write(why)
+                dropin.system.leave(NOT_OURS)
+            }
+        }
+        return 0
+    }
+    let told = note.read()
+    let out = if end == .Status(0) { Option<u64>.Some(0) } else { flowed(x.place) }
+    if end == .Status(0) {
+        x.place.sweep()
+        x.kept.forget()
+        broom.dismiss(false)
+        return 0
+    }
+    if end is .Stopped { number } {
+        x.place.sweep()
+        x.kept.forget()
+        broom.dismiss(false)
+        if x.m.info { std.sys.Stdio.eprintln("Exiting normally, received signal $number.") }
+        // As ffmpeg ends then. It keeps what is there of the output; here there is only a whole file or none.
+        return 255
+    }
+    if out != .Some(0) && !told.starts_with(POURED) {
+        x.place.sweep()
+        x.kept.forget()
+        broom.dismiss(true)
+        let .Some(n) = out else {
+            std.sys.Stdio.eprintln("smear: the output broke off")
+            return 1
+        }
+        return resume(s, args, if end == .Status(NOT_OURS) { told } else { "smear itself ended unexpectedly" }, n)
+    }
+    if end != .Status(NOT_OURS) || told.starts_with(POURED) {
+        if told.starts_with(POURED) {
+            x.place.sweep()
+            x.kept.forget()
+            broom.dismiss(false)
+            // ffmpeg ends with the number of the error below zero, of which a status keeps eight bits.
+            let code = std.num.parse_u64(told[POURED.len()..].trim()) ?? 0
+            if code > 0 && code < 256 { return (256 - code).to_u8() }
+            std.sys.Stdio.eprintln("smear: the output broke off")
+            return 1
+        }
+        told = "smear itself ended unexpectedly"
+    }
+    // From here on what was kept of standard input belongs to the next program.
+    x.place.sweep()
+    broom.dismiss(true)
+    x.kept.put_back()
+    hand_over(s, args, told)
+}
+
+/// What the child notes when bytes begin to go to standard output: from there on nobody can begin anew.
+priv const POURED: str = "poured"
+
+/// Reads the command and refuses what no job can use. Nothing is written yet but empty folders for what comes from standard input or goes to standard output.
+priv fn prepare(s: Setting, args: Vec<std.bytes.Bytes>, tls: bool) -> Ready needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } fails { Hand } {
+    if s.wish == .Theirs { fail hand("SMEAR_USE=ffmpeg") }
+    // ffmpeg writes a log file when this is set.
+    if std.sys.Env.var("FFREPORT") is .Some(_) { fail hand("FFREPORT is set") }
+    let words: Vec<str> = []
+    for a in args { words.push(a.to_str() catch { _ => fail hand("a word of the command is not UTF-8") }) }
+    let c = Command.read(words)?
+    let begun = std.perf.now_ns()
+    let m = Manner.take(mut c)?
+    if c.outputs.len() != 1 { fail hand("there is more than one output") }
+    let format = format_of(mut c.outputs[0])?
+    check_early(c, format)?
+    if m.info {
+        // The description shows the names as they were given.
+        for p in c.inputs {
+            if !p.filed { continue }
+            if ending_of(p.name) == "m3u8" { fail hand("a playlist with file: in front of its name is described") }
+            for q in c.inputs { if q.name == p.name && !q.filed { fail hand("an input is named in two ways") } }
+            m.alias.push(("${p.name}'", "file:${p.name}'"))
+        }
+        let o = c.outputs[0]
+        if o.filed && format == "hls" { fail hand("a playlist with file: in front of its name is described") }
+        if o.filed { m.alias.push(("${o.name}'", "file:${o.name}'")) }
+    }
+    let far = false
+    for p in c.inputs {
+        if !net.is_address(p.name) { continue }
+        far = true
+        // Nothing was opened or written yet, so the other program can begin from the start.
+        if p.name.starts_with("https:") && !tls { fail pass_to_twin(args, s.say) }
+    }
+    let piped = c.inputs.len() == 1 && is_stdin(c.inputs[0].name)
+    if piped && format != "wav" && format != "s16le" && format != "flac" && format != "ipod" && format != "null" { fail hand("$format is made of standard input") }
+    let aside = is_stdout(c.outputs[0].name) || (format == "null" && c.outputs[0].name == "/dev/null")
+    let place = if aside {
+        // Only what can be written from its first byte to its last goes to standard output, and it goes there when all of it is right.
+        if format != "null" && format != "s16le" && format != "s24le" && format != "f32le" && format != "rawvideo" && format != "yuv4mpegpipe" && Script.of_format(format) is .None { fail hand("$format goes to standard output") }
+        let folder = hidden_folder("out")?
+        Place { name: "-", temp: "$folder/out", folder }
+    } else { Place.of(c.outputs[0].name, m.over)? }
+    errdefer place.sweep()
+    if !aside { place.reserve()? }
+    if far { place.room = hidden_folder("far")? }
+    if !aside && !far && c.inputs[0].asks("f") != "x11grab" { for p in c.inputs { check_apart(p.name, c.outputs[0].name)? } }
+    let kept = Kept {}
+    if piped {
+        kept = Kept.new()?
+        c.called = c.inputs[0].name.clone()
+        c.flows = kept.place is .None
+        c.inputs[0].name = "${kept.folder}/in"
+        c.piped = true
+    }
+    Ready { c: move c, m, format, place: move place, kept: move kept, begun, far }
+}
+
+/// Does the job if it can, and says which one it was. Whatever fails here leaves nothing behind, so ffmpeg can begin anew.
+priv fn do_it(s: Setting, mut x: Ready, note: dropin.system.Note) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Unix, net.Secure } fails { Hand } {
+    let what = ""
+    // Files beside the one that the command names, for jobs that make many.
+    let batch: Option<Batch> = .None
+    if x.c.piped {
+        x.kept.read()?
+    }
+    let pulse = Pulse.new(x.m, x.begun)
+    let r = try {
+        let done = if x.far { try far_work(mut x.c, s, x.format, x.place.temp, x.place.room, mut what, mut batch, mut pulse) } else { provide { Nowhere } { try work(mut x.c, s, x.format, x.place.temp, mut what, mut batch, mut pulse) } }
+        if done is .Err(Hand { why }) {
+            // The reader of the pipe has left: that is the end, and ffmpeg could do nothing about it.
+            if why.starts_with(SHUT) {
+                note.write(POURED)
+                let code = (std.num.parse_u64(why[SHUT.len()..]) ?? 5).to_i32()
+                if x.m.errors { std.sys.Stdio.write_err_bytes("${broken_words(x.format, code)}${if x.m.info { "Conversion failed!\n" } else { "" }}") ?? () }
+                fail hand(" $code")
+            }
+        }
+        let told = done?
+        // The one check that keeps an option from being ignored in silence, whatever a job forgot.
+        if x.c.leftover() is .Some(y) { fail hand("$y is not used by the job that would do this") }
+        if batch is .Some(b) { b.keep()? }
+        if x.place.name == "-" {
+            if x.format != "null" && !told.flowed {
+                note.write(POURED)
+                let code = pour_out(x.place.temp)?
+                if code != 0 {
+                    if x.m.errors { std.sys.Stdio.write_err_bytes("${broken_words(x.format, code)}${if x.m.info { "Conversion failed!\n" } else { "" }}") ?? () }
+                    fail hand(" $code")
+                }
+            }
+        } else if !(if batch is .Some(b) { b.only } else { false }) { x.place.keep()? }
+        told
+    }
+    if batch is .Some(b) { b.forget() }
+    let told = r?
+    told.more = "${told.more}${pulse.closing}"
+    told.show(x.m, (std.perf.now_ns() - x.begun).to_f64() / 1e9)
+    what
+}
+
+/// Which options a job for this format could use at all. What is not among them ends here, before any file is opened; [[Command.leftover]] asks once more at the end.
+priv fn check_early(c: Command, format: str) fails { Hand } {
+    let out = c.outputs[0]
+    let copied = out.copies("v") && out.copies("a")
+    let names = match format {
+        "mp4" | "mov" | "ipod" | "adts" => if copied || format == "adts" { "f c ss t to map vn an sn dn movflags bsf metadata" } else { "f c ss t to map vn an sn dn ar ac b q filter threads qp preset pix_fmt movflags crf g bf profile level tag s" }
+        "webm" => if copied || c.inputs.len() > 1 { "f c map movflags" } else { "f c ss t to map an sn dn ar ac b q filter threads preset pix_fmt crf g profile level s" }
+        "matroska" => "f c map movflags",
+        "hls" => "f c map vn an sn dn hls_time hls_list_size hls_playlist_type hls_segment_filename hls_segment_type start_number"
+        "image2" => "f c ss t to map an sn dn frames filter q start_number update lossless"
+        "srt" | "webvtt" | "ass" => "f c map vn an dn"
+        "gif" => "f c ss t to an sn dn loop filter"
+        "rawvideo" | "yuv4mpegpipe" => "f c ss t to map an sn dn frames filter pix_fmt"
+        "mp3" => "f c ss t to map vn sn dn ar ac b q filter threads"
+        _ => "f c ss t to map vn sn dn ar ac b filter compression_level threads"
+    }
+    let known = names.split(" ")
+    for g in out.given { if !known.contains(g.name) { fail hand("the option ${g.written} for the output is not used for $format here") } }
+    // Filters that no job has: this matters for standard input, which would have to be read before the job itself asks.
+    for g in out.given {
+        if g.name != "filter" || out.has("qp") || makes_film(out, format) || format == "image2" || format == "gif" || format == "rawvideo" || format == "yuv4mpegpipe" { continue }
+        let (name, _) = split_at(g.value, "=")
+        if name == "loudnorm" && format == "wav" && !is_stdin(c.inputs[0].name) { continue }
+        if name != "volume" && name != "volumedetect" { fail hand("the filter '${g.value}' is not one of ours") }
+    }
+    let before = "ss t to f safe threads".split(" ")
+    let shot = "f framerate video_size draw_mouse".split(" ")
+    for p in c.inputs {
+        // The screen has options of its own.
+        let grabbed = format == "image2" && c.inputs.len() == 1 && p.asks("f") == "x11grab"
+        let sequence = format == "mp4" && c.inputs.len() == 1 && ending_of(p.name) == "png"
+        for g in p.given { if !before.contains(g.name) && !(sequence && (g.name == "framerate" || g.name == "start_number")) && !(grabbed && shot.contains(g.name)) { fail hand("the option ${g.written} for the input is not used here") } }
+    }
+    for g in out.given { if g.name == "ac" && g.value != "1" && g.value != "2" { fail hand("the output has ${g.value} channels") } }
+}
+
+/// Whether pictures are encoded into a film, as far as the options tell.
+priv fn makes_film(out: Part, format: str) -> bool { (format == "mp4" || format == "mov" || format == "webm") && !out.copies("v") && !out.has("qp") }
+
+/// The name of the format of an output, which -f or the ending of its name tells. The names are those of `ffmpeg -formats`.
+priv fn format_of(mut out: Part) -> str fails { Hand } {
+    if out.take("f", "") is .Some(f) { return f }
+    let e = ending_of(out.name)
+    match e {
+        "mp4" | "mov" | "wav" | "flac" | "mp3" | "webm" => e,
+        "mkv" => "matroska",
+        "m4a" => "ipod",
+        "opus" => "opus",
+        "aac" => "adts",
+        "m3u8" => "hls",
+        "png" | "jpg" | "jpeg" | "webp" => "image2",
+        "gif" => "gif",
+        "srt" => "srt",
+        "vtt" => "webvtt",
+        "ass" => "ass",
+        "yuv" | "rgb" => "rawvideo",
+        "y4m" => "yuv4mpegpipe",
+        _ => fail hand("the output is of the kind '$e'"),
+    }
+}
+
+/// Whether the name is that of a file with sound only, which goes into an MP4 file without pictures.
+priv fn is_sound(name: str) -> bool { "mp3 wav flac m4a opus ogg oga ac3 dts aac in".split(" ").contains(ending_of(name)) || is_stdin(name) || name.ends_with("/in") }
+
+/// Finds the job that fits and lets it make the new file under the name `place`.
+pub fn work(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, dropin.system.Kernel, mp4.Blocks, net.Web } fails { Hand } {
+    // A working encoder is useful on its own even when the installed
+    // comparator would normally win on listening or image quality.
+    let lossy = format == "mp3" || format == "opus" || (format == "image2" && ending_of(c.outputs[0].name) == "webp")
+    let w = if lossy && s.wish == .Best && s.named == "" && find_other(s) is .None { Wish.Standalone } else { s.wish }
+    if format == "mp4" && c.inputs.len() == 1 && ending_of(c.inputs[0].name) == "png" {
+        what = "PNG sequence to h264"
+        return sequence_job(mut c, s, place, mut pulse)?
+    }
+    if format == "mov" && asks_prores(c.outputs[0]) { return prores_job(mut c, w, place, mut what, mut pulse)? }
+    if makes_film(c.outputs[0], format) && !is_sound(c.inputs[0].name) { return encode_job(mut c, s, format, place, mut what, mut pulse)? }
+    if format == "webm" || format == "matroska" {
+        ask(w, "copy")?
+        what = "copied"
+        return webm_job(mut c, place, pulse, format)?
+    }
+    if format == "mp4" || format == "mov" || format == "ipod" {
+        if c.outputs[0].copies("v") && c.outputs[0].copies("a") {
+            let _ = c.outputs[0].take_for("c", "v")
+            let _ = c.outputs[0].take_for("c", "a")
+            if c.outputs[0].take("movflags", "") is .Some(f) {
+                if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+                pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
+            }
+            ask(w, "copy")?
+            let texts = c.outputs[0].take_for("c", "s") ?? "copy"
+            let bare = !c.outputs[0].gives("c", "s")
+            // Without a word about them ffmpeg looks for an encoder of its own, and MP4 has none.
+            let named = !bare || c.outputs[0].gives("c", "")
+            if !bare && texts != "copy" {
+                if texts != "mov_text" { fail hand("the codec $texts for subtitles") }
+                ask(w, "subtitles")?
+                what = "copied with subtitles"
+                if c.inputs.len() == 1 && container_of(c.inputs[0].name)? == .Matroska {
+                    what = "remuxed with subtitles"
+                    return matroska_job(mut c, format, place, pulse, true)?
+                }
+                return copy_movies(mut c, format, place, pulse, true)?
+            }
+            if c.inputs.len() != 1 || c.whole.has("ignore_unknown") {
+                what = "copied"
+                return copy_movies(mut c, format, place, pulse, false)?
+            }
+            if c.inputs.len() == 1 {
+                if c.inputs[0].has("f") {
+                    what = "joined"
+                    return concat_job(mut c, format, place, pulse)?
+                }
+                let kind = container_of(c.inputs[0].name)?
+                what = "remuxed"
+                if kind == .Matroska { return matroska_job(mut c, format, place, pulse, false)? }
+                if kind == .Transport || kind == .Playlist { return transport_job(mut c, kind == .Playlist, format, place, pulse)? }
+            }
+            what = "copied"
+            return copy_movie(mut c, format, place, pulse, named)?
+        }
+    }
+    if format == "adts" && c.outputs[0].copies("a") {
+        let _ = c.outputs[0].take_for("c", "a")
+        if c.inputs.len() != 1 { fail hand("there is more than one input") }
+        ask(w, "copy")?
+        what = "copied"
+        return adts_job(mut c, place, pulse)?
+    }
+    if format == "hls" {
+        if !c.outputs[0].copies("v") || !c.outputs[0].copies("a") || c.inputs.len() != 1 { fail hand("the pieces would be encoded") }
+        let _ = c.outputs[0].take_for("c", "v")
+        let _ = c.outputs[0].take_for("c", "a")
+        ask(w, "copy")?
+        what = "cut into pieces"
+        let (told, b) = hls_job(mut c, place, pulse)?
+        batch = .Some(move b)
+        return told
+    }
+    if format == "mp4" && c.outputs[0].has("qp") {
+        what = "film to H.264"
+        return film_job(mut c, w, format, place)?
+    }
+    if format == "gif" {
+        what = "film to gif"
+        return gif_job(mut c, w, place, mut pulse)?
+    }
+    if format == "rawvideo" || format == "yuv4mpegpipe" { return plain_job(mut c, w, format, place, mut what, mut pulse)? }
+    if Script.of_format(format) is .Some(_) { return titles_job(mut c, w, format, place, mut what, pulse)? }
+    if format == "image2" { return picture_job(mut c, w, place, mut what, mut batch, mut pulse)? }
+    if c.outputs[0].has("an") { fail hand("there is no job for this here") }
+    sound_job(mut c, w, format, place, mut what, pulse)?
+}

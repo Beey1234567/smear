@@ -1,0 +1,547 @@
+/// Unpacking the frames of the core: clauses 5.4.3 to 5.6 of ETSI TS 102 114.
+///
+/// Functions marked `@overflow(wrap)` run without overflow checks. Their values are bounded: places in a frame are below 2^18 bits and
+/// are compared with its end after every part, indices come from fields of a few bits and are compared with the length of their
+/// table, and sums of scale factor steps are compared after every step.
+namespace dts
+
+const MOST: u64 = 5
+/// Channels of the core and of its extensions, without the LFE channel.
+pub const VOICES: u64 = 8
+
+/// What the header of a frame says about its channels, and the side information of the subframe that is being read. Lists over
+/// channels and bands have 32 places for each channel.
+struct Set {
+    channels: u64
+    bands: [u64; 5] = [0; 5]
+    /// From this band on, vectors. This can lie behind the last band; the bands between are then sent as numbers, too, but not heard.
+    vectors: [u64; 5] = [0; 5]
+    /// The source of joint bands, counted from 1.
+    joint: [u64; 5] = [0; 5]
+    tmode_book: [u64; 5] = [0; 5]
+    scale_book: [u64; 5] = [0; 5]
+    abits_book: [u64; 5] = [0; 5]
+    /// For ABITS 1 to 10, 16 places for each channel: the book, and the factor that goes with it.
+    choice: [u64; 80] = [0; 80]
+    adjust: [f32; 80] = [1.0; 80]
+
+    /// One bit for each band.
+    predicted: [u32; 5] = [0; 5]
+    predictor: [u16; 160] = [0; 160]
+    abits: [u8; 160] = [0; 160]
+    change: [u8; 160] = [0; 160]
+    scales: [f32; 320] = [0.0; 320]
+    joint_scales: [f32; 160] = [0.0; 160]
+}
+
+/// Scale factors count in steps of 24 bits; full scale is 1 here. The filter of clause C.3.6 has a gain of 256 / sqrt(2) that the
+/// document leaves to `rScale`. It was found by comparing with ffmpeg.
+const FULL_BANDS: f64 = 0.000021579186437577742
+const FULL_LOW: f32 = 0.00000011920928955078125
+
+/// The tables that all threads share.
+pub struct Tables { pub books: Books, pub shapes: Shapes }
+
+pub fn Tables.new() -> Tables { Tables { books: Books.new(), shapes: Shapes.new(FULL_BANDS) } }
+
+/// What is decoded of a stream.
+@derive(Copy, Eq)
+pub enum Layer { Core, Xch, Xxch, X96, Lossless }
+
+/// Everything that goes on from frame to frame.
+pub struct Decoder {
+    /// The channels of the core, and those of an extension.
+    sets: Vec<Set>
+    /// Subsubframes in each subframe of the core, which extensions follow.
+    parts: [u64; 16] = [0; 16]
+    subframes: u64 = 0
+    pub voices: Vec<Voice>
+    /// Eight LFE samples of the past, then those of the frame, and the sound.
+    low: [f32; 72] = [0.0; 72]
+    pub low_out: [f32; 4096] = [0.0; 4096]
+    frame: std.bytes.Bytes
+    /// What is decoded besides the core, and how many further channels that gives.
+    pub layer: Layer = .Core
+    pub more: u64 = 0
+    /// For twice the rate, one or none.
+    pub double: Vec<Double> = []
+    /// Why the extension of the last frame could not be used.
+    pub lack: Option<str> = .None
+    /// A band was predicted from samples that are not what they would be if decoding had begun at the start.
+    pub tainted: bool = false
+}
+
+pub fn Decoder.new() -> Decoder {
+    let d = Decoder { sets: [Set { channels: 0 }, Set { channels: 0 }], voices: [], frame: std.bytes.Bytes.new() }
+    for _ in 0..VOICES { d.voices.push(Voice.new()) }
+    d
+}
+
+/// Forgets everything. With `inside` the decoder starts in the middle of a stream, and the memory of the predictors is missing.
+pub fn Decoder.reset(mut d: Decoder, inside: bool) {
+    for k in 0..d.voices.len() {
+        d.voices[k].x = [0.0; 4352]
+        d.voices[k].past = [0.0; 4608]
+        d.voices[k].unknown = if inside { 0xFFFF_FFFF } else { 0 }
+    }
+    d.low = [0.0; 72]
+    d.tainted = false
+    for x in mut d.double { x.reset(inside) }
+}
+
+const ADJUST: [f32; 4] = [1.0, 1.125, 1.25, 1.4375]
+/// Books to choose from for ABITS 1 to 10; the last choice is no code book.
+const CHOICES: [u64; 11] = [0, 1, 3, 3, 3, 3, 7, 7, 7, 7, 7]
+/// Values of the numbers in a block code of four, and the bits of the code.
+const BLOCK_LEVELS: [u64; 8] = [0, 3, 5, 7, 9, 13, 17, 25]
+const BLOCK_BITS: [u64; 8] = [0, 7, 10, 12, 13, 15, 17, 19]
+
+fn wrong(why: str) -> Bad { Bad { why: why.clone() } }
+
+/// Clause 5.4.3, from the number of channels on.
+fn Set.read(mut s: Set, d: [u8], mut r: Reader, crc: bool) fails { Bad } {
+    let n = s.channels
+    for c in 0..n { s.bands[c] = take(d, mut r, 5) + 2 }
+    for c in 0..n { s.vectors[c] = take(d, mut r, 5) + 1 }
+    for c in 0..n { s.joint[c] = take(d, mut r, 3) }
+    for c in 0..n { s.tmode_book[c] = take(d, mut r, 2) }
+    for c in 0..n { s.scale_book[c] = take(d, mut r, 3) }
+    for c in 0..n { s.abits_book[c] = take(d, mut r, 3) }
+    for a in 1..11u64 { for c in 0..n { s.choice[16 * c + a] = take(d, mut r, if a == 1 { 1 } else if a < 6 { 2 } else { 3 }) } }
+    for a in 1..11u64 { for c in 0..n { s.adjust[16 * c + a] = if s.choice[16 * c + a] < CHOICES[a] { ADJUST[take(d, mut r, 2)] } else { 1.0 } } }
+    if crc { r.at += 16 }
+    if r.over() { fail wrong("the frame ends inside its header") }
+    for c in 0..n {
+        if s.bands[c] > 32 { fail wrong("more than 32 subbands") }
+        if s.scale_book[c] == 7 || s.abits_book[c] == 7 { fail wrong("a code book that does not exist") }
+        if s.joint[c] > n || s.joint[c] == c + 1 { fail wrong("joint coding with a channel that does not exist") }
+    }
+}
+
+/// One scale factor; `sum` is the last number, to which coded ones are added.
+@inline(always)
+@overflow(wrap)
+priv fn scale(t: Tables, d: [u8], mut r: Reader, book: u64, mut sum: i32) -> f32 fails { Bad } {
+    sum = if book < 5 { sum + t.books.read(d, mut r, SCALE_BOOKS + book) } else { take(d, mut r, book + 1).to_i32() }
+    let x: f32 = if book == 6 { SCALE_7[(sum & 127).to_u64()] } else if sum < 0 || sum > 63 { 0.0 } else { SCALE_6[sum.to_u64()] }
+    if x == 0.0 { fail wrong("a scale factor that does not exist") }
+    x
+}
+
+/// Clause 5.5.1: the side information of a subframe, from the prediction modes on.
+@overflow(wrap)
+fn Set.side(mut s: Set, t: Tables, d: [u8], mut r: Reader, parts: u64) fails { Bad } {
+    let n = s.channels
+    for c in 0..n {
+        let bits = take(d, mut r, s.bands[c])
+        // The first band is in the lowest bit.
+        let mask: u32 = 0
+        for b in 0..s.bands[c] { mask |= ((bits >> (s.bands[c] - 1 - b).to_u32()) & 1).to_u32() << b.to_u32() }
+        s.predicted[c] = mask
+    }
+    for c in 0..n {
+        for b in 0..s.bands[c] { if (s.predicted[c] >> b.to_u32() & 1) == 1 { s.predictor[32 * c + b] = take(d, mut r, 12).to_u16() } }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+    }
+    for c in 0..n {
+        let book = s.abits_book[c]
+        for b in 0..s.vectors[c] {
+            let a = if book < 5 { t.books.read(d, mut r, ABITS_BOOKS + book).to_u64() } else { take(d, mut r, book - 1) }
+            if a > 26 { fail wrong("a bit allocation that does not exist") }
+            s.abits[32 * c + b] = a.to_u8()
+        }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+    }
+    for c in 0..n {
+        for b in 0..32u64 { s.change[32 * c + b] = 0 }
+        if parts > 1 { for b in 0..s.vectors[c] { if s.abits[32 * c + b] > 0 { s.change[32 * c + b] = t.books.read(d, mut r, TMODE_BOOKS + s.tmode_book[c]).to_u8() } } }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+    }
+    for c in 0..n {
+        let book = s.scale_book[c]
+        let sum: i32 = 0
+        for b in 0..s.vectors[c] {
+            if s.abits[32 * c + b] == 0 { continue }
+            s.scales[2 * (32 * c + b)] = scale(t, d, mut r, book, mut sum)?
+            if s.change[32 * c + b] > 0 { s.scales[2 * (32 * c + b) + 1] = scale(t, d, mut r, book, mut sum)? }
+        }
+        for b in s.vectors[c]..s.bands[c] { s.scales[2 * (32 * c + b)] = scale(t, d, mut r, book, mut sum)? }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+    }
+    let books: [u64; 5] = [0; 5]
+    for c in 0..n {
+        if s.joint[c] == 0 { continue }
+        books[c] = take(d, mut r, 3)
+        if books[c] == 7 { fail wrong("a code book that does not exist") }
+    }
+    for c in 0..n {
+        if s.joint[c] == 0 { continue }
+        let from = s.joint[c] - 1
+        let sum: i32 = 0
+        for b in s.bands[c]..std.num.max(s.bands[from], s.bands[c]) {
+            let v = if books[c] < 5 { t.books.read(d, mut r, SCALE_BOOKS + books[c]) } else { take(d, mut r, books[c] + 1).to_i32() }
+            sum = v + 64
+            if sum < 0 || sum > 128 { fail wrong("a scale factor that does not exist") }
+            s.joint_scales[32 * c + b] = JOINT[sum.to_u64()]
+        }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+    }
+}
+
+/// Four numbers from one code (clause C.3.2). The levels are at most 25 and the code has at most 19 bits.
+@inline(always)
+@overflow(wrap)
+priv fn block(code: u64, levels: u64, mut q: [i32; 8], at: u64) -> bool {
+    let c = code.to_u32()
+    let l = levels.to_u32()
+    let half = (l >> 1).to_i32()
+    for k in 0..4u64 {
+        q[at + k] = (c % l).to_i32() - half
+        c /= l
+    }
+    c == 0
+}
+
+/// Eight samples of one band.
+@inline(always)
+@overflow(wrap)
+fn Set.eight(s: Set, t: Tables, d: [u8], mut r: Reader, c: u64, a: u64, mut q: [i32; 8]) -> bool {
+    if a <= 10 {
+        let k = s.choice[16 * c + a]
+        if k < CHOICES[a] {
+            t.books.read8(d, mut r, FIRST_BOOK[a] + k, mut q)
+            return true
+        }
+        if a <= 7 {
+            let bits = BLOCK_BITS[a]
+            let two = take(d, mut r, 2 * bits)
+            let first = block(two >> bits.to_u32(), BLOCK_LEVELS[a], mut q, 0)
+            return block(two & ((1u64 << bits.to_u32()) - 1), BLOCK_LEVELS[a], mut q, 4) && first
+        }
+    }
+    // Whole numbers with a sign, 5 to 23 bits.
+    let bits = a - 3
+    let down = (64 - bits).to_u32()
+    let i: u64 = 0
+    while i < 8 {
+        let w = peek(d, r)
+        q[i] = (w.to_i64() >> down.to_i64()).to_i32()
+        q[i + 1] = ((w << bits.to_u32()).to_i64() >> down.to_i64()).to_i32()
+        r.at += 2 * bits
+        i += 2
+    }
+    true
+}
+
+/// Clause 5.6, the samples of a subframe that begins at time step `from`; `base` is the first channel's place among the voices.
+@overflow(wrap)
+fn Set.samples(s: Set, t: Tables, d: [u8], mut r: Reader, h: Head, parts: u64, from: u64, base: u64, mut voices: Vec<Voice>, mut tainted: bool) fails { Bad } {
+    let lossless = h.rate_code == 31
+    for p in 0..parts {
+        for c in 0..s.channels {
+            let at = HEAD + from + 8 * p
+            for b in 0..s.vectors[c] {
+                let a = s.abits[32 * c + b].to_u64()
+                let place = ROW * b + at
+                if a == 0 {
+                    vec_zero(mut voices[base + c].x, place)
+                } else if b >= s.bands[c] {
+                    // Sent, but above the active bands: "samples in subbands above nSUBS[ch] are zero".
+                    let q: [i32; 8] = [0; 8]
+                    if !s.eight(t, d, mut r, c, a, mut q) { fail wrong("a block code that does not exist") }
+                    vec_zero(mut voices[base + c].x, place)
+                } else {
+                    let q: [i32; 8] = [0; 8]
+                    if !s.eight(t, d, mut r, c, a, mut q) { fail wrong("a block code that does not exist") }
+                    let change = s.change[32 * c + b].to_u64()
+                    let second = if change > 0 && p >= change { 1u64 } else { 0 }
+                    let step = (if lossless { STEP_LOSSLESS[a] } else { STEP_LOSSY[a] }).to_f32() * 0.0000002384185791015625
+                    let size = s.scales[2 * (32 * c + b) + second]
+                    // The adjusted factor is a whole number again.
+                    if a <= 10 && s.adjust[16 * c + a] != 1.0 { size = std.f32.floor(size * s.adjust[16 * c + a]) }
+                    let f = step * size
+                    whole8(std.simd.i32x8.from_array(q).to_f32() * all(f)).store_slice(mut voices[base + c].x, place)
+                }
+                if (s.predicted[c] >> b.to_u32() & 1) == 1 {
+                    if (voices[base + c].unknown >> b.to_u32() & 1) == 1 { tainted = true }
+                    predict(s.predictor[32 * c + b].to_u64(), mut voices[base + c].x, place, 8)
+                }
+            }
+            if r.over() { fail wrong("the frame ends inside a subframe") }
+        }
+        if (h.checks || p + 1 == parts) && take(d, mut r, 16) != 0xFFFF { fail wrong("the check word behind the samples is wrong") }
+    }
+}
+
+/// Rounds to whole steps of 24 bits, halves up, within their range. The document does not say how to round; this is what ffmpeg does,
+/// found by looking at its output for made-up frames, and the lossless extension needs the same bits from every decoder.
+@inline(always)
+priv fn whole8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let y = x.min(all(8388607.0)).max(all(-8388608.0)) + all(0.5)
+    let cut = y.to_i32().to_f32()
+    // Cutting goes towards zero; below zero that is one too many.
+    std.simd.f32x8.select(cut > y, cut - all(1.0), cut)
+}
+
+@inline(always)
+priv fn vec_zero(mut x: [f32; 4352], at: u64) { all(0.0).store_slice(mut x, at) }
+
+/// Adds what the last four samples let expect (clause C.3.3). The numbers are whole and the sum is rounded to a whole number, so f64
+/// is exact: four products of 14 and 24 bits.
+@inline(never)
+@overflow(wrap)
+fn predict(n: u64, mut x: [f32], at: u64, count: u64) {
+    let c: [f64; 4] = [0.0; 4]
+    for k in 0..4u64 { c[k] = PREDICT[4 * n + k].to_f64() * 0.0001220703125 }
+    let a = x[at - 1].to_f64()
+    let b = x[at - 2].to_f64()
+    let e = x[at - 3].to_f64()
+    let f = x[at - 4].to_f64()
+    for i in at..at + count {
+        // What is expected stays within 24 bits, and so does the sum. This matters for very loud sound only.
+        let v = std.f64.floor(c[0] * a + c[1] * b + c[2] * e + c[3] * f + 0.5)
+        v = x[i].to_f64() + std.f64.min(std.f64.max(v, -8388608.0), 8388607.0)
+        v = std.f64.min(std.f64.max(v, -8388608.0), 8388607.0)
+        f = e
+        e = b
+        b = a
+        a = v
+        x[i] = v.to_f32()
+    }
+}
+
+/// One frame, unpacked, with [[SLACK]] bytes behind it that can be read. The sound goes to `voices` and `low_out`. If the frame is
+/// damaged, everything is forgotten and the frame is silent, but for what the filter still holds.
+///
+/// `sub` is the extension substream behind the frame, or empty.
+pub fn Decoder.run(mut d: Decoder, t: Tables, h: Head, b: [u8], sub: [u8], quiet: bool) fails { Bad } {
+    d.tainted = false
+    d.lack = .None
+    let steps = h.steps / 8 * 8
+    let fault: Option<Bad> = .None
+    let behind: u64 = 0
+    try { behind = d.unpack(t, h, b)? } catch { Bad { why } => { fault = .Some(Bad { why }) } }
+    if fault is .Some(x) {
+        // Silence is what decoding from the start would have here, too.
+        d.silence(t, h, quiet)
+        fail Bad { why: x.why.clone() }
+    }
+    let mixed = Mixed {}
+    if d.more > 0 {
+        try { mixed = d.extend(t, h, b, sub, behind)?.mixed } catch {
+            Bad { why } => {
+                d.lack = .Some(why)
+                d.no_more()
+            }
+        }
+        for c in BASE..BASE + d.more { keep(mut d.voices[c].x, steps) }
+    }
+    if d.layer == .X96 {
+        try { d.double[0].read(t, h, b, behind, d.parts, d.subframes, mut d.tainted)? } catch {
+            Bad { why } => {
+                d.lack = .Some(why)
+                d.double[0].silence()
+            }
+        }
+    }
+    for c in 0..h.channels { keep(mut d.voices[c].x, steps) }
+    d.combine(h, steps)
+    if d.layer == .X96 {
+        d.wide_sound(h, steps, quiet)
+        return
+    }
+    for c in 0..h.channels { synthesis(t.shapes, h.perfect, mut d.voices[c], steps, quiet) }
+    if h.low > 0 { d.low_sound(h, steps) }
+    if d.more > 0 {
+        for c in BASE..BASE + d.more { synthesis(t.shapes, h.perfect, mut d.voices[c], steps, quiet) }
+        if !quiet { d.unmix(h, mixed, d.more) }
+    }
+}
+
+/// The last four samples of every band go in front of the next frame.
+@overflow(wrap)
+priv fn keep(mut x: [f32; 4352], steps: u64) { for b in 0..32u64 { for k in 0..4u64 { x[ROW * b + k] = x[ROW * b + HEAD - 4 + steps + k] } } }
+
+@overflow(wrap)
+priv fn Decoder.unpack(mut d: Decoder, t: Tables, h: Head, b: [u8]) -> u64 fails { Bad } {
+    let r = Reader { at: h.at, end: h.size * 8 }
+    if h.steps % 8 != 0 { fail wrong("a frame that ends inside a subsubframe") }
+    d.subframes = take(b, mut r, 4) + 1
+    d.sets[0].channels = take(b, mut r, 3) + 1
+    if d.sets[0].channels != h.channels { fail wrong("the number of channels does not fit the arrangement") }
+    d.sets[0].read(b, mut r, h.crc)?
+    d.recall(h, 0, h.channels)
+    let at: u64 = 0
+    for k in 0..d.subframes {
+        let parts = take(b, mut r, 2) + 1
+        let rest = take(b, mut r, 3)
+        if rest != 0 { fail wrong("a subframe that ends inside a subsubframe") }
+        if at + 8 * parts > h.steps { fail wrong("more samples than the header says") }
+        d.parts[k] = parts
+        d.sets[0].side(t, b, mut r, parts)?
+        if h.ranges { r.at += 8 }
+        if h.crc { r.at += 16 }
+        d.vectors(0, 0, t, b, mut r, parts, at)
+        if h.low > 0 {
+            let first = 8 + at / 8 * 2 * h.low
+            let count = 2 * h.low * parts
+            for i in 0..count { d.low[first + i] = take(b, mut r, 8).to_u8().to_i8().to_f32() }
+            let n = take(b, mut r, 8)
+            if n > 124 { fail wrong("a scale factor that does not exist") }
+            // The factor counts in sixteenths, and the product is cut: whole steps of 24 bits, as for the subbands.
+            let f = std.f64.floor(SCALE_7[n].to_f64() * 0.56 + 0.5)
+            for i in 0..count { d.low[first + i] = std.f64.clamp(std.f64.floor(d.low[first + i].to_f64() * f * 0.0625), -8388608.0, 8388607.0).to_f32() * FULL_LOW }
+        }
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+        d.sets[0].samples(t, b, mut r, h, parts, at, 0, mut d.voices, mut d.tainted)?
+        d.join(0, 0, parts, at)
+        at += 8 * parts
+    }
+    if at != h.steps { fail wrong("fewer samples than the header says") }
+    // What may stand behind the samples: the time, and further bytes. Extensions begin on a multiple of four bytes.
+    if h.time { r.at += 32 }
+    std.num.min(r.at, r.end)
+}
+
+/// Puts the end of the last frame in front of this one, for channels `base` up to `base` + `count`. `keep` left it at the start of
+/// the rows.
+@overflow(wrap)
+fn Decoder.recall(mut d: Decoder, h: Head, base: u64, count: u64) {
+    for c in base..base + count {
+        for n in 0..32u64 { for k in 0..4u64 { d.voices[c].x[ROW * n + 4 + k] = if h.history { d.voices[c].x[ROW * n + k] } else { 0.0 } } }
+        if !h.history { d.voices[c].unknown = 0 }
+    }
+}
+
+/// The bands of a subframe that are sent as vectors, and silence above them. They have to be read before the samples of the others.
+@overflow(wrap)
+fn Decoder.vectors(mut d: Decoder, which: u64, base: u64, t: Tables, b: [u8], mut r: Reader, parts: u64, at: u64) {
+    for c in 0..d.sets[which].channels {
+        let from = d.sets[which].vectors[c]
+        for n in from..32 { for k in 0..parts { vec_zero(mut d.voices[base + c].x, ROW * n + HEAD + at + 8 * k) } }
+        for n in from..d.sets[which].bands[c] {
+            let v = take(b, mut r, 10)
+            let f = d.sets[which].scales[2 * (32 * c + n)] * 0.0625
+            for k in 0..parts {
+                let q: [i32; 8] = [0; 8]
+                for i in 0..8u64 { q[i] = VECTORS[32 * v + 8 * k + i].to_i32() }
+                whole8(std.simd.i32x8.from_array(q).to_f32() * all(f)).store_slice(mut d.voices[base + c].x, ROW * n + HEAD + at + 8 * k)
+            }
+            if (d.sets[which].predicted[c] >> n.to_u32() & 1) == 1 {
+                if (d.voices[base + c].unknown >> n.to_u32() & 1) == 1 { d.tainted = true }
+                predict(d.sets[which].predictor[32 * c + n].to_u64(), mut d.voices[base + c].x, ROW * n + HEAD + at, 8 * parts)
+            }
+        }
+    }
+}
+
+/// Behind the samples of a subframe: which bands are known again, and joint bands. The scale factors are those of this subframe.
+@overflow(wrap)
+fn Decoder.join(mut d: Decoder, which: u64, base: u64, parts: u64, at: u64) {
+    for c in 0..d.sets[which].channels { d.voices[base + c].unknown = d.voices[base + c].unknown & d.sets[which].predicted[c] }
+    for c in 0..d.sets[which].channels {
+        if d.sets[which].joint[c] == 0 { continue }
+        let from = d.sets[which].joint[c] - 1
+        for n in d.sets[which].bands[c]..std.num.max(d.sets[which].bands[from], d.sets[which].bands[c]) {
+            let f = d.sets[which].joint_scales[32 * c + n]
+            // The next frame may predict from these samples.
+            d.voices[base + c].unknown |= d.voices[base + from].unknown & (1u32 << n.to_u32())
+            for k in 0..parts {
+                let v = whole8(vec(d.voices[base + from].x, ROW * n + HEAD + at + 8 * k) * all(f))
+                v.store_slice(mut d.voices[base + c].x, ROW * n + HEAD + at + 8 * k)
+            }
+        }
+    }
+}
+
+/// Undoes sums and differences (clause C.3.5).
+priv fn Decoder.combine(mut d: Decoder, h: Head, steps: u64) {
+    // The document knows no exception, but ffmpeg leaves the channels as they are when XCH or XXCH is decoded, too. Such an exception is
+    // hardly made up, so it is followed; no stream was found that would show who is right.
+    if d.more > 0 && d.lack is .None { return }
+    if h.mode == 3 || (h.front_sum && h.mode >= 1) {
+        let l: u64 = if h.mode == 5 || h.mode == 7 || h.mode == 9 { 1 } else { 0 }
+        d.apart(l, l + 1, steps)
+    }
+    if h.back_sum && h.mode >= 8 { d.apart(h.channels - 2, h.channels - 1, steps) }
+}
+
+@overflow(wrap)
+priv fn Decoder.apart(mut d: Decoder, l: u64, r: u64, steps: u64) {
+    for b in 0..32u64 {
+        for k in 0..steps / 8 {
+            let at = ROW * b + HEAD + 8 * k
+            let x = vec(d.voices[l].x, at)
+            let y = vec(d.voices[r].x, at)
+            (x + y).store_slice(mut d.voices[l].x, at)
+            (x - y).store_slice(mut d.voices[r].x, at)
+        }
+    }
+    if d.layer == .X96 { d.double[0].apart(l, r, steps) }
+}
+
+/// Interpolates the LFE channel (clause C.3.7).
+@overflow(wrap)
+priv fn Decoder.low_sound(mut d: Decoder, h: Head, steps: u64) {
+    let wide: u64 = if h.low == 1 { 128 } else { 64 }
+    let taps = 512 / wide
+    let count = steps * 32 / wide
+    for n in 0..count {
+        let k: u64 = 0
+        while k < wide {
+            let sum = all(0.0)
+            for j in 0..taps {
+                let f = if wide == 64 { vec(LFE_64, k + j * wide) } else { vec(LFE_128, k + j * wide) }
+                sum = fma(all(d.low[8 + n - j]), f, sum)
+            }
+            sum.store_slice(mut d.low_out, n * wide + k)
+            k += 8
+        }
+    }
+    for k in 0..8u64 { d.low[k] = d.low[count + k] }
+}
+
+/// The sound at twice the rate.
+priv fn Decoder.wide_sound(mut d: Decoder, h: Head, steps: u64, quiet: bool) {
+    for c in 0..h.channels { d.double[0].sound(d.voices[c], c, steps, quiet) }
+    if h.low > 0 {
+        d.low_sound(h, steps)
+        d.double[0].low_sound(d.low_out, steps)
+    }
+}
+
+/// A frame of silence in place of one that cannot be used.
+pub fn Decoder.silence(mut d: Decoder, t: Tables, h: Head, quiet: bool) {
+    d.run_out(t, h, quiet)
+    if h.steps % 8 == 0 { return }
+    // The end of a frame that is no multiple of eight steps was not touched.
+    for i in h.steps / 8 * 256..h.steps * 32 {
+        for c in 0..VOICES { d.voices[c].out[i] = 0.0 }
+        d.low_out[i] = 0.0
+        for x in mut d.double {
+            for k in 2 * i..2 * i + 2 {
+                for v in mut x.voices { v.out[k] = 0.0 }
+                x.low_out[k] = 0.0
+            }
+        }
+    }
+}
+
+/// Lets the filters run empty.
+priv fn Decoder.run_out(mut d: Decoder, t: Tables, h: Head, quiet: bool) {
+    d.tainted = false
+    let steps = h.steps / 8 * 8
+    for c in 0..VOICES {
+        d.voices[c].x = [0.0; 4352]
+        d.voices[c].unknown = 0
+    }
+    for k in 8..72u64 { d.low[k] = 0.0 }
+    if d.layer == .X96 {
+        d.double[0].silence()
+        d.wide_sound(h, steps, quiet)
+        return
+    }
+    for c in BASE..BASE + d.more { synthesis(t.shapes, h.perfect, mut d.voices[c], steps, quiet) }
+    for c in 0..h.channels { synthesis(t.shapes, h.perfect, mut d.voices[c], steps, quiet) }
+    if h.low > 0 { d.low_sound(h, steps) }
+}

@@ -1,0 +1,151 @@
+/// The arithmetic coder of VP8, reading side (RFC 6386, section 7). The arithmetic follows the listings of section 7.3.
+namespace webp
+
+/// `value` holds 8 + `bits` bits that have not been used up yet. Behind the end of the data come zeros.
+@derive(Copy)
+pub struct Bools { value: u64 = 0, range: u64 = 255, bits: i64 = -8, at: u64, end: u64 }
+
+pub fn Bools.new(from: u64, to: u64) -> Bools { Bools { at: from, end: to } }
+
+@inline(always)
+@overflow(wrap)
+priv fn Bools.fill(mut b: Bools, d: [u8]) {
+    if b.at + 8 <= b.end {
+        b.value = (b.value << 48) | (std.bytes.load_u64_le(d, b.at).swap_bytes() >> 16)
+        b.at += 6
+    } else {
+        // A copy, so that `b` itself can stay in registers.
+        let t = b
+        t.fill_end(d)
+        b = t
+    }
+    b.bits += 48
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Bools.fill_end(mut b: Bools, d: [u8]) {
+    for _ in 0..6 {
+        b.value = (b.value << 8) | (if b.at < b.end { d[b.at].to_u64() } else { 0 })
+        b.at += 1
+    }
+}
+
+/// Whether more was read than there is. A coder may leave out up to two bytes of zeros at its end.
+@overflow(wrap)
+pub fn Bools.over(b: Bools) -> bool { b.at > b.end && (b.at - b.end).to_i64() * 8 > b.bits + 8 + 16 }
+
+/// Reads a bool that is 0 with a probability of `prob` / 256.
+@inline(always)
+@overflow(wrap)
+pub fn Bools.bit(mut b: Bools, d: [u8], prob: u8) -> bool {
+    if b.bits < 0 { b.fill(d) }
+    let split = 1 + (((b.range - 1) * prob.to_u64()) >> 8)
+    let big = split << b.bits.to_u64()
+    // Whoever asks jumps on the answer anyway. With a jump here the processor can go on with a guess and does not have to wait for
+    // the numbers.
+    if b.value >= big {
+        b.value -= big
+        b.narrow(b.range - split)
+        return true
+    }
+    b.narrow(split)
+    false
+}
+
+/// Sets the range and brings it back to 128 or more.
+@inline(always)
+@overflow(wrap)
+priv fn Bools.narrow(mut b: Bools, range: u64) {
+    let shift = (std.u32.leading_zeros(range.to_u32()) - 24).to_u64()
+    b.range = range << shift
+    b.bits -= shift.to_i64()
+}
+
+/// Reads `n` bits of even chances, the highest first.
+@overflow(wrap)
+pub fn Bools.literal(mut b: Bools, d: [u8], n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = (v << 1) | (if b.bit(d, 128) { 1 } else { 0 }) }
+    v
+}
+
+pub fn Bools.flag(mut b: Bools, d: [u8]) -> bool { b.bit(d, 128) }
+
+/// Reads a size of `n` bits and then a sign.
+@overflow(wrap)
+pub fn Bools.signed(mut b: Bools, d: [u8], n: u64) -> i64 {
+    let v = b.literal(d, n).to_i64()
+    if b.flag(d) { 0 - v } else { v }
+}
+
+/// The same behind a flag that says whether it is there; else 0.
+pub fn Bools.maybe(mut b: Bools, d: [u8], n: u64) -> i64 { if b.flag(d) { b.signed(d, n) } else { 0 } }
+
+/// Section 13.3: the band of each place, and one more place for the end.
+pub const BANDS: [u8; 17] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7, 0]
+pub const ZIGZAG: [u8; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15]
+
+/// Section 13.2: the probabilities of the bits of large values, by category from 3 on.
+priv const LARGE: [[u8; 12]; 4] = [
+    [173, 148, 140, 0, 0, 0, 0, 0, 0, 0, 0, 0], [176, 155, 140, 135, 0, 0, 0, 0, 0, 0, 0, 0],
+    [180, 157, 141, 134, 130, 0, 0, 0, 0, 0, 0, 0], [254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0],
+]
+
+@inline(always)
+@overflow(wrap)
+priv fn row_of(kind: u64, n: u64, context: u64) -> u64 { kind * 264 + BANDS[n].to_u64() * 33 + context * 11 }
+
+/// Reads the coefficients of one block (section 13.2) to `out` from `to` on, each multiplied with its step. Returns the place
+/// behind the last one, or `first` if there is none. Values are kept in 16 bits, as section 14.1 says.
+@overflow(wrap)
+pub fn Bools.block(mut b: Bools, d: [u8], probs: [u8; 1056], kind: u64, context: u64, first: u64, dc: i32, ac: i32, mut out: [i16], to: u64) -> u64 {
+    let r = b
+    let n = first & 1
+    let p = row_of(kind, n, context)
+    loop {
+        if !r.bit(d, probs[p]) { break }
+        while !r.bit(d, probs[p + 1]) {
+            n += 1
+            if n == 16 {
+                b = r
+                return 16
+            }
+            p = row_of(kind, n, 0)
+        }
+        let v: u64 = 1
+        if r.bit(d, probs[p + 2]) { v = large(mut r, d, probs, p) }
+        let step = if n == 0 { dc } else { ac }
+        // The sign has even chances.
+        let x = if r.bit(d, 128) { 0 - v.to_i32() } else { v.to_i32() }
+        out[to + ZIGZAG[n].to_u64()] = (x * step).to_i16()
+        n += 1
+        if n == 16 { break }
+        p = row_of(kind, n, if v == 1 { 1 } else { 2 })
+    }
+    b = r
+    n
+}
+
+/// A value of 2 or more.
+@inline
+@overflow(wrap)
+priv fn large(mut r: Bools, d: [u8], probs: [u8; 1056], p: u64) -> u64 {
+    if !r.bit(d, probs[p + 3]) {
+        if !r.bit(d, probs[p + 4]) { return 2 }
+        return if r.bit(d, probs[p + 5]) { 4 } else { 3 }
+    }
+    if !r.bit(d, probs[p + 6]) {
+        if !r.bit(d, probs[p + 7]) { return if r.bit(d, 159) { 6 } else { 5 } }
+        let high: u64 = if r.bit(d, 165) { 2 } else { 0 }
+        return 7 + high + (if r.bit(d, 145) { 1 } else { 0 })
+    }
+    let c: u64 = if r.bit(d, probs[p + 8]) { if r.bit(d, probs[p + 10]) { 3 } else { 2 } } else { if r.bit(d, probs[p + 9]) { 1 } else { 0 } }
+    let v: u64 = 0
+    let i: u64 = 0
+    while LARGE[c][i] != 0 {
+        v = (v << 1) | (if r.bit(d, LARGE[c][i]) { 1 } else { 0 })
+        i += 1
+    }
+    v + 3 + (8 << c)
+}

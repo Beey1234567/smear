@@ -1,0 +1,213 @@
+/// Takes noise out of pictures that many others will refer to: the mean of a picture and of its neighbours, each moved to where its parts belong. Noise that is gone
+/// need not be encoded, and what follows from such a picture gets better.
+///
+/// A neighbour counts for each 8 x 8 samples as much as it is alike there: 16 parts when it is equal, less with a growing square error, nothing when it shows
+/// something else.
+///
+/// Calculated without overflow checks: at most seven pictures with 16 parts of 255 each are added up, which stays below 2^15.
+namespace av1enc
+
+pub struct Calm {
+    /// The sums, and for each 8 x 8 samples of luma the sum of the parts.
+    priv sums: [Vec<i16>; 3] = [[], [], []]
+    priv parts: Vec<i16> = []
+    priv line: u64 = 0
+    priv high: u64 = 0
+}
+
+/// Begins with the picture itself.
+@overflow(wrap)
+pub fn Calm.new(f: Fresh, high: u64) -> Calm {
+    let c = Calm { line: f.line, high }
+    for p in 0..3u64 {
+        let n = f.line * high >> if p == 0 { 0u64 } else { 2 }
+        let v = Vec.filled(n + 16, 0i16)
+        let i: u64 = 0
+        while i < n {
+            (wide(std.simd.u8x16.load(f.planes[p], i)) << all(4)).store_slice(mut v, i)
+            i += 16
+        }
+        c.sums[p] = move v
+    }
+    c.parts = Vec.filled(f.line / 8 * (high / 8), 16i16)
+    c
+}
+
+/// Adds a neighbour, whose motion `l` was found in list 0. `noise` is the square error of 64 samples at which a neighbour counts half.
+@overflow(wrap)
+pub fn Calm.add(mut c: Calm, now: Fresh, other: Fresh, l: Look, noise: u32) {
+    let line = c.line
+    let guess = Sheet {}
+    let (wide4, high4) = (line / 16, c.high / 16)
+    for by in 0..high4 {
+        for bx in 0..wide4 {
+            let k = by * wide4 + bx
+            let (x0, y0) = ((bx * 16).to_i64(), (by * 16).to_i64())
+            // Whole samples first, one step around what the small pictures said; nothing outside of the picture.
+            let (left, right, up, down) = (0 - x0, line.to_i64() - 16 - x0, 0 - y0, c.high.to_i64() - 16 - y0)
+            let my = std.num.clamp(2 * l.y[0][k].to_i64(), up, down)
+            let mx = std.num.clamp(2 * l.x[0][k].to_i64(), left, right)
+            let at = by * 16 * line + bx * 16
+            let least = away_16(now.planes[0], at, other.planes[0], (at.to_i64() + my * line.to_i64() + mx).to_u64(), line).to_i32()
+            let around: [i32; 4] = [0; 4]
+            for turn in 0..3u64 {
+                let places: [(i64, i64); 4] = [(my, mx - 1), (my, mx + 1), (my - 1, mx), (my + 1, mx)]
+                let (y, x) = (my, mx)
+                for i in 0..4u64 {
+                    let (py, px) = places[i]
+                    around[i] = 0x00FF_FFFF
+                    if py < up || py > down || px < left || px > right { continue }
+                    around[i] = away_16(now.planes[0], at, other.planes[0], (at.to_i64() + py * line.to_i64() + px).to_u64(), line).to_i32()
+                    if around[i] < least && turn < 2 {
+                        least = around[i]
+                        y = py
+                        x = px
+                    }
+                }
+                if y == my && x == mx { break }
+                my = y
+                mx = x
+            }
+            // Between samples, where the filter finds all it needs.
+            let (fy, fx) = (0i64, 0i64)
+            if mx > left + 3 && mx < right - 4 && my > up + 3 && my < down - 4 {
+                fx = lowest(around[0], least, around[1]).to_i64()
+                fy = lowest(around[2], least, around[3]).to_i64()
+            }
+            let (ty, tx) = (y0 * 8 + my * 8 + fy, x0 * 8 + mx * 8 + fx)
+            predict_any(other.planes[0], ((ty >> 3) * line.to_i64() + (tx >> 3)).to_u64(), line, 16, 16, (2 * (tx & 7)).to_u64(), (2 * (ty & 7)).to_u64(), mut guess)
+            let weights: [i16; 4] = [0; 4]
+            let some = false
+            for i in 0..4u64 {
+                let e = square_8(now.planes[0], at + (i >> 1) * 8 * line + (i & 1) * 8, line, guess, (i >> 1) * 8 * 64 + (i & 1) * 8)
+                weights[i] = weight(e, noise)
+                if weights[i] != 0 { some = true }
+                let q = (by * 2 + (i >> 1)) * (line / 8) + bx * 2 + (i & 1)
+                c.parts[q] = c.parts[q] + weights[i]
+            }
+            if !some { continue }
+            for y in 0..16u64 {
+                let w = low_half(all(weights[(y >> 3) * 2]), all(weights[(y >> 3) * 2 + 1]))
+                let p = at + y * line
+                (std.simd.i16x16.load_slice(c.sums[0], p) + wide(std.simd.u8x16.load(guess.d, y * 64)) * w).store_slice(mut c.sums[0], p)
+            }
+            for d in 1..3u64 {
+                let half = line / 2
+                // In 1/16 samples of chroma; whole ones near the edges.
+                let (cy, cx) = (ty, tx)
+                if cy < 48 || cy > (c.high.to_i64() / 2 - 12) * 16 { cy = cy & ~15 }
+                if cx < 48 || cx > (half.to_i64() - 12) * 16 { cx = cx & ~15 }
+                let place = ((cy >> 4) * half.to_i64() + (cx >> 4)).to_u64()
+                predict_any(other.planes[d], place, half, 8, 8, (cx & 15).to_u64(), (cy & 15).to_u64(), mut guess)
+                for y in 0..8u64 {
+                    let v = [weights[(y >> 2) * 2], weights[(y >> 2) * 2 + 1]]
+                    let p = by * 8 * half + bx * 8 + y * half
+                    for x in 0..8u64 { c.sums[d][p + x] = c.sums[d][p + x] + guess.d[y * 64 + x].to_i16() * v[x >> 2] }
+                }
+            }
+        }
+    }
+}
+
+/// How much a neighbour counts whose square error is `e`: 16 * 2^-(e / noise).
+@inline(always)
+@overflow(wrap)
+priv fn weight(e: u32, noise: u32) -> i16 {
+    let k = e * 4 / noise
+    if k >= 20 { return 0 }
+    let table: [i16; 20] = [16, 13, 11, 10, 8, 7, 6, 5, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1]
+    table[k.to_u64()]
+}
+
+/// The picture that comes out.
+@overflow(wrap)
+pub fn Calm.end(c: Calm) -> Fresh {
+    let f = Fresh { line: c.line }
+    let wide8 = c.line / 8
+    for p in 0..3u64 {
+        let less: u64 = if p == 0 { 0 } else { 1 }
+        let (line, side) = (c.line >> less, 8u64 >> less)
+        let v = Vec.zeroed_u8((line * c.high >> less) + 64)
+        for by in 0..c.high / 8 {
+            for bx in 0..wide8 {
+                let n = c.parts[by * wide8 + bx].to_i32()
+                let at = by * side * line + bx * side
+                if side == 8 {
+                    // Divided by multiplying: sums stay below 2^15. The result can be one too large, which does not matter here.
+                    let by_16 = all((65536 / n + 1).to_u16().to_i16())
+                    let half = all((n / 2).to_i16())
+                    for y in 0..8u64 {
+                        let t: [i16; 16] = [0; 16]
+                        std.simd.i16x8.load_slice(c.sums[p], at + y * line).store_slice(mut t, 0)
+                        let s: [u8; 16] = [0; 16]
+                        pack_16(high_product(std.simd.i16x16.load_slice(t, 0) + half, by_16)).store(mut s, 0)
+                        std.bytes.store_u64_le_slice(mut v, at + y * line, std.bytes.load_u64_le(s, 0))
+                    }
+                } else {
+                    for y in 0..4u64 { for x in 0..4u64 { v[at + y * line + x] = ((c.sums[p][at + y * line + x].to_i32() + n / 2) / n).to_u8() } }
+                }
+            }
+        }
+        f.planes[p] = move v
+    }
+    f
+}
+
+/// The sum of absolute differences of 16 x 16 samples.
+@inline(never)
+@overflow(wrap)
+priv fn away_16(a: [u8], p: u64, b: [u8], q: u64, line: u64) -> u32 {
+    let (s, t) = (a[p..p + 15 * line + 16], b[q..q + 15 * line + 16])
+    let sum: u32 = 0
+    for y in 0..8u64 {
+        sum += apart_32(both(std.simd.u8x16.load(s, 2 * y * line), std.simd.u8x16.load(s, (2 * y + 1) * line)), both(std.simd.u8x16.load(t, 2 * y * line), std.simd.u8x16.load(t, (2 * y + 1) * line)))
+    }
+    sum
+}
+
+/// The square error of 8 x 8 samples.
+@inline(always)
+@overflow(wrap)
+priv fn square_8(a: [u8], p: u64, line: u64, b: Sheet, q: u64) -> u32 {
+    let sum = words(0)
+    let keep = low_half(all(-1), all(0))
+    for y in 0..8u64 {
+        let d = (wide(std.simd.u8x16.load(a, p + y * line)) - wide(std.simd.u8x16.load(b.d, q + y * 64))) & keep
+        sum = sum + std.simd.i16x16.madd(d, d)
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+/// How much noise a picture has: the square error of 64 samples that comes from noise alone. It is taken from second differences in places without edges.
+@overflow(wrap)
+pub fn Fresh.noise(f: Fresh, high: u64) -> u32 {
+    let (sum, count) = (0u64, 0u64)
+    let y: u64 = 8
+    let d: [u8] = f.planes[0]
+    while y + 8 < high {
+        let x: u64 = 8
+        while x + 8 < f.line {
+            let at = y * f.line + x
+            let l = f.line
+            let edge = abs_32(near(d, at - 1) - near(d, at + 1)) + abs_32(near(d, at - l) - near(d, at + l))
+            if edge < 24 {
+                let k = 4 * near(d, at) - 2 * (near(d, at - 1) + near(d, at + 1) + near(d, at - l) + near(d, at + l)) + near(d, at - l - 1) + near(d, at - l + 1) + near(d, at + l - 1) + near(d, at + l + 1)
+                sum += abs_32(k).to_u64()
+                count += 1
+            }
+            x += 7
+        }
+        y += 5
+    }
+    if count < 64 { return 0 }
+    // For normal noise the mean of the absolute values is 6 * 0.798 times its deviation.
+    let mean_64 = sum * 64 / count
+    let deviation_64 = mean_64 * 209 / 1000
+    (deviation_64 * deviation_64 / 64).to_u32()
+}
+
+@inline(always)
+priv fn near(d: [u8], at: u64) -> i32 { d[at].to_i32() }
+
+@inline(always)
+pub fn abs_32(x: i32) -> i32 { if x < 0 { 0 - x } else { x } }

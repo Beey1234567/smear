@@ -1,0 +1,628 @@
+/// The shapes of the bands of a CELT frame: from pulses to lines of energy 1 (RFC 6716, section 4.3.4).
+///
+/// Which symbols come next depends on the numbers here, so all whole-number steps follow the source listing (bands.c, vq.c,
+/// rate.h; copyright notice in tables.blood) with the change of RFC 8251, section 9.
+///
+/// The functions run without overflow checks. Bits are eighths of a bit and at most 81600; angles are at most 16384. Places in
+/// the arrays are a band edge times at most 8, plus a place in the band; a wrong one would still meet the bounds check.
+namespace opus
+
+/// No place: the band has nothing to copy from.
+const NOWHERE: u64 = 0xFFFF_FFFF
+/// Where the lines of the second channel start, and of the copies for folding: first and second channel, then a spare band.
+const RIGHT: u64 = 960
+const COPY_RIGHT: u64 = 800
+const SPARE: u64 = 1600
+
+struct Field {
+    /// The lines, two channels.
+    pub x: [f32; 1928]
+    /// What bands without pulses are filled with.
+    copy: [f32; 1784]
+    /// The lines of the second output, with their energy.
+    pub other: [f32; 968]
+    pulses: [i32; 176]
+    spare: [f32; 184]
+    /// Which short blocks of each band have any sound: first and second channel in turn.
+    pub alive: [u32; 42]
+    pub seed: u32
+    /// Eighths of a bit that are left in the frame.
+    left: i32
+    spread: u64
+    /// The band at hand, and the first one with intensity stereo.
+    band: u64
+    intensity: u64
+}
+
+fn Field.new() -> Field {
+    Field { x: [0.0; 1928], copy: [0.0; 1784], other: [0.0; 968], pulses: [0; 176], spare: [0.0; 184], alive: [0; 42], seed: 0, left: 0, spread: 2, band: 0, intensity: 0 }
+}
+
+@inline(always)
+@overflow(wrap)
+fn dice(seed: u32) -> u32 { 1664525 * seed + 1013904223 }
+
+/// a * b / 2^15, rounded; both have 16 bits.
+@inline(always)
+@overflow(wrap)
+fn part(a: i32, b: i32) -> i32 { (16384 + a.to_i16().to_i32() * b.to_i16().to_i32()) >> 15 }
+
+/// Cosine of `x` / 16384 quarter turns, times 32768 (section 4.3.4.4).
+@overflow(wrap)
+fn exact_cos(x: i32) -> i32 {
+    let y = ((4096 + x * x) >> 13).to_i16().to_i32()
+    1 + ((32767 - y) + part(y, -7651 + part(y, 8277 + part(-626, y)))).to_i16().to_i32()
+}
+
+/// 2048 times the logarithm of side over middle.
+@overflow(wrap)
+fn exact_log_tan(side: i32, middle: i32) -> i32 {
+    let lc = 32 - leading(middle)
+    let ls = 32 - leading(side)
+    let c = middle << (15 - lc)
+    let s = side << (15 - ls)
+    (ls - lc) * 2048 + part(s, part(s, -2597) + 7932) - part(c, part(c, -2597) + 7932)
+}
+
+/// The cost of `q` pulse steps in eighths of a bit; `list` is a place in CACHE_BITS.
+@inline(always)
+@overflow(wrap)
+fn cost(list: u64, q: u64) -> i32 { if q == 0 { 0 } else { CACHE_BITS[list + q].to_i32() + 1 } }
+
+/// Where the costs of a band start; `log` is -1 for half a short block.
+@inline(always)
+@overflow(wrap)
+fn costs_of(band: u64, log: i32) -> u64 { CACHE_AT[(log + 1).to_u64() * BANDS + band].to_u64() }
+
+/// The number of pulse steps that comes closest to `bits`.
+@inline(always)
+@overflow(wrap)
+fn steps_for(list: u64, bits: i32) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = CACHE_BITS[list].to_u64()
+    let b = bits - 1
+    for _ in 0..6 {
+        let mid = (lo + hi + 1) >> 1
+        if CACHE_BITS[list + mid].to_i32() >= b { hi = mid } else { lo = mid }
+    }
+    let low = if lo == 0 { -1 } else { CACHE_BITS[list + lo].to_i32() }
+    if b - low <= CACHE_BITS[list + hi].to_i32() - b { lo } else { hi }
+}
+
+/// Steps of pulses: 1 to 8, then eight for each octave.
+@inline(always)
+@overflow(wrap)
+fn pulses_in(step: u64) -> u64 { if step < 8 { step } else { (8 + (step & 7)) << ((step >> 3) - 1) } }
+
+const HALVES: [i32; 8] = [16384, 17866, 19483, 21247, 23170, 25267, 27554, 30048]
+
+/// Into how many steps the angle between two halves is divided.
+@overflow(wrap)
+fn angle_steps(n: i32, b: i32, offset: i32, cap: i32, stereo: bool) -> i32 {
+    let free = 2 * n - 1 - (if stereo && n == 2 { 1 } else { 0 })
+    let q = std.num.min(std.num.min(b - cap - 32, (b + free * offset) / free), 64)
+    if q < 4 { return 1 }
+    let x = HALVES[(q & 7).to_u64()] >> (14 - (q >> 3))
+    ((x + 1) >> 1) << 1
+}
+
+/// Cosine and sine of x quarter turns, for x from 0 to 1/2.
+@inline(always)
+fn cos_sin(x: f32) -> (f32, f32) {
+    let t = x * 1.5707963267948966
+    let u = t * t
+    (1.0 + u * (-0.5 + u * (0.041666666666 + u * (-0.001388888888 + u * 0.0000248015873))),
+        t * (1.0 + u * (-0.166666666666 + u * (0.008333333333 + u * (-0.000198412698 + u * 0.00000275573192)))))
+}
+
+/// One pass of small rotations over x[at..at + len], forth and back.
+@inline(always)
+@overflow(wrap)
+fn rotate_pass(mut x: [f32], at: u64, len: u64, step: u64, c: f32, s: f32) {
+    if step == 1 {
+        let a = x[at]
+        for i in at..at + len - 1 {
+            let b = x[i + 1]
+            x[i] = c * a - s * b
+            a = c * b + s * a
+        }
+        x[at + len - 1] = a
+        if len < 3 { return }
+        let b = x[at + len - 2]
+        let i = at + len - 2
+        while i > at {
+            i -= 1
+            let d = x[i]
+            x[i + 1] = c * b + s * d
+            b = c * d - s * b
+        }
+        x[at] = b
+        return
+    }
+    if len < step { return }
+    for i in at..at + len - step {
+        let a = x[i]
+        let b = x[i + step]
+        x[i + step] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+    if len < 2 * step + 1 { return }
+    let i = at + len - 2 * step
+    while i > at {
+        i -= 1
+        let a = x[i]
+        let b = x[i + step]
+        x[i + step] = c * b + s * a
+        x[i] = c * a - s * b
+    }
+}
+
+/// Spreads pulses over their neighbours (section 4.3.4.3), or with `forth` gathers them again.
+@inline(never)
+@overflow(wrap)
+fn rotate(mut x: [f32], at: u64, n: u64, forth: bool, blocks: u64, k: u64, spread: u64) {
+    if 2 * k >= n || spread == 0 { return }
+    let factor: u64 = if spread == 1 { 15 } else if spread == 2 { 10 } else { 5 }
+    let gain = n.to_f32() / (n + factor * k).to_f32()
+    let (c, s) = cos_sin(0.5 * gain * gain)
+    let far: u64 = 0
+    if n >= 8 * blocks {
+        far = 1
+        while (far * far + far) * blocks + (blocks >> 2) < n { far += 1 }
+    }
+    let len = n / blocks
+    for b in 0..blocks {
+        let from = at + b * len
+        if forth {
+            rotate_pass(mut x, from, len, 1, c, 0.0 - s)
+            if far > 0 { rotate_pass(mut x, from, len, far, s, 0.0 - c) }
+        } else {
+            if far > 0 { rotate_pass(mut x, from, len, far, s, c) }
+            rotate_pass(mut x, from, len, 1, c, s)
+        }
+    }
+}
+
+/// Scales x[at..at + n] to the length `gain`.
+@inline
+@overflow(wrap)
+fn normalise(mut x: [f32], at: u64, n: u64, gain: f32) {
+    let e: f32 = 0.000000000000001
+    for i in at..at + n { e += x[i] * x[i] }
+    let g = gain / std.f32.sqrt(e)
+    for i in at..at + n { x[i] = x[i] * g }
+}
+
+/// Sums and differences of neighbours, `step` apart.
+@inline
+@overflow(wrap)
+fn haar(mut x: [f32], at: u64, n: u64, step: u64) {
+    let h: f32 = 0.7071067811865476
+    for j in 0..n >> 1 {
+        let p = at + step * 2 * j
+        for i in 0..step {
+            let a = h * x[p + i]
+            let b = h * x[p + step + i]
+            x[p + i] = a + b
+            x[p + step + i] = a - b
+        }
+    }
+}
+
+/// The order of the short blocks when a long one was split: by rising frequency of the change between them.
+const BLOCK_ORDER: [u64; 30] = [1, 0, 3, 0, 2, 1, 7, 0, 4, 3, 6, 1, 5, 2, 15, 0, 8, 7, 12, 3, 11, 4, 14, 1, 9, 6, 13, 2, 10, 5]
+
+/// From lines of `step` blocks in turn to one block after another, of `n` lines each.
+@inline
+@overflow(wrap)
+fn sort_blocks(mut x: [f32], at: u64, n: u64, step: u64, mixed: bool, mut room: [f32; 184]) {
+    for i in 0..step {
+        let to = n * (if mixed { BLOCK_ORDER[step - 2 + i] } else { i })
+        for j in 0..n { room[to + j] = x[at + j * step + i] }
+    }
+    for j in 0..n * step { x[at + j] = room[j] }
+}
+
+/// The way back.
+@inline
+@overflow(wrap)
+fn mix_blocks(mut x: [f32], at: u64, n: u64, step: u64, mixed: bool, mut room: [f32; 184]) {
+    for i in 0..step {
+        let from = n * (if mixed { BLOCK_ORDER[step - 2 + i] } else { i })
+        for j in 0..n { room[j * step + i] = x[at + from + j] }
+    }
+    for j in 0..n * step { x[at + j] = room[j] }
+}
+
+const JOIN_BITS: [u32; 16] = [0, 1, 1, 1, 2, 3, 3, 3, 2, 3, 3, 3, 2, 3, 3, 3]
+const SPLIT_BITS: [u32; 16] = [0, 3, 12, 15, 48, 51, 60, 63, 192, 195, 204, 207, 240, 243, 252, 255]
+
+/// What the angle between two halves says.
+@derive(Copy)
+struct Angle { angle: i32, mid: i32, side: i32, delta: i32, used: i32, flipped: bool }
+
+/// The angle of a split: one symbol, whose probabilities depend on the kind of split.
+@overflow(wrap)
+priv fn read_angle(mut r: Reader, steps: i32, stereo: bool, n: u64, blocks: u64) -> i32 {
+    let q = steps
+    if stereo && n > 2 {
+        let half = q / 2
+        let total = (3 * (half + 1) + half).to_u32()
+        let unit = r.rng / total
+        let f = r.place(unit, total).to_i32()
+        let low = 3 * (half + 1)
+        let x = if f < low { f / 3 } else { half + 1 + f - low }
+        if x <= half { r.take(unit, (3 * x).to_u32(), (3 * x + 3).to_u32(), total) } else { r.take(unit, (x - 1 - half + low).to_u32(), (x - half + low).to_u32(), total) }
+        return x
+    }
+    if blocks > 1 || stereo { return r.even((q + 1).to_u32()).to_i32() }
+    let half = q >> 1
+    let total = (half + 1) * (half + 1)
+    let unit = r.rng / total.to_u32()
+    let f = r.place(unit, total.to_u32()).to_i32()
+    let x: i32 = 0
+    let size: i32 = 0
+    let low: i32 = 0
+    if f < (half * (half + 1)) >> 1 {
+        x = (std.f32.sqrt((8 * f + 1).to_f32()).to_i32() - 1) >> 1
+        size = x + 1
+        low = (x * (x + 1)) >> 1
+    } else {
+        x = (2 * (q + 1) - std.f32.sqrt((8 * (total - f - 1) + 1).to_f32()).to_i32()) >> 1
+        size = q + 1 - x
+        low = total - (((q + 1 - x) * (q + 2 - x)) >> 1)
+    }
+    r.take(unit, low.to_u32(), (low + size).to_u32(), total.to_u32())
+    x
+}
+
+@overflow(wrap)
+priv fn Field.angle(mut f: Field, mut r: Reader, n: u64, b: i32, blocks: u64, log: i32, stereo: bool) -> Angle {
+    let cap = BAND_LOG[f.band] + log * 8
+    let offset = (cap >> 1) - (if stereo && n == 2 { 16 } else { 4 })
+    let q = if stereo && f.band >= f.intensity { 1 } else { angle_steps(n.to_i32(), b, offset, cap, stereo) }
+    let before = r.tell_eighths()
+    let a = Angle { angle: 0, mid: 32767, side: 0, delta: -16384, used: 0, flipped: false }
+    if q != 1 {
+        a.angle = read_angle(mut r, q, stereo, n, blocks) * 16384 / q
+    } else if stereo && b > 16 && f.left > 16 {
+        a.flipped = r.flag(2)
+    }
+    a.used = r.tell_eighths() - before
+    if a.angle == 16384 {
+        a.mid = 0
+        a.side = 32767
+        a.delta = 16384
+    } else if a.angle != 0 {
+        a.mid = exact_cos(a.angle)
+        a.side = exact_cos(16384 - a.angle)
+        a.delta = part((n.to_i32() - 1) << 7, exact_log_tan(a.side, a.mid))
+    }
+    a
+}
+
+/// Decodes `n` lines at `at`, in halves of halves if they have many bits. `from` is the place in `copy` that a part without
+/// pulses is filled from, `fill` says in which blocks there is anything. Returns which blocks have any sound.
+@overflow(wrap)
+fn Field.pieces(mut f: Field, t: Turns, mut r: Reader, at: u64, n: u64, bits: i32, blocks: u64, from: u64, log: i32, gain: f32, fill: u32) -> u32 {
+    let b = bits
+    if log != -1 && n > 2 {
+        let list = costs_of(f.band, log)
+        if b > CACHE_BITS[list + CACHE_BITS[list].to_u64()].to_i32() + 12 {
+            let half = n >> 1
+            let l = log - 1
+            let fl = if blocks == 1 { (fill & 1) | (fill << 1) } else { fill }
+            let bl = (blocks + 1) >> 1
+            let a = f.angle(mut r, half, b, blocks, l, false)
+            b -= a.used
+            let mask = (1u32 << bl.to_u32()) - 1
+            if a.angle == 0 { fl &= mask } else if a.angle == 16384 { fl &= mask << bl.to_u32() }
+            let delta = a.delta
+            // More bits for the quieter of two blocks in time.
+            if blocks > 1 && a.angle & 0x3FFF != 0 {
+                if a.angle > 8192 { delta -= delta >> (4 - l) } else { delta = std.num.min(0, delta + ((half.to_i32() << 3) >> (5 - l))) }
+            }
+            let m = std.num.max(0, std.num.min(b, (b - delta) / 2))
+            let s = b - m
+            f.left -= a.used
+            let from2 = if from == NOWHERE { NOWHERE } else { from + half }
+            let gm = gain * a.mid.to_f32() * 0.000030517578125
+            let gs = gain * a.side.to_f32() * 0.000030517578125
+            let before = f.left
+            let up: u32 = (blocks >> 1).to_u32()
+            if m >= s {
+                let c = f.pieces(t, mut r, at, half, m, bl, from, l, gm, fl)
+                let saved = m - (before - f.left)
+                if saved > 24 && a.angle != 0 { s += saved - 24 }
+                return c | (f.pieces(t, mut r, at + half, half, s, bl, from2, l, gs, fl >> bl.to_u32()) << up)
+            }
+            let c = f.pieces(t, mut r, at + half, half, s, bl, from2, l, gs, fl >> bl.to_u32()) << up
+            let saved = s - (before - f.left)
+            if saved > 24 && a.angle != 16384 { m += saved - 24 }
+            return c | f.pieces(t, mut r, at, half, m, bl, from, l, gm, fl)
+        }
+    }
+    let list = costs_of(f.band, log)
+    let q = steps_for(list, b)
+    let price = cost(list, q)
+    f.left -= price
+    while f.left < 0 && q > 0 {
+        f.left += price
+        q -= 1
+        price = cost(list, q)
+        f.left -= price
+    }
+    if q > 0 { return f.shape(t, mut r, at, n, pulses_in(q), blocks, gain) }
+    f.fold(at, n, blocks, from, gain, fill)
+}
+
+/// A part with `k` pulses.
+@inline(never)
+@overflow(wrap)
+priv fn Field.shape(mut f: Field, t: Turns, mut r: Reader, at: u64, n: u64, k: u64, blocks: u64, gain: f32) -> u32 {
+    let squares = read_vector(mut r, t.ways, n, k, mut f.pulses)
+    let g = gain / std.f32.sqrt(squares.to_f32())
+    for i in 0..n { f.x[at + i] = f.pulses[i].to_f32() * g }
+    rotate(mut f.x, at, n, false, blocks, k, f.spread)
+    if blocks <= 1 { return 1 }
+    let len = n / blocks
+    let alive: u32 = 0
+    for b in 0..blocks {
+        let any: i32 = 0
+        for j in b * len..(b + 1) * len { any |= f.pulses[j] }
+        if any != 0 { alive |= 1u32 << b.to_u32() }
+    }
+    alive
+}
+
+/// A part without pulses: a copy of lower lines, or noise.
+@inline(never)
+@overflow(wrap)
+priv fn Field.fold(mut f: Field, at: u64, n: u64, blocks: u64, from: u64, gain: f32, fill: u32) -> u32 {
+    let mask = (1u32 << blocks.to_u32()) - 1
+    let left = fill & mask
+    if left == 0 {
+        for i in at..at + n { f.x[i] = 0.0 }
+        return 0
+    }
+    let seed = f.seed
+    if from == NOWHERE {
+        for i in at..at + n {
+            seed = dice(seed)
+            f.x[i] = (seed.to_i32() >> 20).to_f32()
+        }
+        left = mask
+    } else {
+        for i in 0..n {
+            seed = dice(seed)
+            f.x[at + i] = f.copy[from + i] + (if seed & 0x8000 != 0 { 0.00390625 } else { -0.00390625 })
+        }
+    }
+    f.seed = seed
+    normalise(mut f.x, at, n, gain)
+    left
+}
+
+/// One channel of a band, or the middle or the side of two. `keep` is where a copy for folding goes; with `room` the lines to
+/// fold from may be changed in a spare place.
+@overflow(wrap)
+fn Field.mono(mut f: Field, t: Turns, mut r: Reader, at: u64, n: u64, bits: i32, blocks: u64, change: i32, low: u64, log: i32, keep: u64, gain: f32, fill: u32, room: bool) -> u32 {
+    if n == 1 {
+        f.sign(mut r, at)
+        if keep != NOWHERE { f.copy[keep] = f.x[at] }
+        return 1
+    }
+    let long = blocks == 1
+    let joins: u64 = if change > 0 { change.to_u64() } else { 0 }
+    let b = blocks
+    let each = n / b
+    let from = low
+    let fl = fill
+    if room && low != NOWHERE && (joins > 0 || (each & 1 == 0 && change < 0) || b > 1) {
+        for i in 0..n { f.copy[SPARE + i] = f.copy[low + i] }
+        from = SPARE
+    }
+    for k in 0..joins {
+        if from != NOWHERE { haar(mut f.copy, from, n >> k, 1u64 << k) }
+        fl = JOIN_BITS[(fl & 15).to_u64()] | (JOIN_BITS[((fl >> 4) & 15).to_u64()] << 2)
+    }
+    b >>= joins
+    each <<= joins
+    let splits: u64 = 0
+    let c = change
+    while each & 1 == 0 && c < 0 {
+        if from != NOWHERE { haar(mut f.copy, from, each, b) }
+        fl |= fl << b.to_u32()
+        b <<= 1
+        each >>= 1
+        splits += 1
+        c += 1
+    }
+    if b > 1 && from != NOWHERE { sort_blocks(mut f.copy, from, each >> joins, b << joins, long, mut f.spare) }
+    let alive = f.pieces(t, mut r, at, n, bits, b, from, log, gain, fl)
+    if b > 1 { mix_blocks(mut f.x, at, each >> joins, b << joins, long, mut f.spare) }
+    for _ in 0..splits {
+        b >>= 1
+        each <<= 1
+        alive |= alive >> b.to_u32()
+        haar(mut f.x, at, each, b)
+    }
+    for k in 0..joins {
+        alive = SPLIT_BITS[(alive & 15).to_u64()]
+        haar(mut f.x, at, n >> k, 1u64 << k)
+    }
+    b <<= joins
+    if keep != NOWHERE {
+        let g = std.f32.sqrt(n.to_f32())
+        for i in 0..n { f.copy[keep + i] = f.x[at + i] * g }
+    }
+    alive & ((1u32 << b.to_u32()) - 1)
+}
+
+/// A band of one line has only a sign.
+@inline
+@overflow(wrap)
+priv fn Field.sign(mut f: Field, mut r: Reader, at: u64) {
+    let minus = false
+    if f.left >= 8 {
+        minus = r.raw(1) == 1
+        f.left -= 8
+    }
+    f.x[at] = if minus { -1.0 } else { 1.0 }
+}
+
+/// Two channels of a band as middle and side.
+@overflow(wrap)
+fn Field.stereo(mut f: Field, t: Turns, mut r: Reader, at: u64, n: u64, bits: i32, blocks: u64, change: i32, low: u64, log: i32, keep: u64, fill: u32) -> u32 {
+    let x = at
+    let y = at + RIGHT
+    if n == 1 {
+        f.sign(mut r, x)
+        f.sign(mut r, y)
+        f.copy[keep] = f.x[x]
+        return 1
+    }
+    let a = f.angle(mut r, n, bits, blocks, log, true)
+    let b = bits - a.used
+    let mask = (1u32 << blocks.to_u32()) - 1
+    let fl = fill
+    if a.angle == 0 { fl &= mask } else if a.angle == 16384 { fl &= mask << blocks.to_u32() }
+    let mid = a.mid.to_f32() * 0.000030517578125
+    let side = a.side.to_f32() * 0.000030517578125
+    let alive: u32 = 0
+    if n == 2 {
+        // The side is at a right angle to the middle, so one bit says all about it.
+        let price: i32 = if a.angle != 0 && a.angle != 16384 { 8 } else { 0 }
+        f.left -= a.used + price
+        let one = if a.angle > 8192 { y } else { x }
+        let two = if a.angle > 8192 { x } else { y }
+        let sign: f32 = if price > 0 && r.raw(1) == 1 { -1.0 } else { 1.0 }
+        alive = f.mono(t, mut r, one, 2, b - price, blocks, change, low, log, keep, 1.0, fill, true)
+        f.x[two] = - sign * f.x[one + 1]
+        f.x[two + 1] = sign * f.x[one]
+        for i in 0..2u64 {
+            let m = mid * f.x[x + i]
+            let s = side * f.x[y + i]
+            f.x[x + i] = m - s
+            f.x[y + i] = m + s
+        }
+    } else {
+        let m = std.num.max(0, std.num.min(b, (b - a.delta) / 2))
+        let s = b - m
+        f.left -= a.used
+        let before = f.left
+        if m >= s {
+            alive = f.mono(t, mut r, x, n, m, blocks, change, low, log, keep, 1.0, fl, true)
+            let saved = m - (before - f.left)
+            if saved > 24 && a.angle != 0 { s += saved - 24 }
+            alive |= f.mono(t, mut r, y, n, s, blocks, change, NOWHERE, log, NOWHERE, side, fl >> blocks.to_u32(), false)
+        } else {
+            alive = f.mono(t, mut r, y, n, s, blocks, change, NOWHERE, log, NOWHERE, side, fl >> blocks.to_u32(), false)
+            let saved = s - (before - f.left)
+            if saved > 24 && a.angle != 16384 { m += saved - 24 }
+            alive |= f.mono(t, mut r, x, n, m, blocks, change, low, log, keep, 1.0, fl, true)
+        }
+        f.merge(at, n, mid)
+    }
+    if a.flipped { for i in y..y + n { f.x[i] = - f.x[i] } }
+    alive
+}
+
+/// From middle and side to left and right, both of length 1.
+@inline(never)
+@overflow(wrap)
+priv fn Field.merge(mut f: Field, at: u64, n: u64, mid: f32) {
+    let both: f32 = 0.0
+    let side: f32 = 0.0
+    for i in at..at + n {
+        let y = f.x[i + RIGHT]
+        both += f.x[i] * y
+        side += y * y
+    }
+    both = both * mid
+    let el = mid * mid + side - 2.0 * both
+    let er = mid * mid + side + 2.0 * both
+    if er < 0.0006 || el < 0.0006 {
+        for i in at..at + n { f.x[i + RIGHT] = f.x[i] }
+        return
+    }
+    let gl = 1.0 / std.f32.sqrt(el)
+    let gr = 1.0 / std.f32.sqrt(er)
+    for i in at..at + n {
+        let l = mid * f.x[i]
+        let s = f.x[i + RIGHT]
+        f.x[i] = gl * (l - s)
+        f.x[i + RIGHT] = gr * (l + s)
+    }
+}
+
+/// Decodes the shapes of all bands from `start` to `end`. `total` are the eighths of a bit in the frame that may be used.
+@overflow(wrap)
+fn Field.read_all(mut f: Field, t: Turns, mut r: Reader, start: u64, end: u64, two: bool, s: Share, short: bool, spread: u64, dual_stereo: bool, intensity: u64, change: [i32; 21], total: i32, log: u64) {
+    let blocks: u64 = if short { 1u64 << log } else { 1 }
+    f.spread = spread
+    f.intensity = intensity
+    let balance = s.balance
+    let source: u64 = 0
+    let fresh = true
+    let dual = dual_stereo
+    let first = BAND_EDGES[start] << log
+    for i in start..end {
+        f.band = i
+        let at = BAND_EDGES[i] << log
+        let n = (BAND_EDGES[i + 1] << log) - at
+        let before = r.tell_eighths()
+        if i != start { balance -= before }
+        f.left = total - before - 1
+        let b: i32 = 0
+        if i < s.coded {
+            let more = balance / std.num.min(3, (s.coded - i).to_i32())
+            b = std.num.max(0, std.num.min(16383, std.num.min(f.left + 1, s.bits[i] + more)))
+        }
+        if (at - first >= n || i == start + 1) && (fresh || source == 0) { source = i }
+        if i == start + 1 {
+            // The second band may be wider than the first; then parts of the first are used twice (RFC 8251, section 9).
+            let n1 = at - first
+            for k in 0..std.num.max(n, n1) - n1 {
+                f.copy[at + k] = f.copy[at - (n - n1) + k]
+                if two { f.copy[COPY_RIGHT + at + k] = f.copy[COPY_RIGHT + at - (n - n1) + k] }
+            }
+        }
+        let low = NOWHERE
+        let xa: u32 = 0
+        let ya: u32 = 0
+        if source != 0 && (spread != 3 || blocks > 1 || change[i] < 0) {
+            let top = BAND_EDGES[source] << log
+            low = if top >= first + n { top - n } else { first }
+            let k = source - 1
+            while BAND_EDGES[k] << log > low { k -= 1 }
+            let stop = source
+            while stop < i && BAND_EDGES[stop] << log < low + n { stop += 1 }
+            for j in k..stop {
+                xa |= f.alive[2 * j]
+                ya |= f.alive[2 * j + 1]
+            }
+        } else {
+            xa = (1u32 << blocks.to_u32()) - 1
+            ya = xa
+        }
+        if dual && i == intensity {
+            dual = false
+            for j in first..at { f.copy[j] = 0.5 * (f.copy[j] + f.copy[COPY_RIGHT + j]) }
+        }
+        if dual {
+            xa = f.mono(t, mut r, at, n, b / 2, blocks, change[i], low, log.to_i32(), at, 1.0, xa, true)
+            ya = f.mono(t, mut r, RIGHT + at, n, b / 2, blocks, change[i], if low == NOWHERE { NOWHERE } else { COPY_RIGHT + low }, log.to_i32(), COPY_RIGHT + at, 1.0, ya, true)
+        } else if two {
+            xa = f.stereo(t, mut r, at, n, b, blocks, change[i], low, log.to_i32(), at, xa | ya)
+            ya = xa
+        } else {
+            xa = f.mono(t, mut r, at, n, b, blocks, change[i], low, log.to_i32(), at, 1.0, xa | ya, true)
+            ya = xa
+        }
+        f.alive[2 * i] = xa & 255
+        f.alive[2 * i + 1] = ya & 255
+        balance += s.bits[i] + before
+        fresh = b > (n.to_i32() << 3)
+    }
+}

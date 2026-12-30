@@ -1,0 +1,16 @@
+namespace dropin
+
+test "QuickTime ProRes HQ accepts explicit 10-bit 422 and rejects other formats" {
+    let c = Command.read(["-i", "in.mp4", "-c:v", "prores_ks", "-profile:v", "3", "-c:a", "pcm_s16le", "out.mov"])?
+    assert asks_prores(c.outputs[0])
+    assert prores_options(mut c.outputs[0])?
+    assert c.leftover() is .None
+    let video = Command.read(["-i", "in.mp4", "-c:v", "prores_ks", "-profile:v", "hq", "-pix_fmt", "yuv422p10le", "-an", "out.mov"])?
+    assert !prores_options(mut video.outputs[0])?
+    assert video.outputs[0].is_on("an")
+    assert video.leftover() is .None
+    for args in [["2", "pcm_s16le", "yuv422p10le"], ["hq", "aac", "yuv422p10le"], ["3", "pcm_s16le", "yuv420p"]] {
+        let other = Command.read(["-i", "in.mp4", "-c:v", "prores_ks", "-profile:v", args[0].clone(), "-c:a", args[1].clone(), "-pix_fmt", args[2].clone(), "out.mov"])?
+        assert (try prores_options(mut other.outputs[0])).is_err()
+    }
+}

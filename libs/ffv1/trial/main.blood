@@ -1,0 +1,86 @@
+/// Times encoder and both decoders on one core with frames in memory: FILE WIDTH HEIGHT BITS SX SY COLUMNS ROWS [OUT.mkv].
+namespace ffv1.trial
+
+priv fn go(a: Vec<str>) needs { std.sys.Host } fails { ffv1.Bad, std.sys.IoError, std.Malformed, std.Overflow } {
+    let n: Vec<u64> = []
+    for i in 1..8u64 { n.push(std.num.parse_u64(a[i])?) }
+    let p = ffv1.Picture { width: n[0], height: n[1], bits: n[2], sx: n[3], sy: n[4] }
+    let px = std.sys.Fs.read(a[0])?
+    let size = p.bytes()
+    let frames = px.len() / size
+    let e = ffv1.Encoder.new(p, n[5], n[6])
+    let record = ffv1.write_record(p, n[5], n[6])
+    let all: Vec<u8> = []
+    let ends: Vec<u64> = [0]
+    let t0 = std.perf.now_ns()
+    for f in 0..frames {
+        e.frame(px[f * size..(f + 1) * size], mut all)?
+        ends.push(all.len())
+    }
+    let t1 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("encode ms ${(t1 - t0) / 1000000} bytes ${all.len()} frames $frames")
+    if a.len() > 8 {
+        let fd = std.sys.Fs.open(a[8], .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let w = ffv1.Writer.start(p, ffv1.Rate { over: 25, under: 1 }, record)
+        for f in 0..frames { w.frame(fd, all[ends[f]..ends[f + 1]])? }
+        w.finish(fd)?
+    }
+    let rec = ffv1.read_record(record, p.width, p.height)?
+    let out = Vec.zeroed_u8(size)
+    for kind in 0..2u64 {
+        let lanes = ffv1.Lanes.new(rec)
+        let plain = ffv1.Plain.new(p.width)
+        let good = true
+        let spent: u64 = 0
+        for f in 0..frames {
+            let s = std.perf.now_ns()
+            let k = ffv1.read_packet(rec, all, ends[f], ends[f + 1])?
+            if kind == 0 {
+                let i: u64 = 0
+                while i < k.slices.len() {
+                    let jobs: Vec<ffv1.Job> = []
+                    for j in i..std.num.min<u64>(i + 8, k.slices.len()) {
+                        if !ffv1.sound(all, k.slices[j]) { fail ffv1.Bad { why: "checksum" } }
+                        jobs.push(ffv1.Job { slice: k.slices[j], frame: 0, fresh: true, rest: false })
+                    }
+                    let bad = lanes.decode(rec, all, jobs, mut out)
+                    if bad != 0 { fail ffv1.Bad { why: "lanes: frame $f slice $i bits $bad" } }
+                    i += 8
+                }
+            } else {
+                for s in k.slices { plain.slice(rec, all, s, true, ffv1.areas(p, n[5], n[6], s.cell, 0), mut out)? }
+            }
+            spent += std.perf.now_ns() - s
+            if out[..] != px[f * size..(f + 1) * size] {
+                good = false
+                for i in 0..size {
+                    if out[i] != px[f * size + i] {
+                        std.sys.Stdio.eprintln("decoder $kind: frame $f differs first at byte $i")
+                        break
+                    }
+                }
+                break
+            }
+        }
+        std.sys.Stdio.eprintln("decoder $kind ms ${spent / 1000000} exact $good")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            go(std.os.args())?
+            0
+        } catch {
+            ffv1.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            _ => {
+                std.sys.Stdio.eprintln("cannot read the input")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,338 @@
+/// Tests without any device: every answer is made up here, right ones and wrong ones.
+namespace capture
+
+/// Numbers that look random and are the same every time.
+@overflow(wrap)
+priv fn dice(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+priv fn noise(n: u64, mut seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(dice(mut seed).to_u8()) }
+    v
+}
+
+test "pixels of a screen become what the formula says, at every width" {
+    let seed: u64 = 1
+    for hd in [true, false] {
+        let m = Mixer.of(hd)
+        for width in [2u64, 16, 30, 32, 34, 62, 64, 98, 130] {
+            let (a, b) = (noise(width * 4, mut seed), noise(width * 4, mut seed))
+            // The last pixels are as bright and as dark as they can be.
+            for i in 0..3u64 {
+                a[i] = 255
+                b[i] = 255
+            }
+            let out: Vec<u8> = Vec.zeroed_u8(width * 3)
+            m.rows(a, b, width, mut out, Place.of(width, 2, 0))
+            for x in 0..width {
+                assert out[x].to_i64() == m.luma_of(a[4 * x].to_i64(), a[4 * x + 1].to_i64(), a[4 * x + 2].to_i64())
+                assert out[width + x].to_i64() == m.luma_of(b[4 * x].to_i64(), b[4 * x + 1].to_i64(), b[4 * x + 2].to_i64())
+            }
+            for x in 0..width / 2 {
+                let sum: [i64; 3] = [0; 3]
+                for c in 0..3u64 { sum[c] = a[8 * x + c].to_i64() + a[8 * x + 4 + c].to_i64() + b[8 * x + c].to_i64() + b[8 * x + 4 + c].to_i64() }
+                let (cb, cr) = m.tint_of(sum[0], sum[1], sum[2])
+                assert out[2 * width + x].to_i64() == cb
+                assert out[2 * width + width / 2 + x].to_i64() == cr
+            }
+        }
+    }
+}
+
+test "grey stays grey, black is 16 and white 235, and the formula is that of the standard" {
+    for (hd, kr, kb) in [(true, 0.2126f64, 0.0722f64), (false, 0.299, 0.114)] {
+        let m = Mixer.of(hd)
+        assert m.luma_of(0, 0, 0) == 16 && m.luma_of(255, 255, 255) == 235
+        for v in 0..256i64 { assert m.tint_of(4 * v, 4 * v, 4 * v) == (128, 128) }
+        let far: f64 = 0.0
+        for r in 0..18i64 {
+            for g in 0..18i64 {
+                for b in 0..18i64 {
+                    let (x, y, z) = ((r * 15).to_f64(), (g * 15).to_f64(), (b * 15).to_f64())
+                    let light = kr * x + (1.0 - kr - kb) * y + kb * z
+                    far = std.f64.max(far, (m.luma_of(b * 15, g * 15, r * 15).to_f64() - (16.0 + light * 219.0 / 255.0)).abs())
+                    let (cb, cr) = m.tint_of(b * 60, g * 60, r * 60)
+                    far = std.f64.max(far, (cb.to_f64() - (128.0 + (z - light) / (2.0 * (1.0 - kb)) * 224.0 / 255.0)).abs())
+                    far = std.f64.max(far, (cr.to_f64() - (128.0 + (x - light) / (2.0 * (1.0 - kr)) * 224.0 / 255.0)).abs())
+                }
+            }
+        }
+        assert far < 0.52
+    }
+}
+
+test "pictures of a camera in all kinds hold the same samples" {
+    let seed: u64 = 5
+    let (w, h, line): (u64, u64, u64) = (34, 18, 48)
+    let m = Mixer.of(false)
+    // What every kind must give: luma, and colours that are the same in two rows, so that averaging changes nothing.
+    let want = noise(w * h * 3 / 2, mut seed)
+    let (cb, cr) = (w * h, w * h * 5 / 4)
+    for k in [Kind.Yu12, .Yv12, .Nv12, .Nv21, .Yuyv, .Uyvy, .Grey] {
+        let far = if k == .Yuyv || k == .Uyvy { 2 * line } else { line }
+        let d = noise(k.size(far, h), mut seed)
+        for y in 0..h {
+            for x in 0..w {
+                let at = match k { .Yuyv => 2 * x, .Uyvy => 2 * x + 1, _ => x }
+                d[y * far + at] = want[y * w + x]
+            }
+        }
+        for y in 0..h / 2 {
+            for x in 0..w / 2 {
+                let (u, v) = (want[cb + y * (w / 2) + x], want[cr + y * (w / 2) + x])
+                match k {
+                    .Yu12 | .Yv12 => {
+                        let (a, b) = (line * h + y * line / 2 + x, line * h * 5 / 4 + y * line / 2 + x)
+                        d[if k == .Yu12 { a } else { b }] = u
+                        d[if k == .Yu12 { b } else { a }] = v
+                    }
+                    .Nv12 | .Nv21 => {
+                        d[line * (h + y) + 2 * x + (if k == .Nv12 { 0 } else { 1 })] = u
+                        d[line * (h + y) + 2 * x + (if k == .Nv12 { 1 } else { 0 })] = v
+                    }
+                    _ => for r in 0..2u64 {
+                        if k != .Grey {
+                            d[(2 * y + r) * far + 4 * x + (if k == .Yuyv { 1 } else { 0 })] = u
+                            d[(2 * y + r) * far + 4 * x + (if k == .Yuyv { 3 } else { 2 })] = v
+                        }
+                    }
+                }
+            }
+        }
+        let out: Vec<u8> = Vec.zeroed_u8(w * h * 3 / 2)
+        k.convert(m, d, far, w, h, mut out)?
+        for i in 0..(if k == .Grey { w * h } else { want.len() }) { assert out[i] == want[i] }
+        // One byte too few, or rows that are too short, are refused.
+        assert (try k.convert(m, d[0..d.len() - 1], far, w, h, mut out)) is .Err(_)
+        assert (try k.convert(m, d, k.row(w) - 1, w, h, mut out)) is .Err(_)
+    }
+}
+
+test "a JPEG image comes back as planar 4:2:0, and a wrong size or damage is refused" {
+    let (w, h): (u64, u64) = (48, 32)
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { for v in [x * 4, y * 6, 90] { px.push(v.to_u8()) } } }
+    for way in [jpeg.Subsampling.S420, .S444] {
+        let m = jpeg.Maker.new(jpeg.Options { shape: jpeg.Shape { w, h, format: .Rgb24 }, quality: 95, subsampling: way })
+        let d = m.make(px).to_vec()
+        let out: Vec<u8> = Vec.zeroed_u8(w * h * 3 / 2)
+        unpack(d, w, h, mut out)?
+        for y in 1..h - 1 {
+            for x in 1..w - 1 {
+                let light = 0.299 * (x * 4).to_f64() + 0.587 * (y * 6).to_f64() + 0.114 * 90.0
+                assert (out[y * w + x].to_f64() - light).abs() < 6.0
+            }
+        }
+        assert (try unpack(d, w, h - 2, mut out)) is .Err(_)
+        out = Vec.zeroed_u8(w * h * 3 / 2)
+        for n in 0..d.len() { let _ = try unpack(d[0..n], w, h, mut out) }
+        let seed: u64 = 9
+        for _ in 0..300 {
+            let e = d.clone()
+            for _ in 0..3 { e[dice(mut seed) % d.len()] = dice(mut seed).to_u8() }
+            let _ = try unpack(e, w, h, mut out)
+        }
+    }
+}
+
+test "a steady source loses nothing, wherever its pictures fall between the times of the file" {
+    let seed: u64 = 3
+    for phase in 0..17u64 {
+        let p = Pace { rate: 60, per: 1, start: 1_000_000_000 }
+        let last: u64 = 0
+        let empty: u64 = 0
+        for n in 0..2000u64 {
+            // Each picture up to 6 ms late.
+            let now = 1_000_000_000 + phase * 1_000_000 + n * 1_000_000_000 / 60 + dice(mut seed) % 6_000_000
+            let .Some(f) = p.take(now) else { fail Bad { why: "picture $n of phase $phase was left out" } }
+            if n > 0 { empty += f - last - 1 }
+            let shown = p.time_of(f)
+            assert shown < now + 16_700_000 && now < shown + 34_000_000
+            last = f
+        }
+        // At first the pictures may have to find their place.
+        assert empty <= 1
+    }
+}
+
+test "faster sources are thinned out, pauses leave times empty, and big numbers work" {
+    let p = Pace { rate: 30000, per: 1001, start: 0 }
+    let taken: u64 = 0
+    for n in 0..1440u64 { if p.take(n * 1_000_000_000 / 144) is .Some(_) { taken += 1 } }
+    assert taken >= 299 && taken <= 301
+    let before = p.next
+    let .Some(f) = p.take(20_000_000_000) else { fail Bad { why: "nothing after a pause" } }
+    assert f == 599 && f > before
+    for x in [Pace { rate: 1000, per: 1, start: 0 }, Pace { rate: 1, per: 1000, start: 0 }, Pace { rate: 65535, per: 65534, start: 0 }] {
+        for t in [0u64, 1, 999_999_999, 3_600_000_000_000, 1 << 62] {
+            let f = x.frame_at(t)
+            assert x.time_of(f) <= t + 2000 && x.time_of(f + 1) + 2000 >= t
+        }
+    }
+    for (rate, per) in [(10_000_000u64, 333_333u64), (30000, 1001), (60, 1), (120, 2), (4_294_967_295, 4_294_967_294), (1, 65535)] {
+        let (a, b) = simple_rate(rate, per)
+        assert a > 0 && b > 0 && a < 65536 && b < 65536
+        assert (a.to_f64() / b.to_f64() - rate.to_f64() / per.to_f64()).abs() < 0.0001
+    }
+    assert simple_rate(120, 2) == (60, 1) && simple_rate(30000, 1001) == (30000, 1001) && simple_rate(10_000_000, 333_333) == (30, 1)
+}
+
+/// Sound of a device whose clock runs `ppm` parts in a million too fast, in pieces of 10 ms with times that are off by up to `shake` ns.
+/// Returns the samples, and the largest distance in seconds of a click from its time after the first ten seconds.
+priv fn play(rate: u64, ppm: f64, seconds: u64, shake: u64, mut s: Strand) -> (Vec<f32>, f64) {
+    let seed: u64 = 11
+    let real = rate.to_f64() * (1.0 + ppm / 1.0e6)
+    let piece = rate / 100
+    let lists: Vec<Vec<f32>> = [[]]
+    let n: u64 = 0
+    while n.to_f64() < real * seconds.to_f64() {
+        let x: Vec<f32> = []
+        for i in n..n + piece {
+            // A bump of 2 ms at every whole second.
+            let t = i.to_f64() / real
+            let u = t - (t + 0.5).floor()
+            x.push(if u.abs() < 0.001 { (1.0 - u.abs() / 0.001).to_f32() } else { 0.0 })
+        }
+        n += piece
+        let end = (n.to_f64() / real * 1.0e9).to_u64() + dice(mut seed) % (shake + 1) + 5_000_000_000
+        s.feed(x, end, mut lists)
+    }
+    let far: f64 = 0.0
+    let y = lists[0].clone()
+    for k in 10..seconds - 1 {
+        let (best, at): (f32, u64) = (0.0, 0)
+        for i in k * rate - rate / 5..k * rate + rate / 5 {
+            if y[i] > best {
+                best = y[i]
+                at = i
+            }
+        }
+        far = std.f64.max(far, ((at.to_f64() - (k * rate).to_f64()) / rate.to_f64()).abs())
+        assert best > 0.8
+    }
+    (move y, far)
+}
+
+test "a device whose clock is wrong stays with the pictures, and one that is right is left alone" {
+    for ppm in [0.0f64, 50.0, -50.0, 300.0, -300.0] {
+        let s = Strand.new(8000, 1, 5_000_000_000)
+        let (_, far) = play(8000, ppm, 240, 3_000_000, mut s)
+        assert far < 0.009
+        assert s.filled == 0 || s.filled < 40
+        assert s.dropped == 0
+    }
+    // The samples of a good clock are the same, bit for bit.
+    let s = Strand.new(8000, 1, 0)
+    let seed: u64 = 1
+    let all: Vec<f32> = []
+    let lists: Vec<Vec<f32>> = [[]]
+    for k in 0..2000u64 {
+        let x: Vec<f32> = []
+        for _ in 0..80 { x.push((dice(mut seed) % 2001).to_f32() / 1000.0 - 1.0) }
+        all.append_copy(x)
+        s.feed(x, (k + 1) * 10_000_000 + dice(mut seed) % 1_000_000, mut lists)
+    }
+    let shift: u64 = s.filled
+    assert shift < 9
+    for i in 0..lists[0].len() - shift { assert lists[0][i + shift] == all[i] }
+    s.end(160_000, mut lists)
+    assert lists[0].len() == 160_000
+}
+
+test "holes in the sound become silence of the right length, and early or strange samples do no harm" {
+    let s = Strand.new(8000, 2, 1_000_000_000)
+    let lists: Vec<Vec<f32>> = [[], []]
+    let ones: Vec<f32> = Vec.filled(160, 0.5)
+    // Everything before the start is left out.
+    for k in 0..100u64 { s.feed(ones, 10_000_000 * (k + 1), mut lists) }
+    assert lists[0].len() == 0 && s.made == 0
+    for k in 100..200u64 { s.feed(ones, 10_000_000 * (k + 1), mut lists) }
+    // Half a second of nothing, noticed on the way or not.
+    for k in 0..5u64 { s.idle(2_000_000_000 + 100_000_000 * k, 200_000_000, mut lists) }
+    for k in 250..400u64 { s.feed(ones, 10_000_000 * (k + 1), mut lists) }
+    s.end(24_000, mut lists)
+    assert lists[0].len() == 24_000 && lists[1].len() == 24_000
+    let silent: u64 = 0
+    for x in lists[1] { if x.abs() < 0.01 { silent += 1 } }
+    assert silent > 3950 && silent < 4050
+    assert lists[0][7900] == 0.5 && lists[0][10_000].abs() < 0.01 && lists[0][12_100] == 0.5
+    // Not numbers, and far too large ones.
+    let t = Strand.new(8000, 2, 0)
+    let odd: Vec<f32> = Vec.filled(160, std.f32.INFINITY)
+    for i in 0..80u64 { odd[2 * i] = std.f32.INFINITY - std.f32.INFINITY }
+    let more: Vec<Vec<f32>> = [[], []]
+    t.feed(odd, 10_000_000, mut more)
+    t.end(80, mut more)
+    for i in 0..60u64 { assert more[0][i] == 0.0 && more[1][i] == 8.0 }
+}
+
+test "a wrong time at the very start is put right within a second" {
+    for wrong in [40_000_000u64, 130_000_000] {
+        let s = Strand.new(8000, 1, 0)
+        let lists: Vec<Vec<f32>> = [[]]
+        let n: u64 = 0
+        for k in 0..400u64 {
+            let x: Vec<f32> = []
+            for _ in 0..80 {
+                x.push(if n % 8000 == 4000 { 1.0 } else { 0.0 })
+                n += 1
+            }
+            s.feed(x, (k + 1) * 10_000_000 + (if k < 15 { wrong } else { 0 }), mut lists)
+        }
+        for second in 1..3u64 { assert lists[0][second * 8000 + 4000] > 0.9 }
+    }
+}
+
+test "a frame begins at its time and not one ns earlier, at every rate and after days" {
+    let rates: Vec<(u64, u64)> = [(24, 1), (25, 1), (30, 1), (50, 1), (60, 1), (120, 1), (144, 1), (240, 1), (1000, 1), (1, 1000), (24000, 1001), (30000, 1001), (60000, 1001), (65535, 65534), (65534, 65535), (65535, 1), (1, 65535), (65521, 66)]
+    let seed: u64 = 21
+    // Whatever a camera or a command line may name.
+    for _ in 0..3000 { rates.push(simple_rate(dice(mut seed) % (1 << 32) + 1, dice(mut seed) % (1u64 << (1 + dice(mut seed) % 32)) + 1)) }
+    for (rate, per) in rates {
+        assert rate < 65536 && per < 65536
+        for start in [0u64, 11_452_074_486_995, 1u64 << 60] {
+            let p = Pace { rate, per, start }
+            let day = 86400 * rate / per
+            // The first frames, those around whole periods, and any within ten days.
+            for i in 0..200u64 {
+                let n = if i < 40 { i } else if i < 100 { (dice(mut seed) % (day / rate + 2)) * rate + i - 40 } else { dice(mut seed) * 4096 % (10 * day + 10) }
+                let t = p.time_of(n)
+                assert p.frame_at(t) == n
+                if n > 0 { assert p.frame_at(t - 1) == n - 1 }
+                // Within one ns of the exact time.
+                assert t >= start
+            }
+        }
+    }
+}
+
+test "a day of pictures taken exactly when the next one may be, one ns before and one after" {
+    for (rate, per) in [(24u64, 1u64), (25, 1), (30000, 1001), (50, 1), (60, 1), (60000, 1001), (144, 1)] {
+        let start = 13_705_273_686_312u64
+        for after in 0..2u64 {
+            let p = Pace { rate, per, start }
+            let last = 86400 * rate / per
+            assert p.take(start) is .Some(0)
+            for n in 1..last {
+                let open = p.open()
+                // Too early: no number, and nothing has changed. (Before the start nothing is too early.)
+                if n > 1 && p.take(open - 1) is .Some(_) { fail Bad { why: "$rate/$per: frame $n came too early" } }
+                assert p.next == n
+                let .Some(f) = p.take(open + after) else { fail Bad { why: "$rate/$per: frame $n was not given at its time" } }
+                assert f == n
+            }
+        }
+    }
+}
+
+test "a clock that stands still or jumps gives no number twice and none too early" {
+    let p = Pace { rate: 60, per: 1, start: 0 }
+    let taken: Vec<u64> = []
+    for now in [5_000_000_000u64, 5_000_000_000, 5_000_000_000, 5_000_000_000, 4_000_000_000, 0, 5_016_666_667, 65_000_000_000, 65_000_000_000, 65_000_000_000] {
+        if p.take(now) is .Some(f) { taken.push(f) }
+    }
+    assert taken == [300, 301, 302, 3900, 3901]
+}

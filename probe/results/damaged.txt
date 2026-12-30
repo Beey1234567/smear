@@ -1,0 +1,7 @@
+different: subs.mp4 352500:00>04 352928:00>02 29.mp4
+    b't_pts=0|start_time=0.000000|duration_ts=5000000|duration=5.000000|bit_rate=32|max_bit_rate=N/A|bits_' / ffprobe b't_pts=0|start_time=0.000000|duration_ts=8000000|duration=8.000000|bit_rate=N/A|max_bit_rate=N/A|bits' (status 0 and 0)
+different: turned.mp4 165047:03>02 164605:00>d2 165367:75>71 165287:20>02 888.mp4
+    b'streams.stream.0.profile="Main"' / ffprobe b'streams.stream.0.profile="unknown"' (status 0 and 0)
+different: late.mp4 345745:03>29 1396.mp4
+    b'C / MPEG-4 AVC / MPEG-4 part 10|profile=High|codec_type=video|codec_tag_string=avc1|codec_tag=0x3163' / ffprobe b'C / MPEG-4 AVC / MPEG-4 part 10|profile=unknown|codec_type=video|codec_tag_string=avc1|codec_tag=0x3' (status 0 and 0)
+{'same': 440, 'handed over': 1057, 'different': 3}

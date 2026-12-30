@@ -1,0 +1,122 @@
+/// Where the packets of a file are: the same list for Ogg and for Matroska.
+namespace opus
+
+/// More packets than this are refused: 44 hours of 20 ms.
+pub const MOST_PACKETS: u64 = 8000000
+/// The longest packet that can be right: 48 frames of 1275 bytes and their lengths.
+pub const MOST_PACKET: u64 = 61298
+
+/// A packet or a piece of one, or a gap where packets are missing.
+@derive(Copy)
+pub struct Piece {
+    pub at: u64
+    pub len: u32
+    /// Samples at 48 kHz of the packet that starts here, or of the gap. 0 for a packet that cannot be right.
+    pub samples: u16
+    /// The packet goes on in the next piece.
+    pub more: bool = false
+    /// The packet that starts here has a frame of one byte at most, for which the decoder makes something up, or it may have one.
+    pub rests: bool = false
+}
+
+/// Whether this is a gap and not a packet. It has no place in the file, and no packet stands at the very start of one. There can be
+/// millions of pieces, so that a mark of its own would count.
+@inline(always)
+fn Piece.gap(p: Piece) -> bool { p.at == 0 }
+
+/// The settings of a stream: the header "OpusHead" (RFC 7845, section 5.1).
+@derive(Copy)
+pub struct Setup { pub channels: u64, pub skip: u64, pub rate: u64, pub gain: i32 }
+
+/// One stream from its header to its end. A file can have several, one after another.
+pub struct Link {
+    pub setup: Setup
+    pub first: u64
+    pub end: u64
+    /// Samples of all packets, and how many of them are to be heard, from `skip` on.
+    pub made: u64
+    pub skip: u64
+    pub heard: u64
+    /// Some packets have a SILK layer.
+    pub silk: bool = false
+    /// Some packets have a CELT layer.
+    pub celt: bool = false
+}
+
+pub struct Source {
+    pub kind: str
+    pub links: Vec<Link>
+    pub pieces: Vec<Piece>
+    /// Packets that were counted, samples in gaps, and packets that cannot be right.
+    pub packets: u64
+    pub missing: u64
+    pub bad: u64
+    /// Bytes that belong to nothing.
+    pub junk: u64
+    /// Bytes that every packet starts with (Matroska can leave them out).
+    pub front: Vec<u8>
+}
+
+/// Reads the settings and refuses what this decoder does not do.
+pub fn read_setup(b: [u8]) -> Setup fails { Bad } {
+    if b.len() < 19 || !std.bytes.starts_with(b, b"OpusHead") { fail Bad { why: "the header of the Opus stream is damaged" } }
+    if b[8] > 15 { fail Bad { why: "version ${b[8] >> 4} of the Opus header; version 0 is supported" } }
+    let channels: u64 = b[9].to_u64()
+    if channels == 0 { fail Bad { why: "an Opus stream without channels" } }
+    let family = b[18]
+    if channels > 2 { fail Bad { why: "$channels channels; one and two are supported" } }
+    if family != 0 {
+        // A table says which decoded channel goes where. Only the plain order is the same as no table.
+        if b.len() < 21 + channels { fail Bad { why: "the header of the Opus stream is damaged" } }
+        let plain = family == 1 && b[19] == 1 && b[20].to_u64() == channels - 1 && b[21] == 0 && (channels == 1 || b[22] == 1)
+        if !plain { fail Bad { why: "an Opus stream with channel mapping $family and ${b[19]} streams; one stream in the usual order is supported" } }
+    }
+    Setup { channels, skip: std.bytes.load_u16_le(b, 10).to_u64(), rate: std.bytes.load_u32_le(b, 12).to_u64(), gain: std.bytes.load_u16_le(b, 16).to_i16().to_i32() }
+}
+
+/// Up to `len` bytes at `at`, behind what is in `into`; fewer only at the end of the file.
+pub fn read_more(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = into.len()
+    while into.len() - from < len {
+        let done = into.len() - from
+        if std.sys.Fs.read_at(fd, at + done, len - done, mut into)? == 0 { break }
+    }
+}
+
+/// Whether the first byte of a packet announces a SILK layer.
+@inline(always)
+fn has_silk(b: u8) -> bool { b & 0x80 == 0 }
+
+/// Whether the first byte of a packet announces a CELT layer.
+@inline(always)
+fn has_celt(b: u8) -> bool { b >= 0x60 }
+
+/// Whether a packet has a frame that the decoder must make up. `len` is its length; if `b` is shorter, that is not known.
+fn has_rest(b: [u8], len: u64) -> bool {
+    if len <= 2 { return true }
+    if b[0] & 3 == 0 { return false }
+    if b.len() < len { return true }
+    let l = read_layout(b) catch { Bad { .. } => return true }
+    for i in 0..l.count { if l.len[i] <= 1 { return true } }
+    false
+}
+
+/// Finds the packets in an open file.
+pub fn read_source(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let b = std.bytes.Bytes.new()
+    read_more(fd, 0, 4, mut b)?
+    if std.bytes.eq(b.view_of(), b"OggS") { return read_ogg(fd)? }
+    if std.bytes.eq(b.view_of(), b"\x1A\x45\xDF\xA3") { return read_matroska(fd)? }
+    fail Bad { why: "neither an Ogg nor a Matroska or WebM file" }
+}
+
+/// Adds a gap of `n` samples, cut down to whole steps of 2.5 ms.
+fn Source.add_gap(mut s: Source, n: u64) {
+    let left = n / SHORT * SHORT
+    s.missing += left
+    while left > 0 {
+        let x = std.num.min(left, MOST_SAMPLES)
+        s.pieces.push(Piece { at: 0, len: 0, samples: x.to_u16(), rests: true })
+        left -= x
+    }
+}

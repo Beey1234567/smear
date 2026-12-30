@@ -1,0 +1,239 @@
+/// The file of a recording, and the whole way from made-up pictures and sound to it.
+namespace capture
+
+/// Records `count` pictures and as much sound, with some frames left out, on `threads` threads.
+priv fn shoot(path: str, count: u64, threads: u64, sound: bool, pictures: bool) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (w, h): (u64, u64) = (64, 48)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { _ => fail Bad { why: "cannot open" } }
+    let s = Studio.new(w * h * 3 / 2, threads)
+    let seed: u64 = 7
+    let last: u64 = 0
+    for n in 0..count {
+        // Every seventh time has no picture.
+        if pictures && n % 7 != 3 {
+            let v: Vec<u8> = Vec.zeroed_u8(w * h * 3 / 2)
+            for i in 0..w * h { v[i] = ((i % w + n * 2) * 3 + i / w + dice(mut seed) % 4).to_u8() }
+            for i in w * h..v.len() { v[i] = (120 + (i + n) % 16).to_u8() }
+            s.send(.Picture { frame: n, samples: move v })
+        }
+        if sound {
+            let x: Vec<f32> = []
+            for i in n * 800..(n + 1) * 800 {
+                let t = std.f64.sin(i.to_f64() * 0.05).to_f32() * 0.4
+                x.push(t)
+                x.push(-t)
+            }
+            s.send(.Sound { x: move x, end: (n + 1) * 1_000_000_000 / 60 })
+        }
+        last = n + 1
+    }
+    s.send(.End { frames: last, samples: last * 800 })
+    let film: Option<h264enc.Options> = if pictures { .Some(h264enc.Options { width: w, height: h, rate: 60, gop: 50, threads }) } else { .None }
+    let o = Options { film: move film, tone: if sound { .Some(Tones { rate: 48000, channels: 2, bitrate: 128000 }) } else { .None } }
+    let r = try record(o, s, fd)
+    std.sys.Fs.close_quiet(move fd)
+    s.close()
+    r?
+}
+
+priv fn read_movie(path: str) -> mp4.Movie needs { std.sys.Fs } fails { Bad } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail Bad { why: "cannot open" } }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { mp4.Movie.read(fd)? } catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() }
+        std.sys.IoError { kind, .. } => fail Bad { why: "$kind" }
+    }
+}
+
+/// Reads all packets of a track.
+priv fn packets(m: mp4.Movie, track: u64) -> Vec<mp4.Packet> fails { mp4.Bad } {
+    let out: Vec<mp4.Packet> = []
+    let c = mp4.Samples.new(track)
+    while c.next(m)? is .Some(p) { out.push(p) }
+    out
+}
+
+test "a recording is an ordinary file at the end, and what it holds does not depend on the threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (sound, pictures) in [(true, true), (true, false), (false, true)] {
+            let r = shoot("one.mp4", 150, 1, sound, pictures)?
+            assert r.why == ""
+            let one = std.sys.Fs.read("one.mp4")?
+            assert r.bytes == one.len()
+            for threads in [2u64, 4] {
+                let _ = shoot("more.mp4", 150, threads, sound, pictures)?
+                assert std.sys.Fs.read("more.mp4")? == one
+            }
+            let m = read_movie("one.mp4")?
+            assert !m.fragmented
+            assert !m.has_moofs
+            for t in m.tracks { assert t.missing == 0 && t.present > 0 }
+            assert !m.incomplete
+            if pictures {
+                let v = packets(m, 0)?
+                assert v.len() == 150 - 21
+                let k: u64 = 0
+                for n in 0..150u64 {
+                    if n % 7 == 3 { continue }
+                    assert v[k].dts.to_u64() * 60 == n * m.tracks[0].timescale
+                    // The length in front of the unit is right, so the places are.
+                    assert std.bytes.load_u32_be(one, v[k].pos).to_u64() + 4 == v[k].size
+                    k += 1
+                }
+                assert v[0].key && !v[1].key
+            }
+            if sound {
+                let a = packets(m, m.tracks.len() - 1)?
+                assert a.len() == (150 * 800 + 1023) / 1024 + 1
+                for i in 0..a.len() { assert a[i].dts == (i * 1024).to_i64() }
+                assert m.tracks[m.tracks.len() - 1].edits[0].start == 1024
+            }
+        }
+    }
+}
+
+test "a file that is cut off anywhere plays up to its last fragment" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = shoot("whole.mp4", 240, 2, true, true)?
+        let whole = std.sys.Fs.read("whole.mp4")?
+        // As it is while the recording runs: the small box is still free, and there is no list at the end.
+        let mark: u64 = 32
+        assert std.bytes.load_u32_be(whole, mark + 4) == mp4.tag("mdat")
+        let end = mark + std.bytes.load_u64_be(whole, mark + 8)
+        let growing = whole.view_of()[0..end].to_vec()
+        for i in 0..16u64 { growing[mark + i] = [0u8, 0, 0, 16, 102, 114, 101, 101, 0, 0, 0, 0, 0, 0, 0, 0][i] }
+        let last: u64 = 0
+        let most: u64 = 0
+        let n = end
+        while n > 1200 {
+            std.sys.Fs.write("cut.mp4", growing.view_of()[0..n].to_vec())?
+            let m = read_movie("cut.mp4")?
+            let count = packets(m, 0)?.len()
+            most = std.num.max(most, count)
+            if n < end { assert count <= last }
+            last = count
+            n -= std.num.min(n, 997)
+        }
+        assert most == 240 - 34
+    }
+}
+
+test "a file whose list was written but not yet switched on plays from its fragments" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = shoot("a.mp4", 120, 2, true, true)?
+        let d = std.sys.Fs.read("a.mp4")?
+        for i in 0..16u64 { d[32 + i] = [0u8, 0, 0, 16, 102, 114, 101, 101, 0, 0, 0, 0, 0, 0, 0, 0][i] }
+        std.sys.Fs.write("b.mp4", d.clone())?
+        let m = read_movie("b.mp4")?
+        assert m.has_moofs && !m.incomplete
+        assert packets(m, 0)?.len() == 120 - 17
+        // The end of the list may also be missing.
+        for cut in [1u64, 100, 900] {
+            std.sys.Fs.write("c.mp4", d.view_of()[0..d.len() - cut].to_vec())?
+            assert packets(read_movie("c.mp4")?, 0)?.len() == 120 - 17
+        }
+    }
+}
+
+/// Records pictures at these frames, and sound up to `sound` seconds in pieces of 10 ms, all of it after picture number `after`.
+priv fn odd(path: str, frames: Vec<u64>, rate: (u64, u64), end: u64, sound: u64, after: u64) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { _ => fail Bad { why: "cannot open" } }
+    let s = Studio.new(32 * 32 * 3 / 2, 2)
+    for i in 0..frames.len() {
+        let _ = s.waiting.fetch_add(1, .AcqRel)
+        s.send(.Picture { frame: frames[i], samples: Vec.filled(32 * 32 * 3 / 2, (i * 20).to_u8()) })
+        if i == after { for k in 0..sound * 100 { s.send(.Sound { x: Vec.filled(960, 0.1), end: (k + 1) * 10_000_000 }) } }
+    }
+    s.send(.End { frames: end, samples: end * rate.1 * 48000 / rate.0 })
+    let film = h264enc.Options { width: 32, height: 32, rate: rate.0, per: rate.1, threads: 2 }
+    let r = try record(Options { film: .Some(move film), tone: if sound > 0 { .Some(Tones { rate: 48000, channels: 2, bitrate: 96000 }) } else { .None } }, s, fd)
+    std.sys.Fs.close_quiet(move fd)
+    // Every picture has given its room back, also those that were left out.
+    assert s.waiting.load(.Acquire) == 0
+    s.close()
+    r?
+}
+
+test "a picture that comes twice, late or after a long pause does not end a recording" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Twice, twice more, earlier ones, and the first again.
+        let r = odd("a.mp4", [0, 1, 1, 1, 2, 0, 5, 4, 5, 6], (60, 1), 8, 0, 99)?
+        assert r.why == "" && r.pictures == 5 && r.doubled == 5
+        let v = packets(read_movie("a.mp4")?, 0)?
+        assert [p.dts.to_u64() * 60 / 15360 for p in v] == [0u64, 1, 2, 5, 6]
+        // An hour without a picture, and a year, which is more than the 32 bits of a duration.
+        for gap in [216_000u64, 1_900_000_000] {
+            let r = odd("b.mp4", [0, 1, gap, gap + 1], (60, 1), gap + 3, 0, 99)?
+            assert r.why == ""
+            let m = read_movie("b.mp4")?
+            let v = packets(m, 0)?
+            assert !m.incomplete && v[v.len() - 1].dts.to_u64() == (gap + 1) * 256 && v[v.len() - 2].dts.to_u64() == gap * 256
+            for i in 1..v.len() { assert v[i].dts > v[i - 1].dts }
+        }
+        // The largest scale that a rate can have.
+        let r = odd("c.mp4", [0, 1, 60_000_000], (65535, 66), 60_000_001, 0, 99)?
+        assert r.why == ""
+        assert !read_movie("c.mp4")?.incomplete
+    }
+}
+
+test "sound is written also while no pictures come, and a pause in the pictures costs nothing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // 60 s of sound after the second picture, the third one a minute later.
+        let r = odd("d.mp4", [0, 1, 3600, 3601], (60, 1), 3603, 60, 1)?
+        assert r.why == ""
+        let d = std.sys.Fs.read("d.mp4")?
+        let m = read_movie("d.mp4")?
+        assert !m.incomplete && packets(m, 0)?.len() == 4
+        let whole = packets(m, 1)?.len()
+        assert whole == (3603 * 800 + 1023) / 1024 + 1
+        // As if killed in the middle of the pause: the sound up to there is in the file.
+        let end = 32 + std.bytes.load_u64_be(d, 40)
+        for i in 0..16u64 { d[32 + i] = [0u8, 0, 0, 16, 102, 114, 101, 101, 0, 0, 0, 0, 0, 0, 0, 0][i] }
+        std.sys.Fs.write("e.mp4", d.view_of()[0..end / 2].to_vec())?
+        let half = read_movie("e.mp4")?
+        let n = packets(half, 1)?.len()
+        assert n * 10 > whole * 4 && n * 10 < whole * 6
+        // Pictures may not come at all.
+        let none = odd("f.mp4", [], (60, 1), 600, 0, 0)?
+        assert none.why == "" && none.pictures == 0
+    }
+}
+
+test "a first picture that comes late is shown at its time" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = odd("g.mp4", [90, 91, 120], (60, 1), 180, 3, 0)?
+        assert r.why == ""
+        let m = read_movie("g.mp4")?
+        let e = m.tracks[0].edits
+        // The time scale of the film is that of the pictures: 15360 in a second.
+        assert e.len() == 2 && e[0].start == -1 && e[0].length == 90 * 256 && e[1].start == 0 && e[1].length == 90 * 256
+        assert packets(m, 0)?.len() == 3
+        let _ = odd("h.mp4", [0, 1], (60, 1), 2, 0, 9)?
+        assert read_movie("h.mp4")?.tracks[0].edits.len() == 1
+    }
+}
+
+/// A disk with room for so many bytes.
+priv layer Small(room: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if at >= room && !bytes.is_empty() { fail std.sys.IoError { kind: .Other { code: 28 }, path: "" } }
+        std.sys.Fs.write_at(fd, at, bytes[0..std.num.min(bytes.len(), room - at)])?
+    }
+    ..
+}
+
+test "a disk that is full ends the recording in a file that can be read" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for room in [0u64, 500, 5_000, 20_000, 30_000, 41_000] {
+            let r = provide { Small(room) } { try shoot("full.mp4", 240, 2, true, true) }
+            let left = std.sys.Fs.read("full.mp4")?
+            assert left.len() <= room
+            if r is .Ok(x) {
+                assert x.why != ""
+                let m = read_movie("full.mp4")?
+                assert !m.incomplete
+            } else { assert left.is_empty() && room < 2000 }
+        }
+    }
+}

@@ -1,0 +1,197 @@
+/// The interface of cameras under Linux, as "Video for Linux API" in the kernel's documentation describes it: numbers of the calls, and what stands
+/// where in their structures on machines with 64 bits. Nothing here calls the kernel. Everything a driver answers is checked before
+/// it is used, because drivers are many and some are wrong.
+namespace capture
+
+/// Numbers of the ioctl calls, and the size of what they take.
+pub const QUERY_ABILITIES: u64 = 0x8068_5600
+pub const LIST_FORMATS: u64 = 0xC040_5602
+pub const GET_FORMAT: u64 = 0xC0D0_5604
+pub const SET_FORMAT: u64 = 0xC0D0_5605
+pub const ASK_BUFFERS: u64 = 0xC014_5608
+pub const WHERE_BUFFER: u64 = 0xC058_5609
+pub const GIVE_BUFFER: u64 = 0xC058_560F
+pub const TAKE_BUFFER: u64 = 0xC058_5611
+pub const START: u64 = 0x4004_5612
+pub const STOP: u64 = 0x4004_5613
+pub const SET_RATE: u64 = 0xC0CC_5616
+pub const LIST_SIZES: u64 = 0xC02C_564A
+
+/// Room for the largest structure.
+pub const LARGEST: u64 = 256
+
+priv fn word(d: [u8; 256], at: u64) -> u64 { std.bytes.load_u32_le(d, at).to_u64() }
+
+priv fn put(mut d: [u8; 256], at: u64, v: u64) { for i in 0..4u64 { d[at + i] = (v >> (8 * i)).to_u8() } }
+
+/// What a device says about itself.
+pub struct Device { pub name: str, pub camera: bool, pub why: str }
+
+pub fn Device.read(d: [u8; 256]) -> Device {
+    // The abilities of this one node, if the driver tells them apart from those of the whole device.
+    let whole = word(d, 84)
+    let own = if whole & 0x8000_0000 != 0 { word(d, 88) } else { whole }
+    let name = clean(d[16..48])
+    if own & 1 == 0 { return Device { name, camera: false, why: if own & 0x1000 != 0 { "its pictures come in several planes, which is not supported" } else { "it gives no pictures" } } }
+    if own & 0x400_0000 == 0 { return Device { name, camera: false, why: "it cannot share its buffers" } }
+    Device { name, camera: true, why: "" }
+}
+
+/// Asks for format number `i`.
+pub fn ask_format(i: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, i)
+    put(mut d, 4, 1)
+    d
+}
+
+/// The four letters of a format.
+pub fn letters(code: u64) -> str {
+    let four: [u8; 4] = [(code & 127).to_u8(), ((code >> 8) & 127).to_u8(), ((code >> 16) & 127).to_u8(), ((code >> 24) & 127).to_u8()]
+    clean(four)
+}
+
+pub fn format_code(d: [u8; 256]) -> u64 { word(d, 44) }
+
+priv fn code_of(name: str) -> u64 {
+    let b = std.bytes.of_str(name)
+    std.bytes.load_u32_le(b, 0).to_u64()
+}
+
+/// The kind of a format, if it can be used, and how much it is liked: formats that need no decoding and carry fewer bytes come first.
+pub fn kind_of(code: u64) -> Option<(Kind, u64)> {
+    for i in 0..KINDS.len() { if code_of(KINDS[i].0) == code { return .Some((KINDS[i].1, i)) } }
+    .None
+}
+
+/// Asks for size number `i` of a format.
+pub fn ask_size(code: u64, i: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, i)
+    put(mut d, 4, code)
+    d
+}
+
+/// One size that a camera has, or a range of them.
+@derive(Copy, Eq)
+pub enum Size { One(u64, u64), Range { least: (u64, u64), most: (u64, u64) } }
+
+pub fn Size.read(d: [u8; 256]) -> Size {
+    if word(d, 8) == 1 { return .One(word(d, 12), word(d, 16)) }
+    .Range { least: (word(d, 12), word(d, 24)), most: (word(d, 16), word(d, 28)) }
+}
+
+pub fn Size.show(s: Size) -> str {
+    match s {
+        .One(w, h) => "${w}x$h"
+        .Range { least, most } => "${least.0}x${least.1} to ${most.0}x${most.1}"
+    }
+}
+
+/// Asks for a size and a format.
+pub fn wish_format(code: u64, width: u64, height: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, 1)
+    put(mut d, 8, width)
+    put(mut d, 12, height)
+    put(mut d, 16, code)
+    // Whole pictures, not fields.
+    put(mut d, 20, 1)
+    d
+}
+
+/// What the pictures will really be like.
+@derive(Copy)
+pub struct Look {
+    pub kind: Kind
+    pub code: u64
+    pub width: u64
+    pub height: u64
+    /// Bytes from one row to the next, and of a whole picture at most.
+    pub line: u64
+    pub size: u64
+    pub hd: bool
+    pub full: bool
+}
+
+/// The most bytes that a picture of a camera may have.
+pub const MOST_PICTURE: u64 = 256 * 1024 * 1024
+
+pub fn Look.read(d: [u8; 256]) -> Look fails { Bad } {
+    let (width, height, code, field) = (word(d, 8), word(d, 12), word(d, 16), word(d, 20))
+    let .Some((kind, _)) = kind_of(code) else { fail Bad { why: "the camera sends pictures of the kind '${letters(code)}', which is not supported" } }
+    if width < 16 || height < 16 || width > 16384 || height > 16384 || width % 2 != 0 || height % 2 != 0 {
+        fail Bad { why: "the camera sends pictures of ${width}x$height, which cannot be encoded" }
+    }
+    if field > 1 { fail Bad { why: "the camera sends fields and not whole pictures, which is not supported" } }
+    let line = std.num.max(word(d, 24), kind.row(width))
+    if line > 16384 * 4 { fail Bad { why: "the camera says that a row has $line bytes" } }
+    let least = if kind == .Jpeg { 0 } else { kind.size(line, height) }
+    let size = std.num.max(word(d, 28), least)
+    if size > MOST_PICTURE || size == 0 { fail Bad { why: "the camera says that a picture has $size bytes" } }
+    // Which colours are meant: BT.709 if the camera says so, by the matrix or by the whole set; if it says nothing, by the kind.
+    let (space, matrix, range) = (word(d, 32), word(d, 44), word(d, 48))
+    let hd = kind != .Jpeg && (matrix == 2 || (matrix == 0 && space == 3))
+    Look { kind, code, width, height, line, size, hd, full: kind == .Jpeg || range == 1 }
+}
+
+/// Asks for a rate of frames.
+pub fn wish_rate(rate: u64, per: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, 1)
+    put(mut d, 12, per)
+    put(mut d, 16, rate)
+    d
+}
+
+/// The rate that the camera will really have, or nothing if it does not say. The answer to [[SET_RATE]].
+pub fn rate_of(d: [u8; 256]) -> Option<(u64, u64)> {
+    let (per, rate) = (word(d, 12), word(d, 16))
+    if per == 0 || rate == 0 || rate / per > 1000 || per / rate > 1000 { return .None }
+    .Some((rate, per))
+}
+
+/// Asks for `n` buffers that both sides can see, or gives them back with 0.
+pub fn wish_buffers(n: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, n)
+    put(mut d, 4, 1)
+    put(mut d, 8, 1)
+    d
+}
+
+pub fn buffer_count(d: [u8; 256]) -> u64 { word(d, 0) }
+
+/// Speaks of buffer `i`.
+pub fn buffer(i: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    put(mut d, 0, i)
+    put(mut d, 4, 1)
+    put(mut d, 60, 1)
+    d
+}
+
+/// Where a buffer is to be found, and its size.
+pub fn buffer_place(d: [u8; 256]) -> (u64, u64) { (word(d, 64), word(d, 72)) }
+
+/// A buffer with a picture in it.
+@derive(Copy)
+pub struct Taken {
+    pub index: u64
+    pub used: u64
+    /// The driver says that the picture is damaged.
+    pub broken: bool
+    /// The number of the picture; the driver counts those that it lost as well.
+    pub number: u64
+    /// When it was taken, on the clock that everything here uses, or nothing if the driver uses another one.
+    pub time: Option<u64>
+}
+
+/// `count` buffers of `size` bytes were handed over. A driver that names another one cannot be worked with.
+pub fn Taken.read(d: [u8; 256], count: u64, size: u64) -> Taken fails { Bad } {
+    let (index, used, flags) = (word(d, 0), word(d, 8), word(d, 12))
+    if index >= count { fail Bad { why: "the camera gives back a buffer that it never had" } }
+    let (seconds, micro) = (std.bytes.load_u64_le(d, 24), std.bytes.load_u64_le(d, 32))
+    let time: Option<u64> = if flags & 0xE000 == 0x2000 && seconds < 1 << 33 && micro < 1_000_000 { .Some(seconds * 1_000_000_000 + micro * 1000) } else { .None }
+    Taken { index, used: std.num.min(used, size), broken: flags & 0x40 != 0, number: word(d, 56), time }
+}

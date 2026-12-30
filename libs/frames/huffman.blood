@@ -1,0 +1,234 @@
+/// Huffman codes for deflate (RFC 1951): code lengths from counts, codes from lengths, and the coded table of a block.
+namespace frames
+
+/// The order in which a block lists the lengths of its length codes (RFC 1951, 3.2.7).
+priv const LISTED: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// Room for the code lengths' work: symbols in use sorted by count, and the tree.
+pub struct Sorter { priv keys: Vec<u64>, priv spare: Vec<u64>, priv up: Vec<u32> }
+
+pub fn Sorter.new() -> Sorter {
+    Sorter { keys: Vec.filled(512, 0), spare: Vec.filled(512, 0), up: Vec.filled(1024, 0) }
+}
+
+/// Code lengths of at most `most` bits for the symbols with a count, into `lens`. At least `fewest` symbols get a length,
+/// because some readers refuse a code of a single symbol.
+@overflow(wrap)
+pub fn code_lengths(counts: [u32], most: u64, fewest: u64, mut s: Sorter, mut lens: [u8]) {
+    let n: u64 = 0
+    for i in 0..counts.len() {
+        lens[i] = 0
+        if counts[i] > 0 {
+            s.keys[n] = (counts[i].to_u64() << 9) | i
+            n += 1
+        }
+    }
+    let fill: u64 = 0
+    while n < fewest {
+        if counts[fill] == 0 {
+            s.keys[n] = (1 << 9) | fill
+            n += 1
+        }
+        fill += 1
+    }
+    if n == 1 {
+        lens[(s.keys[0] & 511)] = 1
+        return
+    }
+    sort_keys(mut s.keys, mut s.spare, n)
+    // Leaves are 0..n in rising order of count, inner nodes follow in the order they are made, so both queues stay sorted.
+    let leaf: u64 = 0
+    let inner: u64 = n
+    let made: u64 = n
+    // spare holds the weight of the inner nodes here.
+    while made < 2 * n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2 {
+            let from_leaf = leaf < n && (inner >= made || (s.keys[leaf] >> 9) <= s.spare[inner - n])
+            if from_leaf {
+                sum += s.keys[leaf] >> 9
+                s.up[leaf] = made.to_u32()
+                leaf += 1
+            } else {
+                sum += s.spare[inner - n]
+                s.up[inner] = made.to_u32()
+                inner += 1
+            }
+        }
+        s.spare[made - n] = sum
+        made += 1
+    }
+    // Depths from the root down; `up` is overwritten with them.
+    let of: [u64; 65] = [0u64; 65]
+    s.up[2 * n - 2] = 0
+    let k = 2 * n - 2
+    while k > 0 {
+        k -= 1
+        let d = s.up[s.up[k].to_u64()] + 1
+        s.up[k] = d
+        if k < n {
+            let c = if d.to_u64() < most { d.to_u64() } else { most }
+            of[c] += 1
+        }
+    }
+    // Codes that were cut to `most` bits take too much room: move leaves down until the code fits.
+    let used: u64 = 0
+    for b in 1..most + 1 { used += of[b] << (most - b) }
+    while used > (1 << most) {
+        let b = most - 1
+        while of[b] == 0 { b -= 1 }
+        of[b] -= 1
+        of[b + 1] += 2
+        of[most] -= 1
+        used -= 1
+    }
+    // The rarest symbols get the longest codes.
+    let at: u64 = 0
+    let b = most
+    while b > 0 {
+        for _ in 0..of[b] {
+            lens[(s.keys[at] & 511)] = b.to_u8()
+            at += 1
+        }
+        b -= 1
+    }
+}
+
+/// Sorts the first n keys by all bits above the symbol, 8 bits at a time.
+@overflow(wrap)
+priv fn sort_keys(mut keys: [u64], mut spare: [u64], n: u64) {
+    if n < 24 {
+        for i in 1..n {
+            let x = keys[i]
+            let j = i
+            while j > 0 && keys[j - 1] > x {
+                keys[j] = keys[j - 1]
+                j -= 1
+            }
+            keys[j] = x
+        }
+        return
+    }
+    let all: u64 = 0
+    for i in 0..n { all |= keys[i] }
+    let shift: u64 = 9
+    while shift < 64 && (all >> shift) > 0 {
+        let start: [u64; 257] = [0u64; 257]
+        for i in 0..n { start[((keys[i] >> shift) & 255) + 1] += 1 }
+        for d in 0..256 { start[d + 1] += start[d] }
+        for i in 0..n {
+            let d = (keys[i] >> shift) & 255
+            spare[start[d]] = keys[i]
+            start[d] += 1
+        }
+        for i in 0..n { keys[i] = spare[i] }
+        shift += 8
+    }
+}
+
+/// Codes for the lengths, bits turned round because deflate sends them from the top: code << 8 | length.
+@overflow(wrap)
+pub fn codes_of(lens: [u8], mut out: [u32]) {
+    let of: [u32; 16] = [0u32; 16]
+    for l in lens { of[l.to_u64()] += 1 }
+    of[0] = 0
+    let next: [u32; 17] = [0u32; 17]
+    for b in 1..16 { next[b + 1] = (next[b] + of[b]) << 1 }
+    for i in 0..lens.len() {
+        let l = lens[i].to_u64()
+        if l == 0 { out[i] = 0 } else {
+            out[i] = ((std.u32.reverse_bits(next[l]) >> (32 - l.to_u32())) << 8) | l.to_u32()
+            next[l] += 1
+        }
+    }
+}
+
+/// The code table of a block, ready to be written.
+pub struct Listing { priv items: Vec<u16>, priv counts: Vec<u32>, priv lens: Vec<u8>, priv codes: Vec<u32>, priv hlit: u64, priv hdist: u64, priv hclen: u64, bits: u64 }
+
+pub fn Listing.new() -> Listing {
+    Listing { items: Vec.with_capacity(320), counts: Vec.filled(19, 0), lens: Vec.filled(19, 0), codes: Vec.filled(19, 0), hlit: 0, hdist: 0, hclen: 0, bits: 0 }
+}
+
+/// Packs both lists of lengths with run lengths (RFC 1951, 3.2.7). An item is symbol | extra << 5.
+@overflow(wrap)
+pub fn Listing.fill(mut t: Listing, lit: [u8], dist: [u8], mut s: Sorter) {
+    t.hlit = 286
+    while t.hlit > 257 && lit[t.hlit - 1] == 0 { t.hlit -= 1 }
+    t.hdist = 30
+    while t.hdist > 1 && dist[t.hdist - 1] == 0 { t.hdist -= 1 }
+    t.items.clear()
+    for i in 0..19 { t.counts[i] = 0 }
+    let total = t.hlit + t.hdist
+    let i: u64 = 0
+    while i < total {
+        let v = if i < t.hlit { lit[i] } else { dist[i - t.hlit] }
+        let run: u64 = 1
+        while i + run < total && (if i + run < t.hlit { lit[i + run] } else { dist[i + run - t.hlit] }) == v { run += 1 }
+        i += run
+        if v == 0 {
+            while run >= 11 {
+                let r = if run < 138 { run } else { 138 }
+                t.put(18, r - 11)
+                run -= r
+            }
+            if run >= 3 {
+                t.put(17, run - 3)
+                run = 0
+            }
+        } else {
+            t.put(v.to_u64(), 0)
+            run -= 1
+            while run >= 3 {
+                let r = if run < 6 { run } else { 6 }
+                t.put(16, r - 3)
+                run -= r
+            }
+        }
+        for _ in 0..run { t.put(v.to_u64(), 0) }
+    }
+    code_lengths(t.counts, 7, 2, mut s, mut t.lens)
+    codes_of(t.lens, mut t.codes)
+    t.hclen = 19
+    while t.hclen > 4 && t.lens[LISTED[t.hclen - 1].to_u64()] == 0 { t.hclen -= 1 }
+    t.bits = 14 + 3 * t.hclen + 2 * t.counts[16].to_u64() + 3 * t.counts[17].to_u64() + 7 * t.counts[18].to_u64()
+    for k in 0..19 { t.bits += t.counts[k].to_u64() * t.lens[k].to_u64() }
+}
+
+priv fn Listing.put(mut t: Listing, sym: u64, extra: u64) {
+    t.items.push((sym | (extra << 5)).to_u16())
+    t.counts[sym] += 1
+}
+
+@overflow(wrap)
+pub fn Listing.write(t: Listing, mut w: Bits, mut out: [u8]) {
+    w.put(mut out, (t.hlit - 257) | ((t.hdist - 1) << 5) | ((t.hclen - 4) << 10), 14)
+    for k in 0..t.hclen { w.put(mut out, t.lens[LISTED[k].to_u64()].to_u64(), 3) }
+    for it in t.items {
+        let sym = (it & 31).to_u64()
+        let c = t.codes[sym].to_u64()
+        w.put(mut out, c >> 8, c & 255)
+        if sym >= 16 { w.put(mut out, (it >> 5).to_u64(), if sym == 16 { 2 } else if sym == 17 { 3 } else { 7 }) }
+    }
+}
+
+/// Writes bits, lowest first. Between calls fewer than 8 bits wait in `acc`.
+@derive(Copy)
+pub struct Bits { at: u64, acc: u64, used: u64 }
+
+/// Adds up to 56 bits. Eight bytes from `at` on must be free.
+@inline(always)
+@overflow(wrap)
+pub fn Bits.put(mut w: Bits, mut out: [u8], value: u64, count: u64) {
+    let acc = w.acc | (value << w.used)
+    let used = w.used + count
+    std.bytes.store_u64_le_slice(mut out, w.at, acc)
+    w.at += used >> 3
+    w.acc = acc >> (used & 56)
+    w.used = used & 7
+}
+
+/// Fills up the last byte with zeros.
+pub fn Bits.align(mut w: Bits, mut out: [u8]) {
+    if w.used > 0 { w.put(mut out, 0, 8 - w.used) }
+}

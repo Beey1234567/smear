@@ -1,0 +1,178 @@
+/// The bbnvidia command.
+namespace nvidia.cli
+
+priv const USAGE: str = """
+    bbnvidia denoise [--strength S] [--patch P] [--range R] [OPTIONS] IN OUT
+        reduces noise with non-local means; S, P and R mean what s, p and r mean in ffmpeg's nlmeans (4, 5 and 9)
+    bbnvidia sdr [--size WxH] [--peak N] [OPTIONS] IN OUT
+        turns HDR (PQ) into SDR; N is the brightest light of the source in cd/m2
+    bbnvidia denoise --raw WxH [--strength S] [--patch P] [--range R] [RAW OPTIONS] IN OUT
+    bbnvidia sdr --raw WxH [--size WxH] [--peak N] [RAW OPTIONS] IN OUT
+        the same for raw pictures, without decoder and encoder: yuv420p to yuv420p, and p010le (BT.2020, PQ) to nv12
+    bbnvidia card
+        says what the card is and has, and what the driver lacks for video
+    bbnvidia check [--from N] [--fault 1]
+        runs the kernels on made-up pictures and compares them with exact arithmetic, from case N on. Exit status 5: a kernel
+        stopped, and only a new process can use the card again; the last line says with which N. --fault runs one kernel with
+        a wrong length on purpose instead, to see that and how the card reports it
+    bbnvidia time [--rounds N]
+        times the kernels alone, for N pictures five times (100)
+    OPTIONS: --card N  --parts N  --preset 1..7  --bitrate N  --gop N  --between N  --kernels FILE
+    RAW OPTIONS: --card N  --kernels FILE  --repeat N  --lanes N
+        N times through the pictures of the file (1), and pictures under way at the same time (4).
+        IN is H.264 or HEVC in MP4 or MOV, OUT is H.264 in the same kind of file. The kernels come from
+        kernels.ptx next to the program unless FILE is given.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, nvidia.Driver } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or failed, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { nvidia.Driver, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        GoOn {} => 5,
+        nvidia.Bad { why } => {
+            std.sys.Stdio.eprintln("bbnvidia: $why")
+            1
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbnvidia: $why")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbnvidia: $path: $kind")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+/// A kernel has stopped and another process has to go on.
+@derive(Copy)
+priv struct GoOn {}
+
+priv fn number(s: str) -> u64 fails { Usage } { std.num.parse_u64(s) catch { _ => fail Usage {} } }
+priv fn real(s: str) -> f64 fails { Usage } { std.num.parse_f64(s) catch { _ => fail Usage {} } }
+
+priv fn command(args: Vec<str>) needs { nvidia.Driver, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, GoOn, nvidia.Bad, mp4.Bad, std.sys.IoError } {
+    if args.is_empty() { fail Usage {} }
+    let job = args[0]
+    if job != "denoise" && job != "sdr" && job != "card" && job != "check" && job != "time" { fail Usage {} }
+    let files: Vec<str> = []
+    let o = nvidia.Options {}
+    let card: u64 = 0
+    let kernels = beside_program("kernels.ptx")
+    let strength: f64 = 4.0
+    let patch: u64 = 5
+    let range: u64 = 9
+    let peak: f64 = 0.0
+    let rounds: u64 = 100
+    let first: u64 = 1
+    let fault = false
+    let raw: Option<(u64, u64)> = .None
+    let repeat: u64 = 1
+    let lanes: u64 = 4
+    // Options for the encoder and the parts mean nothing for raw pictures, and the other way round.
+    let for_video = false
+    let for_raw = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if !a.starts_with("--") {
+            files.push(a.clone())
+            i += 1
+            continue
+        }
+        if i + 1 == args.len() { fail Usage {} }
+        let v = args[i + 1]
+        if a == "--parts" || a == "--preset" || a == "--bitrate" || a == "--gop" || a == "--between" { for_video = true }
+        if a == "--raw" || a == "--repeat" || a == "--lanes" { for_raw = true }
+        if a == "--card" { card = number(v)? }
+        else if a == "--parts" { o.parts = number(v)? }
+        else if a == "--preset" { o.preset = number(v)? }
+        else if a == "--bitrate" { o.bitrate = number(v)? }
+        else if a == "--gop" { o.gop = number(v)? }
+        else if a == "--between" { o.between = number(v)? }
+        else if a == "--kernels" { kernels = v.clone() }
+        else if a == "--strength" && job == "denoise" { strength = real(v)? }
+        else if a == "--patch" && job == "denoise" { patch = number(v)? }
+        else if a == "--range" && job == "denoise" { range = number(v)? }
+        else if a == "--rounds" && job == "time" { rounds = std.num.clamp(number(v)?, 1, 10000) }
+        else if a == "--from" && job == "check" { first = number(v)? }
+        else if a == "--fault" && job == "check" { fault = number(v)? == 1 }
+        else if a == "--peak" && job == "sdr" { peak = real(v)? }
+        else if a == "--size" && job == "sdr" { o.size = .Some(size(v)?) }
+        else if a == "--raw" && (job == "sdr" || job == "denoise") { raw = .Some(size(v)?) }
+        else if a == "--repeat" && (job == "sdr" || job == "denoise") { repeat = number(v)? }
+        else if a == "--lanes" && (job == "sdr" || job == "denoise") { lanes = number(v)? }
+        else { fail Usage {} }
+        i += 2
+    }
+    if files.len() != (if job == "denoise" || job == "sdr" { 2u64 } else { 0 }) || card > 1000 { fail Usage {} }
+    if (for_raw && for_video) || (for_raw && raw is .None) { fail Usage {} }
+    if o.parts > 64 { fail nvidia.Bad { why: "at most 64 parts can be done at the same time" } }
+    if !(peak == 0.0 || (peak >= 1.0 && peak <= 10000.0)) { fail nvidia.Bad { why: "the peak must be from 1 to 10000 cd/m2" } }
+    let text = std.sys.Fs.read(kernels)?
+    let g = nvidia.Gpu.open(card.to_i32(), text)?
+    defer g.close()
+    if job == "card" {
+        let f = g.facts()?
+        std.sys.Stdio.write_out("${g.name}\n${f[1] / 1048576} MiB, ${f[2]} multiprocessors, CUDA ${f[0] / 1000}.${f[0] % 1000 / 10}\ndecoders: ${f[3]} for H.264, ${f[4]} for HEVC with 10 bits; encoders: ${f[5]}\n")?
+        let lacks = [g.missing(0), g.missing(1)]
+        for l in lacks { if l is .Some(why) { std.sys.Stdio.write_out("$why\n")? } }
+        if lacks[0] is .Some(_) || lacks[1] is .Some(_) { std.sys.Stdio.write_out("without them only check, time and --raw work\n")? }
+        return
+    }
+    if job == "check" {
+        if fault {
+            let said = provide { std.mem.Arena } { nvidia.fault_on_purpose(g)? }
+            let .Some(why) = said else { fail nvidia.Bad { why: "a kernel read behind its memory on purpose, and the card did not notice" } }
+            std.sys.Stdio.write_out("a fault on purpose, a length that is too short: $why\n")?
+            return
+        }
+        let r = nvidia.check_all(g, first)?
+        std.sys.Stdio.write_out(if r.wrong + r.stopped == 0 { "all within 1 step\n" } else { "${r.good} right, ${r.wrong} WRONG, ${r.stopped} STOPPED\n" })?
+        if r.next is .Some(n) {
+            std.sys.Stdio.write_out("go on with: check --from $n\n")?
+            fail GoOn {}
+        }
+        if r.wrong + r.stopped > 0 { fail nvidia.Bad { why: "the kernels do not give the right pictures on this card" } }
+        return
+    }
+    if job == "time" {
+        nvidia.time_kernels(g, rounds)?
+        return
+    }
+    let task: nvidia.Task = if job == "sdr" { .Sdr { peak } } else { .Denoise { strength, patch, range } }
+    if raw is .Some(whole) {
+        let out = o.size ?? whole
+        let n = nvidia.convert_raw(g, files[0], files[1], task, nvidia.RawOptions { width: whole.0, height: whole.1, out_width: out.0, out_height: out.1, repeat, lanes })?
+        std.sys.Stdio.eprintln("$n pictures")
+        return
+    }
+    let r = nvidia.convert(g, files[0], files[1], task, o)?
+    let note = if r.left_out.is_empty() { "" } else { "; ${r.left_out.len()} track(s) of other kinds are left out" }
+    std.sys.Stdio.eprintln("${r.pictures} pictures in ${r.parts} part(s)$note")
+}
+
+/// Two sides, as in 1920x1080.
+priv fn size(s: str) -> (u64, u64) fails { Usage } {
+    let sides = s.split("x")
+    if sides.len() != 2 { fail Usage {} }
+    (number(sides[0])?, number(sides[1])?)
+}
+
+/// A file in the folder of the program itself.
+priv fn beside_program(name: str) -> str needs { std.sys.Fs } {
+    let program = std.sys.Fs.read_link("/proc/self/exe") catch { _ => return name.clone() }
+    std.path.join(std.path.parent(program) ?? ".", name)
+}

@@ -1,0 +1,73 @@
+/// Gain curves that move ahead of the sound: for the limiter and for lowering music under speech.
+///
+/// A curve is made from the highest gain allowed at each point. It falls in a straight line over `ahead` points before a
+/// low place, stays low for `hold` points and then rises in a straight line. All steps are in whole numbers, and a point
+/// depends only on those up to `before` ahead of it and `ahead` behind it. So the curve is the same to the last bit
+/// wherever the work on it starts.
+namespace sound
+
+/// The gain 1.
+pub const ONE: u64 = 1073741824
+
+@derive(Copy)
+pub struct Ride { ahead: u64, hold: u64, step: u64 }
+
+/// `rise` is the number of points for the whole way from 0 to 1.
+pub fn Ride.new(ahead: u64, hold: u64, rise: u64) -> Ride {
+    let n = if rise == 0 { 1 } else { rise }
+    Ride { ahead, hold, step: (ONE + n - 1) / n }
+}
+
+/// The points before a place that its gain depends on.
+pub fn Ride.before(r: Ride) -> u64 { ONE / r.step + 1 + r.hold + r.ahead }
+
+/// Room for the steps.
+pub struct Paths { low: Vec<u32>, queue: Vec<u64> }
+
+pub fn Paths.new() -> Paths { Paths { low: [], queue: [] } }
+
+/// Turns the highest gains allowed, `ONE` or less, into the curve, in place. The first `Ride.before` points come out
+/// wrong unless the sound starts there; after the last point any gain is taken to be allowed.
+///
+/// Every step is a lowest value or a mean over a fixed number of points around, or a straight rise (the lowest of all
+/// `x[k] + step * (i - k)`), so what lies further away has no influence.
+///
+/// Without overflow checks: a gain is at most 2^30, a step at most 2^30 and `ahead` below 2^20, so no sum reaches 2^51;
+/// places are below the length of `x`.
+@overflow(wrap)
+pub fn Ride.shape(r: Ride, mut x: [u32], mut p: Paths) {
+    let n = x.len()
+    assert r.ahead < 1048576 && r.step <= ONE
+    if n == 0 { return }
+    // The lowest from `hold` points before to `ahead` points after. The queue holds places whose values rise.
+    p.low.clear()
+    p.low.reserve(n)
+    p.queue.clear()
+    let head: u64 = 0
+    let seen: u64 = 0
+    let now = ONE
+    for i in 0..n {
+        let to = if n - i <= r.ahead { n } else { i + r.ahead + 1 }
+        while seen < to {
+            let v = x[seen]
+            while p.queue.len() > head && x[p.queue[p.queue.len() - 1]] >= v { p.queue.truncate(p.queue.len() - 1) }
+            p.queue.push(seen)
+            seen += 1
+        }
+        while p.queue[head] + r.hold < i { head += 1 }
+        let v = x[p.queue[head]].to_u64()
+        // The straight rise.
+        now = if v < now + r.step { v } else { now + r.step }
+        p.low.push(now.to_u32())
+    }
+    // The mean of each point and the `ahead` before it. Every one of them allows for this point, so their mean does too.
+    // The first value also stands for those before it: a peak right at the start cannot be prepared.
+    let len = r.ahead + 1
+    let first = p.low[0].to_u64()
+    let sum = first * len
+    for i in 0..n {
+        let old = if i >= len { p.low[i - len].to_u64() } else { first }
+        sum = sum + p.low[i].to_u64() - old
+        x[i] = (sum / len).to_u32()
+    }
+}

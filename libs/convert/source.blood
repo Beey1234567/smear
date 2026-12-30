@@ -1,0 +1,340 @@
+/// What is in the input, and when it is shown. Everything here comes from the headers; no picture is decoded.
+namespace convert
+
+/// Why something was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+priv fn bad(why: str) -> Bad { Bad { why: why.clone() } }
+
+/// The same for the functions that read headers, whose refusals all are of the kind of `mp4`.
+priv fn no(why: str) -> mp4.Bad { mp4.Bad { why: why.clone() } }
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// More pictures than this are refused: twelve hours at 30 in a second. It bounds the tables of the new file.
+priv const MOST_PICTURES: u64 = mp4.MOST
+
+/// A stretch of a track's own time and where it is shown, both in units of the track.
+@derive(Copy)
+pub struct Piece { pub from: i64, pub to: i64, pub at: i64 }
+
+/// The pictures of the input.
+pub struct Picture {
+    pub track: u64
+    pub timescale: u64
+    /// The size as it is coded.
+    pub width: u64
+    pub height: u64
+    /// How many pictures are shown, and when the last one ends.
+    pub count: u64
+    pub end: i64
+    /// How long each picture is shown when all are shown equally long.
+    pub steady: Option<u64>
+    /// The matrix of the track header, which turns the picture.
+    pub matrix: [u8; 36]
+    /// Whether that turns it by a quarter, so that width and height change places on the screen.
+    pub turned: bool
+    /// The shape of a pixel, or 0 when it is not told.
+    pub across: u64
+    pub down: u64
+    pub look: Look
+}
+
+/// What the numbers of the samples stand for.
+@derive(Copy)
+pub struct Look {
+    /// Codes for primaries, transfer and matrix, if they are told.
+    pub codes: Option<(u8, u8, u8)> = .None
+    pub full_range: Option<bool> = .None
+    pub siting: Siting = Siting {}
+}
+
+pub struct Input {
+    pub movie: mp4.Movie
+    pub picture: Picture
+    pub sound: Option<Sound> = .None
+    /// What is not in the new file, or is not as it should be, one line for each.
+    pub notes: Vec<str> = []
+}
+
+/// More edits than this in one track are refused. Everything is looked at once for each, and no film has nearly so many.
+priv const MOST_EDITS: u64 = 1000
+
+/// The part of the input that is wanted, in nanoseconds.
+@derive(Copy)
+pub struct Window { pub from: u64 = 0, pub to: Option<u64> = .None }
+
+/// What of a track is shown inside the window, with times that count from its start. `begin` is the moment, in nanoseconds, that becomes zero.
+priv fn pieces_of(m: mp4.Movie, track: u64, w: Window, begin: i64) -> Vec<Piece> fails { mp4.Bad } {
+    let scale = m.tracks[track].timescale
+    let low = mp4.time(mp4.scale(w.from, scale, SECOND)?)? + mp4.scale_signed(begin, scale, SECOND)?
+    let high: i64 = if w.to is .Some(t) { mp4.time(mp4.scale(t, scale, SECOND)?)? + mp4.scale_signed(begin, scale, SECOND)? } else { std.i64.MAX }
+    let plan = mp4.plan(m, track)?
+    let (first, last) = span_of(m, track)?
+    let out: Vec<Piece> = []
+    for x in plan.parts {
+        // Times of packets and of parts are below 2^63 / 8 in size, so the sums fit.
+        let (a, b) = (std.num.max(x.from, first), std.num.min(x.to, last))
+        if b <= a { continue }
+        let (s, e) = (std.num.max(a + x.shift, low), std.num.min(b + x.shift, high))
+        if e > s { out.push(Piece { from: s - x.shift, to: e - x.shift, at: s - low }) }
+    }
+    out
+}
+
+/// The first and the last moment that the packets of a track cover, in its own time.
+priv fn span_of(m: mp4.Movie, track: u64) -> (i64, i64) fails { mp4.Bad } {
+    let (low, high): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    let walk = mp4.Samples.new(track)
+    while walk.next(m)? is .Some(p) {
+        low = std.num.min(low, p.pts)
+        high = std.num.max(high, p.pts + p.duration.to_i64())
+    }
+    (low, high)
+}
+
+/// The moment that becomes zero, in nanoseconds: usually zero itself. Pictures that a file shows before that move everything, and a recording
+/// in fragments may begin at any time, such as that of a clock.
+priv fn begin_of(m: mp4.Movie, tracks: Vec<u64>) -> i64 fails { mp4.Bad } {
+    let first: Option<i64> = .None
+    for t in tracks {
+        for x in pieces_of(m, t, Window {}, -mp4.TIME_LIMIT / 4)? {
+            // The window above begins far before zero, so that nothing is cut.
+            let low = mp4.scale_signed(-mp4.TIME_LIMIT / 4, m.tracks[t].timescale, SECOND)?
+            let at = mp4.scale_signed(x.at + low, SECOND, m.tracks[t].timescale)?
+            first = .Some(std.num.min(at, first ?? at))
+        }
+    }
+    let at = first ?? 0
+    if m.has_moofs { at } else { std.num.min(at, 0) }
+}
+
+/// Edits that show the pieces, in units of the track. Behind them comes a pause that keeps the last one from being taken for open.
+priv fn edits_of(pieces: Vec<Piece>) -> Vec<mp4.Edit> {
+    let out: Vec<mp4.Edit> = []
+    let at: i64 = 0
+    for x in pieces {
+        if x.at > at { out.push(mp4.Edit { length: (x.at - at).to_u64(), start: -1, rate: 0x10000 }) }
+        out.push(mp4.Edit { length: (x.to - x.from).to_u64(), start: x.from, rate: 0x10000 })
+        at = x.at + x.to - x.from
+    }
+    out.push(mp4.Edit { length: 1, start: -1, rate: 0x10000 })
+    out
+}
+
+/// Reads what the headers of a movie say. `silent` leaves the sound out.
+pub fn Input.of(move m: mp4.Movie, w: Window, silent: bool) -> Input fails { Bad } {
+    let notes: Vec<str> = []
+    let r = try {
+        if mp4.what_is_missing(m) is .Some(x) { notes.push(move x) }
+        let video = find_video(m, mut notes)?
+        let heard = if silent { Option<u64>.None } else { find_sound(m, mut notes)? }
+        let tracks: Vec<u64> = [video]
+        if heard is .Some(t) { tracks.push(t) }
+        for t in tracks { if m.tracks[t].edits.len() > MOST_EDITS { fail no("track $t is put together from ${m.tracks[t].edits.len()} edits; at most $MOST_EDITS are supported") } }
+        let begin = begin_of(m, tracks)?
+        let pieces = pieces_of(m, video, w, begin)?
+        if pieces.is_empty() { fail no(if w.from > 0 || w.to is .Some(_) { "there are no pictures between --start and --end" } else { "the video has no pictures" }) }
+        for x in pieces { if x.at < 0 { fail no("the file has impossible times") } }
+        let whole = pieces.len() == 1 && pieces[0].at == 0
+        trim(m, video, mut pieces)?
+        let picture = picture_of(m, video, pieces, whole)?
+        let sound: Option<Sound> = if heard is .Some(t) { sound_of(m, t, pieces_of(m, t, w, begin)?)? } else { .None }
+        // The decoder follows these edits instead of those of the file. Their lengths count in units of the track, so nothing is rounded.
+        m.tracks[video].edits = edits_of(pieces)
+        m.timescale = m.tracks[video].timescale
+        (move picture, move sound)
+    }
+    match move r {
+        .Ok((picture, sound)) => Input { movie: move m, picture: move picture, sound: move sound, notes: move notes }
+        .Err(mp4.Bad { why }) => fail Bad { why }
+    }
+}
+
+/// Whether so many units of a track are less than a thousandth of a second. Programs that cut films round times, so an edit list can leave a tiny rest of the
+/// picture before the first one that is meant, or of the one after the last. Nobody sees it, and it would count as a picture of its own.
+pub fn is_sliver(ticks: i64, timescale: u64) -> bool { ticks >= 0 && ticks < 1 << 32 && ticks * 1000 < timescale.to_i64() }
+
+/// Moves the ends of each piece so that only pictures lie in it that are really seen; all keep their times. At the start of a piece that is the last
+/// one that has begun by then. Others before it can reach into the piece all the same, because a file tells how long a picture takes to the next one in
+/// the order of decoding, which is not always the time for which it is shown.
+priv fn trim(m: mp4.Movie, track: u64, mut pieces: Vec<Piece>) fails { mp4.Bad } {
+    let scale = m.tracks[track].timescale
+    let n = pieces.len()
+    // For each piece: when the picture at its start began, and when the next one does; then when the pictures before it end at the latest, and it itself.
+    let begun: Vec<i64> = Vec.filled(n, std.i64.MIN)
+    let next: Vec<i64> = Vec.filled(n, std.i64.MAX)
+    let late: Vec<i64> = Vec.filled(n, 0)
+    let early: Vec<i64> = Vec.filled(n, 0)
+    let walk = mp4.Samples.new(track)
+    while walk.next(m)? is .Some(p) {
+        for i in 0..n {
+            let x = pieces[i]
+            if p.pts <= x.from { begun[i] = std.num.max(begun[i], p.pts) } else { next[i] = std.num.min(next[i], p.pts) }
+            if p.pts < x.to && p.pts > x.from && is_sliver(x.to - p.pts, scale) { early[i] = std.num.max(early[i], x.to - p.pts) }
+        }
+    }
+    // When only a sliver is left of the picture at the start, the next one takes its place.
+    for i in 0..n { if next[i] < pieces[i].to && begun[i] < pieces[i].from && is_sliver(next[i] - pieces[i].from, scale) { begun[i] = next[i] } }
+    let again = mp4.Samples.new(track)
+    while again.next(m)? is .Some(p) {
+        for i in 0..n { if p.pts < begun[i] && p.pts < pieces[i].from { late[i] = std.num.max(late[i], p.pts + p.duration.to_i64() - pieces[i].from) } }
+    }
+    for i in 0..n {
+        let x = pieces[i]
+        // Something has to be left.
+        if x.to - early[i] > x.from + late[i] { pieces[i] = Piece { from: x.from + late[i], to: x.to - early[i], at: x.at + late[i] } }
+    }
+}
+
+/// The video track, and notes about those that are left out.
+priv fn find_video(m: mp4.Movie, mut notes: Vec<str>) -> u64 fails { mp4.Bad } {
+    let found: Option<u64> = .None
+    let other = ""
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.handler != mp4.VIDEO || mp4.count(m, i) == 0 { continue }
+        // Here HEVC is to be let in as soon as there is a decoder for it.
+        if t.codec == "h264" && found is .None {
+            found = .Some(i)
+        } else {
+            if other == "" { other = t.codec.clone() }
+            if found is .Some(_) { notes.push("track $i, more video (${t.codec}), is not in the new file") }
+        }
+    }
+    let .Some(v) = found else {
+        if other == "" { fail no("the file has no video") }
+        if other == "encrypted" { fail no("the video is encrypted") }
+        fail no("the video is $other, and only H.264 can be read")
+    }
+    for i in 0..v { if m.tracks[i].handler == mp4.VIDEO && mp4.count(m, i) > 0 { notes.push("track $i, more video (${m.tracks[i].codec}), is not in the new file") } }
+    if m.tracks[v].outside { fail no("the data of the video is in another file") }
+    v
+}
+
+/// The sound track: the first one that is switched on, or else the first one. Notes name everything else that is left out.
+priv fn find_sound(m: mp4.Movie, mut notes: Vec<str>) -> Option<u64> fails { mp4.Bad } {
+    let found: Option<u64> = .None
+    for pass in 0..2 {
+        for i in 0..m.tracks.len() {
+            let t = m.tracks[i]
+            if found is .None && t.handler == mp4.AUDIO && mp4.count(m, i) > 0 {
+                if pass == 1 || mp4.get32(m.head, t.track_header, 0)? & 1 == 1 { found = .Some(i) }
+            }
+        }
+    }
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if t.handler == mp4.VIDEO || mp4.count(m, i) == 0 { continue }
+        if found is .Some(k) { if k == i { continue } }
+        let what = if t.handler == mp4.AUDIO {
+            "more sound (${t.codec})"
+        } else if t.handler == mp4.tag("sbtl") || t.handler == mp4.tag("subt") || t.handler == mp4.tag("text") || t.handler == mp4.tag("clcp") {
+            "subtitles or chapters (${t.codec})"
+        } else {
+            "data (${mp4.tag_text(t.handler)})"
+        }
+        notes.push("track $i, $what, is not in the new file")
+    }
+    found
+}
+
+/// `whole` says that there is one piece, which begins at once.
+priv fn picture_of(m: mp4.Movie, track: u64, pieces: Vec<Piece>, whole: bool) -> Picture fails { mp4.Bad } {
+    let t = m.tracks[track]
+    if t.timescale > std.u32.MAX_U64 { fail no("the video has an impossible time scale") }
+    let settings = mp4.decoder_settings(m, track)?
+    if settings.is_empty() { fail no("the video has no settings for a decoder") }
+    let s = first_sequence(settings[0])?
+    let (sequence_width, sequence_height, u) = (s.width, s.height, s.look)
+    // How long all pictures are shown, as long as it is the same.
+    let steady: Option<u64> = .None
+    let same = true
+    let total: u64 = 0
+    let count: u64 = 0
+    let walk = mp4.Samples.new(track)
+    let all = mp4.count(m, track)
+    while walk.next(m)? is .Some(p) {
+        for x in pieces { if p.pts < x.to && (p.pts >= x.from || p.pts + p.duration.to_i64() > x.from) { count += 1 } }
+        if count > MOST_PICTURES { fail no("the video has more than $MOST_PICTURES pictures") }
+        total += 1
+        // The last one is often given another duration, or none.
+        if total < all || all == 1 {
+            if steady is .Some(d) { if d != p.duration { same = false } } else { steady = .Some(p.duration) }
+        }
+    }
+    // A few bytes could ask for the same video a thousand times.
+    if count > 4 * all { fail no("the edit list shows the video more than four times over, which is not supported") }
+    if !whole || steady == .Some(0) { same = false }
+    let last = pieces[pieces.len() - 1]
+    let head = t.track_header
+    let matrix: [u8; 36] = [0; 36]
+    let long = mp4.get8(m.head, head, 0)? == 1
+    let at = if long { 52u64 } else { 40 }
+    for i in 0..36 { matrix[i] = mp4.get8(m.head, head, at + i)?.to_u8() }
+    let (a, b, c, d) = (number(matrix, 0), number(matrix, 1), number(matrix, 3), number(matrix, 4))
+    if a == 0 && b == 0 && c == 0 && d == 0 {
+        // Such a matrix would show nothing; players take it for none.
+        for i in 0..36 { matrix[i] = 0 }
+        matrix[1] = 1
+        matrix[17] = 1
+        matrix[32] = 0x40
+    }
+    let (across, down): (u64, u64) = if pixel_of(m, track)? is .Some(x) { x } else if u.shaped { (u.across, u.down) } else { (0, 0) }
+    // Nobody can mean such shapes, and players do not follow them.
+    if across > 10 * down || down > 10 * across {
+        across = 0
+        down = 0
+    }
+    let look = Look { full_range: u.full }
+    let codes = u.matrix ?? 2
+    if u.primaries != 2 || u.transfer != 2 || codes != 2 { look.codes = .Some((u.primaries.to_u8(), u.transfer.to_u8(), codes.to_u8())) }
+    if u.chroma_place is .Some(p) {
+        // Figure E-1: 0 left, 1 middle, 2 top left, 3 top, 4 bottom left, 5 bottom.
+        look.siting = Siting { right: if p % 2 == 1 { 0.5 } else { 0.0 }, below: if p < 2 { 0.5 } else if p < 4 { 0.0 } else { 1.0 } }
+    }
+    colours_of(m, track, mut look)?
+    Picture {
+        track, timescale: t.timescale, width: sequence_width, height: sequence_height, count, end: last.at + last.to - last.from,
+        steady: if same { steady } else { .None }, matrix, turned: a == 0 && d == 0 && (b != 0 || c != 0), across, down, look,
+    }
+}
+
+/// Number `i` of a matrix, in 1/65536.
+priv fn number(matrix: [u8; 36], i: u64) -> i32 { std.bytes.load_i32_be(matrix, 4 * i) }
+
+/// The first sequence parameter set of an avcC box (ISO/IEC 14496-15).
+priv fn first_sequence(d: [u8]) -> h264.Sequence fails { mp4.Bad } {
+    if d.len() < 8 || d[5] & 31 == 0 { fail no("the video has no settings for a decoder") }
+    let n = d[6].to_u64() * 256 + d[7].to_u64()
+    if n < 5 || n > d.len() - 8 { fail no("the settings of the video are damaged") }
+    h264.Sequence.of_unit(d[8..8 + n]) catch { h264.Bad { why } => fail mp4.Bad { why } }
+}
+
+/// The box `kind` in the first sample entry of a video track.
+priv fn in_entry(m: mp4.Movie, track: u64, kind: str) -> Option<mp4.Span> fails { mp4.Bad } {
+    let entries = mp4.sample_entries(m, track)?
+    if entries.is_empty() || entries[0].body.len < 78 { return .None }
+    mp4.find_atom(m.head, mp4.tail(entries[0].body, 78)?, mp4.tag(kind))
+}
+
+/// The shape of a pixel that the file tells.
+priv fn pixel_of(m: mp4.Movie, track: u64) -> Option<(u64, u64)> fails { mp4.Bad } {
+    let .Some(x) = in_entry(m, track, "pasp")? else { return .None }
+    if x.len < 8 { return .None }
+    let (a, b) = (mp4.get32(m.head, x, 0)?, mp4.get32(m.head, x, 4)?)
+    if a == 0 || b == 0 { return .None }
+    .Some((a, b))
+}
+
+/// Takes the colours that the file tells (the colr box) where the stream tells none.
+priv fn colours_of(m: mp4.Movie, track: u64, mut look: Look) fails { mp4.Bad } {
+    let .Some(x) = in_entry(m, track, "colr")? else { return }
+    if x.len < 10 { return }
+    let kind = mp4.get32(m.head, x, 0)?.to_u32()
+    if kind != mp4.tag("nclx") && kind != mp4.tag("nclc") { return }
+    let (a, b, c) = (mp4.get16(m.head, x, 4)?, mp4.get16(m.head, x, 6)?, mp4.get16(m.head, x, 8)?)
+    if look.codes is .None && a < 256 && b < 256 && c < 256 && (a != 2 || b != 2 || c != 2) { look.codes = .Some((a.to_u8(), b.to_u8(), c.to_u8())) }
+    if look.full_range is .None && kind == mp4.tag("nclx") && x.len >= 11 { look.full_range = .Some(mp4.get8(m.head, x, 10)? & 0x80 != 0) }
+}

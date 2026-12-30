@@ -1,0 +1,301 @@
+/// From coefficients to samples: the reconstruct process (7.12.3) and the 2D inverse transform (7.13.3).
+///
+/// Calculated without overflow checks: coefficients have at most 18 bits and are clamped again between rows and columns, and factors have 13,
+/// so that a product and a sum of two of them fit into 32 bits.
+namespace av1
+
+// Which transform goes across and which down, for each kind (PlaneTxType): 0 DCT, 1 ADST, 2 the same turned around, 3 none.
+priv const ACROSS: [u8; 16] = [0, 0, 1, 1, 0, 2, 2, 2, 1, 3, 3, 0, 3, 1, 3, 2]
+priv const DOWN: [u8; 16] = [0, 1, 0, 1, 2, 0, 2, 1, 2, 3, 0, 3, 1, 3, 2, 3]
+
+@inline(always)
+pub fn one(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+/// Multiplies by `c` / 4096.
+@inline(always)
+@overflow(wrap)
+pub fn scale(a: simd<i32, 8>, c: i32) -> simd<i32, 8> { (a * std.simd.i32x8.splat(c) + std.simd.i32x8.splat(2048)) >> std.simd.i32x8.splat(12) }
+
+/// (a * c + b * d) / 4096: half of the butterfly function B.
+@inline(always)
+@overflow(wrap)
+pub fn turn(a: simd<i32, 8>, b: simd<i32, 8>, c: i32, d: i32) -> simd<i32, 8> {
+    (a * std.simd.i32x8.splat(c) + b * std.simd.i32x8.splat(d) + std.simd.i32x8.splat(2048)) >> std.simd.i32x8.splat(12)
+}
+
+@inline(always)
+pub fn hold(a: simd<i32, 8>, lo: simd<i32, 8>, hi: simd<i32, 8>) -> simd<i32, 8> { a.max(lo).min(hi) }
+
+/// The inverse ADST4 process.
+@overflow(wrap)
+priv fn adst_4(mut t: [simd<i32, 8>; 64]) {
+    let (a, b, c, d) = (t[0], t[1], t[2], t[3])
+        let s0 = a * one(1321) + c * one(3803) + d * one(2482)
+    let s1 = a * one(2482) - c * one(1321) - d * one(3803)
+    let s2 = (a - c + d) * one(3344)
+    let s3 = b * one(3344)
+    let (round, by) = (one(2048), one(12))
+    t[0] = (s0 + s3 + round) >> by
+    t[1] = (s1 + s3 + round) >> by
+    t[2] = (s2 + round) >> by
+    t[3] = (s0 + s1 - s3 + round) >> by
+}
+
+/// One transform of 1 << `log` numbers, of which those from `used` on are 0, for eight rows or columns side by side.
+@overflow(wrap)
+priv fn flow(mut t: [simd<i32, 8>; 64], kind: u8, log: u64, used: u64, lo: simd<i32, 8>, hi: simd<i32, 8>) {
+    if kind == 0 {
+        match log {
+            2 => dct_4_4(mut t, lo, hi),
+            3 => if used <= 4 { dct_8_4(mut t, lo, hi) } else { dct_8_8(mut t, lo, hi) },
+            4 => if used <= 4 { dct_16_4(mut t, lo, hi) } else if used <= 8 { dct_16_8(mut t, lo, hi) } else { dct_16_16(mut t, lo, hi) },
+            5 => if used <= 8 { dct_32_8(mut t, lo, hi) } else if used <= 16 { dct_32_16(mut t, lo, hi) } else { dct_32_32(mut t, lo, hi) },
+            _ => if used <= 8 { dct_64_8(mut t, lo, hi) } else if used <= 16 { dct_64_16(mut t, lo, hi) } else { dct_64_32(mut t, lo, hi) },
+        }
+    } else if kind < 3 {
+        match log {
+            2 => adst_4(mut t),
+            3 => adst_8_8(mut t, lo, hi),
+            _ => if used <= 8 { adst_16_8(mut t, lo, hi) } else { adst_16_16(mut t, lo, hi) },
+        }
+    } else {
+        // The identity transforms.
+        let n = std.num.min(used, 32)
+        match log {
+            2 => { for i in 0..4 { t[i] = scale(t[i], 5793) } }
+            3 => { for i in 0..n { t[i] = t[i] + t[i] } }
+            4 => { for i in 0..n { t[i] = scale(t[i], 11586) } }
+            _ => { for i in 0..n { t[i] = t[i] << std.simd.i32x8.splat(2) } }
+        }
+    }
+}
+
+priv const Z: u8 = 128
+
+@inline(always)
+pub fn low_pairs(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    a.swizzle(std.simd.u8x32.from_array([0, 1, 2, 3, Z, Z, Z, Z, 4, 5, 6, 7, Z, Z, Z, Z, 0, 1, 2, 3, Z, Z, Z, Z, 4, 5, 6, 7, Z, Z, Z, Z]))
+        | b.swizzle(std.simd.u8x32.from_array([Z, Z, Z, Z, 0, 1, 2, 3, Z, Z, Z, Z, 4, 5, 6, 7, Z, Z, Z, Z, 0, 1, 2, 3, Z, Z, Z, Z, 4, 5, 6, 7]))
+}
+
+@inline(always)
+pub fn high_pairs(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    a.swizzle(std.simd.u8x32.from_array([8, 9, 10, 11, Z, Z, Z, Z, 12, 13, 14, 15, Z, Z, Z, Z, 8, 9, 10, 11, Z, Z, Z, Z, 12, 13, 14, 15, Z, Z, Z, Z]))
+        | b.swizzle(std.simd.u8x32.from_array([Z, Z, Z, Z, 8, 9, 10, 11, Z, Z, Z, Z, 12, 13, 14, 15, Z, Z, Z, Z, 8, 9, 10, 11, Z, Z, Z, Z, 12, 13, 14, 15]))
+}
+
+@inline(always)
+pub fn low_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    a.swizzle(std.simd.u8x32.from_array([0, 1, 2, 3, 4, 5, 6, 7, Z, Z, Z, Z, Z, Z, Z, Z, 0, 1, 2, 3, 4, 5, 6, 7, Z, Z, Z, Z, Z, Z, Z, Z]))
+        | b.swizzle(std.simd.u8x32.from_array([Z, Z, Z, Z, Z, Z, Z, Z, 0, 1, 2, 3, 4, 5, 6, 7, Z, Z, Z, Z, Z, Z, Z, Z, 0, 1, 2, 3, 4, 5, 6, 7]))
+}
+
+@inline(always)
+pub fn high_halves(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> {
+    a.swizzle(std.simd.u8x32.from_array([8, 9, 10, 11, 12, 13, 14, 15, Z, Z, Z, Z, Z, Z, Z, Z, 8, 9, 10, 11, 12, 13, 14, 15, Z, Z, Z, Z, Z, Z, Z, Z]))
+        | b.swizzle(std.simd.u8x32.from_array([Z, Z, Z, Z, Z, Z, Z, Z, 8, 9, 10, 11, 12, 13, 14, 15, Z, Z, Z, Z, Z, Z, Z, Z, 8, 9, 10, 11, 12, 13, 14, 15]))
+}
+
+/// The first or the second half of `a`, and the same half of `b` behind it.
+@inline(always)
+priv fn join_halves(a: simd<i32, 8>, b: simd<i32, 8>, half: u64) -> simd<u8, 32> {
+    let t: [u8; 64] = [0; 64]
+    a.store(mut t, 0)
+    b.store(mut t, 32)
+    let r: [u8; 32] = [0; 32]
+    std.simd.u8x16.load(t, half * 16).store(mut r, 0)
+    std.simd.u8x16.load(t, 32 + half * 16).store(mut r, 16)
+    std.simd.u8x32.load(r, 0)
+}
+
+/// Turns eight columns of eight numbers into rows.
+@inline(always)
+priv fn turn_8(a: [simd<i32, 8>; 8]) -> [simd<i32, 8>; 8] {
+    let r: [simd<i32, 8>; 8] = a
+    for h in 0..2u64 {
+        let (p, q) = (join_halves(a[0], a[4], h), join_halves(a[1], a[5], h))
+        let (s, u) = (join_halves(a[2], a[6], h), join_halves(a[3], a[7], h))
+        let (e, f) = (low_pairs(p, q), low_pairs(s, u))
+        let (g, k) = (high_pairs(p, q), high_pairs(s, u))
+        r[h * 4] = words_of(low_halves(e, f))
+        r[h * 4 + 1] = words_of(high_halves(e, f))
+        r[h * 4 + 2] = words_of(low_halves(g, k))
+        r[h * 4 + 3] = words_of(high_halves(g, k))
+    }
+    r
+}
+
+/// How many numbers a transform reads when `n` of them may be other than 0.
+@inline(always)
+priv fn room(n: u64) -> u64 { if n <= 8 { 8 } else if n <= 16 { 16 } else { 32 } }
+
+/// Takes the coefficients of a transform block of size `t` from `w.plan.words` from `at` on and adds what they mean to the samples of plane `c`
+/// at place `to` of the window. Returns the place behind them.
+@overflow(wrap)
+pub fn Worker.add_levels(mut w: Worker, at: u64, c: u64, to: u64, t: u64, kind: u64, lossless: bool) -> u64 {
+    let (wl, hl) = (TX_WIDE_LOG[t].to_u64(), TX_HIGH_LOG[t].to_u64())
+    let i = at
+    // How many columns and rows have coefficients.
+    let (cols, rows) = (0u64, 0u64)
+    let last = w.plan.words[i]
+    if last >> 10 & 1 == 1 && last & 1023 == 0 && kind == 0 && !lossless {
+        w.add_flat(word_value(last), c, to, wl, hl, t)
+        return i + 1
+    }
+    let levels = w.levels.slice_mut(0, 1024)
+    let words = w.plan.words.view_of()
+    loop {
+        let v = words[i]
+        i += 1
+        let place = (v & 1023).to_u64()
+        levels[place] = word_value(v)
+        cols = std.num.max(cols, place >> 5)
+        rows = std.num.max(rows, place & 31)
+        if v >> 10 & 1 == 1 { break }
+    }
+    cols += 1
+    rows += 1
+    if lossless {
+        w.add_whole(c, to)
+        return i
+    }
+    let depth = w.depth.to_i32()
+    let (across, down) = (ACROSS[kind], DOWN[kind])
+    let (lo, hi) = (one(0 - (1i32 << (depth + 7))), one((1i32 << (depth + 7)) - 1))
+    let bits = std.num.max(depth + 6, 16)
+    let (lo2, hi2) = (one(0 - (1i32 << (bits - 1))), one((1i32 << (bits - 1)) - 1))
+    let shift = ROW_SHIFT[t].to_i32()
+    let round = if shift == 0 { one(0) } else { one(1i32 << (shift - 1)) }
+    let wide = 1u64 << wl
+    let uneven = wl + 1 == hl || hl + 1 == wl
+    let zero = one(0)
+    let v: [simd<i32, 8>; 64] = [zero; 64]
+
+    let middle = w.middle.slice_mut(0, 4096)
+    // Rows, eight at a time. What comes out is turned at once, so that `w.middle` has rows of 64 numbers.
+    let y: u64 = 0
+    while y < rows {
+        for x in 0..cols {
+            v[x] = std.simd.i32x8.load_slice(levels, x * 32 + y)
+            zero.store_slice(mut levels, x * 32 + y)
+            if uneven { v[x] = scale(v[x], 2896) }
+        }
+        for x in cols..room(cols) { v[x] = zero }
+        flow(mut v, across, wl, cols, lo, hi)
+        // A row that is only an identity transform keeps its zeros.
+        if across == 3 { for x in cols..wide { v[x] = zero } }
+        let x: u64 = 0
+        while x < wide {
+            let g: [simd<i32, 8>; 8] = [zero; 8]
+            for k in 0..std.num.min(wide - x, 8) {
+                let from = if across == 2 { wide - 1 - x - k } else { x + k }
+                g[k] = hold((v[from] + round) >> one(shift), lo2, hi2)
+            }
+            let r = turn_8(g)
+            for k in 0..8u64 { r[k].store_slice(mut middle, (y + k) * 64 + x) }
+            x += 8
+        }
+        y += 8
+    }
+
+    // Columns.
+    let high = 1u64 << hl
+    let line = w.line[c]
+    let out = w.image[c].slice_mut(to, to + (high - 1) * line + wide + 8)
+    let x: u64 = 0
+    while x < wide {
+        for k in 0..rows { v[k] = std.simd.i32x8.load_slice(middle, k * 64 + x) }
+        for k in rows..room(rows) { v[k] = zero }
+        flow(mut v, down, hl, rows, lo2, hi2)
+        if down == 3 { for k in rows..high { v[k] = zero } }
+        for k in 0..high {
+            let r = (v[if down == 2 { high - 1 - k } else { k }] + one(8)) >> one(4)
+            let p = k * line + x
+            let s = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(out, p))
+            let q = narrow(hold(s + r, zero, one((1i32 << depth) - 1)))
+            if wide == 4 {
+                let part: [i16; 8] = [0; 8]
+                q.store_slice(mut part, 0)
+                for j in 0..4u64 { out[p + j] = part[j] }
+            } else {
+                q.store_slice(mut out, p)
+            }
+        }
+        x += 8
+    }
+    i
+}
+
+/// The low halves of eight numbers.
+@inline(always)
+pub fn narrow(v: simd<i32, 8>) -> simd<i16, 8> {
+    let b = bytes_of(v).swizzle(std.simd.u8x32.from_array([0, 1, 4, 5, 8, 9, 12, 13, Z, Z, Z, Z, Z, Z, Z, Z, 0, 1, 4, 5, 8, 9, 12, 13, Z, Z, Z, Z, Z, Z, Z, Z]))
+    let t: [u8; 32] = [0; 32]
+    b.store(mut t, 0)
+    let r: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut r, 0, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut r, 8, std.bytes.load_u64_le(t, 16))
+    std.simd.i16x8.load(r, 0)
+}
+
+/// Adds a block that has only its first coefficient, with cosine transforms: the same number everywhere.
+@overflow(wrap)
+priv fn Worker.add_flat(mut w: Worker, level: i32, c: u64, to: u64, wl: u64, hl: u64, t: u64) {
+    let depth = w.depth.to_i32()
+    let v = level
+    if wl + 1 == hl || hl + 1 == wl { v = (v * 2896 + 2048) >> 12 }
+    v = (v * 2896 + 2048) >> 12
+    let shift = ROW_SHIFT[t].to_i32()
+    if shift > 0 { v = (v + (1i32 << (shift - 1))) >> shift }
+    let bits = std.num.max(depth + 6, 16)
+    v = std.num.clamp(v, 0 - (1i32 << (bits - 1)), (1i32 << (bits - 1)) - 1)
+    v = (((v * 2896 + 2048) >> 12) + 8) >> 4
+    // Far more than any sample; the sum has to fit into 16 bits.
+    let by = std.num.clamp(v, -8192, 8192).to_i16()
+    let most = ((1i32 << depth) - 1).to_i16()
+    let (wide, line) = (1u64 << wl, w.line[c])
+    for y in 0..1u64 << hl {
+        let p = to + y * line
+        if wide == 4 {
+            for x in 0..4u64 { w.image[c][p + x] = std.num.clamp(w.image[c][p + x] + by, 0, most) }
+            continue
+        }
+        let x: u64 = 0
+        while x < wide {
+            let s = std.simd.i16x8.load_slice(w.image[c], p + x) + std.simd.i16x8.splat(by)
+            s.max(std.simd.i16x8.splat(0)).min(std.simd.i16x8.splat(most)).store_slice(mut w.image[c], p + x)
+            x += 8
+        }
+    }
+}
+
+/// The inverse Walsh-Hadamard transform, for lossless blocks.
+@overflow(wrap)
+priv fn Worker.add_whole(mut w: Worker, c: u64, to: u64) {
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let t: [i32; 16] = [0; 16]
+    for y in 0..4u64 {
+        let r = hadamard(w.levels[y] >> 2, w.levels[32 + y] >> 2, w.levels[64 + y] >> 2, w.levels[96 + y] >> 2)
+        for x in 0..4u64 {
+            t[y * 4 + x] = r[x]
+            w.levels[x * 32 + y] = 0
+        }
+    }
+    for x in 0..4u64 {
+        let r = hadamard(t[x], t[4 + x], t[8 + x], t[12 + x])
+        for y in 0..4u64 {
+            let k = to + y * w.line[c] + x
+            w.image[c][k] = std.num.clamp(w.image[c][k].to_i32() + r[y], 0, most).to_i16()
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn hadamard(t0: i32, t1: i32, t2: i32, t3: i32) -> [i32; 4] {
+    let (a, c, d, b) = (t0 + t1, t1, t2 - t3, t3)
+    let e = (a - d) >> 1
+    b = e - b
+    c = e - c
+    [a - b, b, c, d + c]
+}

@@ -1,0 +1,159 @@
+/// The file around the pictures: RIFF with its chunks (RFC 9649, section 2).
+///
+/// Every size and place in a file is untrusted. They are compared with what is there before they are used, and sums are
+/// made of numbers of at most 32 bits in 64, so none can overflow.
+namespace webp
+
+pub struct Bad { why: str }
+
+/// One picture of a file. The ranges are places in the file.
+@derive(Copy)
+pub struct Piece {
+    /// Its place on the canvas and its size.
+    x: u64
+    y: u64
+    w: u64
+    h: u64
+    /// Milliseconds.
+    duration: u64 = 0
+    /// Whether it is laid over what is there, or replaces it.
+    blend: bool = false
+    /// Whether its place is cleared before the next picture.
+    clear: bool = false
+    lossless: bool
+    from: u64
+    to: u64
+    /// Transparency beside a lossy picture; empty if there is none.
+    alpha_from: u64 = 0
+    alpha_to: u64 = 0
+    /// Whether some pixels may be transparent.
+    alpha: bool = false
+}
+
+pub struct File {
+    w: u64
+    h: u64
+    animated: bool = false
+    loops: u64 = 0
+    /// The background as the file has it, as ARGB.
+    background: u32 = 0
+    pieces: Vec<Piece> = []
+}
+
+/// The largest side of a lossy or lossless picture.
+pub const MOST_SIDE: u64 = 16384
+
+@derive(Copy)
+priv struct Chunk { name: u32, from: u64, to: u64, next: u64 }
+
+priv const VP8: u32 = 0x20385056
+priv const VP8L: u32 = 0x4c385056
+priv const VP8X: u32 = 0x58385056
+priv const ALPH: u32 = 0x48504c41
+priv const ANIM: u32 = 0x4d494e41
+priv const ANMF: u32 = 0x464d4e41
+
+/// The chunk at `at`, which has to end before `end`. Nothing if no whole header is left.
+priv fn chunk(d: [u8], at: u64, end: u64) -> Option<Chunk> fails { Bad } {
+    if end - at < 8 { return .None }
+    let size = std.bytes.load_u32_le(d, at + 4).to_u64()
+    if size > end - at - 8 { fail Bad { why: "the file is cut off: a part of $size bytes at $at goes beyond its end" } }
+    let to = at + 8 + size
+    .Some(Chunk { name: std.bytes.load_u32_le(d, at), from: at + 8, to, next: std.num.min(to + (size & 1), end) })
+}
+
+/// Width, height and whether it says that it has transparency, of a lossless picture (section 3.4).
+pub fn lossless_size(d: [u8]) -> (u64, u64, bool) fails { Bad } {
+    if d.len() < 5 || d[0] != 0x2f { fail Bad { why: "a lossless picture does not begin as it should" } }
+    let v = std.bytes.load_u32_le(d, 1)
+    if v >> 29 != 0 { fail Bad { why: "a lossless picture is of an unknown version, ${v >> 29}" } }
+    ((v & 0x3fff).to_u64() + 1, ((v >> 14) & 0x3fff).to_u64() + 1, (v >> 28) & 1 == 1)
+}
+
+/// Width and height of a lossy picture (RFC 6386, section 9.1).
+pub fn lossy_size(d: [u8]) -> (u64, u64) fails { Bad } {
+    if d.len() < 10 { fail Bad { why: "a lossy picture is cut off in its header" } }
+    if d[0] & 1 != 0 { fail Bad { why: "a lossy picture is not a key frame" } }
+    if d[3] != 0x9d || d[4] != 0x01 || d[5] != 0x2a { fail Bad { why: "a lossy picture does not begin as it should" } }
+    let (w, h) = (std.bytes.load_u16_le(d, 6) & 0x3fff, std.bytes.load_u16_le(d, 8) & 0x3fff)
+    if w == 0 || h == 0 { fail Bad { why: "a lossy picture has no size" } }
+    (w.to_u64(), h.to_u64())
+}
+
+/// Reads the chunks of one picture from `at` on: its transparency, if any, and its data.
+priv fn piece(d: [u8], at: u64, end: u64) -> Piece fails { Bad } {
+    let alpha: Option<Chunk> = .None
+    let i = at
+    while chunk(d, i, end)? is .Some(c) {
+        i = c.next
+        if c.name == ALPH && alpha is .None { alpha = .Some(c) }
+        if c.name == VP8 {
+            let (w, h) = lossy_size(d[c.from..c.to])?
+            let p = Piece { x: 0, y: 0, w, h, lossless: false, from: c.from, to: c.to }
+            if alpha is .Some(a) {
+                p.alpha_from = a.from
+                p.alpha_to = a.to
+                p.alpha = true
+            }
+            return p
+        }
+        if c.name == VP8L {
+            let (w, h, a) = lossless_size(d[c.from..c.to])?
+            return Piece { x: 0, y: 0, w, h, lossless: true, from: c.from, to: c.to, alpha: a }
+        }
+    }
+    fail Bad { why: "the file has no picture where one should be" }
+}
+
+/// Finds the pictures of a file. Nothing is decoded.
+pub fn File.parse(d: [u8]) -> File fails { Bad } {
+    if d.len() < 12 || d[0..4] != b"RIFF" || d[8..12] != b"WEBP" { fail Bad { why: "this is not a WebP file" } }
+    let size = std.bytes.load_u32_le(d, 4).to_u64()
+    if size < 12 { fail Bad { why: "the file says that it is empty" } }
+    if size > d.len() - 8 { fail Bad { why: "the file is cut off: ${size + 8} bytes are announced, ${d.len()} are there" } }
+    let end = size + 8
+    let .Some(first) = chunk(d, 12, end)? else { fail Bad { why: "the file has no content" } }
+    if first.name != VP8X {
+        let p = piece(d, 12, end)?
+        return File { w: p.w, h: p.h, pieces: [p] }
+    }
+    if first.to - first.from < 10 { fail Bad { why: "the header of the file is too short" } }
+    let flags = d[first.from]
+    let w = std.bytes.load_u24_le(d, first.from + 4).to_u64() + 1
+    let h = std.bytes.load_u24_le(d, first.from + 7).to_u64() + 1
+    if w * h > 0xffff_ffff { fail Bad { why: "the canvas of ${w}x$h is larger than WebP allows" } }
+    if flags & 2 == 0 {
+        let p = piece(d, first.next, end)?
+        if p.w != w || p.h != h { fail Bad { why: "the picture is ${p.w}x${p.h}, but the file says ${w}x$h" } }
+        return File { w, h, pieces: [p] }
+    }
+    let f = File { w, h, animated: true }
+    let i = first.next
+    let ready = false
+    while chunk(d, i, end)? is .Some(c) {
+        i = c.next
+        if c.name == ANIM && !ready {
+            if c.to - c.from < 6 { fail Bad { why: "the header of the animation is too short" } }
+            f.background = std.bytes.load_u32_le(d, c.from)
+            f.loops = std.bytes.load_u16_le(d, c.from + 4).to_u64()
+            ready = true
+        }
+        if c.name == ANMF {
+            if !ready { fail Bad { why: "a picture of the animation comes before its header" } }
+            if c.to - c.from < 16 { fail Bad { why: "the header of picture ${f.pieces.len() + 1} is too short" } }
+            let p = piece(d, c.from + 16, c.to)?
+            p.x = std.bytes.load_u24_le(d, c.from).to_u64() * 2
+            p.y = std.bytes.load_u24_le(d, c.from + 3).to_u64() * 2
+            let pw = std.bytes.load_u24_le(d, c.from + 6).to_u64() + 1
+            let ph = std.bytes.load_u24_le(d, c.from + 9).to_u64() + 1
+            p.duration = std.bytes.load_u24_le(d, c.from + 12).to_u64()
+            p.blend = d[c.from + 15] & 2 == 0
+            p.clear = d[c.from + 15] & 1 == 1
+            if pw != p.w || ph != p.h { fail Bad { why: "picture ${f.pieces.len() + 1} is ${p.w}x${p.h}, but the file says ${pw}x$ph" } }
+            if p.x + p.w > w || p.y + p.h > h { fail Bad { why: "picture ${f.pieces.len() + 1} does not fit on the canvas" } }
+            f.pieces.push(p)
+        }
+    }
+    if f.pieces.is_empty() { fail Bad { why: "the animation has no picture" } }
+    f
+}

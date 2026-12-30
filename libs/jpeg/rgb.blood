@@ -1,0 +1,112 @@
+/// From RGB to the luma and colour differences of T.871, section 7, for units side by side. There are no overflow checks: the factors of one
+/// result have 15 binary digits and sum up to one, so with bytes, or sums of four bytes, nothing leaves 32 bits. The loop has no
+/// helpers, for the reason given in `quick.blood`.
+namespace jpeg.rgb
+
+/// Factors times 2^15, for red and green, and for blue.
+priv const LUMA: [i16; 3] = [9798, 19235, 3735]
+priv const CB: [i16; 3] = [-5529, -10855, 16384]
+priv const CR: [i16; 3] = [16384, -13720, -2664]
+
+/// Four pixels of a vector half as 16-bit numbers: red and green by turns, or blue and zero by turns. The pixels begin with the first byte
+/// in the lower half and with the fifth in the upper half.
+priv const RED_GREEN: [u8; 32] = [0, 128, 1, 128, 3, 128, 4, 128, 6, 128, 7, 128, 9, 128, 10, 128, 4, 128, 5, 128, 7, 128, 8, 128, 10, 128, 11, 128, 13, 128, 14, 128]
+priv const BLUE: [u8; 32] = [2, 128, 128, 128, 5, 128, 128, 128, 8, 128, 128, 128, 11, 128, 128, 128, 6, 128, 128, 128, 9, 128, 128, 128, 12, 128, 128, 128, 15, 128, 128, 128]
+/// Neighbouring pixels change places.
+priv const SWAP: [u8; 32] = [4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3, 12, 13, 14, 15, 8, 9, 10, 11]
+/// Every second byte, and then the others.
+priv const EVEN_ODD: [u8; 16] = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+
+/// Converts `n` pixels of one row, or of two rows `a` and `b` if `down` is set, to rows of tiles. Luma goes to `luma` from `at_y` on, for the second
+/// row [[jpeg.TILE]] further. Colour differences go to `cb` and `cr` from `at_c` on, one for each pixel, or with `across` one for two pixels: the
+/// mean over them and over both rows. `n` is a multiple of 32.
+@inline(never)
+@overflow(wrap)
+pub fn convert(a: [u8], b: [u8], n: u64, across: bool, down: bool, mut luma: [u8; 4096], at_y: u64, mut cb: [u8; 4096], mut cr: [u8; 4096], at_c: u64) {
+    let zero = std.simd.i16x16.splat(0)
+    let (least, most) = (zero, std.simd.i16x16.splat(255))
+    let digits = std.simd.i32x8.splat(15)
+    let half = std.simd.i32x8.splat(16384)
+    let x: u64 = 0
+    while x < n {
+        // For each colour difference two vectors of sixteen numbers, for 32 pixels.
+        let results = [[zero, zero], [zero, zero]]
+        for block in 0..2u64 {
+            // Sixteen pixels: 0 to 3 and 8 to 11 in the first vector, 4 to 7 and 12 to 15 in the second.
+            let from = (x + block * 16) * 3
+            let pairs = [[zero, zero], [zero, zero]]
+            for row in 0..(if down { 2u64 } else { 1u64 }) {
+                let light = [std.simd.i32x8.splat(0), std.simd.i32x8.splat(0)]
+                for part in 0..2u64 {
+                    let t: [u8; 32] = [0; 32]
+                    if row == 0 {
+                        std.simd.u8x16.load(a, from + part * 12).store(mut t, 0)
+                        std.simd.u8x16.load(a, from + 20 + part * 12).store(mut t, 16)
+                    } else {
+                        std.simd.u8x16.load(b, from + part * 12).store(mut t, 0)
+                        std.simd.u8x16.load(b, from + 20 + part * 12).store(mut t, 16)
+                    }
+                    let v = std.simd.u8x32.load(t, 0)
+                    v.swizzle(std.simd.u8x32.from_array(RED_GREEN)).store(mut t, 0)
+                    let red_green = std.simd.i16x16.load(t, 0)
+                    v.swizzle(std.simd.u8x32.from_array(BLUE)).store(mut t, 0)
+                    let blue = std.simd.i16x16.load(t, 0)
+                    let (p, q, r) = (LUMA[0], LUMA[1], LUMA[2])
+                    light[part] = (red_green.madd(std.simd.i16x16.from_array([p, q, p, q, p, q, p, q, p, q, p, q, p, q, p, q]))
+                        + blue.madd(std.simd.i16x16.splat(r)) + half) >> digits
+                    pairs[part][0] = pairs[part][0] + red_green
+                    pairs[part][1] = pairs[part][1] + blue
+                }
+                let (g, h) = (light[0].to_array(), light[1].to_array())
+                let v = std.simd.i16x16.from_array([
+                    g[0].to_i16(), g[1].to_i16(), g[2].to_i16(), g[3].to_i16(), h[0].to_i16(), h[1].to_i16(), h[2].to_i16(), h[3].to_i16(),
+                    g[4].to_i16(), g[5].to_i16(), g[6].to_i16(), g[7].to_i16(), h[4].to_i16(), h[5].to_i16(), h[6].to_i16(), h[7].to_i16(),
+                ]).max(least).min(most).to_array()
+                std.simd.u8x16.from_array([
+                    v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8(),
+                    v[8].to_u8(), v[9].to_u8(), v[10].to_u8(), v[11].to_u8(), v[12].to_u8(), v[13].to_u8(), v[14].to_u8(), v[15].to_u8(),
+                ]).store(mut luma, at_y + row * jpeg.TILE + x + block * 16)
+            }
+            // Sums of 1, 2 or 4 bytes; 128 is added to the result.
+            let more = (if across { 1i32 } else { 0i32 }) + (if down { 1i32 } else { 0i32 })
+            let shift = std.simd.i32x8.splat(15 + more)
+            let middle = std.simd.i32x8.splat((16384i32 + (128i32 << 15)) << more)
+            if across {
+                for part in 0..2u64 {
+                    for c in 0..2u64 {
+                        let t: [u8; 32] = [0; 32]
+                        pairs[part][c].store(mut t, 0)
+                        std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(SWAP)).store(mut t, 0)
+                        pairs[part][c] = pairs[part][c] + std.simd.i16x16.load(t, 0)
+                    }
+                }
+            }
+            for c in 0..2u64 {
+                let (p, q, r) = if c == 0 { (CB[0], CB[1], CB[2]) } else { (CR[0], CR[1], CR[2]) }
+                let both = std.simd.i16x16.from_array([p, q, p, q, p, q, p, q, p, q, p, q, p, q, p, q])
+                let g = ((pairs[0][0].madd(both) + pairs[0][1].madd(std.simd.i16x16.splat(r)) + middle) >> shift).to_array()
+                let h = ((pairs[1][0].madd(both) + pairs[1][1].madd(std.simd.i16x16.splat(r)) + middle) >> shift).to_array()
+                results[c][block] = std.simd.i16x16.from_array([
+                    g[0].to_i16(), g[1].to_i16(), g[2].to_i16(), g[3].to_i16(), h[0].to_i16(), h[1].to_i16(), h[2].to_i16(), h[3].to_i16(),
+                    g[4].to_i16(), g[5].to_i16(), g[6].to_i16(), g[7].to_i16(), h[4].to_i16(), h[5].to_i16(), h[6].to_i16(), h[7].to_i16(),
+                ])
+            }
+        }
+        for c in 0..2u64 {
+            for block in 0..(if across { 1u64 } else { 2u64 }) {
+                // With `across` every number is there twice: the numbers of both vectors by turns are all that are needed.
+                let v = (if across {
+                    std.simd.i16x16.select(std.simd.i16x16.from_array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]) == zero, results[c][0], results[c][1])
+                } else { results[c][block] }).max(least).min(most).to_array()
+                let bytes = std.simd.u8x16.from_array([
+                    v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8(),
+                    v[8].to_u8(), v[9].to_u8(), v[10].to_u8(), v[11].to_u8(), v[12].to_u8(), v[13].to_u8(), v[14].to_u8(), v[15].to_u8(),
+                ])
+                if across { bytes = bytes.swizzle(std.simd.u8x16.from_array(EVEN_ODD)) }
+                let to = at_c + (if across { x / 2 } else { x + block * 16 })
+                if c == 0 { bytes.store(mut cb, to) } else { bytes.store(mut cr, to) }
+            }
+        }
+        x += 32
+    }
+}

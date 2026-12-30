@@ -1,0 +1,150 @@
+/// Command line.
+namespace smear
+
+@derive(Copy) pub struct Point { pub x: i64, pub y: i64 }
+
+pub struct Options {
+    pub input: str = ""
+    pub output: str = ""
+    pub size: Option<(u64, u64)> = .None
+    pub kernel: Kernel = .Lanczos
+    pub to_sdr: bool = false
+    pub peak: f64 = 0.0
+    pub logo: str = ""
+    pub logo_at: Point = Point { x: 40, y: 40 }
+    pub text: str = ""
+    pub text_at: Point = Point { x: 40, y: -40 }
+    pub font: str = "Helvetica"
+    pub font_size: f64 = 48.0
+    pub text_color: u32 = 0xffffff
+    pub bitrate: u64 = 8000000
+    pub gop: u64 = 60
+    pub b_frames: bool = true
+    pub overwrite: bool = false
+    pub quiet: bool = false
+    pub fps: Option<Rate> = .None
+    pub slow: u64 = 1
+}
+
+pub fn Options.changes_rate(o: Options) -> bool { o.slow > 1 || o.fps is .Some(_) }
+
+pub const USAGE: str = """
+usage: smear [options] INPUT OUTPUT     convert a file
+       smear probe INPUT                show what the file says about its video
+       smear cuts INPUT                 list the hard cuts between scenes
+       smear kernels                    time the GPU kernels alone
+
+INPUT is H.264 or HEVC in MP4 or MOV; OUTPUT is H.264, 8 bit BT.709, with the
+audio copied unchanged.
+
+  --size WxH          output size (default: that of the input)
+  --filter NAME       lanczos (default) or bicubic
+  --sdr               HDR (PQ) input to SDR, tone mapped with BT.2390
+  --peak NITS         brightest value of the HDR input (default: from the file)
+  --logo FILE.png     draw a picture with alpha
+  --logo-at X,Y       its corner; negative counts from right or bottom (40,40)
+  --text TEXT         draw one line of text
+  --text-at X,Y       its corner (40,-40)
+  --font NAME         Helvetica
+  --font-size N       48
+  --text-color RRGGBB ffffff
+  --fps N             more frames per second, such as 60, 59.94 or 60000/1001;
+                      the new ones are made by Apple's converter (macOS 15.4)
+  --slow N            slow motion, 2 to 8 times as long, without the audio
+  --bitrate N[k|M]    average video bit rate (8M)
+  --gop N             most frames between key frames (60)
+  --no-b-frames       encode without frame reordering
+  -y                  replace an existing output file
+  -q                  print errors only
+"""
+
+priv fn bad(message: str) -> Error { Error { message: message.clone() } }
+
+pub fn parse_size(s: str) -> (u64, u64) fails { Error } {
+    let parts = s.split("x")
+    if parts.len() != 2 { fail bad("--size wants WxH, not $s") }
+    let w = std.num.parse_u64(parts[0]) catch { _ => fail bad("--size wants WxH, not $s") }
+    let h = std.num.parse_u64(parts[1]) catch { _ => fail bad("--size wants WxH, not $s") }
+    (w, h)
+}
+
+pub fn parse_point(name: str, s: str) -> Point fails { Error } {
+    let parts = s.split(",")
+    if parts.len() != 2 { fail bad("$name wants X,Y, not $s") }
+    let x = std.num.parse_i64(parts[0]) catch { _ => fail bad("$name wants X,Y, not $s") }
+    let y = std.num.parse_i64(parts[1]) catch { _ => fail bad("$name wants X,Y, not $s") }
+    Point { x, y }
+}
+
+pub fn parse_rate(s: str) -> u64 fails { Error } {
+    let unit = if s.ends_with("M") { 1000000u64 } else if s.ends_with("k") { 1000u64 } else { 1u64 }
+    let digits = if unit == 1 { s.len() } else { s.len() - 1 }
+    let n = std.num.parse_u64(s[0..digits]) catch { _ => fail bad("--bitrate wants a number like 8M, not $s") }
+    if n < 1 || n > 1000000000 / unit { fail bad("--bitrate $s is out of range") }
+    n * unit
+}
+
+priv fn parse_count(name: str, s: str, lo: u64, hi: u64) -> u64 fails { Error } {
+    let n = std.num.parse_u64(s) catch { _ => fail bad("$name wants a number, not $s") }
+    if n < lo || n > hi { fail bad("$name must be from $lo to $hi") }
+    n
+}
+
+priv fn parse_hex_color(s: str) -> u32 fails { Error } {
+    let v = 0u32
+    if s.len() != 6 { fail bad("--text-color wants RRGGBB, not $s") }
+    for i in 0u64..6 {
+        let b = s.byte(i)
+        let d = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { fail bad("--text-color wants RRGGBB, not $s") }
+        v = v * 16 + d.to_u32()
+    }
+    v
+}
+
+pub fn parse_options(words: [str]) -> Options fails { Error } {
+    let o = Options {}
+    let files: Vec<str> = []
+    let i = 0u64
+    while i < words.len() {
+        let name = words[i].clone()
+        i += 1
+        if !name.starts_with("-") { files.push(name); continue }
+        if name == "--sdr" { o.to_sdr = true; continue }
+        if name == "--no-b-frames" { o.b_frames = false; continue }
+        if name == "-y" { o.overwrite = true; continue }
+        if name == "-q" { o.quiet = true; continue }
+        if i >= words.len() { fail bad("$name: unknown option, or its value is missing") }
+        let value = words[i].clone()
+        i += 1
+        if name == "--size" { o.size = .Some(parse_size(value)?) }
+        else if name == "--filter" {
+            o.kernel = if value == "lanczos" { Kernel.Lanczos } else if value == "bicubic" { Kernel.Bicubic }
+                else { fail bad("--filter wants lanczos or bicubic, not $value") }
+        }
+        else if name == "--peak" { o.peak = parse_count(name, value, 203, 10000)?.to_f64() }
+        else if name == "--logo" { o.logo = value }
+        else if name == "--logo-at" { o.logo_at = parse_point(name, value)? }
+        else if name == "--text" { o.text = value }
+        else if name == "--text-at" { o.text_at = parse_point(name, value)? }
+        else if name == "--font" { o.font = value }
+        else if name == "--font-size" { o.font_size = parse_count(name, value, 4, 1000)?.to_f64() }
+        else if name == "--text-color" { o.text_color = parse_hex_color(value)? }
+        else if name == "--bitrate" { o.bitrate = parse_rate(value)? }
+        else if name == "--fps" { o.fps = .Some(parse_fps(value)?) }
+        else if name == "--slow" { o.slow = parse_count(name, value, 2, 8)? }
+        else if name == "--gop" { o.gop = parse_count(name, value, 1, 100000)? }
+        else { fail bad("unknown option $name") }
+    }
+    if files.len() != 2 { fail bad("one input and one output file are needed") }
+    o.input = files[0].clone()
+    o.output = files[1].clone()
+    if o.input == o.output { fail bad("input and output are the same file") }
+    if o.changes_rate() && (!o.logo.is_empty() || !o.text.is_empty()) {
+        fail bad("--logo and --text do not work together with --fps or --slow: run smear twice")
+    }
+    if o.peak > 0.0 && !o.to_sdr { fail bad("--peak only makes sense with --sdr") }
+    o
+}

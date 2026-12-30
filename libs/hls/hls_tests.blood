@@ -1,0 +1,790 @@
+/// Small streams made by hand, so that every rule of the reader and the writer has its own case.
+namespace hls
+
+/// Parameter sets of a picture with 320 times 180 pixels, as an encoder wrote them.
+priv const TEST_SPS: str = "6764000cacd941419f9f011000000300100000030320f1429960"
+priv const TEST_PPS: str = "68ef8fcb"
+priv const TEST_HEVC: [str; 3] = [
+    "40010c01ffff01600000030090000003000003003c959409",
+    "42010101600000030090000003000003003ca00a080c1f3e595952930bc05a020000030002000003003210",
+    "4401c073c189",
+]
+
+priv fn hex_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for i in 0..b.len() / 2 { out.push(hex(b[2 * i]) * 16 + hex(b[2 * i + 1])) }
+    out
+}
+
+priv fn test_sets() -> Sets { Sets { hevc: false, sets: [hex_bytes(TEST_SPS), hex_bytes(TEST_PPS)] } }
+
+/// Bytes for the inside of a picture or a sound frame that depend on `seed`.
+priv fn filling(seed: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let x = seed * 7919 + 1
+    for _ in 0..n {
+        x = (x * 1103 + 12345) % 65521
+        // No byte below 4, so that no start code comes about.
+        out.push((x % 252 + 4).to_u8())
+    }
+    out
+}
+
+/// What a test movie is made of: `count` pictures at 25 in a second with a keyframe every `group`, and sound
+/// at 48 kHz for the same time. With `same` all pictures are the same bytes of the file.
+@derive(Copy)
+priv struct Show { count: u64 = 50, group: u64 = 10, video: bool = true, audio: bool = true, size: u64 = 700, swapped: bool = false, same: bool = false }
+
+/// One picture as NAL units without anything in front of them.
+priv fn picture(i: u64, x: Show) -> Vec<u8> {
+    let out: Vec<u8> = if i % x.group == 0 { [0x65u8, 0x88] } else { [0x41u8, 0x9A] }
+    out.push_bytes(filling(i, x.size + i % 7 * 50))
+    out
+}
+
+priv fn sound(i: u64) -> Vec<u8> { filling(1000 + i, 90 + i % 11 * 20) }
+
+/// Writes the test movie to `path`.
+priv fn film(path: str, x: Show) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let out = mp4.Pour.new()
+    let tracks: Vec<mp4.NewTrack> = []
+    let takes: Vec<mp4.Take> = []
+    if x.video {
+        let s = test_sets()
+        let shape = shape_of(s) ?? Shape {}
+        tracks.push(mp4.NewTrack { handler: mp4.VIDEO, timescale: 12800, width: 320, height: 180, entries: [mp4.video_entry("avc1", setup_box(s, shape), 320, 180, 1, 1)] })
+        let packets: Vec<mp4.Packet> = []
+        for i in 0..x.count {
+            let d = picture(if x.same { 0 } else { i }, x)
+            let dts = i.to_i64() * 512
+            // Pictures in the order 0, 2, 1, 4, 3 when they are swapped.
+            let shift: i64 = if !x.swapped { 0 } else if i % x.group == 0 || i % x.group == x.group - 1 { 512 } else if i % 2 == 1 { 1024 } else { 0 }
+            packets.push(mp4.Packet { dts, pts: dts + shift, duration: 512, size: d.len() + 4, pos: if x.same && i > 0 { packets[0].pos } else { out.place() }, key: i % x.group == 0, entry: 1 })
+            if x.same && i > 0 { continue }
+            out.piece.push_u32_be(d.len().to_u32())
+            out.piece.push_bytes(d)
+        }
+        let start = packets[0].pts
+        takes.push(mp4.Take { track: 0, packets: move packets, edits: [mp4.Edit { length: x.count * 40, start, rate: 0x10000 }] })
+    }
+    if x.audio {
+        let voice = Voice { profile: 1, rate: 3, channels: 2 }
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: 48000, entries: [mp4.aac_entry(config_of(voice), 48000, 2)] })
+        let packets: Vec<mp4.Packet> = []
+        let n = x.count * 1920 / 1024
+        for i in 0..n {
+            let d = sound(i)
+            let dts = i.to_i64() * 1024
+            packets.push(mp4.Packet { dts, pts: dts, duration: 1024, size: d.len(), pos: out.place(), key: true, entry: 1 })
+            out.piece.push_bytes(d)
+        }
+        takes.push(mp4.Take { track: takes.len(), packets: move packets, edits: [mp4.Edit { length: n * 1024 / 48, start: 0, rate: 0x10000 }] })
+    }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close(move fd)?
+    out.finish(fd, mp4.Movie.made(tracks), move takes, mp4.Look { timescale: 1000 })?
+}
+
+/// Cuts `path` into segments in `folder`.
+priv fn cut_film(path: str, seconds: u64, fragments: bool, folder: str) -> Made needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = mp4.Input.of(path, fd)?
+    let m = mp4.Movie.read(fd)?
+    make(fd, input, m, seconds * 100_000_000, .Some(fragments), folder)?
+}
+
+/// Lists the packets of a track: "dts pts size key" with a sum over the content.
+priv fn listing(path: str, track: u64) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    let walk = mp4.Samples.new(track)
+    let out = ""
+    let bytes = std.bytes.Bytes.new()
+    while walk.next(m)? is .Some(p) {
+        bytes.clear()
+        let _ = std.sys.Fs.read_at(fd, p.pos, p.size, mut bytes)?
+        out.push("${p.dts} ${p.pts} ${p.duration} ${p.size} ${p.key} ${p.entry} ${crc(bytes)}\n")
+    }
+    out
+}
+
+priv fn count_lines(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) { if b == '\n' { n += 1 } }
+    n
+}
+
+/// All segments of a playlist in one stream.
+priv fn stream_of(folder: str, count: u64) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for i in 0..count { out.push_bytes(std.sys.Fs.read(std.path.join(folder, segment_name(i, false)))?) }
+    out
+}
+
+/// Turns `data` into an MP4 file, reading about `step` bytes at a time.
+priv fn recorded(data: Vec<u8>, step: u64) -> Recorded needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("r.ts", data)?
+    record_in_steps([Piece { path: "r.ts", len: data.len() }], "r.mp4", step)?
+}
+
+/// Why something was refused; empty if it was not.
+priv fn why_not(data: Vec<u8>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let _ = recorded(data, PIECE)?
+        ""
+    } catch {
+        mp4.Bad { why } => why.clone(),
+        std.sys.IoError { kind, path } => "$path: $kind",
+    }
+}
+
+test "numbers of variable length and escaped bytes" {
+    let at: u64 = 0
+    // 1, 010, 011, 00100, 00101
+    let d: Vec<u8> = [0b1010_0110, 0b0100_0010, 0b1000_0000]
+    assert golomb(d, mut at) == 0
+    assert golomb(d, mut at) == 1
+    assert golomb(d, mut at) == 2
+    assert golomb(d, mut at) == 3
+    assert golomb(d, mut at) == 4
+    // Behind the end there are only zeros, which are no number.
+    at = 1000
+    assert golomb(d, mut at) == 0
+    assert unescaped([0u8, 0, 3, 1, 0, 0, 3, 0, 0, 3], 100) == [0u8, 0, 1, 0, 0, 0, 0]
+    assert unescaped([1u8, 2, 3, 4], 2) == [1u8, 2]
+}
+
+test "parameter sets give the size and the decoder settings" {
+    let s = test_sets()
+    let shape = shape_of(s) ?? Shape {}
+    assert shape.width == 320 && shape.height == 180 && shape.chroma == 1 && shape.deep == 0
+    let (sets, width) = read_setup(setup_box(s, shape)[8..], false)?
+    assert width == 4
+    let wanted: Vec<u8> = [0, 0, 0, 1]
+    wanted.push_bytes(s.sets[0])
+    wanted.push_bytes([0u8, 0, 0, 1])
+    wanted.push_bytes(s.sets[1])
+    assert sets == wanted
+    let h = Sets { hevc: true, sets: [hex_bytes(x) for x in TEST_HEVC] }
+    let large = shape_of(h) ?? Shape {}
+    assert large.width == 320 && large.height == 180 && large.layers == 1
+    let (_, w) = read_setup(setup_box(h, large)[8..], true)?
+    assert w == 4
+    // Without a picture parameter set nothing can be decoded.
+    s.sets.truncate(1)
+    assert shape_of(s) is .None
+}
+
+test "cut off or damaged parameter sets never trap" {
+    let tried: u64 = 0
+    for text in [TEST_SPS, TEST_HEVC[1]] {
+        let whole = hex_bytes(text)
+        for n in 1..whole.len() {
+            let _ = read_sps(whole[..n])
+            let _ = read_hevc_sps(whole[..n])
+            for x in [0u8, 0x55, 0xFF] {
+                let d = whole.clone()
+                std.bytes.set_byte(mut d, n, x)
+                let _ = read_sps(d)
+                let _ = read_hevc_sps(d)
+                let _ = set_name(d, true)
+                let _ = has_recovery_point(d)
+                tried += 1
+            }
+        }
+    }
+    assert tried == 201
+}
+
+test "the checksum of the tables" {
+    // The table that names program 1 at 0x1000, as every multiplexer writes it.
+    let table = hex_bytes("00b00d0001c100000001f000")
+    assert crc(table) == 0x2AB1_04B2
+}
+
+test "a film goes into segments and back without a change" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for swapped in [false, true] {
+            let x = Show { swapped }
+            film("a.mp4", x)?
+            for fragments in [false, true] {
+                let made = cut_film("a.mp4", 4, fragments, "out")?
+                assert made.segments == 5
+                assert made.length == 2000
+                let list = Playlist.read("out/index.m3u8")?
+                assert list.pieces.len() == 5 && list.notes.is_empty()
+                assert has_fragments(list)? == fragments
+                if fragments {
+                    let j = gather_fragments(list)?
+                    mp4.write_file(j.inputs, j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale }, "b.mp4")?
+                } else {
+                    let r = record(list.pieces, "b.mp4")?
+                    assert r.notes.is_empty()
+                }
+                let v = listing("b.mp4", 0)?
+                assert count_lines(v) == 50
+                assert count_lines(listing("b.mp4", 1)?) == 93
+                // Fragments keep every byte and time; a transport stream adds delimiters and parameter sets.
+                if fragments {
+                    assert v == listing("a.mp4", 0)?
+                    assert listing("b.mp4", 1)? == listing("a.mp4", 1)?
+                } else {
+                    assert listing("b.mp4", 1)? == listing("a.mp4", 1)?
+                }
+            }
+        }
+    }
+}
+
+test "the playlist names the segments and their lengths" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { count: 45, audio: false })?
+        let _ = cut_film("a.mp4", 7, false, "out")?
+        assert std.sys.Fs.read_text("out/index.m3u8")? == "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXTINF:0.800000,\nseg00000.ts\n#EXTINF:0.800000,\nseg00001.ts\n#EXTINF:0.200000,\nseg00002.ts\n#EXT-X-ENDLIST\n"
+        let _ = cut_film("a.mp4", 100, true, "out2")?
+        assert std.sys.Fs.read_text("out2/index.m3u8")? == "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1.800000,\nseg00000.m4s\n#EXT-X-ENDLIST\n"
+    }
+}
+
+test "packet numbers go on from segment to segment, and each starts with the tables" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { count: 120, group: 5 })?
+        let made = cut_film("a.mp4", 2, false, "out")?
+        assert made.segments == 24
+        let next: Vec<i64> = [-1, -1, -1, -1]
+        let clock: i64 = -1
+        for i in 0..made.segments {
+            let d = std.sys.Fs.read(std.path.join("out", segment_name(i, false)))?
+            assert d.len() % 188 == 0
+            let p: u64 = 0
+            while p < d.len() {
+                assert d[p] == SYNC
+                let pid = (d[p + 1].to_u64() & 31) << 8 | d[p + 2].to_u64()
+                if p == 0 { assert pid == 0 }
+                if p == 188 { assert pid == MAP_PID }
+                let lane: u64 = if pid == 0 { 0 } else if pid == MAP_PID { 1 } else if pid == VIDEO_PID { 2 } else { 3 }
+                let number = (d[p + 3] & 15).to_i64()
+                if d[p + 3] & 0x10 != 0 {
+                    assert next[lane] < 0 || number == next[lane]
+                    next[lane] = (number + 1) % 16
+                }
+                if d[p + 3] & 0x20 != 0 && d[p + 4] > 0 && d[p + 5] & 0x10 != 0 {
+                    // Never more than 0.1 s between two values of the clock.
+                    let t: i64 = std.bytes.load_u32_be(d, p + 6).to_i64() * 2 + (d[p + 10] >> 7).to_i64()
+                    assert clock < 0 || (t > clock && t - clock <= 9000)
+                    clock = t
+                }
+                p += 188
+            }
+        }
+    }
+}
+
+test "the size of the pieces that are read does not change the result" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { count: 60, swapped: true })?
+        let made = cut_film("a.mp4", 4, false, "out")?
+        let d = stream_of("out", made.segments)?
+        let _ = recorded(d, PIECE)?
+        let whole = std.sys.Fs.read("r.mp4")?
+        for step in [188u64, 376, 940, 2000, 5000, 30000] {
+            let _ = recorded(d, step)?
+            assert std.sys.Fs.read("r.mp4")? == whole
+        }
+    }
+}
+
+test "copied, lost and foreign bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show {})?
+        let made = cut_film("a.mp4", 4, false, "out")?
+        let d = stream_of("out", made.segments)?
+        let _ = recorded(d, PIECE)?
+        let whole = std.sys.Fs.read("r.mp4")?
+        // Every packet twice.
+        let twice: Vec<u8> = []
+        for i in 0..d.len() / 188 {
+            twice.push_bytes(d[i * 188..i * 188 + 188])
+            twice.push_bytes(d[i * 188..i * 188 + 188])
+        }
+        for step in [PIECE, 188, 1000] {
+            let r = recorded(twice, step)?
+            assert r.notes.is_empty()
+            assert std.sys.Fs.read("r.mp4")? == whole
+        }
+        // Other bytes between two packets, and at the start.
+        let mixed = filling(5, 100)
+        mixed.push_bytes(d[..188 * 20])
+        mixed.push_bytes(filling(6, 77))
+        mixed.push_bytes(d[188 * 20..])
+        for step in [PIECE, 188, 1000] {
+            let r = recorded(mixed, step)?
+            assert r.notes == ["warning: 177 bytes are no complete transport packets and were skipped"]
+            assert std.sys.Fs.read("r.mp4")? == whole
+        }
+        // One packet of the picture is missing.
+        let less = d[..188 * 10].to_vec()
+        less.push_bytes(d[188 * 11..])
+        for step in [PIECE, 188, 1000] {
+            let r = recorded(less, step)?
+            assert r.notes[0].contains("missing at 1 places")
+            // It was a part of a sound packet, whose frames are skipped.
+            assert r.notes.len() == 2 && r.notes[1].contains("of the sound are no complete frames")
+        }
+    }
+}
+
+test "packets of 192 and 204 bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show {})?
+        let made = cut_film("a.mp4", 4, false, "out")?
+        let d = stream_of("out", made.segments)?
+        let _ = recorded(d, PIECE)?
+        let whole = std.sys.Fs.read("r.mp4")?
+        for (front, behind) in [(4u64, 0u64), (0, 16)] {
+            let wide: Vec<u8> = []
+            for i in 0..d.len() / 188 {
+                wide.push_bytes(filling(i, front))
+                wide.push_bytes(d[i * 188..i * 188 + 188])
+                wide.push_bytes(filling(i, behind))
+            }
+            for step in [PIECE, 188, 5000] {
+                let _ = recorded(wide, step)?
+                assert std.sys.Fs.read("r.mp4")? == whole
+            }
+        }
+    }
+}
+
+test "start codes are found at every place" {
+    for at in 0..200 {
+        let b = std.bytes.Bytes.zeroed(0)
+        b.push_bytes(filling(at, 203))
+        b.set(at, 0)
+        b.set(at + 1, 0)
+        b.set(at + 2, 1)
+        let found: Vec<u32> = []
+        find_codes(b, mut found)
+        assert found == [at.to_u32()]
+    }
+    let zeros = std.bytes.Bytes.zeroed(300)
+    zeros.push_byte(1)
+    let found: Vec<u32> = []
+    find_codes(zeros, mut found)
+    assert found == [298u32]
+}
+
+/// One PES packet with `content`, split anywhere into runs of `step` bytes.
+priv fn feed_all(mut r: Reel, mut a: Speech, mut out: mp4.Pour, content: Vec<u8>, step: u64) fails { mp4.Bad } {
+    let b = std.bytes.Bytes.new()
+    put_pes_header(mut b, 0xE0, 0, 90000, 90000)
+    b.push_bytes(content)
+    let from: u64 = 0
+    while from < b.len() {
+        let to = std.num.min(from + step, b.len())
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(b.view_range(from, to))
+        let codes: Vec<u32> = []
+        find_codes(part, mut codes)
+        let c: u64 = 0
+        r.feed(mut a, mut out, part, codes, mut c, 0, to - from, if from == 0 { .Some(0) } else { .None })?
+        from = to
+    }
+}
+
+test "start codes that are cut in two are found" {
+    let content: Vec<u8> = []
+    let x = Show { size: 5, group: 3 }
+    for set in [TEST_SPS, TEST_PPS] {
+        content.push_bytes([0u8, 0, 0, 1])
+        content.push_bytes(hex_bytes(set))
+    }
+    for i in 0..6 {
+        // Short and long start codes, and zeros that only fill up.
+        if i % 2 == 1 { content.push_bytes([0u8, 0, 0]) }
+        content.push_bytes([0u8, 0, 1])
+        content.push_bytes(picture(i, x))
+    }
+    let first: Vec<u8> = []
+    for step in [100000u64, 1, 2, 3, 5, 7, 64] {
+        for lists in [false, true] {
+            let r = Reel { hevc: false, lists, now: Sets { hevc: false } }
+            let a = Speech { lists }
+            let out = mp4.Pour.new()
+            feed_all(mut r, mut a, mut out, content, step)?
+            r.flush(mut a, mut out)?
+            assert r.packets.len() == 6
+            assert [p.key for p in r.packets] == [true, false, false, true, false, false]
+            if lists {
+                let sum: u64 = 0
+                for p in r.packets { sum += p.size }
+                // A zero in front of the first start code does not count if a transport packet ends behind it.
+                assert sum == content.len() || sum + 1 == content.len()
+                continue
+            }
+            if first.is_empty() { first = out.piece.view_of().to_vec() }
+            assert out.piece.view_of().to_vec() == first
+            // Lengths in front of all units, and no zeros at their ends.
+            let at: u64 = 0
+            let units: u64 = 0
+            while at < first.len() {
+                at += 4 + std.bytes.load_u32_be(first, at).to_u64()
+                units += 1
+                assert first[at - 1] != 0
+            }
+            assert at == first.len() && units == 8
+        }
+    }
+}
+
+test "times go on when the clock wraps or starts anew" {
+    let round = WRAP.to_i64()
+    assert nearest(5, round - 3) == round + 5
+    assert nearest(round - 3, 5) == -3
+    let p = mp4.Packet { dts: 0, pts: 0, duration: 0, size: 1, pos: 0, key: true, entry: 1 }
+    let voices: Vec<Voice> = [Voice { profile: 1, rate: 3, channels: 2 }]
+    // Pictures over the end of the clock, and sound beside them.
+    let v: Vec<mp4.Packet> = []
+    let a: Vec<mp4.Packet> = []
+    for i in 0..10 {
+        let t = (round - 9000 + i.to_i64() * 3600) % round
+        v.push(mp4.Packet { dts: t, pts: (t + 3600) % round, duration: i * 10, ..p })
+        a.push(mp4.Packet { dts: (round - 9000 + i.to_i64() * 1920) % round, duration: i * 10 + 5, ..p })
+    }
+    settle(mut v, mut a, [], [], voices, 48000)?
+    for i in 0..10 {
+        assert v[i].dts == round - 9000 + i.to_i64() * 3600
+        assert v[i].pts == v[i].dts + 3600 && v[i].duration == 3600
+        assert a[i].dts == (round - 9000) * 8 / 15 + i.to_i64() * 1024 && a[i].duration == 1024
+    }
+}
+
+/// Packets that start at `start`, each `step` after the one before.
+priv fn sample(start: i64, count: u64, step: i64) -> Vec<mp4.Packet> {
+    [mp4.Packet { dts: start + i.to_i64() * step, pts: start + i.to_i64() * step, duration: i, size: 1, pos: 0, key: true, entry: 1 } for i in 0..count]
+}
+
+/// A packet with a time and nothing else that counts.
+priv fn timed(t: i64) -> mp4.Packet { mp4.Packet { dts: t, pts: t, duration: t.to_u64(), size: 1, pos: 0, key: true, entry: 1 } }
+
+/// The distances between packets of a track that are longer than `usual`, with the number of the packet before each, and
+/// where the last packet is. Counts in the scale of the track.
+priv fn long_steps(path: str, track: u64, usual: i64) -> (Vec<(u64, i64)>, i64) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    let walk = mp4.Samples.new(track)
+    let out: Vec<(u64, i64)> = []
+    let last: Option<i64> = .None
+    let n: u64 = 0
+    while walk.next(m)? is .Some(p) {
+        if last is .Some(t) { if p.dts - t > usual { out.push((n - 1, p.dts - t)) } }
+        last = .Some(p.dts)
+        n += 1
+    }
+    (out, last ?? 0)
+}
+
+test "behind a lost segment pictures come as fast as before" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Five segments of two seconds.
+        film("a.mp4", Show { count: 250 })?
+        assert cut_film("a.mp4", 20, false, "out")?.segments == 5
+        for gap in ["", "#EXT-X-GAP\n#EXTINF:2,\nnone.ts\n"] {
+            std.sys.write_text("out/lost.m3u8", "#EXTM3U\n#EXTINF:2,\nseg00000.ts\n$gap#EXTINF:2,\nseg00002.ts\n$gap#EXTINF:2,\nseg00004.ts\n#EXT-X-ENDLIST\n")?
+            let r = record(Playlist.read("out/lost.m3u8")?.pieces, "b.mp4")?
+            assert r.length >= 10_000 && r.length < 10_050
+            // Fifty pictures in each segment, 3600 ticks apart, and two seconds missing twice.
+            assert long_steps("b.mp4", 0, 3600)? == ([(49u64, 183_600i64), (99, 183_600)], 249 * 3600)
+            // The sound goes on at the same place, to a few samples.
+            let (steps, _) = long_steps("b.mp4", 1, 1100)?
+            assert steps.len() == 2 && steps[0].1 > 95_000 && steps[0].1 < 98_500
+        }
+    }
+}
+
+test "a hole of any length stays one if the parts are known to be missing" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Eight segments of four seconds, of which four in the middle are lost: sixteen seconds.
+        film("a.mp4", Show { count: 800, size: 60 })?
+        assert cut_film("a.mp4", 40, false, "out")?.segments == 8
+        for (gap, hole) in [("", 0u64), ("#EXT-X-GAP\n#EXTINF:4.0,x\nnone.ts\n", 16_000)] {
+            let text = "#EXTM3U\n#EXTINF:4,\nseg00000.ts\n#EXTINF:4,\nseg00001.ts\n${gap.repeat(4)}#EXTINF:4,\nseg00006.ts\n#EXTINF:4,\nseg00007.ts\n#EXT-X-ENDLIST\n"
+            std.sys.write_text("out/lost.m3u8", text)?
+            let list = Playlist.read("out/lost.m3u8")?
+            assert [x.hole for x in list.pieces] == [0u64, 0, hole, 0]
+            let _ = record(list.pieces, "b.mp4")?
+            let (steps, last) = long_steps("b.mp4", 0, 3700)?
+            let (sound, _) = long_steps("b.mp4", 1, 1100)?
+            if hole > 0 {
+                assert steps == [(199u64, 1_443_600i64)] && last == 799 * 3600
+                assert sound.len() == 1 && sound[0].1 > 767_000 && sound[0].1 < 770_500
+            } else {
+                // Nothing says that something is missing: a jump of more than ten seconds is a new start.
+                assert last < 401 * 3600 && last > 398 * 3600
+            }
+        }
+    }
+}
+
+test "a single long pause does not slow down what follows" {
+    // Ten pictures, a pause, ten more.
+    for pause in [50_000i64, 90_000, 360_000, 890_000] {
+        let v: Vec<mp4.Packet> = []
+        for i in 0..20 { v.push(timed(90_000 + i.to_i64() * 3600 + (if i >= 10 { pause } else { 0 }))) }
+        let a: Vec<mp4.Packet> = []
+        settle(mut v, mut a, [], [], [], 90_000)?
+        for i in 0..20 { assert v[i].dts == 90_000 + i.to_i64() * 3600 + (if i >= 10 { pause } else { 0 }) }
+        assert v[19].duration == 3600
+    }
+    // An announced break where the sound before it was much longer than the picture.
+    let voice = Voice { profile: 1, rate: 3, channels: 2 }
+    let v: Vec<mp4.Packet> = []
+    let a: Vec<mp4.Packet> = []
+    for part in 0..2 {
+        for i in 0..25 { v.push(timed(90_000 + i.to_i64() * 3600)) }
+        for i in 0..(if part == 0 { 100u64 } else { 40 }) { a.push(timed(90_000 + i.to_i64() * 1920)) }
+    }
+    settle(mut v, mut a, [(25, 100)], [], [voice], 48_000)?
+    for i in 26..50 { assert v[i].dts - v[i - 1].dts == 3600 }
+    // Slow pictures stay slow: one in a second.
+    v = []
+    for i in 0..10 { v.push(timed(90_000 + i.to_i64() * 90_000)) }
+    a = []
+    settle(mut v, mut a, [], [], [], 90_000)?
+    for i in 1..10 { assert v[i].dts - v[i - 1].dts == 90_000 }
+    assert v[9].duration == 90_000
+}
+
+test "after a break both tracks go on without an overlap" {
+    let voices: Vec<Voice> = [Voice { profile: 1, rate: 3, channels: 2 }]
+    // Ten pictures of 40 ms, and 20 sound frames of 21.3 ms, which are longer. Then the clock starts elsewhere.
+    let v = sample(90000, 10, 3600)
+    let a = sample(90000, 20, 1920)
+    v.append_copy(sample(5_000_000, 10, 3600))
+    a.append_copy(sample(5_000_000, 20, 1920))
+    settle(mut v, mut a, [(10, 20)], [], voices, 48000)?
+    let end = a[19].dts + 1024
+    assert a[20].dts == end
+    // The picture starts at the same moment as the sound.
+    assert v[10].dts == end * 15 / 8
+    // Without a mark, the jump is found, and sound and picture stay in step.
+    let w = sample(90000, 10, 3600)
+    let b = sample(90000, 18, 1920)
+    w.append_copy(sample(5_000_000, 10, 3600))
+    b.append_copy(sample(5_000_000, 18, 1920))
+    // Only the order in the source counts, not how the packets lie in the new file.
+    for i in 0..20 { w[i].pos = 9999 - i; w[i].duration = i * 100 }
+    for i in 0..36 { b[i].pos = i; b[i].duration = i * 55 + 1 }
+    settle(mut w, mut b, [], [], voices, 48000)?
+    // The sound jumps first and is 16 ms shorter, so the picture before the jump lasts 24 ms and not 40.
+    assert w[10].dts - w[9].dts == 2160
+    assert b[35].dts - b[18].dts == 17 * 1024
+    assert (w[10].dts * 8 / 15 - b[18].dts) < 1024 && (w[10].dts * 8 / 15 - b[18].dts) > -1024
+}
+
+test "pictures without a time get one between their neighbours" {
+    let p = mp4.Packet { dts: NEVER, pts: NEVER, duration: 0, size: 1, pos: 0, key: true, entry: 1 }
+    let v = Vec.filled(9, p)
+    for i in 0..9 { v[i].duration = i }
+    v[2].dts = 90000
+    v[2].pts = 90000
+    v[6].dts = 104400
+    v[6].pts = 104400
+    let a: Vec<mp4.Packet> = []
+    settle(mut v, mut a, [], [], [], 90000)?
+    for i in 0..9 { assert v[i].dts == 90000 + (i.to_i64() - 2) * 3600 }
+}
+
+/// Reads a playlist with `body` between its first and last line and says why it is refused.
+priv fn refused(body: str) -> str needs { std.sys.Fs } {
+    try {
+        std.sys.write_text("d/list.m3u8", "#EXTM3U\n$body\n#EXT-X-ENDLIST\n")?
+        let _ = Playlist.read("d/list.m3u8")?
+        ""
+    } catch {
+        mp4.Bad { why } => why.clone(),
+        std.sys.IoError { kind, .. } => "io: $kind",
+    }
+}
+
+test "a playlist opens only files below its own folder" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d/sub")?
+        std.sys.Fs.write("secret.ts", b"x")?
+        std.sys.Fs.write("d/a.ts", b"0123456789")?
+        std.sys.Fs.write("d/sub/b c.ts", b"01234")?
+        assert refused("#EXTINF:1,\na.ts\n#EXTINF:1,\nsub/b%20c.ts") == ""
+        for name in ["../secret.ts", "sub/../../secret.ts", "%2e%2e/secret.ts", "%2E%2E%2fsecret.ts", "/secret.ts", "%2fsecret.ts"] {
+            assert refused("#EXTINF:1,\n$name").contains("leads out of the folder")
+        }
+        for name in ["http://example.com/a.ts", "https://example.com/a.ts", "file:///secret.ts", "FILE:a.ts", "//host/a.ts", "data:,x"] {
+            assert refused("#EXTINF:1,\n$name").contains("nothing is fetched")
+        }
+        assert refused("#EXTINF:1,\nsub").contains("not a regular file")
+        assert refused("#EXTINF:1,\nsub\\b.ts").contains("not a usable name")
+        assert refused("#EXTINF:1,\na%00.ts").contains("not a usable name")
+        assert refused("#EXTINF:1,\nnone.ts").starts_with("io:")
+        assert refused("#EXT-X-MAP:URI=\"../secret.ts\"\n#EXTINF:1,\na.ts").contains("leads out of the folder")
+    }
+}
+
+test "what a playlist can ask for and what not" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.write("d/a.ts", b"0123456789")?
+        assert refused("") == "the playlist names no segment"
+        assert refused("a.ts").contains("no #EXTINF")
+        assert refused("#EXT-X-STREAM-INF:BANDWIDTH=1\na.ts").contains("master playlist")
+        assert refused("#EXT-X-KEY:METHOD=AES-128,URI=\"k\"\n#EXTINF:1,\na.ts").contains("encrypted")
+        assert refused("#EXT-X-KEY:METHOD=NONE\n#EXTINF:1,\na.ts") == ""
+        assert refused("#EXTINF:1,\n#EXT-X-BYTERANGE:5@6\na.ts").contains("outside")
+        assert refused("#EXTINF:1,\n#EXT-X-BYTERANGE:18446744073709551615@1\na.ts").contains("outside")
+        assert refused("#EXTINF:1,\n#EXT-X-BYTERANGE:x\na.ts").contains("not a range")
+        std.sys.write_text("d/l.m3u8", "\u{FEFF}#EXTM3U\r\n#EXTINF:1,\r\n#EXT-X-BYTERANGE:4@0\r\na.ts\r\n#EXTINF:1,\r\n#EXT-X-BYTERANGE:3\r\na.ts\r\n#EXT-X-DISCONTINUITY\r\n#EXTINF:1,\r\na.ts\r\n#EXT-X-GAP\r\n#EXTINF:1,\r\nmissing.ts\r\n")?
+        let p = Playlist.read("d/l.m3u8")?
+        assert [(x.at, x.len) for x in p.pieces] == [(0u64, 4u64), (4, 3), (0, 10)]
+        assert [x.breaks for x in p.pieces] == [false, false, true]
+        assert p.notes.len() == 2
+    }
+}
+
+test "streams that cannot be used are refused with a reason" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert why_not([]).contains("not a transport stream")
+        assert why_not(filling(1, 5000)).contains("not a transport stream")
+        assert why_not(Vec.filled(188 * 20, SYNC)).contains("no table of its streams")
+        film("a.mp4", Show {})?
+        let made = cut_film("a.mp4", 4, false, "out")?
+        let d = stream_of("out", made.segments)?
+        // Any cut leaves something to read, or gives a reason.
+        for n in 1..60 {
+            let _ = why_not(d[..n * 97].to_vec())
+        }
+        // The bits that say that the content is scrambled.
+        let e = d.clone()
+        for i in 2..d.len() / 188 { std.bytes.set_byte(mut e, i * 188 + 3, d[i * 188 + 3] | 0x80) }
+        assert why_not(e).contains("encrypted")
+        // Without keyframes nothing can be decoded.
+        film("n.mp4", Show { group: 1000, audio: false })?
+        let _ = cut_film("n.mp4", 4, false, "n")?
+        let f = stream_of("n", 1)?
+        let start: u64 = 188 * 3
+        while f[start + 1] & 0x40 == 0 || f[start + 2] != 0 { start += 188 }
+        let g = f[..376].to_vec()
+        g.push_bytes(f[start..])
+        assert why_not(g).contains("no keyframe")
+    }
+}
+
+test "a file that cannot be cut leaves nothing behind" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show {})?
+        let d = std.sys.Fs.read("a.mp4")?
+        // The length of a unit in the middle no longer fits.
+        let at = std.bytes.find(d, 0, d.len(), picture(33, Show {})) - 4
+        std.bytes.set_byte(mut d, at, 0x7F)
+        std.sys.Fs.write("b.mp4", d)?
+        let failed = false
+        try { let _ = cut_film("b.mp4", 4, false, "out")? } catch {
+            mp4.Bad { why } => failed = why.contains("do not fit"),
+            _ => ?,
+        }
+        assert failed
+        assert std.sys.Fs.list("out")?.is_empty()
+    }
+}
+
+test "packets that name the same bytes again and again are refused" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { size: 8000, group: 1, audio: false, same: true })?
+        for fragments in [false, true] {
+            let said = ""
+            try { let _ = cut_film("a.mp4", 1, fragments, "out")? } catch {
+                mp4.Bad { why } => said = why.clone(),
+                _ => ?,
+            }
+            assert said == "the packets overlap: together they are larger than the file"
+            assert std.sys.Fs.list("out")?.is_empty()
+        }
+    }
+}
+
+test "a playlist can repeat a segment, but not fill a disk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("d")?
+        std.sys.Fs.write("d/a.ts", Vec.filled(1 << 20, 0u8))?
+        std.sys.Fs.write("d/b.ts", Vec.filled(1 << 20, 0u8))?
+        let whole = "#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n"
+        let part = "#EXTINF:1,\n#EXT-X-BYTERANGE:1048575@1\na.ts\n"
+        assert refused(whole.repeat(130)) == ""
+        assert refused(part.repeat(255)) == ""
+        assert refused(whole.repeat(140)).contains("again and again")
+        assert refused(part.repeat(270)).contains("again and again")
+    }
+}
+
+test "a recording can use a fragment again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { size: 3000 })?
+        let _ = cut_film("a.mp4", 4, true, "out")?
+        let once = "#EXT-X-DISCONTINUITY\n#EXTINF:1,\nseg00002.m4s\n"
+        std.sys.write_text("out/again.m3u8", "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n${once.repeat(20)}#EXT-X-ENDLIST\n")?
+        let list = Playlist.read("out/again.m3u8")?
+        let j = gather_fragments(list)?
+        mp4.write_file(j.inputs, j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale, again: list.bytes() }, "b.mp4")?
+        assert count_lines(listing("b.mp4", 0)?) == 200
+        // But it does not read a very large initialization segment after every break.
+        let large = Playlist {
+            pieces: [Piece { path: "a", len: 1, breaks: true, start: .Some(0) } for _ in 0..3], starts: [Piece { path: "b", len: 100 << 20 }],
+        }
+        let said = ""
+        try { let _ = gather_fragments(large)? } catch {
+            mp4.Bad { why } => said = why.clone(),
+            _ => ?,
+        }
+        assert said.contains("used too often")
+    }
+}
+
+test "sound alone, and the rates and channels that ADTS can name" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("a.mp4", Show { video: false })?
+        for fragments in [false, true] {
+            let made = cut_film("a.mp4", 5, fragments, "out")?
+            assert made.segments == 4
+        }
+    }
+    for rate in 0..13 {
+        for channels in 1..8 {
+            let v = Voice { profile: 1, rate, channels }
+            assert voice_of(config_of(v))? == v
+            let b = std.bytes.Bytes.new()
+            put_adts(mut b, v, 500)
+            b.resize(507, 0)
+            let .Some(f) = read_adts(b, 0) else { return }
+            assert f.voice == v && f.head == 7 && f.size == 507 && f.blocks == 1
+        }
+    }
+}
+
+test "stream copy inserts parameter sets and uses a short prefix before IDR" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        film("film.mov", Show { count: 10, audio: false })?
+        let fd = std.sys.Fs.open("film.mov", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let made = make(fd, mp4.Input.of("film.mov", fd)?, mp4.Movie.read(fd)?, 1_000_000_000, .Some(false), "out", true)?
+        let d = stream_of("out", made.segments)?
+        let p = std.bytes.find(d, 0, d.len(), b"\x00\x00\x00\x01\x09\xF0")
+        assert p < d.len()
+        let prefix = hex_bytes("0000000168ef8fcb0000016588")
+        assert std.bytes.find(d, p, d.len(), prefix) < d.len()
+        // First packet has no reordering and no priming.
+        let pes = std.bytes.Bytes.new()
+        put_pes_header(mut pes, 0xE0, 0, 2 * EARLY, 2 * EARLY)
+        assert std.bytes.find(d, 0, p, pes.view_of()) < p
+    }
+}

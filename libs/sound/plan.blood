@@ -1,0 +1,156 @@
+/// What the output is made of: pieces of the inputs, each at its place, with its gain and its fades.
+///
+/// Every command makes such a plan; one renderer turns it into sound. Any stretch of the output can be worked out from the
+/// plan alone, so the blocks can be made in any order and by any number of threads.
+namespace sound
+
+/// Inputs of one output at most.
+pub const MAX_INPUTS: u64 = 256
+/// Pieces at most; only trimming silence inside makes many.
+pub const MAX_CLIPS: u64 = 1048576
+/// Frames of the output at most, as in `resample`.
+pub const MAX_OUT: u64 = 1099511627776
+
+/// How a fade rises from 0 to 1.
+@derive(Copy, Eq)
+pub enum Curve { Linear, Power, Smooth, Square }
+
+/// An input. All clips of a track have the same gain.
+pub struct Track {
+    wav: resample.Wav,
+    /// Gain as a factor.
+    gain: f64,
+    /// Lowered while the first track is loud, see `Duck`.
+    ducked: bool,
+    /// Gains from the channels of the input to those of the output, or nothing when they are the same.
+    map: Vec<f64>,
+}
+
+/// `frames` frames of a track from frame `from` on, at frame `start` of the output.
+@derive(Copy)
+pub struct Clip { track: u32, curve: Curve, from: u64, frames: u64, start: u64, fade_in: u64, fade_out: u64 }
+
+/// What happens to sound over full scale in a format of whole numbers.
+@derive(Copy, Eq)
+pub enum Over { Limit, Clip }
+
+/// The ducked tracks have the gain `low` while the first track is louder than `level`.
+@derive(Copy)
+pub struct Duck { low: f64, level: f64 }
+
+pub struct Plan {
+    to: resample.Format,
+    frames: u64,
+    tracks: Vec<Track>,
+    /// In the order of their starts.
+    clips: Vec<Clip>,
+    /// The latest end of each clip and all before it.
+    ends: Vec<u64>,
+    over: Over,
+    duck: Option<Duck>,
+    /// Frames in a block.
+    block: u64,
+}
+
+/// A block has about this many bytes of output.
+const BLOCK_BYTES: u64 = 262144
+
+pub fn Track.new(wav: resample.Wav, gain: f64, to: resample.Format) -> Track fails { resample.Bad } {
+    let map: Vec<f64> = []
+    if wav.f.channels != to.channels { map = resample.gains(wav.f.mask, wav.f.channels, to.mask, to.channels)? }
+    Track { wav, gain, ducked: false, map }
+}
+
+/// A clip without fades.
+pub fn Clip.plain(track: u64, from: u64, frames: u64, start: u64) -> Clip {
+    Clip { track: track.to_u32(), curve: .Linear, from, frames, start, fade_in: 0, fade_out: 0 }
+}
+
+/// Checks that everything fits together. After this no sum of places can overflow: all are below 2^41.
+pub fn Plan.new(to: resample.Format, frames: u64, move tracks: Vec<Track>, move clips: Vec<Clip>, over: Over, duck: Option<Duck>) -> Plan fails { resample.Bad } {
+    resample.check_format(to)?
+    if frames > MAX_OUT { fail resample.Bad { why: "the output would have $frames frames; at most $MAX_OUT are supported" } }
+    if tracks.len() > MAX_INPUTS { fail resample.Bad { why: "${tracks.len()} inputs; at most $MAX_INPUTS are supported" } }
+    if clips.len() > MAX_CLIPS { fail resample.Bad { why: "more than $MAX_CLIPS pieces" } }
+    for t in tracks {
+        if t.wav.f.rate != to.rate { fail resample.Bad { why: "the inputs have ${to.rate} and ${t.wav.f.rate} samples per second; bring them to one rate first, for example with bbresample --rate" } }
+        if !(t.gain >= 0.0 && t.gain <= 1.0e6) { fail resample.Bad { why: "a gain is out of range" } }
+    }
+    let ends: Vec<u64> = Vec.with_capacity(clips.len())
+    let last: u64 = 0
+    let place: u64 = 0
+    for c in clips {
+        if c.track.to_u64() >= tracks.len() { fail resample.Bad { why: "a piece of no input" } }
+        let all = tracks[c.track.to_u64()].wav.frames
+        if c.from > all || c.frames > all - c.from { fail resample.Bad { why: "a piece goes beyond the end of its input" } }
+        if c.start > MAX_OUT || c.frames > MAX_OUT { fail resample.Bad { why: "a piece starts later than frame $MAX_OUT" } }
+        if c.fade_in > c.frames || c.fade_out > c.frames { fail resample.Bad { why: "a fade is longer than its sound" } }
+        if c.start < place { fail resample.Bad { why: "the pieces are not in order" } }
+        place = c.start
+        if c.start + c.frames > last { last = c.start + c.frames }
+        ends.push(last)
+    }
+    Plan { to, frames, tracks: move tracks, clips: move clips, ends, over, duck, block: BLOCK_BYTES / to.frame() }
+}
+
+/// The clips that can touch frames `from` to `to`: places in `clips`, first and one after the last.
+pub fn Plan.touching(p: Plan, from: u64, to: u64) -> (u64, u64) {
+    // The first clip that starts at `to` or later.
+    let lo: u64 = 0
+    let hi = p.clips.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.clips[mid].start < to { lo = mid + 1 } else { hi = mid }
+    }
+    let stop = lo
+    // The first clip up to which something ends after `from`.
+    lo = 0
+    hi = stop
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.ends[mid] <= from { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, stop)
+}
+
+/// Whether nearly all of the work is copying: no track is changed, and at most a sixteenth of the output is faded.
+pub fn Plan.copies(p: Plan) -> bool {
+    for t in p.tracks { if !t.is_plain(p.to) { return false } }
+    // At most `MAX_INPUTS` clips have fades, each of at most 2^41 frames.
+    let faded: u64 = 0
+    for c in p.clips { faded += c.fade_in + c.fade_out }
+    faded <= p.frames / 16
+}
+
+/// Whether the samples of the track go into the output as they are.
+pub fn Track.is_plain(t: Track, to: resample.Format) -> bool { t.gain == 1.0 && !t.ducked && t.map.is_empty() && t.wav.f.kind == to.kind }
+
+/// The part of `from` to `to` that a clip covers; empty when there is none.
+pub fn Clip.within(c: Clip, from: u64, to: u64) -> (u64, u64) {
+    let a = if c.start > from { c.start } else { from }
+    let b = if c.start + c.frames < to { c.start + c.frames } else { to }
+    if b > a { (a, b) } else { (from, from) }
+}
+
+/// Whether frames `at` to `end` of the clip, counted from its own start, are not faded.
+pub fn Clip.steady(c: Clip, at: u64, end: u64) -> bool { at >= c.fade_in && end <= c.frames - c.fade_out }
+
+/// The height of a fade after the part `x` of it.
+pub fn Curve.at(c: Curve, x: f64) -> f64 {
+    match c {
+        .Linear => x
+        .Power => std.f64.sin(0.5 * x * std.f64.PI)
+        .Smooth => 0.5 - 0.5 * std.f64.cos(x * std.f64.PI)
+        .Square => x * x
+    }
+}
+
+/// The gain of the fades at frame `k` of the clip. The first frame of a rise is silent; a fall ends one step above
+/// silence, so that a fall and a rise of the same length laid over each other always add up to 1 (linear, smooth).
+pub fn Clip.fade(c: Clip, k: u64) -> f64 {
+    let g: f64 = 1.0
+    if k < c.fade_in { g = c.curve.at(k.to_f64() / c.fade_in.to_f64()) }
+    let left = c.frames - k
+    if left < c.fade_out { g = g * c.curve.at(left.to_f64() / c.fade_out.to_f64()) }
+    g
+}

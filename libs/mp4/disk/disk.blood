@@ -1,0 +1,75 @@
+namespace mp4.disk
+
+/// `struct file_clone_range` of `linux/fs.h`; see the manual page ioctl_ficlonerange(2).
+@repr(C)
+@derive(Copy)
+priv struct CloneRange { source: i64, at: u64, len: u64, place: u64 }
+
+/// `FICLONERANGE`, which is `_IOW(0x94, 13, struct file_clone_range)`.
+priv const CLONE_RANGE: u64 = 0x4020_940D
+
+pub shareable extern service Kernel {
+    @target(os = "linux") fn clone_range(fd: i32, request: u64, ...mut x: CloneRange) -> i32 fails { std.os.Errno } = "ioctl"
+    @target(os = "linux") fn allocate(fd: i32, mode: i32, at: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate"
+    @target(os = "linux") fn seek(fd: i32, at: i64, how: i32) -> i64 fails { std.os.Errno } = "lseek"
+}
+
+/// Modes of fallocate(2).
+priv const KEEP_SIZE: i32 = 0x01
+priv const PUNCH_HOLE: i32 = 0x02
+priv const COLLAPSE_RANGE: i32 = 0x08
+priv const INSERT_RANGE: i32 = 0x20
+/// Ways of lseek(2).
+priv const SEEK_DATA: i32 = 3
+priv const SEEK_HOLE: i32 = 4
+
+priv fn change(fd: std.os.Fd, mode: i32, at: u64, len: u64) -> bool needs { Kernel } {
+    if std.os.target() is .Linux {
+        loop {
+            try {
+                let _ = Kernel.allocate(fd.borrow().raw_fd(), mode, at.to_i64(), len.to_i64())?
+                return true
+            } catch {
+                std.os.Errno { code } => if code != std.os.EINTR { return false },
+            }
+        }
+    } else {
+        false
+    }
+}
+
+priv fn find(fd: std.os.Fd, from: u64, how: i32) -> Option<u64> needs { Kernel } {
+    if std.os.target() is .Linux {
+        try { .Some(Kernel.seek(fd.borrow().raw_fd(), from.to_i64(), how)?.to_u64()) } catch { std.os.Errno { .. } => .None }
+    } else {
+        .None
+    }
+}
+
+/// Shares blocks where the file system can, which XFS and Btrfs do, and inserts room, which ext4 and XFS do.
+/// Elsewhere, and on other systems than Linux, the answer is no.
+pub layer Linux: mp4.Blocks needs { Kernel } {
+    fn share(from: std.os.Fd, at: u64, to: std.os.Fd, place: u64, len: u64) -> bool {
+        // The kernel takes the length zero for "up to the end".
+        if len == 0 { return false }
+        if std.os.target() is .Linux {
+            let x = CloneRange { source: from.borrow().raw_fd().to_i64(), at, len, place }
+            loop {
+                try {
+                    let _ = Kernel.clone_range(to.borrow().raw_fd(), CLONE_RANGE, mut x)?
+                    return true
+                } catch {
+                    std.os.Errno { code } => if code != std.os.EINTR { return false },
+                }
+            }
+        } else {
+            false
+        }
+    }
+    fn insert(fd: std.os.Fd, at: u64, len: u64) -> bool { change(fd, INSERT_RANGE, at, len) }
+    fn collapse(fd: std.os.Fd, at: u64, len: u64) -> bool { change(fd, COLLAPSE_RANGE, at, len) }
+    fn reserve(fd: std.os.Fd, at: u64, len: u64) -> bool { change(fd, 0, at, len) }
+    fn punch(fd: std.os.Fd, at: u64, len: u64) -> bool { change(fd, PUNCH_HOLE | KEEP_SIZE, at, len) }
+    fn next_hole(fd: std.os.Fd, from: u64) -> Option<u64> { find(fd, from, SEEK_HOLE) }
+    fn next_data(fd: std.os.Fd, from: u64) -> Option<u64> { find(fd, from, SEEK_DATA) }
+}

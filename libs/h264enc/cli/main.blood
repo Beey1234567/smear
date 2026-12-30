@@ -1,0 +1,322 @@
+/// The bbh264enc command.
+namespace h264enc.cli
+
+priv const USAGE: str = """
+    bbh264enc [--size WxH --fps N[/D]] [--quality Q | --bitrate B] [--gop N] [--threads N] [--colour C] [--full-range] IN -o OUT
+    bbh264enc --final [--quick] [--max-size B] [--main-profile] [--no-b-pictures] [--no-filter] [the same options] IN -o OUT
+        IN is raw 4:2:0 video with 8 bits, plain or as Y4M; - is the standard input. Y4M brings its size and frame rate along.
+        OUT is an MP4 file or, with the ending .h264 or .264, a stream with start codes; - is the standard output, as a stream.
+        --quality: from 12, very good and large, to 51; 28 if nothing is said. --bitrate: bits per second, such as 5M or 800k.
+        --gop: the most pictures from one key frame to the next, 250 if nothing is said.
+        --colour: what the numbers stand for, 709, 601, pal or unknown; if nothing is said, what players assume for the size.
+        --full-range: samples use all values from 0 to 255. Y4M files can say that themselves.
+        --final: for a file that is kept. It takes several times as long and makes a much smaller file of the same quality; then 23 is the usual quality.
+        --quick: with --final, for less time and files that are about 3 % larger.
+        --max-size: the file is not larger than this many bytes, such as 25M. Input and output must be files.
+        --main-profile, --no-b-pictures, --no-filter: for players that know no High profile, no prediction from later pictures, or are too slow.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        h264enc.Bad { why } => {
+            if why != "" { std.sys.Stdio.eprintln("bbh264enc: $why") }
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x > 0xFFFF_FFFF { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+/// A bit rate such as 5000000, 5000k or 5M.
+priv fn bits(s: str) -> u64 fails { Usage } {
+    if s.ends_with("k") { return number(s[0..s.len() - 1])? * 1000 }
+    if s.ends_with("M") { return number(s[0..s.len() - 1])? * 1_000_000 }
+    number(s)?
+}
+
+priv fn colour(s: str) -> h264enc.Colour fails { Usage } {
+    if s == "709" { return .Bt709 }
+    if s == "601" { return .Bt601 }
+    if s == "pal" { return .Bt470 }
+    if s == "unknown" { return .Unknown }
+    fail Usage {}
+}
+
+/// What the command line says.
+priv struct Wish {
+    input: str = ""
+    output: str = ""
+    recon: str = ""
+    size: Option<(u64, u64)> = .None
+    fps: Option<(u64, u64)> = .None
+    quality: Option<u64> = .None
+    bitrate: Option<u64> = .None
+    gop: u64 = 250
+    threads: u64 = 0
+    colour: Option<h264enc.Colour> = .None
+    full_range: bool = false
+    /// A file to keep: smaller, and slower.
+    final: bool = false
+    most: Option<u64> = .None
+    main_profile: bool = false
+    no_b: bool = false
+    no_filter: bool = false
+    quick: bool = false
+}
+
+priv fn Wish.read(args: Vec<str>) -> Wish fails { Usage } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--full-range" {
+            w.full_range = true
+            i += 1
+        } else if a == "--final" || a == "--quick" || a == "--main-profile" || a == "--no-b-pictures" || a == "--no-filter" {
+            if a == "--final" { w.final = true } else if a == "--quick" { w.quick = true } else if a == "--main-profile" { w.main_profile = true } else if a == "--no-b-pictures" { w.no_b = true } else { w.no_filter = true }
+            i += 1
+        } else if a == "-o" || a.starts_with("--") {
+            if i + 1 == args.len() { fail Usage {} }
+            let v = args[i + 1].clone()
+            if a == "-o" { w.output = v.clone() } else if a == "--size" { w.size = .Some(two(v, "x", false)?) } else if a == "--fps" { w.fps = .Some(two(v, "/", true)?) }
+            else if a == "--quality" { w.quality = .Some(number(v)?) } else if a == "--bitrate" { w.bitrate = .Some(bits(v)?) }
+            else if a == "--gop" { w.gop = number(v)? } else if a == "--threads" { w.threads = number(v)? } else if a == "--recon" { w.recon = v.clone() }
+            else if a == "--max-size" { w.most = .Some(bits(v)?) }
+            else if a == "--colour" { w.colour = .Some(colour(v)?) }
+            else { fail Usage {} }
+            i += 2
+        } else {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            i += 1
+        }
+    }
+    if w.input == "" || w.output == "" || (w.quality is .Some(_) && w.bitrate is .Some(_)) { fail Usage {} }
+    if !w.final && (w.quick || w.main_profile || w.no_b || w.no_filter) { fail Usage {} }
+    if w.most is .Some(_) && (!w.final || w.quality is .Some(_) || w.bitrate is .Some(_)) { fail Usage {} }
+    w
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, h264enc.Bad } {
+    let w = Wish.read(args)?
+    if w.threads == 0 { w.threads = std.tasks.Tasks.width() }
+    if w.input != "-" {
+        if w.input == w.output { fail h264enc.Bad { why: "input and output are the same file" } }
+        let s = std.sys.Fs.stat(w.input) catch { e => fail h264enc.said(e) }
+        if s.kind is .File {
+            let file: Option<std.os.Fd> = .Some(std.sys.Fs.open(w.input, .Read) catch { e => fail h264enc.said(e) })
+            defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            from_file(w, file, s.len)?
+            return
+        }
+    }
+    let f = h264enc.Feed.open(w.input)?
+    let r = try from_pipe(w, mut f)
+    f.close()
+    r?
+}
+
+/// What the video is like, from the command line and a Y4M header.
+priv fn plan(w: Wish, d: [u8]) -> (h264enc.Options, h264enc.Shape, u64, bool) fails { h264enc.Bad } {
+    let h = h264enc.Header {}
+    let y4m = h264enc.is_y4m(d)
+    if y4m { h = h264enc.Header.read(d)? }
+    if w.size is .Some((a, b)) {
+        if y4m && (a != h.width || b != h.height) { fail h264enc.Bad { why: "the file says that its size is ${h.width}x${h.height}" } }
+        h.width = a
+        h.height = b
+    }
+    if w.fps is .Some((a, b)) {
+        h.rate = a
+        h.per = b
+    }
+    if h.width == 0 { fail h264enc.Bad { why: "plain video needs --size" } }
+    if h.rate == 0 { fail h264enc.Bad { why: "--fps is needed" } }
+    let o = h264enc.Options {
+        width: h.width, height: h.height, rate: h.rate, per: h.per, quality: w.quality ?? 28, bitrate: w.bitrate, gop: w.gop, threads: w.threads,
+    }
+    let s = o.shape()?
+    s.full_range = h.full_range || w.full_range
+    if w.colour is .Some(c) { s.colour = c }
+    s.set_pixel(h.across, h.down)
+    (move o, s, h.length, y4m)
+}
+
+/// Where the pictures come from.
+priv enum Way {
+    /// A file of this length, behind a header of that length.
+    File(u64, u64)
+    Pipe
+}
+
+priv fn from_file(w: Wish, file: Option<std.os.Fd>, length: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264enc.Bad } {
+    let head = std.bytes.Bytes.new()
+    if file is .Some(fd) { let _ = std.sys.Fs.read_at(fd, 0, h264enc.MOST_LINE, mut head) catch { e => fail h264enc.said(e) } }
+    let (o, shape, at, y4m) = plan(w, head)?
+    let f = h264enc.Feed { fd: .None }
+    let r = if w.final { try film(w, aim_of(w, o), shape, file, Tape { length, at, y4m }, mut f) } else { try encode(w, move o, shape, file, .File(length, at), mut f, y4m) }
+    f.close()
+    r?
+}
+
+priv fn from_pipe(w: Wish, mut f: h264enc.Feed) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264enc.Bad } {
+    let (o, shape, at, y4m) = plan(w, f.line()?)?
+    f.pass(at)
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if w.final { film(w, aim_of(w, o), shape, nothing, Tape { length: 0, at: 0, y4m }, mut f)? } else { encode(w, move o, shape, nothing, .Pipe, mut f, y4m)? }
+}
+
+/// The same wishes for a file that is kept.
+priv fn aim_of(w: Wish, o: h264enc.Options) -> h264enc.Aim {
+    h264enc.Aim { width: o.width, height: o.height, rate: o.rate, per: o.per, quality: w.quality ?? 23, bitrate: o.bitrate, gop: o.gop, threads: o.threads, high: !w.main_profile, both_ways: !w.no_b, smooth: !w.no_filter, habits: if w.quick { h264enc.Habits.quick() } else { h264enc.Habits {} } }
+}
+
+/// Encodes everything with as many threads as were asked for.
+priv fn encode(w: Wish, move o: h264enc.Options, shape: h264enc.Shape, file: Option<std.os.Fd>, way: Way, mut f: h264enc.Feed, y4m: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264enc.Bad } {
+    let recon: Option<std.os.Fd> = if w.recon == "" { .None } else { .Some(std.sys.Fs.open(w.recon, .ReadWriteCreateTrunc) catch { e => fail h264enc.said(e) }) }
+    let opened = try h264enc.Output.open(w.output)
+    let out = match move opened {
+        .Ok(x) => move x
+        .Err(x) => {
+            if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            fail move x
+        }
+    }
+    let crew = h264enc.Crew.new()
+    let e = h264enc.Encoder.new(move o, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work(b"", file) }) } }
+        let r = match way {
+            .File(length, at) => try pictures(mut e, crew, file, length, at, y4m, mut out, recon)
+            .Pipe => try piped(mut e, crew, mut f, y4m, mut out, recon)
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // Also after a failure: what came before it can be played.
+    let s = try out.close(shape)
+    r?
+    s?
+}
+
+/// Encodes the pictures in a file of `length` bytes from `from` on.
+priv fn pictures(mut e: h264enc.Encoder, crew: h264enc.Crew, file: Option<std.os.Fd>, length: u64, from: u64, y4m: bool, mut out: h264enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { h264enc.Bad } {
+    let size = e.shape.frame_size()
+    let at = from
+    let .Some(fd) = file else { return }
+    if at > length || length - at < size { fail h264enc.Bad { why: "the file has not even one picture" } }
+    let line = std.bytes.Bytes.new()
+    // What is wrong with the input is told after the pictures before it are written.
+    let wrong: Option<str> = .None
+    while at < length {
+        if y4m {
+            line.clear()
+            let _ = std.sys.Fs.read_at(fd, at, h264enc.MOST_LINE, mut line) catch { x => fail h264enc.said(x) }
+            match try h264enc.after_frame_line(line, 0) {
+                .Ok(n) => at += n,
+                .Err(h264enc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        if at > length || length - at < size {
+            wrong = .Some("the last picture is not complete")
+            break
+        }
+        e.push(crew, b"", file, .File(at))?
+        at += size
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail h264enc.Bad { why: why.clone() } }
+}
+
+/// Encodes what comes through a pipe until it ends.
+priv fn piped(mut e: h264enc.Encoder, crew: h264enc.Crew, mut f: h264enc.Feed, y4m: bool, mut out: h264enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { h264enc.Bad } {
+    let size = e.shape.frame_size()
+    let some = false
+    let wrong: Option<str> = .None
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    loop {
+        if y4m {
+            let head = f.line()?
+            if head.is_empty() { break }
+            match try h264enc.after_frame_line(head, 0) {
+                .Ok(n) => f.pass(n),
+                .Err(h264enc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        let d = f.see(size)?
+        if d.is_empty() && !y4m { break }
+        if d.len() < size {
+            if some { wrong = .Some("the last picture is not complete") }
+            break
+        }
+        let v = crew.spare_picture(size)
+        let _ = std.slice.copy_bytes(mut v.view_of_mut(), d[0..size])
+        f.pass(size)
+        e.push(crew, b"", nothing, .Own(move v))?
+        some = true
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail h264enc.Bad { why: why.clone() } }
+    if !some { fail h264enc.Bad { why: "the input has not even one picture" } }
+}
+
+priv fn write_ready(mut e: h264enc.Encoder, crew: h264enc.Crew, all: bool, mut out: h264enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { h264enc.Bad } {
+    while e.pull(crew, all) is .Some(p) {
+        if p.trouble is .Some(why) {
+            let bad = h264enc.Bad { why: why.clone() }
+            crew.give_back(move p)
+            fail move bad
+        }
+        let r = try out.add(p.unit, p.key, e.shape)
+        let q: Result<(), h264enc.Bad> = if recon is .Some(fd) {
+            let b = std.bytes.Bytes.new()
+            p.picture(e.shape, mut b)
+            try h264enc.put_all(fd, b)
+        } else { .Ok(()) }
+        crew.give_back(move p)
+        r?
+        q?
+    }
+}

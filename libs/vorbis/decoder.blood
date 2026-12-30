@@ -1,0 +1,207 @@
+/// From packets to samples (Vorbis I, section 4.3).
+///
+/// Other packages can use this: [[read_head]] and [[read_setup]] for the headers, or [[read_private]] for those of a Matroska
+/// track; then one [[Decoder]] for each thread, which gets the packets in order.
+namespace vorbis
+
+/// What decoding needs besides the setup; it is the same for all threads.
+pub struct Turns { short: Turn, long: Turn }
+
+pub fn Turns.new(h: Head) -> Turns { Turns { short: Turn.new(h.short), long: Turn.new(h.long) } }
+
+pub struct Decoder {
+    /// The samples that the last packet gave, 1 is full scale: channel c starts at c * LINES.
+    pub out: Vec<f32>
+    /// Samples of the block before; 0 when there is none.
+    before: u64 = 0
+    /// The half of the block before that sounds with the next one.
+    low: Vec<f32>
+    low2: Vec<f32>
+    line: Vec<f32>
+    mix: Vec<f32>
+    class: Vec<u8>
+    shape: Vec<Shape>
+    desk: Desk
+}
+
+pub fn Decoder.new(channels: u64) -> Decoder {
+    let n = channels * LINES
+    let d = Decoder {
+        out: Vec.filled(n, 0.0), low: Vec.filled(n / 2, 0.0), low2: Vec.filled(n / 2, 0.0), line: Vec.filled(n, 0.0), mix: Vec.filled(n, 0.0),
+        class: Vec.filled(MOST_CHANNELS * LINES, 0), shape: [], desk: Desk.new(),
+    }
+    for _ in 0..channels { d.shape.push(Shape {}) }
+    d
+}
+
+/// Forgets the block before: the next packet gives no samples.
+pub fn Decoder.reset(mut d: Decoder) { d.before = 0 }
+
+/// Decodes a packet of `len` bytes; `b` has it and [[GUARD]] bytes more. Returns the number of samples of each channel, which are in
+/// `d.out`: none for the first packet, and none for what is not a packet with sound, which changes nothing.
+pub fn Decoder.packet(mut d: Decoder, s: Setup, t: Turns, b: [u8], len: u64) -> u64 {
+    assert b.len() >= len + GUARD && d.shape.len() == s.head.channels
+    let .Some(lead) = s.lead(b[0..len]) else { return 0 }
+    let channels = s.head.channels
+    let n = lead.block / 2
+    let m = s.mappings[s.modes[lead.mode].mapping]
+    let long = s.modes[lead.mode].long
+    let p = Bits { at: lead.bits, end: 8 * len }
+    let sounds: [bool; 8] = [false; 8]
+    for c in 0..channels { sounds[c] = read_shape(s, s.floors[m.floors[m.mux[c].to_u64()].to_u64()], b, mut p, mut d.shape[c]) }
+    // Both channels of a pair are stored if one of them sounds.
+    let stored = sounds
+    for x in m.pairs {
+        if stored[x.0.to_u64()] || stored[x.1.to_u64()] {
+            stored[x.0.to_u64()] = true
+            stored[x.1.to_u64()] = true
+        }
+    }
+    let top: [u64; 8] = [0; 8]
+    d.read_lines(s, m, b, mut p, n, stored, mut top)
+    if s.wild { for c in 0..channels { hold(mut d.line[c * LINES..c * LINES + top[c]]) } }
+    let i = m.pairs.len()
+    while i > 0 {
+        i -= 1
+        let x: u64 = m.pairs[i].0.to_u64()
+        let y: u64 = m.pairs[i].1.to_u64()
+        let most = std.num.max(top[x], top[y])
+        if most == 0 { continue }
+        uncouple(mut d.line, x * LINES, y * LINES, most)
+        if s.wild {
+            hold(mut d.line[x * LINES..x * LINES + most])
+            hold(mut d.line[y * LINES..y * LINES + most])
+        }
+        top[x] = most
+        top[y] = most
+    }
+    let before = d.before
+    let made = if before == 0 { 0 } else { before / 4 + lead.block / 4 }
+    for c in 0..channels {
+        let line = d.line.slice_mut(c * LINES, c * LINES + n)
+        let half = d.low2.slice_mut(c * LINES / 2, c * LINES / 2 + n / 2)
+        if sounds[c] && top[c] > 0 {
+            shape_line(s.floors[m.floors[m.mux[c].to_u64()].to_u64()], d.shape[c], long, top[c], mut line)
+            // Not one call with a choice inside: that would copy the constants.
+            if long { turn_block(t.long, line, mut d.desk, mut half) } else { turn_block(t.short, line, mut d.desk, mut half) }
+        } else {
+            clear(mut half[0..n / 2])
+            clear(mut d.desk.high[0..n / 2])
+        }
+        if made > 0 {
+            let old = d.low.view_of()[c * LINES / 2..c * LINES / 2 + before / 4]
+            let out = d.out.slice_mut(c * LINES, c * LINES + made)
+            if long && before == s.head.long { join_blocks(t.long, before, lead.block, old, d.desk.high, mut out) } else { join_blocks(t.short, before, lead.block, old, d.desk.high, mut out) }
+        }
+    }
+    std.mem.swap(mut d.low, mut d.low2)
+    d.before = lead.block
+    made
+}
+
+/// Reads the residues of all channels into `d.line`. `top` becomes the number of lines from the start behind which all are 0.
+priv fn Decoder.read_lines(mut d: Decoder, s: Setup, m: Mapping, b: [u8], mut p: Bits, n: u64, stored: [bool; 8], mut top: [u64; 8]) {
+    let channels = s.head.channels
+    for sub in 0..m.submaps {
+        let r = s.residues[m.residues[sub].to_u64()]
+        // The channels of this part.
+        let who: [u64; 8] = [0; 8]
+        let count: u64 = 0
+        let any = false
+        for c in 0..channels {
+            if m.mux[c].to_u64() != sub { continue }
+            who[count] = c
+            count += 1
+            any = any || stored[c]
+        }
+        if !any {
+            for i in 0..count { clear(mut d.line[who[i] * LINES..who[i] * LINES + n]) }
+            continue
+        }
+        let v = Bundle { count, skip: [false; 8] }
+        if r.kind == 2 && count > 1 {
+            let size = count * n
+            let used = std.num.min(r.reach, size)
+            clear(mut d.mix[0..size])
+            v.count = 1
+            v.woven = count
+            read_residue_lines(s, r, b, mut p, v, size, mut d.class, mut d.mix)
+            let most = std.num.min((used + count - 1) / count, n)
+            if count == 2 { split_two(d.mix, most, who[0] * LINES, who[1] * LINES, mut d.line) } else {
+                for i in 0..count { for k in 0..most { d.line[who[i] * LINES + k] = d.mix[k * count + i] } }
+            }
+            for i in 0..count {
+                clear(mut d.line[who[i] * LINES + most..who[i] * LINES + n])
+                top[who[i]] = most
+            }
+            continue
+        }
+        // Vectors for themselves are read behind one another, too, and then go to their channels.
+        for i in 0..count {
+            v.skip[i] = !stored[who[i]]
+            clear(mut d.mix[i * LINES..i * LINES + n])
+        }
+        read_residue_lines(s, r, b, mut p, v, n, mut d.class, mut d.mix)
+        for i in 0..count {
+            for k in 0..n { d.line[who[i] * LINES + k] = d.mix[i * LINES + k] }
+            top[who[i]] = if v.skip[i] { 0 } else { std.num.min(r.reach, n) }
+        }
+    }
+}
+
+@inline(always)
+priv fn clear(mut x: [f32]) { for i in 0..x.len() { x[i] = 0.0 } }
+
+/// Keeps numbers within what can be calculated with.
+priv fn hold(mut x: [f32]) { for i in 0..x.len() { x[i] = std.f32.min(std.f32.max(x[i], -LOUDEST), LOUDEST) } }
+
+/// Every second number to each of two channels.
+@inline(never)
+@overflow(wrap)
+priv fn split_two(mix: [f32], n: u64, x: u64, y: u64, mut line: [f32]) {
+    let mix = mix[0..2 * n]
+    for k in 0..n { line[x + k] = mix[2 * k] }
+    for k in 0..n { line[y + k] = mix[2 * k + 1] }
+}
+
+/// Magnitude and angle to two channels (section 4.3.5).
+@inline(never)
+@overflow(wrap)
+priv fn uncouple(mut line: [f32], x: u64, y: u64, n: u64) {
+    let zero = std.simd.f32x8.splat(0.0)
+    // The arrays go on to a multiple of eight.
+    let i: u64 = 0
+    while i < n {
+        let m = std.simd.f32x8.load_slice(line, x + i)
+        let a = std.simd.f32x8.load_slice(line, y + i)
+        // M and A of the same sign: the angle is taken away from the magnitude, else added.
+        let away = std.simd.f32x8.select(m > zero, m.sub(a), m.add(a))
+        let near = std.simd.f32x8.select(m > zero, m.add(a), m.sub(a))
+        std.simd.f32x8.select(a > zero, m, near).store_slice(mut line, x + i)
+        std.simd.f32x8.select(a > zero, away, m).store_slice(mut line, y + i)
+        i += 8
+    }
+}
+
+/// The headers that a Matroska track keeps: a count, the lengths of all but the last one, and the packets.
+pub fn read_private(b: [u8]) -> Setup fails { Bad } {
+    let wrong = "the settings of the Vorbis track are damaged"
+    if b.is_empty() || b[0] != 2 { fail Bad { why: wrong } }
+    let at: u64 = 1
+    let size: [u64; 2] = [0; 2]
+    for k in 0..2u64 {
+        loop {
+            if at >= b.len() { fail Bad { why: wrong } }
+            let x: u64 = b[at].to_u64()
+            size[k] += x
+            at += 1
+            if x < 255 { break }
+        }
+    }
+    if size[0] > b.len() - at || size[1] > b.len() - at - size[0] { fail Bad { why: wrong } }
+    let head = read_head(b[at..at + size[0]])?
+    let third: Vec<u8> = b[at + size[0] + size[1]..].to_vec()
+    let len = third.len()
+    for _ in 0..GUARD { third.push(0) }
+    read_setup(head, third, len)?
+}

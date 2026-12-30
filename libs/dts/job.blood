@@ -1,0 +1,355 @@
+/// Decoding on all cores. The frames are cut into blocks of about ten seconds and each thread takes the next block.
+///
+/// A block begins some frames early, so that the filters hold what they would hold if everything had been decoded in one piece. The
+/// prediction in the subbands has a memory without end; but it is left behind whenever a band is sent without prediction. A block
+/// follows for each band whether that has happened. If it has not, more frames are read in front of the block, and if that does not
+/// help either, the block is decoded as it is, and its start is compared with the end of the block before; if they differ, it is decoded
+/// again. So the result is always that of decoding in one piece, and the blocks depend on the file alone.
+namespace dts
+
+@derive(Copy)
+struct Block { first: u64, end: u64, at: u64 }
+
+pub struct Job {
+    source: Source
+    out: resample.Format
+    /// For each output channel the coded channels it is made of and their factors: [[SOURCES]] for each.
+    mix: Vec<f32>
+    /// Without mixing: the coded channel for each output channel.
+    plain: Vec<u64>
+    out_at: u64
+    /// Samples to be heard, from `skip` on.
+    skip: u64
+    heard: u64
+    blocks: Vec<Block>
+}
+
+/// Coded channels: five of the core, the LFE channel, and three more.
+pub const SOURCES: u64 = 9
+
+const BLOCK_STEPS: u64 = 15000
+/// The filter looks 15 steps back, the LFE channel eight of its samples, which can be 32 steps.
+const WARM_STEPS: u64 = 32
+/// Frames read in front of a block, first and second try.
+const EARLY: [u64; 2] = [6, 64]
+
+pub fn Job.new(move source: Source, out: resample.Format, mix: Vec<f32>, plain: Vec<u64>, out_at: u64, cut: Option<u64>) -> Job {
+    let blocks: Vec<Block> = []
+    let size = cut ?? BLOCK_STEPS
+    let first: u64 = 0
+    let begin: u64 = 0
+    let at: u64 = 0
+    for i in 0..source.frames.len() {
+        if at - begin >= size {
+            blocks.push(Block { first, end: i, at: begin })
+            first = i
+            begin = at
+        }
+        at += source.frames[i].steps.to_u64()
+    }
+    if first < source.frames.len() { blocks.push(Block { first, end: source.frames.len(), at: begin }) }
+    let all = source.steps * source.per
+    let skip = std.num.min(source.skip, all)
+    let heard = std.num.min(source.heard ?? all, all - skip)
+    Job { source: move source, out, mix: mix.clone(), plain: plain.clone(), out_at, skip, heard, blocks }
+}
+
+/// What one thread needs.
+pub struct Worker {
+    decoder: Vec<Decoder>
+    window: std.bytes.Bytes
+    base: u64 = 0
+    frame: std.bytes.Bytes
+    whole: std.bytes.Bytes
+    sub: std.bytes.Bytes
+    made: std.bytes.Bytes
+    made_at: u64 = 0
+    /// The two channels of a mix.
+    mixed: Vec<Vec<f32>>
+    /// The channels of a lossless stream.
+    exact: Lossless
+    planes: Vec<Vec<f32>> = []
+    pub bad: u64 = 0
+    /// Frames whose core is right, but not their extension.
+    pub lacking: u64 = 0
+    pub chained: u64 = 0
+    pub again: u64 = 0
+    pub why: str = ""
+    pub fault: Option<str> = .None
+}
+
+/// A decoder for what is decoded of the source.
+priv fn Source.decoder(s: Source) -> Decoder {
+    let d = Decoder.new()
+    d.layer = s.layer
+    d.more = s.more
+    if s.layer == .X96 { d.double.push(Double.new()) }
+    d
+}
+
+pub fn Worker.new(s: Source) -> Worker { Worker { decoder: [s.decoder()], window: std.bytes.Bytes.new(), frame: std.bytes.Bytes.new(), whole: std.bytes.Bytes.new(), sub: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), mixed: [Vec.filled(LL_SAMPLES, 0.0), Vec.filled(LL_SAMPLES, 0.0)], exact: Lossless.new() } }
+
+const READ: u64 = 262144
+const WRITE: u64 = 262144
+
+/// Makes sure that a frame is in the window. `end` is where the block ends in the file.
+priv fn Worker.load(mut w: Worker, fd: std.os.Fd, at: u64, len: u64, end: u64) needs { std.sys.Fs } fails { Bad } {
+    if at >= w.base && at + len <= w.base + w.window.len() { return }
+    w.window.clear()
+    w.base = at
+    let want = std.num.max(len, std.num.min(READ, if end > at { end - at } else { 0 }))
+    try { read_more(fd, at, want, mut w.window)? } catch { std.sys.IoError { .. } => fail Bad { why: "cannot read the input" } }
+    if w.window.len() < len { fail Bad { why: "the input became shorter while it was read" } }
+}
+
+/// Whether the bytes of the extension substream are needed.
+priv fn h_wants(l: Layer) -> bool { l == .Xxch }
+
+/// Decodes frame `i`. Returns whether anything in it depends on a memory that is not known.
+priv fn Worker.step(mut w: Worker, j: Job, t: Tables, input: std.os.Fd, i: u64, end: u64, quiet: bool, count: bool) -> bool needs { std.sys.Fs } fails { Bad } {
+    let f = j.source.frames[i]
+    let len = f.stored.to_u64()
+    if j.source.layer == .Lossless { return w.lossless(j, input, f, count)? }
+    let front = j.source.front.view_of()
+    let at: u64 = 0
+    let found: Option<Head> = .None
+    if len > 0 && front.is_empty() {
+        w.load(input, f.at, len, end)?
+        at = f.at - w.base
+        found = find_head(w.window.view_of(), at)
+    } else if len > front.len() {
+        // Frames without their first bytes are put together again.
+        w.load(input, f.at, len - front.len(), end)?
+        let from = f.at - w.base
+        w.whole.clear()
+        w.whole.push_bytes(front)
+        w.whole.push_bytes(w.window.view_of()[from..from + len - front.len()])
+        found = find_head(w.whole.view_of(), 0)
+    }
+    let h = j.source.head
+    let fault: Option<str> = .None
+    if found is .Some(x) && j.source.fits(x) && x.steps == f.steps.to_u64() && x.stored == len {
+        h = x
+        // With zeros behind the frame, whatever stands there in the file, so that a damaged frame always gives the same.
+        w.frame.clear()
+        let _ = unpack(if front.is_empty() { w.window.view_of()[at..at + len] } else { w.whole.view_of() }, f.packing, mut w.frame)
+        w.frame.resize(w.frame.len() + SLACK, 0)
+        let b: [u8] = w.frame.view_of()
+        let sub: [u8] = b""
+        if h_wants(j.source.layer) && f.sub > 0 {
+            let from = f.sub_at()
+            w.sub.clear()
+            if from >= w.base && from + f.sub.to_u64() <= w.base + w.window.len() { w.sub.push_bytes(w.window.view_of()[from - w.base..from - w.base + f.sub.to_u64()]) } else {
+                try { read_more(input, from, f.sub.to_u64(), mut w.sub)? } catch { std.sys.IoError { .. } => fail Bad { why: "cannot read the input" } }
+            }
+            w.sub.resize(w.sub.len() + SLACK, 0)
+            sub = w.sub.view_of()
+        }
+        try { w.decoder[0].run(t, h, b, sub, quiet)? } catch { Bad { why } => { fault = .Some(why) } }
+    } else {
+        h.steps = f.steps.to_u64()
+        fault = .Some(if len == 0 { "a packet without a frame" } else { "another rate or other channels than in the first frame" })
+        w.decoder[0].silence(t, h, quiet)
+    }
+    if fault is .Some(why) {
+        if count {
+            w.bad += 1
+            if w.why.is_empty() || why < w.why { w.why = why.clone() }
+        }
+    } else if w.decoder[0].lack is .Some(why) && count {
+        w.lacking += 1
+        if w.why.is_empty() || why < w.why { w.why = why.clone() }
+    }
+    w.decoder[0].tainted
+}
+
+/// Decodes a lossless frame into `planes`. Nothing goes on from frame to frame.
+priv fn Worker.lossless(mut w: Worker, j: Job, input: std.os.Fd, f: Frame, count: bool) -> bool needs { std.sys.Fs } fails { Bad } {
+    w.sub.clear()
+    try { read_more(input, f.at, f.sub.to_u64(), mut w.sub)? } catch { std.sys.IoError { .. } => fail Bad { why: "cannot read the input" } }
+    if w.sub.len() < f.sub.to_u64() { fail Bad { why: "the input became shorter while it was read" } }
+    w.sub.resize(w.sub.len() + SLACK, 0)
+    let n = f.steps.to_u64() * 32
+    while w.planes.len() < j.source.plain.len() { w.planes.push(Vec.filled(LL_SAMPLES, 0.0)) }
+    try {
+        let a = read_asset(w.sub.view_of(), f.sub.to_u64())?
+        w.exact.run(w.sub.view_of()[a.lossless_at..], a.lossless_size)?
+        if w.exact.samples != n || w.exact.rate != j.source.rate || w.exact.channels != w.planes.len() { fail Bad { why: "another rate or other channels than in the first frame" } }
+        // Whole numbers of up to 24 bits stay exact.
+        let step = std.f64.from_bits((1024 - w.exact.width) << 52).to_f32()
+        for c in 0..w.planes.len() {
+            let y = w.planes[c].items.slice_mut(0, n)
+            let x = w.exact.x[c].view_of()[0..n]
+            for i in 0..n { y[i] = x[i].to_f32() * step }
+        }
+    } catch {
+        Bad { why } => {
+            if count {
+                w.bad += 1
+                if w.why.is_empty() || why < w.why { w.why = why }
+            }
+            for c in 0..w.planes.len() { for i in 0..n { w.planes[c][i] = 0.0 } }
+        }
+    }
+    false
+}
+
+/// Decodes `early` frames in front of block `b`. Returns whether the state is then exactly that of decoding from the start.
+priv fn Worker.warm(mut w: Worker, j: Job, t: Tables, input: std.os.Fd, b: Block, early: u64, end: u64) -> bool needs { std.sys.Fs } fails { Bad } {
+    if j.source.layer == .Lossless { return true }
+    let from = if b.first > early { b.first - early } else { 0 }
+    w.decoder[0].reset(from > 0)
+    let clean: u64 = 0
+    for i in from..b.first {
+        let tainted = w.step(j, t, input, i, end, true, false)?
+        clean = if tainted { 0 } else { clean + j.source.frames[i].steps.to_u64() / 8 * 8 }
+    }
+    let known = true
+    for k in 0..j.source.head.channels { if w.decoder[0].voices[k].unknown != 0 { known = false } }
+    for k in BASE..BASE + j.source.more { if w.decoder[0].voices[k].unknown != 0 { known = false } }
+    if j.source.layer == .X96 && !w.decoder[0].double[0].known(j.source.head.channels) { known = false }
+    from == 0 || (known && clean >= WARM_STEPS)
+}
+
+/// How the state gets from block to block: `states[k]` brings that of block k - 1 to block k, and by `asks[k]` block k says whether it
+/// wants it, as soon as it knows. So at most a few states exist at any time.
+priv linear struct Links { states: std.Vec<std.sync.Channel<Vec<Decoder>>>, asks: std.Vec<std.sync.Channel<bool>> }
+
+/// Decodes one block and writes it to its place.
+priv fn Worker.run(mut w: Worker, j: Job, t: Tables, input: std.os.Fd, output: std.os.Fd, k: u64, links: Links, stop: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    let b = j.blocks[k]
+    try { w.block(j, t, input, output, k, b, links)? } catch {
+        Bad { why } => {
+            if w.fault is .None { w.fault = .Some(why) }
+            let _ = links.asks[k].send(false)
+        }
+    }
+    // Then nobody takes a new block, and those at work need no state that is right.
+    if w.fault is .Some(_) { stop.store(1, .Relaxed) }
+    if k + 1 == j.blocks.len() { return }
+    let ask = links.asks[k + 1].try_recv()
+    if ask is .Ok(wanted) && !wanted { return }
+    // Also if nothing was said yet, so that no thread waits for ever.
+    let mine: Vec<Decoder> = [j.source.decoder()]
+    std.mem.swap(mut mine, mut w.decoder)
+    let _ = links.states[k + 1].send(move mine)
+}
+
+priv fn Worker.block(mut w: Worker, j: Job, t: Tables, input: std.os.Fd, output: std.os.Fd, k: u64, b: Block, links: Links) needs { std.sys.Fs } fails { Bad } {
+    let last = j.source.frames[b.end - 1]
+    let end = last.end()
+    let ready = w.warm(j, t, input, b, EARLY[0], end)? || w.warm(j, t, input, b, EARLY[1], end)?
+    let _ = links.asks[k].send(!ready)
+    if ready {
+        // In case it came before the answer.
+        let _ = links.states[k].try_recv()
+        return w.sound(j, t, input, output, b, end)?
+    }
+    // The state is most likely right all the same, because samples are whole numbers and a small difference dies out. So the block is
+    // decoded, and when the exact state comes from the block before, it shows whether that was so.
+    let guess = w.decoder[0].state(j.source)
+    let (bad, lacking) = (w.bad, w.lacking)
+    let why = w.why.clone()
+    let fault: Option<str> = .None
+    try { w.sound(j, t, input, output, b, end)? } catch { Bad { why: x } => { fault = .Some(x) } }
+    let got = links.states[k].recv() catch { _ => fail Bad { why: "a thread ended too early" } }
+    if fault is .Some(x) { fail Bad { why: x.clone() } }
+    w.chained += 1
+    if got[0].state(j.source) == guess { return }
+    std.mem.swap(mut got, mut w.decoder)
+    w.bad = bad
+    w.lacking = lacking
+    w.why = why
+    w.again += 1
+    w.sound(j, t, input, output, b, end)?
+}
+
+/// Decodes the frames of a block from the state that is there and writes them to their place.
+priv fn Worker.sound(mut w: Worker, j: Job, t: Tables, input: std.os.Fd, output: std.os.Fd, b: Block, end: u64) needs { std.sys.Fs } fails { Bad } {
+    let at = b.at * j.source.per
+    w.made.clear()
+    let frame = j.out.frame()
+    for i in b.first..b.end {
+        let _ = w.step(j, t, input, i, end, false, true)?
+        let n = j.source.frames[i].steps.to_u64() * j.source.per
+        let from = std.num.max(at, j.skip)
+        let to = std.num.min(at + n, j.skip + j.heard)
+        if from < to {
+            if w.made.is_empty() { w.made_at = from - j.skip }
+            w.push(j, from - at, to - at)
+        }
+        at += n
+        if w.made.len() >= WRITE || (i + 1 == b.end && !w.made.is_empty()) {
+            if !write_all_at(output, j.out_at + w.made_at * frame, w.made.view_of()) { fail Bad { why: "cannot write the output" } }
+            w.made.clear()
+        }
+    }
+}
+
+/// Everything that the next frame depends on, bit for bit.
+priv fn Decoder.state(d: Decoder, s: Source) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in 0..VOICES {
+        if c >= s.head.channels && (c < BASE || c >= BASE + s.more) { continue }
+        for n in 0..32u64 {
+            for k in 0..4u64 { out.push(std.f32.to_bits(d.voices[c].x[ROW * n + k])) }
+            for k in 0..16u64 { out.push(std.f32.to_bits(d.voices[c].past[PAST * n + k])) }
+        }
+    }
+    for k in 0..8u64 { out.push(std.f32.to_bits(d.low[k])) }
+    for x in d.double {
+        for c in 0..s.head.channels {
+            for n in 0..WIDE {
+                for k in 0..4u64 { out.push(std.f32.to_bits(x.voices[c].x[ROW * n + k])) }
+                for k in 0..16u64 { out.push(std.f32.to_bits(x.voices[c].past[WIDE_PAST * n + k])) }
+            }
+        }
+        for v in x.low_past { out.push(std.f32.to_bits(v)) }
+    }
+    out
+}
+
+fn write_all_at(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// What came out of decoding: damaged frames, those with a damaged extension only, a reason, and blocks whose start had to be compared with the end of the block before, and how many of them were wrong and decoded again.
+pub struct Outcome { pub bad: u64 = 0, pub lacking: u64 = 0, pub why: str = "", pub waited: u64 = 0, pub again: u64 = 0 }
+
+/// Decodes everything.
+pub fn Job.run(j: Job, t: Tables, input: std.os.Fd, output: std.os.Fd, mut workers: Vec<Worker>) -> Outcome needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let next = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(0u64)
+    let links = Links { states: std.Vec.new_linear<std.sync.Channel<Vec<Decoder>>>(), asks: std.Vec.new_linear<std.sync.Channel<bool>>() }
+    for _ in 0..j.blocks.len() {
+        links.states.push_linear(std.sync.Channel.unbounded())
+        links.asks.push_linear(std.sync.Channel.unbounded())
+    }
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= j.blocks.len() || stop.load(.Relaxed) != 0 { break }
+            w[0].run(j, t, input, output, k, links, stop)
+        }
+    }
+    let Links { states, asks } = move links
+    std.Vec.drain_with(move states) { move c => std.sync.Channel.release(move c) }
+    std.Vec.drain_with(move asks) { move c => std.sync.Channel.release(move c) }
+    let o = Outcome {}
+    for w in workers {
+        if w.fault is .Some(x) { fail Bad { why: x.clone() } }
+        o.bad += w.bad
+        o.lacking += w.lacking
+        o.waited += w.chained
+        o.again += w.again
+        // The same one whatever the threads did: the first in the alphabet.
+        if !w.why.is_empty() && (o.why.is_empty() || w.why < o.why) { o.why = w.why.clone() }
+    }
+    o
+}

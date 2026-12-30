@@ -1,0 +1,514 @@
+/// From raw frames to a GIF file.
+///
+/// Frames are spread over the workers. A frame may only look at the frame before it at the row it is drawing, so a worker
+/// can start as soon as the worker before it is one row ahead. The file is therefore the same for any number of threads.
+namespace gif
+
+/// Where a single table is used for the whole clip or one is made for every frame.
+@derive(Copy, Eq)
+pub enum Scope { Clip, Frame }
+
+pub struct Options {
+    w: u64,
+    h: u64,
+    /// Frames per second as a fraction.
+    rate: u64,
+    per: u64,
+    /// How often the file plays; 0 is forever, .None plays once.
+    loops: Option<u64>,
+    style: Style,
+    scope: Scope,
+    threads: u64,
+    /// Bytes of raw frames kept in memory while the single table is being made; the rest goes to a temporary file.
+    memory: u64,
+}
+
+pub struct Bad { why: str }
+
+/// Frames come from standard input or from a file, which is mapped into memory.
+pub enum Source { Stdin, File { map: std.ReadMap } }
+
+/// The time of frame `i` in hundredths of a second, rounded to nearest.
+pub fn due(i: u64, rate: u64, per: u64) -> u64 { (i * 100 * per * 2 + rate) / (rate * 2) }
+
+priv struct Worker {
+    hist: Vec<u32>,
+    counted: u64,
+    shown: Vec<u32>,
+    before: Vec<u32>,
+    index: Vec<u8>,
+    rule: Vec<u8>,
+    errors: Errors,
+    lzw: Lzw,
+    frames: Vec<u64>,
+    data: Vec<Vec<u8>>,
+}
+
+priv fn Worker.new(o: Options, counts: bool) -> Worker {
+    Worker {
+        hist: if counts { Vec.filled(CELLS * 4, 0) } else { [] },
+        counted: 0,
+        shown: Vec.filled(o.w, 0),
+        before: Vec.filled(o.w, 0),
+        index: Vec.zeroed_u8(o.w * o.h),
+        rule: Vec.zeroed_u8(o.w * o.h),
+        errors: Errors.new(o.w),
+        lzw: Lzw.new(),
+        frames: [],
+        data: [],
+    }
+}
+
+/// The colours on the screen after each frame of a group, two pixels per number, and how many rows are ready.
+/// Slot 0 is the frame before the group.
+priv struct Screens { px: Vec<std.sync.Atomic<u64>>, ready: Vec<std.sync.Atomic<u64>>, stride: u64 }
+
+priv fn Screens.new(w: u64, h: u64, frames: u64) -> Screens {
+    let stride = (w + 1) / 2
+    let s = Screens { px: Vec.zeroed_atomic_u64(stride * h * (frames + 1)), ready: Vec.zeroed_atomic_u64(frames + 1), stride }
+    for i in 0..stride * h { s.px[i].store(std.u64.MAX, .Relaxed) }
+    s.ready[0].store(h, .Release)
+    s
+}
+
+/// Makes the last frame of a group of `n` the one before the next group.
+priv fn Screens.turn(s: Screens, h: u64, n: u64) {
+    let size = s.stride * h
+    for i in 0..size { s.px[i].store(s.px[n * size + i].load(.Relaxed), .Relaxed) }
+    for i in 1..s.ready.len() { s.ready[i].store(0, .Release) }
+}
+
+priv fn wait_for(a: std.sync.Atomic<u64>, rows: u64) -> u64 {
+    loop {
+        let r = a.load(.Acquire)
+        if r >= rows { return r }
+    }
+}
+
+priv fn load_row(s: Screens, at: u64, mut row: [u32]) {
+    let i: u64 = 0
+    while i < row.len() {
+        let v = s.px[at + i / 2].load(.Relaxed)
+        row[i] = v.to_u32()
+        if i + 1 < row.len() { row[i + 1] = (v >> 32).to_u32() }
+        i += 2
+    }
+}
+
+priv fn store_row(s: Screens, at: u64, row: [u32]) {
+    let i: u64 = 0
+    while i < row.len() {
+        let hi = if i + 1 < row.len() { row[i + 1].to_u64() } else { 0 }
+        s.px[at + i / 2].store((hi << 32) | row[i].to_u64(), .Relaxed)
+        i += 2
+    }
+}
+
+/// Bits per index for a table with `n` colours and the "unchanged" entry.
+priv fn index_bits(n: u64) -> u64 {
+    let b: u64 = 2
+    while (1u64 << b) < n + 1 { b += 1 }
+    b
+}
+
+priv fn push_table(mut out: Vec<u8>, t: Table) {
+    for k in 0..1u64 << index_bits(t.n) {
+        let c = if k < t.n { t.packed[k] } else { 0 }
+        out.push((c >> 16).to_u8())
+        out.push((c >> 8).to_u8())
+        out.push(c.to_u8())
+    }
+}
+
+/// The rectangle that changed, as it grows.
+priv struct Changed { x0: u64, x1: u64, y0: u64, y1: u64 }
+
+/// Draws frame `f` of a group and returns its blocks.
+priv fn frame_blocks(o: Options, shared: Table, s: Screens, px: [u8], prior: [u8], f: u64, first: u64, mut k: Worker) -> Vec<u8> needs { std.tasks.Tasks } {
+    let area = Changed { x0: o.w, x1: 0, y0: o.h, y1: 0 }
+    k.errors.reset()
+    let own: Option<Table> = if o.scope == .Frame { .Some(table_for(o, px, mut k.hist)) } else { .None }
+    let n = match own {
+        .Some(t) => {
+            draw(o, t, true, s, px, prior, f, mut k, mut area)
+            t.n
+        }
+        .None => {
+            draw(o, shared, false, s, px, prior, f, mut k, mut area)
+            shared.n
+        }
+    }
+    let r = if area.y1 == 0 { Rect { x: 0, y: 0, w: 1, h: 1 } } else { Rect { x: area.x0, y: area.y0, w: area.x1 - area.x0, h: area.y1 - area.y0 } }
+    let wait = due(first + f + 1, o.rate, o.per) - due(first + f, o.rate, o.per)
+    let out: Vec<u8> = []
+    // Graphic control: leave the picture in place, entry n is "unchanged".
+    out.push_bytes([0x21, 0xF9, 4, 5])
+    out.push_u16_le(wait.to_u16())
+    out.push(n.to_u8())
+    out.push(0)
+    out.push(0x2C)
+    out.push_u16_le(r.x.to_u16())
+    out.push_u16_le(r.y.to_u16())
+    out.push_u16_le(r.w.to_u16())
+    out.push_u16_le(r.h.to_u16())
+    match own {
+        .Some(t) => {
+            out.push(0x80 | (index_bits(n) - 1).to_u8())
+            push_table(mut out, t)
+        }
+        .None => out.push(0)
+    }
+    compress(mut k.lzw, k.index, k.rule, o.w, r, n.to_u32(), index_bits(n), mut out)
+    out
+}
+
+/// Draws the rows of one frame into the worker's index and rule planes and widens the changed rectangle.
+priv fn draw(o: Options, t: Table, own: bool, s: Screens, px: [u8], prior: [u8], f: u64, mut k: Worker, mut area: Changed) {
+    let screen = s.stride * o.h
+    let seen: u64 = 0
+    let same = if own { MUST_KEEP } else { EITHER }
+    // Without diffusion a pixel depends on nothing but itself and the screen, so a row with the same source stays.
+    let may_skip = o.style.how != .Diffusion && !prior.is_empty()
+    for y in 0..o.h {
+        if seen <= y { seen = wait_for(s.ready[f], y + 1) }
+        load_row(s, f * screen + y * s.stride, mut k.shown)
+        let src = px[y * o.w * 3..(y + 1) * o.w * 3]
+        let line = k.index.items.slice_mut(y * o.w, (y + 1) * o.w)
+        let rule = k.rule.items.slice_mut(y * o.w, (y + 1) * o.w)
+        if may_skip && std.bytes.eq(src, prior[y * o.w * 3..(y + 1) * o.w * 3]) {
+            store_row(s, (f + 1) * screen + y * s.stride, k.shown)
+            s.ready[f + 1].store(y + 1, .Release)
+            for x in 0..line.len() {
+                line[x] = (k.shown[x] >> 24).to_u8()
+                rule[x] = same
+            }
+            continue
+        }
+        k.before.items.copy_from_slice(0, k.shown, 0, o.w)
+        draw_row(o.style, t, src, y, mut k.errors, mut k.shown)
+        store_row(s, (f + 1) * screen + y * s.stride, k.shown)
+        s.ready[f + 1].store(y + 1, .Release)
+        let now: [u32] = k.shown[0..o.w]
+        let old: [u32] = k.before[0..o.w]
+        for x in 0..line.len() {
+            line[x] = (now[x] >> 24).to_u8()
+            rule[x] = if now[x] == old[x] { same } else { MUST_INDEX }
+        }
+        let from: u64 = 0
+        while from < line.len() && now[from] == old[from] { from += 1 }
+        if from == line.len() { continue }
+        let to = line.len()
+        while now[to - 1] == old[to - 1] { to -= 1 }
+        if area.y1 == 0 { area.y0 = y }
+        area.y1 = y + 1
+        if from < area.x0 { area.x0 = from }
+        if to > area.x1 { area.x1 = to }
+    }
+}
+
+/// The table for a single picture.
+priv fn table_for(o: Options, px: [u8], mut hist: Vec<u32>) -> Table needs { std.tasks.Tasks } {
+    let few = Few.new()
+    few.add(px)
+    if few.table() is .Some(c) { return Table.new(c, 1) }
+    let total: Vec<u64> = Vec.filled(CELLS * 4, 0)
+    count_pixels(mut hist, px)
+    drain(mut hist, mut total)
+    Table.new(choose_colours(points_of(total), MAX_COLOURS, 1), 1)
+}
+
+/// Moves one histogram into another.
+@overflow(wrap)
+priv fn drain(mut from: [u32], mut into: [u64]) {
+    // All four sums are zero in an unoccupied cell. Leave those pages alone.
+    for cell in 0..CELLS {
+        let at = cell * 4
+        if from[at] == 0 { continue }
+        for i in at..at + 4 {
+            into[i] += from[i].to_u64()
+            from[i] = 0
+        }
+    }
+}
+
+/// Reads up to `want` bytes of standard input to the end of `into`; fewer only at the end.
+priv fn read_up_to(want: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let got: u64 = 0
+    while got < want {
+        let n = std.sys.Stdio.read_in_max(mut into, want - got)?
+        if n == 0 { break }
+        got += n
+    }
+    got
+}
+
+pub struct Report { frames: u64, bytes: u64, colours: u64, read_ns: u64, table_ns: u64, draw_ns: u64 }
+
+/// Makes the GIF. `out` is open for writing at its start.
+pub fn make(o: Options, source: Source, out: std.os.Fd) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { Bad }
+{
+    let spill: Option<std.os.Fd> = .None
+    let done: Result<Report, Bad> = try {
+        .Ok(make_with(o, source, out, mut spill)?)
+    } catch {
+        std.sys.IoError { path, .. } => .Err(Bad { why: "cannot read or write $path" }),
+        Bad { why } => .Err(Bad { why }),
+    }
+    close_if(move spill)
+    done?
+}
+
+priv fn close_if(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move fd is .Some(f) { std.sys.Fs.close(move f) ?? () }
+}
+
+priv const CUT_OFF: str = "the input ends in the middle of a frame"
+
+priv fn make_with(o: Options, source: Source, out: std.os.Fd, mut spill: Option<std.os.Fd>) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Bad }
+{
+    let size = o.w * o.h * 3
+    let frames = if o.threads == 1 { 8 } else { o.threads * 8 }
+    while frames > 1 && frames * size > 134217728 { frames /= 2 }
+    let small = false
+    // A mapped source tells us how many frames can actually be in flight.
+    if source is .File { map } {
+        let len = map.view_of().len()
+        if len % size != 0 { fail Bad { why: CUT_OFF } }
+        if len == 0 { fail Bad { why: "no frames in the input" } }
+        frames = std.num.min(frames, len / size)
+        // Short clips can skip the wide histogram and its per-worker merges.
+        // Each channel adds at most three per pixel, so these sums fit in u32.
+        small = o.scope == .Clip && len <= 3 * 4_194_304
+    }
+    let group = frames * size
+    let p = Painter { workers: [], screens: Screens.new(o.w, o.h, frames), last: [], out: [], rep: Report { frames: 0, bytes: 0, colours: 0, read_ns: 0, table_ns: 0, draw_ns: 0 } }
+    // A row waits for the corresponding row in the previous frame. On
+    // short clips, too many waiting workers can stall the one drawing it.
+    let hands = if small && o.threads > 4 { std.num.max(4u64, (o.threads + 1) / 2) } else { o.threads }
+    for i in 0..std.num.min(frames, hands) { p.workers.push(Worker.new(o, !small || i == 0)) }
+    let t0 = std.perf.now_ns()
+    p.out.push_str("GIF89a")
+    p.out.push_u16_le(o.w.to_u16())
+    p.out.push_u16_le(o.h.to_u16())
+    if o.scope == .Frame {
+        let none = Table { packed: [], lut: [], n: 0, error: 0.0, exact: [] }
+        p.out.push_bytes([0x70, 0, 0])
+        push_loops(mut p.out, o.loops)
+        match source {
+            .File { map } => draw_all(o, none, map.view_of(), group, mut p, out)?
+            .Stdin => {
+                let buf = std.bytes.Bytes.with_capacity(group)
+                loop {
+                    buf.clear()
+                    if read_up_to(group, mut buf)? == 0 { break }
+                    draw_group(o, none, buf.view_of(), mut p, out)?
+                }
+            }
+        }
+    } else {
+        // First pass: count colours. Frames from standard input are put aside, in memory up to a limit and then in a file.
+        let few = Few.new()
+        let total: Vec<u64> = if small { [] } else { Vec.filled(CELLS * 4, 0) }
+        let aside: Vec<std.bytes.Bytes> = []
+        let held: u64 = 0
+        let filed: u64 = 0
+        match source {
+            .File { map } => {
+                let data = map.view_of()
+                few.add(data)
+                if few.over {
+                    if small { count_short(data, mut p.workers) } else {
+                        let at: u64 = 0
+                        while at < data.len() {
+                            let to = if data.len() - at < group { data.len() } else { at + group }
+                            count_group(o, data[at..to], mut p.workers, mut total)
+                            at = to
+                        }
+                    }
+                }
+            }
+            .Stdin => loop {
+                let buf = std.bytes.Bytes.with_capacity(group)
+                let got = read_up_to(group, mut buf)?
+                if got % size != 0 { fail Bad { why: CUT_OFF } }
+                if got == 0 { break }
+                few.add(buf.view_of())
+                count_group(o, buf.view_of(), mut p.workers, mut total)
+                if filed == 0 && held + got <= o.memory {
+                    held += got
+                    aside.push(move buf)
+                } else {
+                    if spill is .None { close_if(std.mem.replace(mut spill, .Some(open_spill()?))) }
+                    if spill is .Some(fd) { let _ = std.sys.Fs.write_at(fd, filed, buf.view_of())? }
+                    filed += got
+                }
+            }
+        }
+        for w in mut p.workers { if w.counted > 0 { drain(mut w.hist, mut total) } }
+        p.rep.read_ns = std.perf.now_ns() - t0
+        let chosen = few.table() ?? choose_colours(if small { small_points(p.workers[0].hist) } else { points_of(total) }, MAX_COLOURS, o.threads)
+        let table = Table.new(chosen, o.threads)
+        p.rep.colours = table.n
+        p.rep.table_ns = std.perf.now_ns() - t0 - p.rep.read_ns
+        p.out.push(0xF0 | (index_bits(table.n) - 1).to_u8())
+        p.out.push_bytes([0, 0])
+        push_table(mut p.out, table)
+        push_loops(mut p.out, o.loops)
+        // Second pass: draw.
+        match source {
+            .File { map } => draw_all(o, table, map.view_of(), group, mut p, out)?
+            .Stdin => {
+                for g in aside { draw_group(o, table, g.view_of(), mut p, out)? }
+                let from: u64 = 0
+                let buf = std.bytes.Bytes.with_capacity(if filed > 0 { group } else { 0 })
+                while from < filed {
+                    let want = if filed - from < group { filed - from } else { group }
+                    buf.clear()
+                    if spill is .Some(fd) {
+                        while buf.len() < want {
+                            let n = std.sys.Fs.read_at(fd, from + buf.len(), want - buf.len(), mut buf)?
+                            if n == 0 { fail Bad { why: "the temporary file became shorter" } }
+                        }
+                    }
+                    from += want
+                    draw_group(o, table, buf.view_of(), mut p, out)?
+                }
+            }
+        }
+    }
+    if p.rep.frames == 0 { fail Bad { why: "no frames in the input" } }
+    p.out.push(0x3B)
+    std.sys.Fs.write_all(out, p.out)?
+    p.rep.bytes += p.out.len()
+    p.rep.draw_ns = std.perf.now_ns() - t0 - p.rep.read_ns - p.rep.table_ns
+    p.rep
+}
+
+/// What lives as long as the file is being written. `last` is the source of the last frame drawn, `out` waits to be written.
+priv struct Painter { workers: Vec<Worker>, screens: Screens, last: Vec<u8>, out: Vec<u8>, rep: Report }
+
+/// Draws all frames of `data` in groups of `group` bytes.
+priv fn draw_all(o: Options, t: Table, data: [u8], group: u64, mut p: Painter, out: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let at: u64 = 0
+    while at < data.len() {
+        let to = if data.len() - at < group { data.len() } else { at + group }
+        draw_group(o, t, data[at..to], mut p, out)?
+        at = to
+    }
+}
+
+priv fn push_loops(mut out: Vec<u8>, loops: Option<u64>) {
+    if loops is .Some(n) {
+        out.push_bytes([0x21, 0xFF, 11])
+        out.push_str("NETSCAPE2.0")
+        out.push_bytes([3, 1])
+        out.push_u16_le(n.to_u16())
+        out.push(0)
+    }
+}
+
+/// A temporary file that is already unlinked, so nothing is left behind.
+priv fn open_spill() -> std.os.Fd needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let path = "$dir/bbgif-${std.perf.now_ns()}.raw"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    std.sys.Fs.remove(path) catch {
+        e => {
+            std.sys.Fs.close(move fd) ?? ()
+            fail e
+        }
+    }
+    fd
+}
+
+/// Short clips need one count per pixel and at most three per channel.
+/// All four sums fit in 32 bits. Limit scratch to four 4 MiB histograms
+/// and merge independent, vector-aligned ranges in parallel.
+priv fn count_short(px: [u8], mut workers: Vec<Worker>) needs { std.tasks.Tasks } {
+    let n = std.num.min(workers.len(), std.num.min(4u64, 1 + px.len() / (3 * 600000)))
+    if n == 1 {
+        count_pixels(mut workers[0].hist, px)
+        return
+    }
+    let per = per_worker(px.len() / 3, n) * 3
+    std.tasks.par_for_chunks_mut(mut workers[0..n], 1) { j, w =>
+        if w[0].hist.is_empty() { w[0].hist = Vec.filled(CELLS * 4, 0) }
+        count_pixels(mut w[0].hist, px[j * per..std.num.min(px.len(), (j + 1) * per)])
+    }
+    let sum = std.mem.replace(mut workers[0].hist, [])
+    let stride = CELLS / 16
+    std.tasks.par_for_chunks_mut(mut sum, stride) { j, part =>
+        for k in 1..n {
+            let hist: [u32] = workers[k].hist
+            let i = 0u64
+            while i + 8 <= part.len() {
+                let add = std.simd.u32x8.load_slice(hist, j * stride + i)
+                std.simd.u32x8.store_slice(std.simd.u32x8.load_slice(part, i) + add, mut part, i)
+                i += 8
+            }
+        }
+    }
+    workers[0].hist = move sum
+}
+
+/// Adds a group of frames to the workers' histograms, and those to `total` before they can overflow.
+priv fn count_group(o: Options, px: [u8], mut workers: Vec<Worker>, mut total: Vec<u64>) needs { std.tasks.Tasks } {
+    let size = o.w * o.h * 3
+    let n = px.len() / size
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let f = next.fetch_add(1, .Relaxed)
+            if f >= n { break }
+            count_pixels(mut w[0].hist, px[f * size..(f + 1) * size])
+            w[0].counted += o.w * o.h
+        }
+    }
+    for w in mut workers {
+        // A cell holds sums of up to 3 per pixel in 32 bits.
+        if w.counted > 1000000000 {
+            drain(mut w.hist, mut total)
+            w.counted = 0
+        }
+    }
+}
+
+/// Draws a group of frames and appends them to the file.
+priv fn draw_group(o: Options, table: Table, px: [u8], mut p: Painter, out: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let size = o.w * o.h * 3
+    if px.len() % size != 0 { fail Bad { why: CUT_OFF } }
+    let n = px.len() / size
+    let next = std.sync.Atomic.new(0u64)
+    let first = p.rep.frames
+    let s: Screens = p.screens
+    let last: [u8] = p.last
+    // Workers take frames in order, so the frame a worker waits for is always being drawn by another one.
+    std.tasks.par_for_chunks_mut(mut p.workers, 1) { _, w =>
+        loop {
+            let f = next.fetch_add(1, .AcqRel)
+            if f >= n { break }
+            let prior = if f > 0 { px[(f - 1) * size..f * size] } else { last }
+            let blocks = frame_blocks(o, table, s, px[f * size..(f + 1) * size], prior, f, first, mut w[0])
+            w[0].frames.push(f)
+            w[0].data.push(move blocks)
+        }
+    }
+    let place: Vec<(u64, u64)> = Vec.filled(n, (0, 0))
+    for i in 0..p.workers.len() {
+        for j in 0..p.workers[i].frames.len() { place[p.workers[i].frames[j]] = (i, j) }
+    }
+    for at in place { p.out.push_bytes(p.workers[at.0].data[at.1]) }
+    std.sys.Fs.write_all(out, p.out)?
+    p.rep.bytes += p.out.len()
+    p.rep.frames += n
+    p.out.clear()
+    for w in mut p.workers {
+        w.frames.clear()
+        w.data.clear()
+    }
+    p.last.clear()
+    p.last.push_bytes(px[(n - 1) * size..n * size])
+    p.screens.turn(o.h, n)
+}

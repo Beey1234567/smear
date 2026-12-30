@@ -1,0 +1,38 @@
+ 10.30  0.013 s (0.010 to 0.016), ffmpeg 0.136 (0.131 to 0.152)  cpu 0.01 0.17  MB 14 56  -y -i film.mp4 -c copy out.mp4
+ 11.83  0.013 s (0.011 to 0.014), ffmpeg 0.155 (0.126 to 0.166)  cpu 0.01 0.21  MB 14 56  -y -i film.mov -c copy out.mp4
+  8.51  0.017 s (0.015 to 0.021), ffmpeg 0.149 (0.132 to 0.165)  cpu 0.02 0.19  MB 14 56  -y -i film.mkv -c copy out.mp4
+  9.89  0.018 s (0.016 to 0.029), ffmpeg 0.173 (0.151 to 0.249)  cpu 0.02 0.21  MB 14 56  -y -i film.mkv -codec copy -movflags +faststart out.mp4
+ 13.83  0.012 s (0.010 to 0.014), ffmpeg 0.164 (0.132 to 0.275)  cpu 0.01 0.20  MB 14 56  -y -i film.mp4 -c copy -movflags +faststart out.mp4
+ 14.43  0.007 s (0.005 to 0.008), ffmpeg 0.099 (0.089 to 0.130)  cpu 0.01 0.11  MB 14 56  -y -ss 00:00:10 -i film.mp4 -t 00:00:10 -c copy out.mp4
+ 16.88  0.006 s (0.004 to 0.010), ffmpeg 0.100 (0.091 to 0.113)  cpu 0.01 0.11  MB 14 56  -y -i film.mp4 -ss 5 -to 15 -c copy out.mp4
+ 13.33  0.011 s (0.010 to 0.015), ffmpeg 0.142 (0.118 to 0.161)  cpu 0.01 0.18  MB 14 56  -y -ss 10 -i film.mp4 -c copy out.mp4
+ 10.98  0.024 s (0.021 to 0.027), ffmpeg 0.264 (0.228 to 0.287)  cpu 0.02 0.37  MB 14 62  -y -f concat -safe 0 -i list.txt -c copy out.mp4
+  8.49  0.014 s (0.012 to 0.020), ffmpeg 0.120 (0.109 to 0.137)  cpu 0.01 0.16  MB 14 56  -y -i film.mp4 -i sound.m4a -map 0:v -map 1:a -c copy out.mp4
+  9.68  0.012 s (0.010 to 0.015), ffmpeg 0.113 (0.096 to 0.130)  cpu 0.01 0.13  MB 14 56  -y -i film.mp4 -an -c:v copy out.mp4
+ 16.50  0.007 s (0.005 to 0.008), ffmpeg 0.111 (0.104 to 0.139)  cpu 0.01 0.13  MB 14 56  -y -i film.mp4 -vn -c:a copy out.m4a
+ 17.00  0.007 s (0.007 to 0.008), ffmpeg 0.121 (0.107 to 0.135)  cpu 0.01 0.14  MB 14 56  -y -i film.mp4 -vn -acodec copy out.aac
+  4.78  0.053 s (0.048 to 0.059), ffmpeg 0.254 (0.234 to 0.328)  cpu 0.16 0.30  MB 16 56  -y -i film.mp4 -vn -acodec pcm_s16le -ar 44100 -ac 2 out.wav
+  6.90  0.035 s (0.032 to 0.041), ffmpeg 0.241 (0.225 to 0.280)  cpu 0.10 0.28  MB 16 56  -y -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
+  3.06  0.076 s (0.064 to 0.152), ffmpeg 0.232 (0.208 to 0.260)  cpu 0.21 0.27  MB 14 51  -nostdin -threads 0 -i song.mp3 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 -
+ 10.69  0.020 s (0.016 to 0.025), ffmpeg 0.213 (0.195 to 0.257)  cpu 0.05 0.25  MB 14 51  -y -i song.mp3 out.wav
+ 10.41  0.029 s (0.026 to 0.041), ffmpeg 0.304 (0.266 to 0.352)  cpu 0.09 0.34  MB 14 55  -y -i song.wav out.flac
+  3.82  0.030 s (0.028 to 0.039), ffmpeg 0.113 (0.097 to 0.129)  cpu 0.08 0.18  MB 15 51  -y -i song.flac out.wav
+ 26.07  0.086 s (0.080 to 0.162), ffmpeg 2.238 (2.075 to 2.391)  cpu 0.27 2.27  MB 32 52  -y -i song.wav -c:a aac -b:a 128k out.m4a
+  5.92  0.043 s (0.038 to 0.057), ffmpeg 0.257 (0.234 to 0.310)  cpu 0.12 0.29  MB 19 51  -y -i voice.opus out.wav
+ 16.63  0.011 s (0.009 to 0.015), ffmpeg 0.180 (0.156 to 0.223)  cpu 0.03 0.22  MB 14 51  -y -i song.wav -af volume=0.5 out.wav
+  5.43  0.040 s (0.036 to 0.045), ffmpeg 0.219 (0.199 to 0.259)  cpu 0.08 0.25  MB 14 52  -hide_banner -i song.mp3 -af volumedetect -f null -
+  3.34  0.060 s (0.056 to 0.070), ffmpeg 0.202 (0.198 to 0.217)  cpu 0.14 0.33  MB 49 130  -y -ss 00:00:05 -i film.mp4 -frames:v 1 out.jpg
+  3.47  0.062 s (0.051 to 0.072), ffmpeg 0.214 (0.202 to 0.240)  cpu 0.14 0.35  MB 47 133  -y -ss 5 -i film.mp4 -frames:v 1 -q:v 2 out.jpg
+  4.75  0.072 s (0.064 to 0.138), ffmpeg 0.340 (0.310 to 0.381)  cpu 0.15 0.45  MB 48 151  -y -ss 5 -i film.mp4 -vframes 1 out.png
+  1.48  3.711 s (3.184 to 4.245), ffmpeg 5.508 (5.102 to 6.645)  cpu 14.04 19.87  MB 155 191  -y -i film.mp4 -vf fps=1 out%04d.png
+  1.14  3.176 s (2.862 to 3.523), ffmpeg 3.626 (3.282 to 4.077)  cpu 11.28 10.96  MB 128 198  -y -i film.mp4 -vf fps=1 -q:v 2 out%04d.jpg
+  6.78  1.140 s (1.081 to 1.290), ffmpeg 7.730 (7.516 to 8.130)  cpu 4.35 29.58  MB 206 204  -y -i short.mp4 out%05d.png
+  1.91  0.084 s (0.072 to 0.098), ffmpeg 0.162 (0.143 to 0.198)  cpu 0.08 0.17  MB 28 75  -y -i photo.png out.jpg
+  2.43  0.040 s (0.037 to 0.053), ffmpeg 0.098 (0.086 to 0.148)  cpu 0.04 0.09  MB 14 55  -y -i photo.jpg -vf scale=800:-1 out.jpg
+  5.14  0.056 s (0.033 to 0.094), ffmpeg 0.290 (0.220 to 0.425)  cpu 0.04 0.22  MB 14 68  -y -i photo.webp out.png
+  0.97  0.690 s (0.615 to 1.534), ffmpeg 0.670 (0.631 to 1.070)  cpu 2.22 1.93  MB 115 112  -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos out.gif
+  4.02  0.730 s (0.668 to 0.821), ffmpeg 2.936 (2.624 to 3.261)  cpu 2.47 4.37  MB 118 164  -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse out.gif
+  7.35  0.022 s (0.019 to 0.024), ffmpeg 0.162 (0.149 to 0.194)  cpu 0.04 0.21  MB 19 59  -y -i film.mp4 -c copy -f hls -hls_time 6 -hls_playlist_type vod out.m3u8
+  3.96  0.043 s (0.038 to 0.049), ffmpeg 0.170 (0.148 to 0.206)  cpu 0.05 0.22  MB 42 58  -y -i film.m3u8 -c copy out.mp4
+36 of 60 done by smear: copy 5 of 7, cut 3 of 3, join 2 of 2, tracks 3 of 3, sound 8 of 16, sound edit 2 of 3, pictures 9 of 10, gif 2 of 2, hls 2 of 2, film 0 of 12
+times as fast: median 7.12, 0.97 to 26.07

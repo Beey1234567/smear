@@ -1,0 +1,19 @@
+cut 220 s, to ext4, flushed, cached 1
+    new                            1.3164 s (1.0743 to 1.5371)  processor 2.339 s    18.9 MB   1.00 x
+    old                            1.5781 s (1.3526 to 2.5499)  processor 1.268 s    18.9 MB   1.20 x
+    ffmpeg                         1.5743 s (1.2470 to 1.9232)  processor 1.991 s    63.6 MB   1.20 x
+    ffmpeg, large writes           1.5650 s (1.2293 to 1.9431)  processor 2.035 s    63.2 MB   1.19 x
+    cp                             1.6482 s (1.3424 to 2.1910)  processor 1.151 s    18.9 MB   1.25 x
+join ten files, to ext4, flushed, cached 1
+    new                            1.7439 s (1.2557 to 2.0150)  processor 2.145 s    22.1 MB   1.00 x
+    old                            2.3956 s (1.3859 to 2.9499)  processor 1.375 s    22.1 MB   1.37 x
+    ffmpeg                         2.2090 s (1.6135 to 3.1682)  processor 2.181 s    66.3 MB   1.27 x
+    ffmpeg, large writes           2.2240 s (1.7002 to 3.3879)  processor 2.432 s    64.2 MB   1.28 x
+    cp                             2.6412 s (2.2880 to 4.6723)  processor 1.004 s    22.1 MB   1.51 x
+pack, to ext4, flushed, cached 1
+    new                            1.5206 s (1.4061 to 1.7578)  processor 1.919 s    22.1 MB   1.00 x
+    old                            1.7329 s (1.4156 to 2.4222)  processor 1.136 s    22.1 MB   1.14 x
+    ffmpeg, faststart              2.9177 s (2.4723 to 6.0044)  processor 2.157 s    63.5 MB   1.92 x
+    ffmpeg, room reserved          1.6391 s (1.3944 to 1.8298)  processor 1.530 s    63.6 MB   1.08 x
+    ffmpeg, room, large writes     1.6940 s (1.4335 to 1.8449)  processor 1.713 s    63.4 MB   1.11 x
+    cp                             1.6805 s (1.4271 to 1.8401)  processor 1.018 s    22.1 MB   1.11 x

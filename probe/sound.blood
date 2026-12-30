@@ -1,0 +1,416 @@
+/// Files with sound alone: WAV, FLAC and MP3. A [[Report]] from their headers.
+namespace probe
+
+/// Tags longer than this are left to ffprobe.
+priv const MOST_TAGS: u64 = 4_000_000
+
+priv const LATER: str = "the packets of sound files are not listed here"
+
+priv fn one_stream(name: str, format: str, format_long: str, size: u64, move s: Stream, tags: Vec<(str, str)>) -> Report {
+    s.vague = LATER
+    let r = Report { name: name.clone(), format: format.clone(), format_long: format_long.clone(), size, tags: tags.clone() }
+    if s.long is .Some(n) { r.long = .Some(mp4.scale(n, 1_000_000, s.units.per) ?? 0) }
+    if s.start is .Some(x) { r.start = .Some(mp4.scale_signed(x, 1_000_000, s.units.per) ?? 0) }
+    r.speed = speed(size, r.long ?? 0)
+    r.streams.push(move s)
+    r
+}
+
+/// The four letters of the INFO list, as ffprobe names them.
+priv const NOTES: [(str, str); 10] = [
+    ("INAM", "title"), ("IART", "artist"), ("IPRD", "album"), ("ICRD", "date"), ("IGNR", "genre"), ("IPRT", "track"), ("ICMT", "comment"), ("ICOP", "copyright"), ("ISFT", "encoder"), ("ILNG", "language"),
+]
+
+/// A WAV file (RIFF).
+pub fn report_of_wav(name: str, fd: std.os.Fd, size: u64) -> Report needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("the input is a rare kind of WAV")
+    let head = read_some(fd, 0, 12)?
+    if std.bytes.load_u32_le(head, 4).to_u64() + 8 != size { fail odd }
+    let s = Stream { kind: .Audio, usual: Rate { n: 0, per: 0 }, layout: "unknown" }
+    let tags: Vec<(str, str)> = []
+    let (each, data): (u64, Option<u64>) = (0, .None)
+    let at: u64 = 12
+    while at + 8 <= size {
+        let h = read_some(fd, at, 8)?
+        let n = std.bytes.load_u32_le(h, 4).to_u64()
+        if n > size - at - 8 { fail odd }
+        let id = std.text.from_utf8_lossy(h.view_of()[..4])
+        if id == "fmt " {
+            if each != 0 || (n != 16 && n != 18 && n != 40) { fail odd }
+            let b = read_some(fd, at + 8, n)?
+            let (kind, bits) = (std.bytes.load_u16_le(b, 0), std.bytes.load_u16_le(b, 14).to_u64())
+            s.channels = std.bytes.load_u16_le(b, 2).to_u64()
+            // The longer form tells the places of the channels, and the kind in the first two bytes of a long number whose rest is always the same.
+            if n == 40 {
+                if kind != 0xFFFE || std.bytes.load_u16_le(b, 18).to_u64() != bits || !std.bytes.eq(b.view_of()[26..40], b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71") { fail odd }
+                kind = std.bytes.load_u16_le(b, 24)
+                s.layout = match std.bytes.load_u32_le(b, 20) { 4 => "mono", 3 => "stereo", 0x3F => "5.1", 0x60F => "5.1(side)", _ => fail odd }
+                if s.channels != (match s.layout { "mono" => 1, "stereo" => 2, _ => 6 }) { fail odd }
+            }
+            s.rate = std.bytes.load_u32_le(b, 4).to_u64()
+            each = std.bytes.load_u16_le(b, 12).to_u64()
+            // ffprobe believes the bytes in a second that are told.
+            if std.bytes.load_u32_le(b, 8).to_u64() != each * s.rate { fail odd }
+            let (codec, samples): (str, str) = if kind == 1 && bits == 16 { ("pcm_s16le", "s16") } else if kind == 1 && bits == 24 { ("pcm_s24le", "s32") } else if kind == 1 && bits == 8 { ("pcm_u8", "u8") } else if kind == 3 && bits == 32 { ("pcm_f32le", "flt") } else { fail odd }
+            s.codec = codec
+            s.samples = samples
+            s.bits = bits
+            if bits == 24 { s.raw_bits = 24 }
+            s.tag = [(kind & 255).to_u8(), 0, 0, 0]
+            if s.channels == 0 || s.rate == 0 || each != s.channels * bits / 8 { fail odd }
+            s.speed = .Some(8 * each * s.rate)
+        } else if id == "data" {
+            if each == 0 || data is .Some(_) || n == 0 || n % each != 0 { fail odd }
+            data = .Some(n)
+        } else if id == "LIST" {
+            if n > MOST_TAGS || data is .Some(_) { fail odd }
+            let b = read_some(fd, at + 8, n)?
+            let d = b.view_of()
+            if d.len() < 4 || !std.bytes.eq(d[..4], b"INFO") { fail odd }
+            let x: u64 = 4
+            while x + 8 <= d.len() {
+                let long = std.bytes.load_u32_le(d, x + 4).to_u64()
+                if long > d.len() - x - 8 { fail odd }
+                let short = std.text.from_utf8_lossy(d[x..x + 4])
+                let key = ""
+                for y in NOTES { if y.0 == short { key = y.1.clone() } }
+                if key == "" { fail hand("the input has the note $short") }
+                let v = d[x + 8..x + 8 + long]
+                tags.push((key, clean(v[..std.bytes.find_byte(v, 0, v.len(), 0)])?))
+                x += 8 + long + long % 2
+            }
+        } else if id != "fact" { fail odd }
+        at += 8 + n + n % 2
+    }
+    let .Some(bytes) = data else { fail odd }
+    s.units = Rate { n: 1, per: s.rate }
+    s.long = .Some(bytes / each)
+    let r = one_stream(name, "wav", "WAV / WAVE (Waveform Audio)", size, move s, tags)
+    r.score = 99
+    r
+}
+
+/// The names of Vorbis comments that ffprobe changes; the others keep their letters.
+priv fn comment_name(key: str) -> str { match key.upper() { "ALBUMARTIST" => "album_artist", "TRACKNUMBER" => "track", "DISCNUMBER" => "disc", "DESCRIPTION" => "comment", _ => key.clone() } }
+
+/// A FLAC file (RFC 9639).
+pub fn report_of_flac(name: str, fd: std.os.Fd, size: u64) -> Report needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("the input is a rare kind of FLAC")
+    let s = Stream { kind: .Audio, codec: "flac", settings: 34, usual: Rate { n: 0, per: 0 }, start: .Some(0) }
+    let tags: Vec<(str, str)> = []
+    let covers: u64 = 0
+    let at: u64 = 4
+    loop {
+        let h = read_some(fd, at, 4)?
+        if h.len() < 4 { fail odd }
+        let n = std.bytes.load_u32_be(h, 0).to_u64() & 0xFF_FFFF
+        let kind = h.byte(0) & 0x7F
+        if n > size - at - 4 || n > MOST_TAGS || (kind == 0) != (at == 4) { fail odd }
+        if kind == 0 {
+            let b = read_some(fd, at + 4, n)?
+            if n != 34 { fail odd }
+            // The shortest and the longest block, in samples.
+            if std.bytes.load_u16_be(b, 0) < 16 || std.bytes.load_u16_be(b, 0) > std.bytes.load_u16_be(b, 2) { fail odd }
+            let x = std.bytes.load_u64_be(b, 10)
+            s.rate = x >> 44
+            s.channels = (x >> 41 & 7) + 1
+            let deep = (x >> 36 & 31) + 1
+            let total = x & 0xF_FFFF_FFFF
+            if total == 0 || s.rate == 0 || (deep != 16 && deep != 24) { fail odd }
+            s.layout = match s.channels { 1 => "mono", 2 => "stereo", 6 => "5.1", _ => fail hand("the sound of the input has ${s.channels} channels") }
+            s.samples = if deep == 16 { "s16" } else { "s32" }
+            s.raw_bits = deep
+            s.units = Rate { n: 1, per: s.rate }
+            s.long = .Some(total)
+        } else if kind == 4 {
+            let b = read_some(fd, at + 4, n)?
+            let r = std.bytes.Reader.new(b)
+            let vendor = r.u32_le() ?? 0
+            if r.skip(vendor.to_u64()) is .None || !tags.is_empty() { fail odd }
+            let count = r.u32_le() ?? 0
+            for _ in 0..count {
+                let .Some(m) = r.u32_le() else { fail odd }
+                let .Some(v) = r.take(m.to_u64()) else { fail odd }
+                let y = clean(v)?
+                let i = y.find("=") catch { std.NotFound {} => fail odd }
+                let key = comment_name(y[..i].clone())
+                let up = key.upper()
+                if up == "METADATA_BLOCK_PICTURE" || up.starts_with("CHAPTER") || up.starts_with("REPLAYGAIN") || up == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK" { fail hand("the input has the comment $up") }
+                for (other, _) in tags { if other.lower() == key.lower() { fail hand("the input has two comments of the name $key") } }
+                tags.push((key, y[i + 1..].clone()))
+            }
+        } else if kind == 6 { covers += 1 } else if kind != 1 && kind != 3 { fail odd }
+        at += 4 + n
+        if h.byte(0) & 0x80 != 0 { break }
+    }
+    let r = one_stream(name, "flac", "raw FLAC", size, move s, tags)
+    for _ in 0..covers { r.streams.push(cover_stream()) }
+    r
+}
+
+/// A picture beside the sound: it counts as a stream, and nothing more is told about it here.
+pub fn cover_stream() -> Stream { Stream { kind: .Video, cover: true, closed: "the input has a cover, which is not described here", vague: "the input has a cover" } }
+
+/// The size of an ID3v2 tag with its header, or zero.
+priv fn id3_size(d: [u8]) -> u64 {
+    if d.len() < 10 || d[0] != 'I' || d[1] != 'D' || d[2] != '3' { return 0 }
+    10 + seven(d[6..10])
+}
+
+/// Four bytes of seven bits.
+priv fn seven(d: [u8]) -> u64 { (d[0] & 127).to_u64() << 21 | (d[1] & 127).to_u64() << 14 | (d[2] & 127).to_u64() << 7 | (d[3] & 127).to_u64() }
+
+/// The frames of ID3v2, as ffprobe names them.
+priv const FRAMES: [(str, str); 14] = [
+    ("TIT2", "title"), ("TPE1", "artist"), ("TPE2", "album_artist"), ("TALB", "album"), ("TDRC", "date"), ("TYER", "date"), ("TCON", "genre"), ("TRCK", "track"), ("TPOS", "disc"), ("TCOM", "composer"),
+    ("TCOP", "copyright"), ("TSSE", "encoder"), ("TENC", "encoded_by"), ("TPUB", "publisher"),
+]
+
+/// One text of a frame, up to its end or a zero. `coding`: 0 is Latin-1, 1 UTF-16 with a mark for the order of bytes, 3 UTF-8 (ID3v2.4, 4).
+priv fn id3_text(coding: u8, d: [u8]) -> str fails { Hand } {
+    let odd = hand("the input has a text of a rare form")
+    if coding == 0 || coding == 3 {
+        let end = std.bytes.find_byte(d, 0, d.len(), 0)
+        for x in d[end..] { if x != 0 { fail hand("the input has a text of several parts") } }
+        if coding == 3 { return clean(d[..end])? }
+        let out = ""
+        for x in d[..end] { out.push_char(std.text.Char(x.to_u32())) }
+        return clean(std.bytes.of_str(out).view_of())?
+    }
+    if coding != 1 || d.len() < 2 { fail odd }
+    let low = d[0] == 0xFF && d[1] == 0xFE
+    if !low && (d[0] != 0xFE || d[1] != 0xFF) { fail odd }
+    let out = ""
+    let i: u64 = 2
+    while i + 1 < d.len() {
+        let x: u32 = if low { std.bytes.load_u16_le(d, i).to_u32() } else { std.bytes.load_u16_be(d, i).to_u32() }
+        i += 2
+        if x == 0 {
+            for y in d[i..] { if y != 0 { fail hand("the input has a text of several parts") } }
+            break
+        }
+        // Letters in two halves are left to ffprobe.
+        if x >= 0xD800 && x < 0xE000 { fail odd }
+        out.push_char(std.text.Char(x))
+    }
+    clean(std.bytes.of_str(out).view_of())?
+}
+
+/// An ID3v2 tag of version 3 or 4, and how many covers are in it.
+priv fn read_id3(d: [u8]) -> (Vec<(str, str)>, u64) fails { Hand } {
+    let odd = hand("the input has an ID3 tag of a rare form")
+    if (d[3] != 3 && d[3] != 4) || d[5] != 0 { fail odd }
+    let tags: Vec<(str, str)> = []
+    let covers: u64 = 0
+    let at: u64 = 10
+    while at + 10 <= d.len() && d[at] != 0 {
+        let n = if d[3] == 4 { seven(d[at + 4..at + 8]) } else { std.bytes.load_u32_be(d, at + 4).to_u64() }
+        let id = std.text.from_utf8_lossy(d[at..at + 4])
+        if n < 1 || n > d.len() - at - 10 || d[at + 9] != 0 { fail odd }
+        let b = d[at + 10..at + 10 + n]
+        at += 10 + n
+        if id == "APIC" {
+            covers += 1
+            continue
+        }
+        let (key, text) = ("", "")
+        if id == "TXXX" {
+            if b[0] != 0 && b[0] != 3 { fail odd }
+            let end = std.bytes.find_byte(b, 1, n, 0)
+            if end == n { fail odd }
+            key = id3_text(b[0], b[1..end])?
+            text = id3_text(b[0], b[end + 1..])?
+        } else {
+            for x in FRAMES { if x.0 == id { key = x.1.clone() } }
+            if key == "" { fail hand("the input has the ID3 frame $id") }
+            text = id3_text(b[0], b[1..])?
+            if key == "genre" && text != "" { if text.byte(0) == '(' || (text.byte(0) >= '0' && text.byte(0) <= '9') { fail hand("the input gives its genre as a number") } }
+        }
+        if key == "" || text == "" { fail odd }
+        for (other, _) in tags { if other.lower() == key.lower() { fail hand("the input has two texts of the name $key") } }
+        tags.push((key, text))
+    }
+    (tags, covers)
+}
+
+/// What the head of an MP3 frame says (ISO 11172-3 and 13818-3, 2.4.2.3): sample rate, channels, bits in a second and its length in bytes. Layer III only.
+@derive(Copy)
+struct Frame { one: bool, rate: u64, channels: u64, speed: u64, len: u64 }
+
+fn read_frame(d: [u8]) -> Frame fails { Hand } {
+    let odd = hand("the sound of the input is not plain MP3")
+    if d.len() < 4 { fail odd }
+    let h = std.bytes.load_u32_be(d, 0)
+    let one = h >> 19 & 3 == 3
+    if h >> 21 != 0x7FF || (!one && h >> 19 & 3 != 2) || h >> 17 & 3 != 1 { fail odd }
+    let code = (h >> 12 & 15).to_u64()
+    if code == 0 || code == 15 { fail odd }
+    let rate = match h >> 10 & 3 { 0 => 44100u64, 1 => 48000, 2 => 32000, _ => fail odd } / (if one { 1 } else { 2 })
+    let bits = 1000 * (if one { MP3_RATES[code] } else { MP3_LOW_RATES[code] })
+    Frame { one, rate, channels: if h >> 6 & 3 == 3 { 1 } else { 2 }, speed: bits, len: (if one { 144u64 } else { 72 }) * bits / rate + (h >> 9 & 1).to_u64() }
+}
+
+/// Kilobits in a second by the number in the head of a frame, for the higher and for the lower half of the sample rates.
+priv const MP3_RATES: [u64; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+priv const MP3_LOW_RATES: [u64; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
+
+/// All times are told in units that every sample rate divides.
+priv const MP3_CLOCK: u64 = 14_112_000
+
+/// The checksum of the tag of LAME: CRC-16 with the polynomial 0x8005, the lowest bit first.
+priv fn sum_of(d: [u8]) -> u32 {
+    let c: u32 = 0
+    for x in d {
+        c ^= x.to_u32()
+        for _ in 0..8u64 { c = if c & 1 == 1 { c >> 1 ^ 0xA001 } else { c >> 1 } }
+    }
+    c
+}
+
+/// An MP3 file whose first frame says how many follow (Xing or Info), and behind that which encoder made them and how many samples it put in front.
+pub fn report_of_mp3(name: str, fd: std.os.Fd, size: u64) -> Report needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("the input does not say how long it is")
+    let start = read_some(fd, 0, 10)?
+    let n = id3_size(start.view_of())
+    if n > MOST_TAGS || n + 2000 > size { fail hand("the input has a very long tag") }
+    let (tags, covers): (Vec<(str, str)>, u64) = ([], 0)
+    if n > 0 {
+        let b = read_some(fd, 0, n)?
+        let (x, y) = read_id3(b.view_of())?
+        tags = x
+        covers = y
+    }
+    let b = read_some(fd, n, 8000)?
+    let d = b.view_of()
+    let f = read_frame(d)?
+    let at = 4 + (if f.one { if f.channels == 1 { 17u64 } else { 32 } } else { if f.channels == 1 { 9 } else { 17 } })
+    let mark = d[at..at + 4]
+    let steady = std.bytes.eq(mark, b"Info")
+    if (!steady && !std.bytes.eq(mark, b"Xing")) || std.bytes.load_u32_be(d, at + 4) != 15 { fail odd }
+    let (frames, bytes) = (std.bytes.load_u32_be(d, at + 8).to_u64(), std.bytes.load_u32_be(d, at + 12).to_u64())
+    let coder = d[at + 120..at + 129]
+    let front = d[at + 141].to_u64() << 4 | d[at + 142].to_u64() >> 4
+    if frames < 20 || front == 0 { fail odd }
+    // What the first frame says has to be so.
+    let gone = if n + bytes > size { n + bytes - size } else { size - n - bytes }
+    if gone > 200 { fail hand("the input is cut off or has more in it than it says") }
+    if gone != 0 {
+        let end = read_some(fd, size - 128, 3)?
+        if gone != 128 || !std.bytes.eq(end.view_of(), b"TAG") || n == 0 { fail hand("the input is cut off or has more in it than it says") }
+    }
+    // The first frames behind it have to follow one another, all of one kind.
+    let x = f.len
+    let next = read_frame(d[std.num.min(x, d.len())..])?
+    for _ in 0..4u64 {
+        if x + 4 > d.len() { break }
+        let g = read_frame(d[x..])?
+        if g.rate != f.rate || g.channels != f.channels { fail hand("the input changes its form") }
+        x += g.len
+    }
+    let s = Stream { kind: .Audio, codec: "mp3", samples: "fltp", usual: Rate { n: 0, per: 0 }, units: Rate { n: 1, per: MP3_CLOCK }, rate: f.rate, channels: f.channels }
+    s.layout = if f.channels == 1 { "mono" } else { "stereo" }
+    let each = MP3_CLOCK / f.rate
+    // A decoder gives 529 samples more before the first one that counts, less one that starts it.
+    s.start = .Some(((front + 529) * each).to_i64())
+    s.long = .Some(frames * (if f.one { 1152u64 } else { 576 }) * each)
+    s.speed = .Some(if steady { next.speed } else { mp4.scale(8 * bytes, MP3_CLOCK, s.long ?? 1) ?? 0 })
+    // ffprobe tells the name of the encoder when the sum behind it is right. The one of ffmpeg itself is so only with two channels and a rate of 32000 or more.
+    let end = std.bytes.find_byte(coder, 0, 9, 0)
+    // The samples in front count only behind one of these names.
+    let maker = if end >= 4 { std.text.from_utf8_lossy(coder[..4]) } else { "" }
+    if maker != "LAME" && maker != "Lavc" && maker != "Lavf" { fail hand("the input does not say who made it") }
+    if sum_of(d[..at + 154]) == std.bytes.load_u16_be(d, at + 154).to_u32() { s.tags.push(("encoder", clean(coder[..end])?)) }
+    let r = one_stream(name, "mp3", "MP2/3 (MPEG audio layer 2/3)", size, move s, tags)
+    r.score = 51
+    for _ in 0..covers {
+        r.streams.push(cover_stream())
+        r.vague_start = true
+    }
+    r
+}
+
+/// Samples at 48000 Hz in a packet of Opus, by its first bytes (RFC 6716, 3.1).
+priv fn opus_samples(d: [u8]) -> u64 {
+    if d.is_empty() { return 0 }
+    let kind = (d[0] >> 3).to_u64()
+    let one: u64 = if kind < 12 { [480u64, 960, 1920, 2880][kind % 4] } else if kind < 16 { [480u64, 960][kind % 2] } else { [120u64, 240, 480, 960][kind % 4] }
+    one * match d[0] & 3 { 0 => 1, 3 => if d.len() > 1 { (d[1] & 63).to_u64() } else { 0 }, _ => 2 }
+}
+
+/// A page of Ogg (RFC 3533, 6): its marks, its time, whose it is, and where the packets in it begin and end.
+priv struct Sheet { marks: u8, time: u64, owner: u32, ends: Vec<u64>, open: bool, body: u64, next: u64 }
+
+priv fn read_sheet(fd: std.os.Fd, at: u64) -> Sheet needs { std.sys.Fs } fails { Hand } {
+    let h = read_some(fd, at, 27 + 255)?
+    let d = h.view_of()
+    if d.len() < 28 || !std.bytes.eq(d[..5], b"OggS\x00") || 27 + d[26].to_u64() > d.len() { fail hand("the input is damaged") }
+    let n = d[26].to_u64()
+    let p = Sheet { marks: d[5], time: std.bytes.load_u64_le(d, 6), owner: std.bytes.load_u32_le(d, 14), ends: [], open: false, body: at + 27 + n, next: 0 }
+    let x = p.body
+    for v in d[27..27 + n] {
+        x += v.to_u64()
+        p.open = v == 255
+        if v < 255 { p.ends.push(x) }
+    }
+    p.next = x
+    p
+}
+
+/// Opus in Ogg (RFC 7845): one stream from the start to the end of the file.
+pub fn report_of_opus(name: str, fd: std.os.Fd, size: u64) -> Report needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("the input is a rare kind of Ogg")
+    let head = read_sheet(fd, 0)?
+    if head.marks != 2 || head.ends.len() != 1 || head.open { fail odd }
+    let b = read_some(fd, head.body, head.next - head.body)?
+    let d = b.view_of()
+    if d.len() != 19 || !std.bytes.eq(d[..8], b"OpusHead") || d[8] != 1 || d[18] != 0 || std.bytes.load_u16_le(d, 16) != 0 { fail hand("the input is not plain Opus in Ogg") }
+    let s = Stream { kind: .Audio, codec: "opus", samples: "fltp", rate: 48000, channels: d[9].to_u64(), settings: 19, padding: std.bytes.load_u16_le(d, 10).to_u64(), usual: Rate { n: 0, per: 0 }, units: Rate { n: 1, per: 48000 }, start: .Some(0) }
+    s.layout = match s.channels { 1 => "mono", 2 => "stereo", _ => fail odd }
+    // The comments can go over several pages and end one.
+    let notes = std.bytes.Bytes.new()
+    let at = head.next
+    loop {
+        let p = read_sheet(fd, at)?
+        if p.owner != head.owner || p.marks & 6 != 0 || p.ends.len() > 1 || notes.len() > MOST_TAGS { fail odd }
+        let part = read_some(fd, p.body, p.next - p.body)?
+        notes.push_bytes(part.view_of())
+        at = p.next
+        if p.ends.len() == 1 {
+            if p.open { fail odd }
+            break
+        }
+    }
+    if notes.len() < 16 || !std.bytes.eq(notes.view_of()[..8], b"OpusTags") { fail odd }
+    let r = std.bytes.Reader.new(notes.view_of()[8..])
+    if r.skip((r.u32_le() ?? 0).to_u64()) is .None { fail odd }
+    for _ in 0..r.u32_le() ?? 0 {
+        let .Some(m) = r.u32_le() else { fail odd }
+        let .Some(v) = r.take(m.to_u64()) else { fail odd }
+        let y = clean(v)?
+        let i = y.find("=") catch { std.NotFound {} => fail odd }
+        let key = comment_name(y[..i].clone())
+        let up = key.upper()
+        if up == "METADATA_BLOCK_PICTURE" || up.starts_with("CHAPTER") || up.starts_with("REPLAYGAIN") || up.starts_with("R128") || up == "" { fail hand("the input has the comment $up") }
+        for (other, _) in s.tags { if other.lower() == key.lower() { fail hand("the input has two comments of the name $key") } }
+        s.tags.push((key, y[i + 1..].clone()))
+    }
+    // The time of a page is that of the end of its last packet: the first one has to begin at zero.
+    let first = read_sheet(fd, at)?
+    let (from, sum) = (first.body, 0u64)
+    if first.owner != head.owner || first.marks & 3 != 0 || first.ends.is_empty() { fail odd }
+    for x in first.ends {
+        let toc = read_some(fd, from, 2)?
+        sum += opus_samples(toc.view_of())
+        from = x
+    }
+    if first.time != sum && first.marks & 4 == 0 { fail hand("the input does not begin at zero") }
+    // The last page tells the length.
+    let tail = read_some(fd, size - std.num.min(size, 66_000), 66_000)?
+    let t = tail.view_of()
+    let j = t.len()
+    while j > 0 && (j + 27 > t.len() || !std.bytes.eq(t[j..j + 4], b"OggS")) { j -= 1 }
+    let last = read_sheet(fd, size - t.len() + j)?
+    if last.owner != head.owner || last.marks & 4 == 0 || last.next != size || last.time == 0 || last.time > 1 << 50 { fail hand("the input is cut off, or several in one") }
+    s.long = .Some(last.time)
+    one_stream(name, "ogg", "Ogg", size, move s, [])
+}

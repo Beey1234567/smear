@@ -1,0 +1,35 @@
+/// Writing bits, the highest first.
+namespace flac
+
+/// `at` bytes of `b` are written. The next `n` bits, fewer than 8, are the highest of `rest`; its other bits are zero.
+pub struct Put { b: std.bytes.Bytes, at: u64, rest: u64, n: u64 }
+
+pub fn Put.new() -> Put { Put { b: std.bytes.Bytes.new(), at: 0, rest: 0, n: 0 } }
+
+/// Makes room for `more` bytes behind those that are written, and a little beyond, because eight bytes are stored at a time.
+pub fn Put.room(mut p: Put, more: u64) {
+    let want = p.at + more + 16
+    if p.b.len() < want { p.b.resize(want, 0) }
+}
+
+/// Appends the low `len` bits of `v`, at most 56: with the 7 that may be waiting that makes 63. The bits above them must be zero.
+@inline
+@overflow(wrap)
+pub fn Put.bits(mut p: Put, v: u64, len: u64) {
+    if len == 0 { return }
+    p.rest = p.rest | (v << (64 - p.n - len))
+    p.n += len
+    let (at, v) = (p.at, p.rest)
+    p.b.put_u64_be(at, v)
+    p.at += p.n >> 3
+    p.rest = p.rest << (p.n & 56)
+    p.n = p.n & 7
+}
+
+/// The low `len` bits of a signed number.
+@inline
+@overflow(wrap)
+pub fn Put.signed(mut p: Put, v: i64, len: u64) { p.bits(v.to_u64() & ((1u64 << len) - 1), len) }
+
+/// Fills the last byte up with zeros.
+pub fn Put.align(mut p: Put) { if p.n > 0 { p.bits(0, 8 - p.n) } }

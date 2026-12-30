@@ -1,0 +1,205 @@
+/// Sound as it comes from a device, put on the clock of the pictures. The clock of a sound device is never quite right; 50 parts in a million
+/// are common, and that is 90 ms in half an hour. So for each piece the time is known at which its last sample was recorded, and
+/// the sound is stretched or shortened by at most two parts in a thousand until it is in its place again. As long as the clocks agree within
+/// 2 ms nothing is changed at all. Holes become silence.
+namespace capture
+
+/// Samples on both sides of a place from which one between them is made.
+priv const WING: u64 = 16
+/// Places between two samples for which the weights are worked out.
+priv const STEPS: u64 = 512
+
+pub struct Strand {
+    pub rate: u64
+    pub channels: u64
+    /// The time in ns of sample 0.
+    priv start: u64
+    /// Samples that were given out, for each channel.
+    pub made: u64 = 0
+    /// Whether the next piece is put where its time says, whatever that means for the sound: at the start, and after a hole.
+    priv loose: bool = true
+    /// How many samples the sound is behind its time, smoothed; and since when it is far off.
+    priv lag: f64 = 0.0
+    priv far: u64 = 0
+    /// Samples since it was put in its place.
+    priv settled: u64 = 0
+    /// The last samples that came, by turns for the channels, and the place of the next one that is made, counted from their start.
+    priv held: Vec<f32> = []
+    priv place: f64 = 0.0
+    priv weights: Vec<f32>
+    /// For the report: silence that was put in, and samples that were left out.
+    pub filled: u64 = 0
+    pub dropped: u64 = 0
+    /// The largest and smallest smoothed distance from the right time so far, in samples.
+    pub most: f64 = 0.0
+    pub least: f64 = 0.0
+}
+
+/// Within this distance nothing is changed, in seconds.
+priv const CALM: f64 = 0.002
+/// Further off than this for [[PATIENCE]] seconds, the sound jumps to its place.
+priv const FAR: f64 = 0.08
+priv const PATIENCE: f64 = 0.5
+/// The first times that a device tells can be wrong. In the first seconds the sound may jump sooner.
+priv const EARLY: u64 = 3
+priv const FAR_EARLY: f64 = 0.008
+priv const PATIENCE_EARLY: f64 = 0.2
+/// The distance is made up for in about so many seconds, but never by more than [[BEND]].
+priv const PULL: f64 = 10.0
+priv const BEND: f64 = 0.002
+
+pub fn Strand.new(rate: u64, channels: u64, start: u64) -> Strand {
+    // A sinc with a window of Blackman and Harris, for each place between two samples.
+    let weights: Vec<f32> = Vec.with_capacity((STEPS + 1) * 2 * WING)
+    let wide = WING.to_f64()
+    for s in 0..STEPS + 1 {
+        let sum = 0.0
+        let row: [f64; 32] = [0.0; 32]
+        for i in 0..2 * WING {
+            let x = i.to_f64() - (wide - 1.0) - s.to_f64() / STEPS.to_f64()
+            let t = (x + wide) / (2.0 * wide) * 2.0 * std.f64.PI
+            let window = if x <= -wide || x >= wide { 0.0 } else { 0.35875 - 0.48829 * std.f64.cos(t) + 0.14128 * std.f64.cos(2.0 * t) - 0.01168 * std.f64.cos(3.0 * t) }
+            let y = std.f64.PI * x
+            row[i] = window * (if x.abs() < 1.0e-9 { 1.0 } else { std.f64.sin(y) / y })
+            sum += row[i]
+        }
+        for i in 0..2 * WING { weights.push((row[i] / sum).to_f32()) }
+    }
+    Strand { rate, channels, start, weights: move weights }
+}
+
+/// Which sample belongs to a time.
+priv fn Strand.sample_at(s: Strand, now: u64) -> f64 { (now.to_f64() - s.start.to_f64()) * s.rate.to_f64() / 1.0e9 }
+
+/// Takes in a piece, `x`, with the channels by turns. `end` is the time in ns right after its last sample was recorded. What is finished goes to `out`,
+/// one list for each channel.
+pub fn Strand.feed(mut s: Strand, x: [f32], end: u64, mut out: Vec<Vec<f32>>) {
+    let c = s.channels
+    let n = x.len() / c
+    if n == 0 { return }
+    // How many samples too early this piece would come if it were just put behind the others.
+    let waits = if s.held.is_empty() { 0.0 } else { (s.held.len() / c).to_f64() - s.place }
+    let early = s.sample_at(end) - n.to_f64() - s.made.to_f64() - waits
+    let skip: u64 = 0
+    if s.loose {
+        s.flush(mut out)
+        let early = (s.sample_at(end) - n.to_f64() - s.made.to_f64()).round()
+        if early >= 0.0 {
+            s.silence(early.to_u64(), mut out)
+        } else {
+            skip = std.num.min((-early).to_u64(), n)
+            s.dropped += skip
+            if skip == n { return }
+        }
+        s.loose = false
+        s.lag = 0.0
+        s.far = 0
+        s.settled = 0
+    } else {
+        let time = n.to_f64() / s.rate.to_f64()
+        let (far, patience) = if s.settled < EARLY * s.rate { (FAR_EARLY, PATIENCE_EARLY) } else { (FAR, PATIENCE) }
+        s.settled += n
+        if early.abs() > far * s.rate.to_f64() { s.far += n } else { s.far = 0 }
+        if s.far.to_f64() > patience * s.rate.to_f64() {
+            s.loose = true
+            s.feed(x, end, mut out)
+            return
+        }
+        // One odd time must not pull the sound along.
+        let seen = std.f64.clamp(early, -FAR * s.rate.to_f64(), FAR * s.rate.to_f64())
+        s.lag += (seen - s.lag) * std.f64.min(time / 2.0, 1.0)
+        s.most = std.f64.max(s.most, s.lag)
+        s.least = std.f64.min(s.least, s.lag)
+    }
+    if s.held.is_empty() {
+        for _ in 0..(WING - 1) * c { s.held.push(0.0) }
+        s.place = (WING - 1).to_f64()
+    }
+    for v in x[skip * c..n * c] { s.held.push(sound_of(v)) }
+    s.stretch(mut out)
+}
+
+/// A sample that can be worked with: devices send what they like, also numbers that are none.
+priv fn sound_of(v: f32) -> f32 { if v > -8.0 && v < 8.0 { v } else if v >= 8.0 { 8.0 } else if v <= -8.0 { -8.0 } else { 0.0 } }
+
+/// Makes all samples that can be made from what is held.
+priv fn Strand.stretch(mut s: Strand, mut out: Vec<Vec<f32>>) {
+    let c = s.channels
+    let calm = CALM * s.rate.to_f64()
+    let off = if s.lag > calm { s.lag - calm } else if s.lag < -calm { s.lag + calm } else { 0.0 }
+    let step = 1.0 - std.f64.clamp(off / (s.rate.to_f64() * PULL), -BEND, BEND)
+    let there = s.held.len() / c
+    let h = s.held.view_of()
+    let at = s.place
+    while at.to_u64() + WING < there {
+        let whole = at.to_u64()
+        let part = at - whole.to_f64()
+        if part < 1.0e-9 {
+            for k in 0..c { out[k].push(h[whole * c + k]) }
+        } else {
+            let w = part * STEPS.to_f64()
+            let row = std.num.min(w.to_u64(), STEPS - 1)
+            let mix = (w - row.to_f64()).to_f32()
+            let (a, b) = (row * 2 * WING, (row + 1) * 2 * WING)
+            for k in 0..c {
+                let sum: f32 = 0.0
+                for i in 0..2 * WING { sum += h[(whole + i + 1 - WING) * c + k] * (s.weights[a + i] + (s.weights[b + i] - s.weights[a + i]) * mix) }
+                out[k].push(sum)
+            }
+        }
+        s.made += 1
+        at += step
+    }
+    let gone = at.to_u64() + 1 - WING
+    s.held.copy_within(0, gone * c, (there - gone) * c)
+    s.held.truncate((there - gone) * c)
+    s.place = at - gone.to_f64()
+}
+
+priv fn Strand.silence(mut s: Strand, n: u64, mut out: Vec<Vec<f32>>) {
+    for k in 0..s.channels { for _ in 0..n { out[k].push(0.0) } }
+    s.made += n
+    s.filled += n
+}
+
+/// Gives out what is still held, as if silence followed.
+priv fn Strand.flush(mut s: Strand, mut out: Vec<Vec<f32>>) {
+    if s.held.is_empty() { return }
+    for _ in 0..WING * s.channels { s.held.push(0.0) }
+    s.stretch(mut out)
+    s.held.clear()
+    s.place = 0.0
+}
+
+/// Says that at `now` nothing has come for a while: silence is put in up to `behind` ns before, so that the file can go on.
+pub fn Strand.idle(mut s: Strand, now: u64, behind: u64, mut out: Vec<Vec<f32>>) {
+    if now < s.start + behind { return }
+    let due = s.sample_at(now - behind).to_u64()
+    if due <= s.made + s.held.len() / s.channels { return }
+    s.flush(mut out)
+    if due > s.made { s.silence(due - s.made, mut out) }
+    s.loose = true
+}
+
+/// Puts in at most `most` samples of silence if the sound is further than that behind the time `now`, and says whether it did. After a long
+/// stop, for example with Ctrl-Z, this fills the hole piece by piece, so that no list becomes long.
+pub fn Strand.catch_up(mut s: Strand, now: u64, most: u64, mut out: Vec<Vec<f32>>) -> bool {
+    let due = s.sample_at(std.num.max(now, s.start)).to_u64()
+    if due <= s.made + s.held.len() / s.channels + 2 * most { return false }
+    s.flush(mut out)
+    s.silence(most, mut out)
+    s.loose = true
+    true
+}
+
+/// Ends the sound at exactly `n` samples: with silence, or by leaving out what is too much.
+pub fn Strand.end(mut s: Strand, n: u64, mut out: Vec<Vec<f32>>) {
+    s.flush(mut out)
+    if s.made < n { s.silence(n - s.made, mut out) }
+    let extra = s.made - n
+    for k in 0..s.channels {
+        let have = out[k].len()
+        out[k].truncate(have - std.num.min(have, extra))
+    }
+    s.made = n
+}

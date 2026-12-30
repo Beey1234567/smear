@@ -1,0 +1,261 @@
+/// Vorbis in Ogg files (Vorbis I, appendix A), with the page reader of the package `opus`.
+///
+/// Every page is checked with its checksum before a number in it is used. A page that fails is left out, and the samples that are
+/// missing according to the next page become a gap.
+namespace vorbis
+
+const NO_GRANULE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// What is known of the stream that is being read.
+@derive(Copy)
+struct Pages {
+    serial: u32
+    /// Header packets that are still to come.
+    heads: u64 = 2
+    number: u32 = 0
+    /// Pages are missing before the next one.
+    hole: bool = false
+    /// The last packet is not complete, and how long it is so far.
+    open: bool = false
+    open_len: u64 = 0
+    /// Samples of the last block; 0 when the next packet does not go on from it.
+    before: u64 = 0
+    /// The granule position at the end of the last page that has one, and that of the first sample.
+    granule: Option<u64> = .None
+    begin: u64 = 0
+    done: bool = false
+    /// Samples of the last page, if it says where it ends.
+    page_samples: u64 = 0
+}
+
+pub fn read_ogg(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let t = opus.checksum_tables()
+    let s = Source { kind: "ogg", links: [], pieces: [], heads: [] }
+    let now: Option<Pages> = .None
+    let kept = Kept {}
+    let refused: Option<Bad> = .None
+    let window = std.bytes.Bytes.new()
+    let base: u64 = 0
+    let at: u64 = 0
+    let wasted: u64 = 0
+    while at < size {
+        if at + opus.MOST_PAGE > base + window.len() && base + window.len() < size {
+            window.clear()
+            base = at
+            opus.read_more(fd, base, 1048576, mut window)?
+        }
+        let b: [u8] = window.view_of()[at - base..]
+        if b.is_empty() { break }
+        let .Some(p) = opus.read_page(t, b, mut wasted) else {
+            // A damaged page costs its length once. Only a file made for it has false pages inside of false pages all the way.
+            if wasted > 8 * at + 16777216 { fail Bad { why: "too many damaged pages" } }
+            // Look for the next page. A page that is damaged counts as junk with everything up to there.
+            let next = std.bytes.find(b, 1, b.len(), b"OggS")
+            let step = if next >= b.len() { if at + b.len() >= size { b.len() } else { std.num.max(b.len(), 4) - 3 } } else { next }
+            s.junk += step
+            at += step
+            if now is .Some(r) {
+                let x = r
+                x.hole = true
+                now = .Some(x)
+            }
+            continue
+        }
+        if p.first && p.count > 0 {
+            let body = b[p.body..p.size]
+            let free = match now {
+                .Some(r) => r.done || r.serial == p.serial
+                .None => true
+            }
+            if free && std.bytes.starts_with(body, b"\x01vorbis") {
+                finish_link(mut s, now)
+                now = .None
+                try {
+                    let head = read_head(body)?
+                    if s.links.len() == MOST_LINKS { fail Bad { why: "more than $MOST_LINKS streams in a file" } }
+                    s.links.push(Link { head, setup_from: s.heads.len(), setup_to: s.heads.len(), first: s.pieces.len(), end: s.pieces.len() })
+                    now = .Some(Pages { serial: p.serial, number: p.number })
+                } catch {
+                    // Another stream of the file may be of a kind that is supported.
+                    e => { if refused is .None { refused = .Some(e) } }
+                }
+            }
+        } else if now is .Some(r) && r.serial == p.serial && !r.done {
+            let x = r
+            let good = try {
+                s.add_page(mut x, mut kept, fd, p, b, at)?
+                true
+            } catch {
+                Bad { why } => {
+                    // The headers cannot be used, so there is no stream.
+                    if x.heads == 0 || s.links.len() == MOST_LINKS { fail Bad { why } }
+                    if refused is .None { refused = .Some(Bad { why }) }
+                    s.links.truncate(s.links.len() - 1)
+                    false
+                }
+                std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+            }
+            now = if good { .Some(x) } else { .None }
+            if kept.work > MOST_WORK + WORK_PER_BYTE * size { fail Bad { why: "the codebooks of this file are too large" } }
+        }
+        at += p.size
+    }
+    finish_link(mut s, now)
+    if s.links.is_empty() {
+        if refused is .Some(e) { fail Bad { why: e.why.clone() } }
+        fail Bad { why: "no Vorbis stream in this Ogg file" }
+    }
+    s
+}
+
+/// Forgets a packet whose rest is missing.
+priv fn drop_open(mut v: Vec<Piece>) { while v.len() > 0 && v[v.len() - 1].more { v.truncate(v.len() - 1) } }
+
+/// Adds the packets of a page.
+priv fn Source.add_page(mut s: Source, mut r: Pages, mut kept: Kept, fd: std.os.Fd, p: opus.Page, b: [u8], at: u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let hole = r.hole || p.number != r.number.wrapping_add(1)
+    r.number = p.number
+    r.hole = false
+    if hole {
+        if r.heads > 0 { fail Bad { why: "a header of the Vorbis stream is damaged" } }
+        r.before = 0
+    }
+    if r.open && (hole || !p.goes_on) {
+        if r.heads > 0 { fail Bad { why: "a header of the Vorbis stream is damaged" } }
+        drop_open(mut s.pieces)
+        r.open = false
+        r.before = 0
+    }
+    let place = p.body
+    let k: u64 = 0
+    if p.goes_on && !r.open {
+        // The start of this packet is missing.
+        while k < p.count {
+            let n: u64 = b[27 + k].to_u64()
+            place += n
+            k += 1
+            if n < 255 { break }
+        }
+    }
+    let link = s.links.len() - 1
+    let from = s.pieces.len()
+    let samples: u64 = 0
+    let ended = false
+    while k < p.count {
+        let len: u64 = 0
+        let whole = false
+        while k < p.count && !whole {
+            let n: u64 = b[27 + k].to_u64()
+            len += n
+            whole = n < 255
+            k += 1
+        }
+        if !r.open { r.open_len = 0 }
+        r.open_len += len
+        let start = !r.open
+        r.open = !whole
+        let here = at + place
+        let inside = b[place..place + len]
+        place += len
+        if r.heads > 0 {
+            s.add_head(mut r, mut kept, fd, Piece { at: here, len: len.to_u32(), more: !whole })?
+            continue
+        }
+        if s.pieces.len() >= MOST_PACKETS { fail Bad { why: "more than $MOST_PACKETS packets" } }
+        let x = Piece { at: here, len: len.to_u32(), more: !whole }
+        if start {
+            // The first piece of a packet has 255 bytes or all of it, so its first two bytes are here.
+            let lead: Option<Lead> = match kept.setup {
+                .Some(u) => u.lead(inside)
+                .None => .None
+            }
+            if lead is .Some(l) {
+                x.fresh = r.before == 0
+                x.samples = (if r.before == 0 { 0 } else { r.before / 4 + l.block / 4 }).to_u16()
+                // As if the packet were complete; if it is not, this is put right above.
+                r.before = l.block
+            } else {
+                // No sound. It stays in the list only until its end is found.
+                x.len = 0
+            }
+        }
+        s.pieces.push(x)
+        if !whole { continue }
+        ended = true
+        let first = s.pieces.len() - 1
+        while first > 0 && s.pieces[first - 1].more { first -= 1 }
+        if s.pieces[first].len == 0 || r.open_len > MOST_PACKET {
+            if s.pieces[first].len > 0 { r.before = 0 }
+            s.pieces.truncate(first)
+            from = std.num.min(from, first)
+            s.bad += 1
+            continue
+        }
+        s.packets += 1
+        samples += s.pieces[first].samples.to_u64()
+    }
+    r.done = p.last
+    if r.heads > 0 || !ended { return }
+    let known = p.granule != NO_GRANULE
+    if known {
+        if r.granule is .Some(g) {
+            let lost = if hole && p.granule > g && p.granule - g > samples { p.granule - g - samples } else { 0 }
+            if lost > 0 {
+                // The gap belongs before the packets of this page.
+                let page: Vec<Piece> = s.pieces.view_of()[from..].to_vec()
+                s.pieces.truncate(from)
+                s.add_gap(lost)
+                for x in page { s.pieces.push(x) }
+            }
+        } else if p.granule >= samples {
+            r.begin = p.granule - samples
+        } else if !p.last {
+            // The first samples are not meant. If the first page is the last one, too, it is the last samples that are not.
+            s.links[link].skip = samples - p.granule
+        }
+        r.granule = .Some(p.granule)
+    }
+    r.page_samples = if known { samples } else { 0 }
+    s.links[link].made += samples
+    s.sound += samples
+}
+
+/// The second and the third header.
+priv fn Source.add_head(mut s: Source, mut r: Pages, mut kept: Kept, fd: std.os.Fd, x: Piece) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    // The second one has the comments. They are not read.
+    if r.heads == 1 {
+        if r.open_len > MOST_PACKET { fail Bad { why: "a header of the Vorbis stream is too long" } }
+        s.heads.push(x)
+    }
+    if x.more { return }
+    r.heads -= 1
+    if r.heads > 0 { return }
+    let n = s.links.len() - 1
+    s.links[n].setup_to = s.heads.len()
+    r.heads = 1
+    kept.load(fd, s, s.links[n])?
+    r.heads = 0
+}
+
+/// Closes a stream: how much of it is to be heard.
+priv fn finish_link(mut s: Source, now: Option<Pages>) {
+    let .Some(r) = now else { return }
+    let n = s.links.len() - 1
+    if r.heads > 0 {
+        s.links.truncate(n)
+        return
+    }
+    if r.open { drop_open(mut s.pieces) }
+    s.links[n].end = s.pieces.len()
+    let made = s.links[n].made
+    let skip = std.num.min(s.links[n].skip, made)
+    let end = made
+    if r.granule is .Some(g) && g >= r.begin {
+        // The last page can say that its last samples are not meant. More than that page has is a wrong number.
+        let wanted = g - r.begin + skip
+        if wanted < made && made - wanted <= r.page_samples { end = wanted }
+    }
+    s.links[n].skip = skip
+    s.links[n].heard = if end > skip { end - skip } else { 0 }
+}

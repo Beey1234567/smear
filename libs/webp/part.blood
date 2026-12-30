@@ -1,0 +1,534 @@
+/// The work on the pixels for writing the lossless format: predictions, runs, counts and codes, for one part of a picture.
+///
+/// A picture is cut into parts of [[PART]] rows, always in the same places, so that several threads can work on it and the
+/// file is the same for any number of them. A pixel is four bytes: blue, green, red, alpha, as RFC 9649 orders them in a
+/// number of 32 bits. Green is taken from red and blue first; then every pixel is predicted.
+namespace webp
+
+/// Predictions and codes are chosen for squares of 16 pixels.
+pub const TILE: u64 = 16
+/// Rows of a part, a multiple of [[TILE]].
+pub const PART: u64 = 64
+/// Shortest run of equal pixels that is written as one.
+priv const SHORTEST: u64 = 4
+priv const LONGEST: u64 = 4096
+/// Groups of codes. Tiles are sorted into them by how much is left after the prediction.
+pub const KINDS: u64 = 12
+/// Colours in the cache, as a power of two. It holds differences here, not colours; the most common one is zero.
+pub const CACHE_BITS: u64 = 6
+/// Symbols of the first code: green, lengths, places in the cache.
+pub const GREENS: u64 = 344
+/// Places of a group's codes in a list: green with lengths and cache, red, blue, alpha, distance.
+/// Behind the 256 values of red, blue and alpha are sixteen places for pixels from the cache: their counts do not count, their
+/// codes are empty.
+pub const RED_AT: u64 = 512
+pub const BLUE_AT: u64 = 1024
+pub const ALPHA_AT: u64 = 1536
+pub const FAR_AT: u64 = 1856
+/// All of it, a power of two, so that no place can be outside.
+pub const GROUP: u64 = 2048
+/// Longest code for a pixel's bytes: four fit into one write.
+pub const MOST: u64 = 12
+
+/// The predictions that are tried: above, left, select, and left + above - corner. The others gained nothing on any test clip.
+priv const TRIED: [u8; 4] = [11, 12, 2, 1]
+/// Rows of a tile that are looked at for the choice, even and odd ones, because colour is often shared by two rows.
+priv const LOOKED: [u64; 4] = [1, 6, 11, 12]
+
+/// What the pixels of a picture are: a byte each of red, green, blue and alpha, the first three only, or one byte. One byte is written
+/// as green, which is how a WebP file keeps the transparency of a lossy picture.
+@derive(Copy, Eq)
+pub enum Colours { Rgb, Rgba, One }
+
+/// A picture to be written.
+@derive(Copy)
+pub struct Shape { w: u64, h: u64, colours: Colours }
+
+pub fn Shape.size(s: Shape) -> u64 { match s.colours { .Rgb => 3, .Rgba => 4, .One => 1 } }
+
+pub struct Part {
+    /// The rows of the picture as pixels, one tile high, with the row above first.
+    priv rows: Vec<u8>
+    /// What is left of each pixel after the prediction. Rows are as long as whole tiles. Counting turns pixels into tokens: the
+    /// places of the codes for green (10 bits), red and blue (9 bits each) in their lists, with 256 for an empty code.
+    priv rest: Vec<u8>
+    /// The same for alpha if there is any, a place of 16 bits for each pixel.
+    priv clear: Vec<u8>
+    /// The choices for each tile.
+    modes: Vec<u8>
+    kinds: Vec<u8>
+    /// Runs in order: place in the part << 32 | length.
+    priv runs: Vec<u64>
+    counts: Vec<[u32; 2048]>
+    priv y0: u64
+    priv y1: u64
+    /// The part as bits, when it is written apart from the others.
+    out: Vec<u8> = []
+    bits: BitWriter = BitWriter { at: 0, acc: 0, used: 0 }
+}
+
+pub fn Part.new() -> Part { Part { rows: [], rest: [], clear: [], modes: [], kinds: [], runs: [], counts: [], y0: 0, y1: 0 } }
+
+@inline(always)
+priv fn load(d: [u8], at: u64) -> simd<u8, 32> { std.simd.u8x32.load(d, at) }
+
+/// Swaps the bytes of eight pixels from RGB or RGBA and takes green from red and blue; or puts single bytes into green.
+@inline(always)
+@overflow(wrap)
+priv fn pixels_of(d: [u8], at: u64, colours: Colours) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    let (order, solid, step) = match colours {
+        .Rgba => (std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15]), std.simd.u8x16.splat(0), 16u64)
+        .Rgb => (std.simd.u8x16.from_array([2, 1, 0, 128, 5, 4, 3, 128, 8, 7, 6, 128, 11, 10, 9, 128]), std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]), 12u64)
+        .One => (std.simd.u8x16.from_array([128, 0, 128, 128, 128, 1, 128, 128, 128, 2, 128, 128, 128, 3, 128, 128]), std.simd.u8x16.from_array([0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]), 4u64)
+    }
+    let green = if colours == .One { std.simd.u8x16.splat(128) } else { std.simd.u8x16.from_array([1, 128, 1, 128, 5, 128, 5, 128, 9, 128, 9, 128, 13, 128, 13, 128]) }
+    for i in 0..2u64 {
+        let v = std.simd.u8x16.load(d, at + i * step).swizzle(order)
+        ((v | solid) - v.swizzle(green)).store(mut t, i * 16)
+    }
+    std.simd.u8x32.load(t, 0)
+}
+
+/// Turns row `y` of the picture into pixels, at `to` in `rows`. The room up to a whole tile is filled with zeros.
+@overflow(wrap)
+priv fn Part.convert(mut p: Part, px: [u8], s: Shape, y: u64, to: u64) {
+    let size = s.size()
+    let row = px[y * s.w * size..(y + 1) * s.w * size]
+    let rows: [u8] = p.rows.view_of_mut()
+    let x: u64 = 0
+    // Eight pixels are read with some bytes behind them.
+    let need = if s.colours == .One { 20u64 } else { 32 }
+    while x * size + need <= row.len() {
+        pixels_of(row, x * size, s.colours).store(mut rows, to + x * 4)
+        x += 8
+    }
+    let t: [u8; 128] = [0; 128]
+    for i in x * size..s.w * size { t[i - x * size] = row[i] }
+    let u: [u8; 96] = [0; 96]
+    // At most 11 pixels are left, or 20 of one byte; so three times eight are enough.
+    for i in 0..3u64 { pixels_of(t, i * 8 * size, s.colours).store(mut u, i * 32) }
+    let end = (s.w + TILE - 1) / TILE * TILE
+    for i in x..end { for k in 0..4u64 { rows[to + i * 4 + k] = if i < s.w { u[(i - x) * 4 + k] } else { 0 } } }
+}
+
+/// The prediction `mode` for eight pixels, from the left, above and the corner.
+@inline(always)
+@overflow(wrap)
+priv fn predicted(mode: u8, l: simd<u8, 32>, t: simd<u8, 32>, c: simd<u8, 32>) -> simd<u8, 32> {
+    if mode == 1 { return l }
+    if mode == 2 { return t }
+    let (up, down) = (t.sat_sub(c), c.sat_sub(t))
+    // One of the two is zero in every byte, so this is left + above - corner, limited.
+    if mode == 12 { return l.sat_add(up).sat_sub(down) }
+    // The four bytes of a pixel are summed in pairs, then the two halves of 32 bits.
+    let (a, b) = (pairs(up | down), pairs(l.sat_sub(c) | c.sat_sub(l)))
+    let half = std.simd.u32x8.splat(16)
+    let low = std.simd.u32x8.splat(0xffff)
+    let nearer = ((a + (a >> half)) & low) < ((b + (b >> half)) & low)
+    let m: [u8; 32] = [0; 32]
+    std.simd.u32x8.select(nearer, std.simd.u32x8.splat(0xffff_ffff), std.simd.u32x8.splat(0)).store(mut m, 0)
+    let m = std.simd.u8x32.load(m, 0)
+    (l & m) | (t & ~m)
+}
+
+/// The sums of neighbouring bytes, as 16 bit numbers, two in each lane.
+@inline(always)
+@overflow(wrap)
+priv fn pairs(v: simd<u8, 32>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let w = std.simd.u32x8.load(t, 0)
+    let even = std.simd.u32x8.splat(0xff00ff)
+    (w & even) + ((w >> std.simd.u32x8.splat(8)) & even)
+}
+
+/// About four times the logarithm of the size of each byte, which is what it will cost, summed as [[pairs]] does. No byte costs
+/// more than 30, so a whole tile fits into 16 bits.
+@inline(always)
+@overflow(wrap)
+priv fn cost(r: simd<u8, 32>) -> simd<u32, 8> {
+    let a = r.min(std.simd.u8x32.splat(0) - r)
+    let small = a.min(std.simd.u8x32.splat(3))
+    let c = small + small + a.min(std.simd.u8x32.splat(1)) + (a.min(std.simd.u8x32.splat(15)) >> std.simd.u8x32.splat(1)) + (a >> std.simd.u8x32.splat(3))
+    pairs(c)
+}
+
+/// The costs of a tile where each group ends, for a whole tile (4 rows of 16 pixels are looked at).
+priv const ENDS: [u32; 11] = [16, 64, 192, 384, 640, 960, 1344, 1792, 2304, 2880, 3584]
+
+@inline(always)
+@overflow(wrap)
+priv fn whole(v: simd<u32, 8>) -> u32 { ((v & std.simd.u32x8.splat(0xffff)) + (v >> std.simd.u32x8.splat(16))).reduce_add() }
+
+/// Chooses the prediction and the group of the tile at `at` in `rows`.
+@overflow(wrap)
+priv fn choose(rows: [u8], at: u64, row: u64) -> (u8, u8) {
+    let none = std.simd.u32x8.splat(0)
+    let sums = [none, none, none, none]
+    for y in LOOKED {
+        for x in 0..2u64 {
+            let k = at + y * row + x * 32
+            let (v, l, t, c) = (load(rows, k), load(rows, k - 4), load(rows, k - row), load(rows, k - row - 4))
+            sums[0] = sums[0] + cost(v - predicted(11, l, t, c))
+            sums[1] = sums[1] + cost(v - predicted(12, l, t, c))
+            sums[2] = sums[2] + cost(v - t)
+            sums[3] = sums[3] + cost(v - l)
+        }
+    }
+    let least = whole(sums[0])
+    let best: u8 = 11
+    for i in 1..4u64 {
+        let c = whole(sums[i])
+        if c < least {
+            least = c
+            best = TRIED[i]
+        }
+    }
+    let kind: u8 = 0
+    for e in ENDS { if least > e { kind += 1 } }
+    (best, kind)
+}
+
+/// Predicts a tile and stores what is left.
+@inline(always)
+@overflow(wrap)
+priv fn reduce(rows: [u8], at: u64, row: u64, mode: u8, mut rest: [u8], to: u64, wide: u64, n: u64) {
+    for y in 0..n {
+        for x in 0..2u64 {
+            let k = at + y * row + x * 32
+            (load(rows, k) - predicted(mode, load(rows, k - 4), load(rows, k - row), load(rows, k - row - 4))).store(mut rest, to + y * wide + x * 32)
+        }
+    }
+}
+
+/// Works on the rows of part `nth`: predictions, runs and counts.
+/// Places are products of the size of a picture that is in memory, so they do not overflow.
+@overflow(wrap)
+pub fn Part.look(mut p: Part, px: [u8], s: Shape, nth: u64) {
+    p.y0 = nth * PART
+    p.y1 = std.num.min(p.y0 + PART, s.h)
+    let across = (s.w + TILE - 1) / TILE
+    let wide = across * TILE * 4
+    // One pixel more on the left, so that there is a corner to load.
+    let row = wide + 32
+    let down = (p.y1 - p.y0 + TILE - 1) / TILE
+    if p.rows.len() != (TILE + 1) * row {
+        p.rows = Vec.zeroed_u8((TILE + 1) * row)
+        p.rest = Vec.zeroed_u8(PART * wide)
+        p.modes = Vec.zeroed_u8(PART / TILE * across)
+        p.kinds = Vec.zeroed_u8(PART / TILE * across)
+        p.counts = Vec.filled(KINDS, [0; 2048])
+    }
+    if s.colours == .Rgba && p.clear.len() != PART * wide / 2 { p.clear = Vec.zeroed_u8(PART * wide / 2) }
+    if p.y0 > 0 { p.convert(px, s, p.y0 - 1, 32) }
+    for ty in 0..down {
+        let top = p.y0 + ty * TILE
+        let n = std.num.min(TILE, p.y1 - top)
+        if ty > 0 { for x in 0..row / 32 { load(p.rows, TILE * row + x * 32).store(mut p.rows, x * 32) } }
+        for y in 0..n { p.convert(px, s, top + y, (y + 1) * row + 32) }
+        // Rows that are not there cost nothing.
+        for i in (n + 1) * row..(TILE + 1) * row { p.rows[i] = 0 }
+        for x in 0..across {
+            let at = row + 32 + x * 64
+            let (mode, kind) = choose(p.rows, at, row)
+            p.modes[ty * across + x] = mode
+            p.kinds[ty * across + x] = kind
+            let to = ty * TILE * wide + x * 64
+            match mode {
+                1 => reduce(p.rows, at, row, 1, mut p.rest, to, wide, n)
+                2 => reduce(p.rows, at, row, 2, mut p.rest, to, wide, n)
+                12 => reduce(p.rows, at, row, 12, mut p.rest, to, wide, n)
+                _ => reduce(p.rows, at, row, 11, mut p.rest, to, wide, n)
+            }
+        }
+        // The first column is predicted from above, the first row of the picture from the left, its first pixel as black.
+        for y in 0..n {
+            let k = (y + 1) * row + 32
+            let to = (ty * TILE + y) * wide
+            if top + y == 0 {
+                for i in 4..s.w * 4 { p.rest[i] = p.rows[k + i] - p.rows[k + i - 4] }
+                for i in 0..4 { p.rest[i] = p.rows[k + i] - (if i == 3 { 255 } else { 0 }) }
+            } else {
+                for i in 0..4 { p.rest[to + i] = p.rows[k + i] - p.rows[k + i - row] }
+            }
+        }
+    }
+    p.find_runs(s.w, wide)
+    p.count(s, wide, across)
+}
+
+/// Finds the runs of equal pixels. They go on over the ends of rows, but not of parts.
+@overflow(wrap)
+priv fn Part.find_runs(mut p: Part, w: u64, wide: u64) {
+    p.runs.clear()
+    let rest: [u8] = p.rest
+    let start: u64 = 0
+    let open = false
+    let equal: Vec<u64> = Vec.filled(w / 64 + 3, 0)
+    let words = (w + 63) / 64
+    for y in 0..p.y1 - p.y0 {
+        let at = y * wide
+        // A bit for each pixel that equals the one before it.
+        for k in 0..words {
+            let v: u64 = 0
+            for i in 0..std.num.min(8, (w - k * 64 + 7) / 8) {
+                let x = at + k * 256 + i * 32
+                let here = std.simd.i32x8.load(rest, x)
+                let before = if x >= 4 { std.simd.i32x8.load(rest, x - 4) } else {
+                    let t: [u8; 40] = [0; 40]
+                    here.store(mut t, 4)
+                    std.simd.i32x8.load(t, 0)
+                }
+                v |= std.simd.boolx8.bitmask(here == before).to_u64() << (i * 8)
+            }
+            equal[k] = v
+        }
+        if w & 63 != 0 { equal[words - 1] &= (1 << (w & 63)) - 1 }
+        let first = y > 0 && std.bytes.load_u32_le(rest, at) == std.bytes.load_u32_le(rest, at - wide + w * 4 - 4)
+        equal[0] = (equal[0] & 0xffff_ffff_ffff_fffe) | (if first { 1 } else { 0 })
+        equal[words] = 0
+        let x: u64 = 0
+        if open {
+            x = first_clear(equal, 0)
+            if x >= w { continue }
+            p.runs.push((start << 32) | (y * w + x - start))
+            open = false
+        }
+        let k = x / 64
+        let hide: u64 = 0xffff_ffff_ffff_ffff << (x & 63)
+        while k < words {
+            // Where four bits in a row are set.
+            let e = equal[k]
+            let after = equal[k + 1]
+            let two = e & ((e >> 1) | (after << 63))
+            let next = after & ((after >> 1) | (equal[k + 2] << 63))
+            let begin = two & ((two >> 2) | (next << 62)) & hide
+            if begin == 0 {
+                k += 1
+                hide = 0xffff_ffff_ffff_ffff
+                continue
+            }
+            let from = k * 64 + std.u64.trailing_zeros(begin)
+            let end = first_clear(equal, from)
+            if end >= w {
+                open = true
+                start = y * w + from
+                break
+            }
+            p.runs.push(((y * w + from) << 32) | (end - from))
+            k = end / 64
+            hide = 0xffff_ffff_ffff_ffff << (end & 63)
+        }
+    }
+    if open { p.runs.push((start << 32) | ((p.y1 - p.y0) * w - start)) }
+}
+
+/// The first place from `x` on without a bit. There is one behind the last word.
+@inline(always)
+@overflow(wrap)
+priv fn first_clear(equal: [u64], x: u64) -> u64 {
+    let k = x / 64
+    let clear = ~equal[k] & (0xffff_ffff_ffff_ffff << (x & 63))
+    while clear == 0 {
+        k += 1
+        clear = ~equal[k]
+    }
+    k * 64 + std.u64.trailing_zeros(clear)
+}
+
+/// Prefix code, number of extra bits and their value for a length or a distance code (3.6.2.2).
+@inline(always)
+@overflow(wrap)
+pub fn prefix_of(v: u64) -> (u64, u64, u64) {
+    let x = v - 1
+    if x < 4 { return (x, 0, 0) }
+    let e = 62 - std.u64.leading_zeros(x)
+    (2 * e + (x >> e), e, x & ((1 << e) - 1))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn next_part(n: u64) -> u64 { std.num.min(n, LONGEST) }
+
+/// The distance code 2 stands for the pixel on the left; its prefix code is 1 and has no extra bits.
+pub const LEFT: u64 = 1
+
+/// Counts what will be written.
+@overflow(wrap)
+priv fn Part.count(mut p: Part, s: Shape, wide: u64, across: u64) {
+    for k in 0..KINDS { p.counts[k] = [0; 2048] }
+    // What the parts before left in the cache is not known here. A value that belongs to another place is never found.
+    let cache: [u32; 64] = [0; 64]
+    for i in 0..64u64 {
+        let v: u32 = 1
+        while cache_slot(v, CACHE_BITS) == i { v += 1 }
+        cache[i] = v
+    }
+    let total = (p.y1 - p.y0) * s.w
+    let at: u64 = 0
+    for i in 0..p.runs.len() + 1 {
+        let (to, n) = if i < p.runs.len() { (p.runs[i] >> 32, p.runs[i] & 0xffff_ffff) } else { (total, 0u64) }
+        while at < to {
+            let (y, x) = (at / s.w, at % s.w)
+            let end = std.num.min(x + (to - at), s.w)
+            count_row(mut p.rest, mut p.clear, y * wide, x, end, p.kinds.view_of()[y / TILE * across..(y / TILE + 1) * across], s.colours == .Rgba, mut cache, mut p.counts)
+            at += end - x
+        }
+        if n == 0 { break }
+        while n > 0 {
+            let kind = p.kinds[at / s.w / TILE * across + at % s.w / TILE].to_u64()
+            let m = next_part(n)
+            let (code, _, _) = prefix_of(m)
+            p.counts[kind][(256 + code) & 2047] += 1
+            p.counts[kind][FAR_AT + LEFT] += 1
+            at += m
+            n -= m
+        }
+    }
+}
+
+/// Counts the pixels from x to `end` of a row, tile by tile, and turns them into tokens. A run leaves the cache as it was, for it
+/// repeats the last pixel.
+@overflow(wrap)
+priv fn count_row(mut rest: [u8], mut clear: [u8], row: u64, x: u64, end: u64, kinds: [u8], alpha: bool, mut cache: [u32; 64], mut counts: [[u32; 2048]]) {
+    let x = x
+    while x < end {
+        let to = std.num.min((x | (TILE - 1)) + 1, end)
+        let kind = kinds[x / TILE].to_u64()
+        if alpha { count_tile(mut rest, mut clear, row, x, to, true, mut cache, mut counts[kind]) } else { count_tile(mut rest, mut clear, row, x, to, false, mut cache, mut counts[kind]) }
+        x = to
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn count_tile(mut rest: [u8], mut clear: [u8], row: u64, x: u64, to: u64, alpha: bool, mut cache: [u32; 64], mut counts: [u32; 2048]) {
+    let x = x
+    while x < to {
+        let px = std.bytes.load_u32_le(rest, row + x * 4)
+        let slot = cache_slot(px, CACHE_BITS) & 63
+        let m: u64 = 0 - (if cache[slot] == px { 1u64 } else { 0 })
+        cache[slot] = px
+        let v = px.to_u64()
+        let g = pick(m, 280 + slot, (v >> 8) & 255)
+        let r = pick(m, 256, (v >> 16) & 255)
+        let b = pick(m, 256, v & 255)
+        // Counts of what is not written go to places that turn, so that none waits for the one before.
+        counts[g & 2047] += 1
+        counts[(RED_AT + r + (m & (x & 15))) & 2047] += 1
+        counts[(BLUE_AT + b + (m & (x & 15))) & 2047] += 1
+        std.bytes.store_u32_le_slice(mut rest, row + x * 4, (g | (r << 10) | (b << 19)).to_u32())
+        if alpha {
+            let a = pick(m, 256, v >> 24)
+            counts[(ALPHA_AT + a) & 2047] += 1
+            std.bytes.store_u16_le_slice(mut clear, row / 2 + x * 2, a.to_u16())
+        }
+        x += 1
+    }
+}
+
+/// `a` where `m` is all ones and `b` where it is zero. An `if` became a jump here.
+@inline(always)
+@overflow(wrap)
+priv fn pick(m: u64, a: u64, b: u64) -> u64 { b ^ ((a ^ b) & m) }
+
+/// The most bytes that a part can take, with some room for writes that are longer than what they add.
+pub fn part_room(s: Shape) -> u64 { PART * s.w * MOST / 8 * 4 + 64 }
+
+/// Writes the part with the codes of all groups, code << 8 | bits.
+@overflow(wrap)
+pub fn Part.write(p: Part, s: Shape, codes: [[u32; 2048]], mut bits: BitWriter, mut out: [u8]) {
+    let across = (s.w + TILE - 1) / TILE
+    let wide = across * TILE * 4
+    let total = (p.y1 - p.y0) * s.w
+    let b = bits
+    let at: u64 = 0
+    for i in 0..p.runs.len() + 1 {
+        let (to, n) = if i < p.runs.len() { (p.runs[i] >> 32, p.runs[i] & 0xffff_ffff) } else { (total, 0u64) }
+        while at < to {
+            let (y, x) = (at / s.w, at % s.w)
+            let end = std.num.min(x + (to - at), s.w)
+            write_row(p.rest, p.clear, s.colours == .Rgba, y * wide, x, end, p.kinds.view_of()[y / TILE * across..(y / TILE + 1) * across], codes, mut b, mut out)
+            at += end - x
+        }
+        if n == 0 { break }
+        while n > 0 {
+            let kind = p.kinds[at / s.w / TILE * across + at % s.w / TILE].to_u64()
+            let m = next_part(n)
+            let (code, e, extra) = prefix_of(m)
+            let c = codes[kind][(256 + code) & 2047].to_u64()
+            let far = codes[kind][FAR_AT + LEFT].to_u64()
+            let len = c & 255
+            b.put(mut out, (c >> 8) | (extra << len) | ((far >> 8) << (len + e)), len + e + (far & 255))
+            at += m
+            n -= m
+        }
+    }
+    bits = b
+}
+
+pub fn Part.write_apart(mut p: Part, s: Shape, codes: [[u32; 2048]]) {
+    if p.out.len() < part_room(s) { p.out = Vec.zeroed_u8(part_room(s)) }
+    let b = BitWriter { at: 0, acc: 0, used: 0 }
+    let out = std.mem.take(mut p.out)
+    p.write(s, codes, mut b, mut out)
+    p.out = move out
+    p.bits = b
+}
+
+@overflow(wrap)
+priv fn write_row(rest: [u8], clear: [u8], alpha: bool, row: u64, x: u64, end: u64, kinds: [u8], codes: [[u32; 2048]], mut bits: BitWriter, mut out: [u8]) {
+    let x = x
+    let b = bits
+    while x < end {
+        let to = std.num.min((x | (TILE - 1)) + 1, end)
+        let kind = kinds[x / TILE].to_u64()
+        if alpha { write_clear(rest, clear, row, x, to, codes[kind], mut b, mut out) } else { write_tile(rest, row, x, to, codes[kind], mut b, mut out) }
+        x = to
+    }
+    bits = b
+}
+
+/// The codes of a token joined, and in the low byte of the second number how many bits they are. A code is an entry's upper 24
+/// bits and its length the lowest 8, and shifts look at the lowest 6 only.
+@inline(always)
+@overflow(wrap)
+priv fn joined(codes: [u32; 2048], t: u64) -> (u64, u64) {
+    let g = codes[t & 1023].to_u64()
+    let r = codes[RED_AT + ((t >> 10) & 511)].to_u64()
+    let b = codes[(BLUE_AT + (t >> 19)) & 2047].to_u64()
+    ((g >> 8) | ((r >> 8) << g) | ((b >> 8) << (g + r)), g + r + b)
+}
+
+/// Two pixels go into one write if they fit, which they nearly always do.
+@inline(always)
+@overflow(wrap)
+priv fn write_tile(rest: [u8], row: u64, x: u64, to: u64, codes: [u32; 2048], mut b: BitWriter, mut out: [u8]) {
+    let x = x
+    while x + 2 <= to {
+        let two = std.bytes.load_u64_le(rest, row + x * 4)
+        let (v, n) = joined(codes, two & 0xffff_ffff)
+        let (w, m) = joined(codes, two >> 32)
+        if ((n + m) & 255) <= 56 { b.put(mut out, v | (w << n), (n + m) & 255) } else {
+            b.put(mut out, v, n & 255)
+            b.put(mut out, w, m & 255)
+        }
+        x += 2
+    }
+    if x < to {
+        let (v, n) = joined(codes, std.bytes.load_u32_le(rest, row + x * 4).to_u64())
+        b.put(mut out, v, n & 255)
+    }
+}
+
+/// The same with alpha.
+@inline(always)
+@overflow(wrap)
+priv fn write_clear(rest: [u8], clear: [u8], row: u64, x: u64, to: u64, codes: [u32; 2048], mut b: BitWriter, mut out: [u8]) {
+    for i in x..to {
+        let (v, n) = joined(codes, std.bytes.load_u32_le(rest, row + i * 4).to_u64())
+        let a = codes[(ALPHA_AT + std.bytes.load_u16_le(clear, row / 2 + i * 2).to_u64()) & 2047].to_u64()
+        b.put(mut out, v | ((a >> 8) << n), (n + a) & 255)
+    }
+}

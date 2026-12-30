@@ -1,0 +1,93 @@
+8bedea7a1b418c8ddce7d86027e9c41306ddda5a32212e98a916fa97b70013eb    621815  input a.mkv
+d91d114bb6401349e09864be016ad6a50a5987440c5b3ce7fcf89a752e6a5e8d    614588  input a.mp4
+99c9b885fb77083f7e9a86cbfc86533e73d83a68d16bacaee34d3bb1910cca24    258791  input b.mp4
+e6958c4e16b977764bff858a8e656803dfac339834cf6d5e2c211197865eccb6   5760044  input bursts.wav
+5ed6488022d4e2ae0317d8b81ce2ee4fb67670c93b00dfc3e87966bde4e5c780   1296000  input f.rgb
+5e2e056575bf1853a4d41292d7f073bb9858fbb6f9c48eee1703ffa9c8c942fe   3840044  input float.wav
+823b7b70753491e3c8e3ce52d55318f2d449cef90399c9e9e38b1bca0594b310   3840044  input quiet.wav
+340a3119471d2dda60f3dc3b64868012a493753095213d1acb464a2f44d89728     98057  exit 0, printed by: bbmp4 probe a.mp4 --packets
+b06c43f8ec83309cf10f68ca469d5c3d3569eefa23697f238737380fff73b095        26  exit 0, printed by: bbmp4 cut a.mp4 --from 2.5 --to 7.25 -o cut.mp4
+c0bb835f1e5b67bece31fe21d709bd5409e5dbe83835f98f828f64136a6777b5    284423  cut.mp4
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbmp4 audio a.mp4 -o sound.m4a
+e0b41be80a8b418399d4aa54aaeb7722d1a970e090ff6c4b308b38766629de63      5755  sound.m4a
+e1575e10af98de2aef899c376c85e56cb7879555179fb8cd3a4929c3bccb6582        25  exit 0, printed by: bbmp4 join a.mp4 b.mp4 -o join.mp4
+a8729e9c575fbe60608fa1a57613d576c8a3bc7233e6ace6f554fca8f965f345    869233  join.mp4
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbmp4 pack a.mp4 -o pack.mp4
+b7f3c3f42cde6dd08df8134e42a94eb043e825b243d8d4bc60fac39b45394def    614588  pack.mp4
+dc12f5b5a5cadeb397a09d9eac9f8c90625b1e5aaf6482138ad58ca7dcdc183e     98549  exit 0, printed by: bbmkv probe a.mkv --packets
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbmkv mp4 a.mkv -o from_mkv.mp4
+b8ac5e0315d0b22f38f1e6ba0c4d1afc575cfe6afb5555d6d5d92e069b9a6310    615802  from_mkv.mp4
+af22d4fa6eec6a7908636b250963273b4b64356cb768cfe442453bfd393e3a42        21  exit 0, printed by: bbhls make a.mp4 --seconds 4 --ts -o ts
+2eb6a74bc24dadf187e153857db3d7b1e5164a8e171adb98f608d941096f2f38       231  ts/index.m3u8
+005beedeb6a7d92d16a8c939cee04894303dcc2d435daded3b10cd699b102710    222592  ts/seg00000.ts
+1a24f39450f2ed2ffe249ce9069d18c26b66eb82e41c278f0ae4f4ceb0253a0b    222968  ts/seg00001.ts
+4ca280d7a05d59ae2fd939fc9b27d13f9c78d3f1b68a8fe569f106a6b5c5d32a    225224  ts/seg00002.ts
+2a14f4cab91f114a2f21161accae201c7c7f010125d239c4d3201dc8c8e9401b         9  exit 0, printed by: bbhls mp4 ts/index.m3u8 -o from_ts.mp4
+f0eb9c2309ea22864c57a368fae94639751931d4339b4a8637af343ecf543667    614736  from_ts.mp4
+af22d4fa6eec6a7908636b250963273b4b64356cb768cfe442453bfd393e3a42        21  exit 0, printed by: bbhls make a.mp4 --seconds 4 --fmp4 -o fmp4
+8bc1db625cd3e68ed37d7ac04090c1e628d220f1e196b7d1d923f2601aa92241       260  fmp4/index.m3u8
+af80564d55ece91ef6fc9735683e803858b3a506c9c5e2b77e75ccfa54a7957b      1063  fmp4/init.mp4
+c3c714a8887ca6127268f4e73bb915d9b5900aff4d9f6894593e3394d83d4642    204017  fmp4/seg00000.m4s
+70fa4217b663ed31fb991dd9c7be262440d2698492460964c488851898aa0a02    204380  fmp4/seg00001.m4s
+7566d636cebcadd78beb55b1647f198a9d49150358e9056adcd223f48cc82ee5    206705  fmp4/seg00002.m4s
+2a14f4cab91f114a2f21161accae201c7c7f010125d239c4d3201dc8c8e9401b         9  exit 0, printed by: bbhls mp4 fmp4/index.m3u8 -o from_fmp4.mp4
+5a2426288114772a593477bd54eb2c5611460eef0d240670f0f3528d7851b4e9    612309  from_fmp4.mp4
+c1dc53403e077432f051aa8133eeecd68a1783d9c873d0e974f1a96cc3fb5488    670784  input a.ts, the segments of ts in one file
+27c4d248684ad3d632ed05adbc58a99088179263abac75b466857ab39788d7bf     99819  exit 0, printed by: bbhls probe a.ts --packets
+2a14f4cab91f114a2f21161accae201c7c7f010125d239c4d3201dc8c8e9401b         9  exit 0, printed by: bbhls mp4 a.ts -o from_one_ts.mp4
+f0eb9c2309ea22864c57a368fae94639751931d4339b4a8637af343ecf543667    614736  from_one_ts.mp4
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither none --table clip -o none_clip.gif
+9091e60c3dce1cb8cba71a0afa8ef0ee2e1bba645db6d6076227b1a8c9426e4b    170979  none_clip.gif
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither none --table frame -o none_frame.gif
+c6248703ae24cd043de2be77b02d485d177b7641a936aeda94bac891757b6128    249945  none_frame.gif
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither ordered --table clip -o ordered_clip.gif
+fc4632090ef2feedeef3ab37763af768097dd58e65f7c454ef33db1698918038    171640  ordered_clip.gif
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither ordered --table frame -o ordered_frame.gif
+d16771b702c37c22c5a85c7eb7ff170e3d32d61c65cd7b9dd0d070dbe291e2cb    271548  ordered_frame.gif
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither diffusion --table clip -o diffusion_clip.gif
+64b0477a0a6631c1ae6d07f9ceac5e840091220f2b7d5a52a40ecb70e6e580e7    181500  diffusion_clip.gif
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855         0  exit 0, printed by: bbgif make --size 160x90 --fps 12 --in f.rgb --dither diffusion --table frame -o diffusion_frame.gif
+fba603e86e2ad7b6f179131fabdcc37eab487b6f3f2803059b3e1c30e3b18081    239136  diffusion_frame.gif
+d4d8b60f94289db0e59aec23a8d493c5299cefc37559a150fcf683a7a435aed6       158  exit 0, printed by: bbloud measure quiet.wav
+3b5122fb5c421e258d507205f5c9d8279ad632844d69eb963434ed0b7a816417       356  exit 0, printed by: bbloud level --to -16 --peak -1.5 quiet.wav -o quiet_level.wav
+53f521d5c915fbfa79b5588d5af614c3a08dd9a6b7f035081ccdc8f9c8136c35   3840044  quiet_level.wav
+cbf776aa6d0f5fa8d652a0136c9f0227afad17849bcc4e614942d7fefda1398a       156  exit 0, printed by: bbloud measure bursts.wav
+ca8ed7c2fc970572615889af0ad6cb37120657051e9b5c7c32c9eed853419a6f       367  exit 0, printed by: bbloud level --to -16 --peak -1.5 bursts.wav -o bursts_level.wav
+bbcb8d4ce8cf05ff998112c996c271851cde90141abb38a18e5dca6d3a7aef5a   5760044  bursts_level.wav
+66cc33ba2b31922e57bc73ff418ef500ff417b0f57f6635b4d56b79c6ab41046       155  exit 0, printed by: bbloud measure float.wav
+16a20a62acbbadfd98bc787ef0d0f3092e7a12d9e90117f77005845f7af2f0bd       365  exit 0, printed by: bbloud level --to -16 --peak -1.5 float.wav -o float_level.wav
+e8f13518090c48062dc84780d8119286a3f53a339876fa818ef1ffdbbf022c44   3840056  float_level.wav
+5f16d48cfca8c4cbcfab1f066fe3659f0f6c4f7517047fa8c98a0d1cfc7d680a       358  exit 0, printed by: bbloud level --to -23 --peak -1.5 quiet.wav -o quiet_gain.wav
+9fca6a7f76351372db0d47392d8c28ef4375a58bc0b1d674d1edc0fad90db7d1   3840044  quiet_gain.wav
+3b8658c6f955d4a846aa294f16c5ffb4d02f22ba651dee29ceaaafced9c23f6e       112  exit 0, printed by: bbmp3 encode quiet.wav --bitrate 128 -o quiet_128.mp3
+a06493655c6be7e64a619b7ebf8ec51cdddab90a0ddf70332be0da73150564dc    321024  quiet_128.mp3
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode quiet_128.mp3 --format s16 -o quiet_128_s16.wav
+d3e7070274b331d00913792077f44f450fc70a2d5444d637e2255fd1ceba099a   3840044  quiet_128_s16.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode quiet_128.mp3 --format s24 -o quiet_128_s24.wav
+7b704ac9d05ad8582cf61dad1b2c017d52a0b49620f4d7071e2765a28a70cb88   5760044  quiet_128_s24.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode quiet_128.mp3 --format f32 -o quiet_128_f32.wav
+93d2c193fe697ecd20e7294625ce240ef5f90d42457b9f63d33d2ee86a990ee6   7680056  quiet_128_f32.wav
+6b403c30023158244adf17298b01498567542edc514afe2769a30be7c2a8cf98       112  exit 0, printed by: bbmp3 encode bursts.wav --bitrate 128 -o bursts_128.mp3
+b2f741c62b947874b28106d9e0710a20c98c9feb4eaba5f0f2bc2b0f224a30bd    321024  bursts_128.mp3
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_128.mp3 --format s16 -o bursts_128_s16.wav
+17ac8c16c7e03e0ab7c32d97fcf82994b13c7ad1e2d2eae3bb251775bab47634   3840044  bursts_128_s16.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_128.mp3 --format s24 -o bursts_128_s24.wav
+0b738189cf41d04827e06b64dbc71e354ca37c6a429eb61aa5c750f20c77e148   5760044  bursts_128_s24.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_128.mp3 --format f32 -o bursts_128_f32.wav
+fede70449daa1e5ec2fc501f2a6362139db53ac6da5592b0708dd1df7dcecd06   7680056  bursts_128_f32.wav
+ff93675c5e74eca9d83144f3344a4db46ad1b687d602fe125b05c195d6528682       113  exit 0, printed by: bbmp3 encode bursts.wav --bitrate 320 -o bursts_320.mp3
+176e30c463265a6c1189f29a24d7791c8c788cd4e1b21e0e2ab0bc963cc8bc66    802560  bursts_320.mp3
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_320.mp3 --format s16 -o bursts_320_s16.wav
+47aa79e376fef1e0115897aecba68899a05518c52169786e8e15162c720646de   3840044  bursts_320_s16.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_320.mp3 --format s24 -o bursts_320_s24.wav
+6eea67441da997a3a3dcdb43d0c60fe769de3f0d241d953b9ee50a052dad9804   5760044  bursts_320_s24.wav
+1827375598c9468af0037fa82ad656d256870c6753767b292d9f49d24f20af75       130  exit 0, printed by: bbmp3 decode bursts_320.mp3 --format f32 -o bursts_320_f32.wav
+3a6529f5d86a1a102aec879ce00776059a71ab321c6ff25f632577fbc0d9aebc   7680056  bursts_320_f32.wav
+e732ae40e77e2e4ae8d7c0b2cac625e36a5df44be76beedbc3d0d74e518097c7       112  exit 0, printed by: bbmp3 encode float.wav --bitrate 192 -o float_192.mp3
+14751f0267d97aa10663e0d73ac90e92c63ad0d0490da42db13e280eeda83961    241344  float_192.mp3
+505e859af4b81c0b9a467f8ceb14bbf3fff417b35be1a78c3923d148ce05f671       130  exit 0, printed by: bbmp3 decode float_192.mp3 --format s16 -o float_192_s16.wav
+a6e60f69afcc95b30fcdcd9642cf8ee8d6b48faf0dcb9dd9754bbc24bd4ae880   1920044  float_192_s16.wav
+505e859af4b81c0b9a467f8ceb14bbf3fff417b35be1a78c3923d148ce05f671       130  exit 0, printed by: bbmp3 decode float_192.mp3 --format s24 -o float_192_s24.wav
+1fe7852fd17300eec7805d4ec8af510082eed827f800f3bb652a7d221b48ad90   2880044  float_192_s24.wav
+505e859af4b81c0b9a467f8ceb14bbf3fff417b35be1a78c3923d148ce05f671       130  exit 0, printed by: bbmp3 decode float_192.mp3 --format f32 -o float_192_f32.wav
+3318069284aa0b914622380a2ba04280d0041d3d5ac138b9cb321a7386b0c7e6   3840056  float_192_f32.wav

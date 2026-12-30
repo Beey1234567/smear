@@ -1,0 +1,45 @@
+smear: the command line of ffmpeg, with faster parts where there are some
+
+    smear [everything that ffmpeg takes]
+
+What this program can do well it does itself; every other command goes to the installed ffmpeg, unchanged, with the same input, output and exit status.
+If one option, filter, codec or property of the input is not known to be handled right, the whole command goes to ffmpeg. No option is ignored.
+
+Done here, as far as the input is of a common kind (docs/dropin.md has the whole list):
+
+    copying, cutting and joining MP4 and MOV        -c copy, -ss, -t, -to, -map, -an, -vn, -f concat
+    MKV, WebM, TS and HLS to MP4                    -c copy
+    merging video and audio into WebM or MKV        -c copy -map 0:v:0 -map 1:a:0
+    two-track MP4 to MKV                            -c copy
+    MP4 to HLS                                      -c copy -hls_time 6 -hls_playlist_type vod
+    sound out of MP4, MP3, FLAC, Opus and WAV       to WAV, FLAC, raw samples, AAC; -ar, -ac, -ss, -t, -af volume=..., -af volumedetect
+    pictures out of H.264, HEVC and VP9 films       to PNG and JPEG; -ss, -frames:v, -vf fps=...,scale=...
+    GIF out of H.264 and HEVC films                 -vf fps=...,scale=..., with or without palettegen and paletteuse
+    raw video out of HEVC films                     -f rawvideo, -pix_fmt rgb24, -f yuv4mpegpipe
+    PNG, JPEG and WebP                              into each other, also smaller
+    subtitles: SRT and WebVTT                       into each other and ASS, out of films, and into MP4 with -c:s mov_text
+    films, sound and playlists on servers           -i http://... or https://..., for all but subtitles; live playlists with -c copy
+    one picture of an X11 screen                    -f x11grab -i :0 -frames:v 1
+
+Under the name ffprobe or smear-probe, as through a link, this program takes the command line of ffprobe (docs/ffprobe.md):
+
+    streams, format, chapters and packets              -show_streams, -show_format, -show_chapters, -show_packets, -show_entries, -count_packets, -select_streams
+    of MP4, MOV, Matroska, WebM, WAV, FLAC, MP3, Opus  -of default, json, csv, flat, compact, ini and xml
+
+What is written is what ffprobe 6.1 writes. If another version is installed, that one does all of it.
+
+For addresses with https a second program, smear-tls, has to lie beside this one, and the system has to have OpenSSL 3. Without them ffmpeg does it.
+
+Variables:
+
+    SMEAR_SAY=1           tells on standard error who does the job, and if it is ffmpeg, why. The option -smear_say does the same.
+    SMEAR_USE=best        the usual: what is measured to be faster and as good is done here
+    SMEAR_USE=ours        everything that can be done here is done here, for example MP3 and Opus files
+    SMEAR_USE=ffmpeg      everything goes to ffmpeg
+    SMEAR_FFMPEG=/PATH    the ffmpeg to use; without it the first one in the path that is not this program
+    SMEAR_FFPROBE=/PATH   the same for ffprobe
+
+Without an ffmpeg this program still does its own jobs, and says what is missing for the others.
+
+Different from ffmpeg: a job that is stopped with Ctrl-C leaves no file instead of a shorter one (a live recording is kept), and keys such as q are not read.
+The description of input and output on standard error has the form of ffmpeg 6.1, whatever version is installed.

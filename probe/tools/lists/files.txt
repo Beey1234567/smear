@@ -1,0 +1,7 @@
+# On every kind of file.
+-v error -show_format -show_streams {}
+-v quiet -print_format json -show_format -show_streams {}
+-v error -show_packets -of compact {}
+-v error -count_packets -show_streams -show_chapters -of flat {}
+-hide_banner {}
+-v error -show_entries stream=codec_name,width,height,r_frame_rate,avg_frame_rate:format=duration -of csv=p=0 {}

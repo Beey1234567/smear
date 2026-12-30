@@ -1,0 +1,228 @@
+/// The threads that encode, and what they are given to do.
+namespace vp9enc
+
+/// One picture to encode, with all that it needs. Its references are finished.
+pub struct Job {
+    id: u64
+    head: Head
+    effort: Effort
+    now: std.sync.Shared<Picture>
+    refs: Refs
+    /// The reference whose probabilities it counts with; none for those of the format.
+    like: Option<u64>
+    lambda: f64
+    level: u64
+    /// Whether other pictures refer to it.
+    used: bool
+    /// Which references are pictures of their own, as bits, and vectors to begin with for each, one for each block of 32x32.
+    distinct: u64
+    coarse: [Vec<u32>; 3]
+    /// What bits cost in each superblock against the picture's price, or nothing.
+    weights: Vec<f64>
+}
+
+/// An encoded picture, before it is written.
+pub struct Sheet {
+    id: u64
+    picture: std.sync.Shared<Picture>
+    tiles: Vec<Vec<u32>>
+}
+
+/// What the blocks of picture `now` were found to come from in picture `from`: vectors, and what is left, see [[small_search]].
+pub struct Seen { now: u64, from: u64, v: Vec<u32>, costs: Vec<u32> }
+
+/// A picture of the source whose samples are taken, and what its blocks cost by themselves.
+pub struct Ready { number: u64, picture: Picture, inside: Vec<u32> }
+
+/// Two pictures to compare.
+pub struct Pair { now: u64, from: u64, a: std.sync.Shared<Picture>, b: std.sync.Shared<Picture> }
+
+/// Something to do.
+pub enum Work {
+    Encode(Job)
+    Prepare(Ready)
+    Search(Pair)
+}
+
+/// What came of it.
+pub enum Outcome {
+    Coded(Sheet)
+    Prepared(Ready)
+    Found(Seen)
+}
+
+/// What the threads share.
+pub struct Crew {
+    priv jobs: std.sync.Channel<Work>
+    priv done: std.sync.Channel<Outcome>
+    /// Memory for pictures to use again.
+    priv spare: std.sync.Mutex<Vec<Picture>>
+}
+
+pub fn Crew.new() -> Crew { Crew { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), spare: std.sync.Mutex.new([]) } }
+
+/// Memory for a picture, used or new.
+pub fn Crew.picture(c: Crew, size: Size, for_what: Use) -> Picture {
+    let old = c.spare.with { mut l => if l.find_index({ p => p.for_what == for_what && p.size == size }) is .Some(i) { (try l.swap_remove(i)).ok() } else { Option<Picture>.None } }
+    if move old is .Some(p) { return move p }
+    Picture.new(size, for_what)
+}
+
+/// Gives a share of a picture back.
+pub fn Crew.drop_picture(c: Crew, move h: std.sync.Shared<Picture>) {
+    h.release_with { move p => c.spare.with { mut l => l.push(move p) } }
+}
+
+pub fn Crew.drop_refs(c: Crew, move r: Refs) {
+    let Refs { list } = move r
+    list.drain_with { move h => c.drop_picture(move h) }
+}
+
+pub fn Crew.drop_job(c: Crew, move j: Job) {
+    let Job { now, refs, .. } = move j
+    c.drop_picture(move now)
+    c.drop_refs(move refs)
+}
+
+pub fn Crew.drop_coded(c: Crew, move d: Sheet) {
+    let Sheet { picture, .. } = move d
+    c.drop_picture(move picture)
+}
+
+pub fn Crew.drop_work(c: Crew, move x: Work) {
+    match move x {
+        .Encode(j) => c.drop_job(move j),
+        .Prepare(r) => c.give_plain(move r),
+        .Search(p) => c.drop_pair(move p),
+    }
+}
+
+pub fn Crew.drop_outcome(c: Crew, move x: Outcome) {
+    match move x {
+        .Coded(d) => c.drop_coded(move d),
+        .Prepared(r) => c.give_plain(move r),
+        .Found(_) => ()
+    }
+}
+
+priv fn Crew.give_plain(c: Crew, move r: Ready) {
+    let Ready { picture, .. } = move r
+    c.spare.with { mut l => l.push(move picture) }
+}
+
+priv fn Crew.drop_pair(c: Crew, move p: Pair) {
+    let Pair { a, b, .. } = move p
+    c.drop_picture(move a)
+    c.drop_picture(move b)
+}
+
+/// Works until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew, size: Size) {
+    let w = Worker.new(size)
+    while (try c.jobs.recv()).ok() is .Some(j) {
+        match c.done.send(c.do_one(mut w, move j)) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => c.drop_outcome(move item),
+            .Err(.Closed { item }) => c.drop_outcome(move item),
+        }
+    }
+}
+
+/// Hands work to the threads.
+pub fn Crew.send(c: Crew, move x: Work) {
+    match c.jobs.send(move x) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => c.drop_work(move item),
+        .Err(.Closed { item }) => c.drop_work(move item),
+    }
+}
+
+/// Does one piece of work.
+pub fn Crew.do_one(c: Crew, mut w: Worker, move x: Work) -> Outcome {
+    match move x {
+        .Encode(j) => .Coded(c.run(mut w, move j)),
+        .Prepare(r) => .Prepared(prepared(move r)),
+        .Search(p) => {
+            let costs: Vec<u32> = []
+            let v = p.a.with { a => p.b.with { b => small_search(w.size, a, b, mut costs) } }
+            let (now, from) = (p.now, p.from)
+            c.drop_pair(move p)
+            .Found(Seen { now, from, v: move v, costs: move costs })
+        }
+    }
+}
+
+/// Makes everything of a picture of the source that is needed besides its samples.
+priv fn prepared(move r: Ready) -> Ready {
+    r.picture.extend()
+    r.picture.shrink()
+    r.inside = small_inside(r.picture.size, r.picture)
+    move r
+}
+
+/// Encodes one picture.
+pub fn Crew.run(c: Crew, mut w: Worker, move j: Job) -> Sheet {
+    w.own = c.picture(w.size, if j.used { .Reference } else { .Shown })
+    let start = Odds.start()
+    let odds = if j.like is .Some(k) { j.refs.list[k].with { p => p.odds ?? start } } else { start }
+    if j.head.key { std.slice.fill(mut w.own.refs, 0) }
+    w.begin(j.head, j.effort, odds, j.lambda)
+    w.distinct = j.distinct
+    std.mem.swap(mut w.weights, mut j.weights)
+    for r in 0..3 { std.mem.swap(mut w.coarse[r], mut j.coarse[r]) }
+    let tiles = j.now.with { now => w.encode(now, j.refs) }
+    w.finish(j.level)
+    if j.used {
+        w.own.fill_halves(mut w.row)
+    }
+    // What a picture coded after this one can expect.
+    let t = Tally {}
+    for e in tiles { t.count(e) }
+    w.own.odds = .Some(adapted(odds, odds, t, j.head.key, true, true, true, true))
+    let id = j.id
+    c.drop_job(move j)
+    Sheet { id, picture: std.sync.Shared.new(std.mem.replace(mut w.own, Picture { size: w.size })), tiles: move tiles }
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what was handed in.
+pub fn Crew.stop(c: Crew) { c.jobs.close() }
+
+pub fn Crew.close(move c: Crew) {
+    c.jobs.close()
+    while c.jobs.try_recv().ok() is .Some(j) { c.drop_work(move j) }
+    while c.done.try_recv().ok() is .Some(d) { c.drop_outcome(move d) }
+    let Crew { jobs, done, spare } = move c
+    // Both are empty.
+    jobs.close_drain { move j => forget_work(move j) }
+    done.close_drain { move d => forget_outcome(move d) }
+    let _ = std.sync.Mutex.into_inner(move spare)
+}
+
+/// Gives back what a piece of work holds when there is no crew any more.
+priv fn forget_work(move x: Work) {
+    match move x {
+        .Encode(j) => {
+            let Job { now, refs, .. } = move j
+            let Refs { list } = move refs
+            now.release()
+            list.drain_with { move h => h.release() }
+        }
+        .Prepare(_) => ()
+        .Search(p) => {
+            let Pair { a, b, .. } = move p
+            a.release()
+            b.release()
+        }
+    }
+}
+
+priv fn forget_outcome(move x: Outcome) {
+    match move x {
+        .Coded(d) => {
+            let Sheet { picture, .. } = move d
+            picture.release()
+        }
+        .Prepared(_) => ()
+        .Found(_) => ()
+    }
+}

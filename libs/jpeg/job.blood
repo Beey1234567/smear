@@ -1,0 +1,410 @@
+/// Many pictures on all cores: raw ones to numbered JPEG files, and JPEG files to pixels.
+///
+/// Workers take the next picture from the input while they hold its lock, then make and write the file on their own, so at
+/// most one picture per worker is in memory. A few large pictures are cut into bands instead. Either way the bytes are the same.
+namespace jpeg
+
+/// The name of the files: the text before the number, how many digits it has at least, and the text after it. Without a number
+/// there can be one file only. (`frames.Name` is the same; that package is to use this one, so it cannot be asked.)
+pub struct Name { before: str, digits: Option<u64>, after: str }
+
+/// Reads a name such as "out/%05d.jpg". "%%" stands for a percent sign.
+pub fn Name.parse(s: str) -> Name fails { Bad } {
+    let parts: [str; 2] = ["", ""]
+    let digits: Option<u64> = .None
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' {
+            i += 1
+            continue
+        }
+        let side = if digits is .Some(_) { 1u64 } else { 0u64 }
+        parts[side].push(s[from..i])
+        i += 1
+        if i < b.len() && b[i] == '%' {
+            parts[side].push("%")
+            i += 1
+            from = i
+            continue
+        }
+        let n: u64 = 0
+        let zeros = i < b.len() && b[i] == '0'
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' && n < 100 {
+            n = n * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i >= b.len() || b[i] != 'd' || (n > 0 && !zeros) || n > 20 || digits is .Some(_) {
+            fail Bad { why: "the file name can have one number like %d or %05d in it, not '$s'" }
+        }
+        digits = .Some(n)
+        i += 1
+        from = i
+    }
+    let side = if digits is .Some(_) { 1u64 } else { 0u64 }
+    parts[side].push(s[from..b.len()])
+    Name { before: parts[0].clone(), digits, after: parts[1].clone() }
+}
+
+pub fn Name.at(n: Name, i: u64) -> str {
+    let s = n.before.clone()
+    if n.digits is .Some(least) {
+        let digits = "$i"
+        for _ in digits.len()..least { s.push("0") }
+        s.push(digits)
+    }
+    s.push(n.after)
+    s
+}
+
+/// Writes one file under another name first, so that no half of a file is ever found under its own.
+pub fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Bad } {
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $part: ${kind.message()}" } }
+    let wrote: Result<(), str> = try { .Ok(std.sys.Fs.write_all(fd, bytes)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    finish(move fd, part, path, move wrote)?
+}
+
+/// Closes a file and gives it its name, or removes it if something went wrong.
+pub fn finish(move fd: std.os.Fd, part: str, path: str, move wrote: Result<(), str>) needs { std.sys.Fs } fails { Bad } {
+    let closed: Result<(), str> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    let named: Result<(), str> = if wrote is .Ok(_) && closed is .Ok(_) {
+        try { .Ok(std.sys.Fs.rename(part, path)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot name $path: ${kind.message()}") }
+    } else { .Ok(()) }
+    for r in [wrote, closed, named] {
+        if r is .Err(why) {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(part)) ?? ()
+            fail Bad { why: why.clone() }
+        }
+    }
+}
+
+/// What was made.
+@derive(Copy)
+pub struct Report { pictures: u64, bytes: u64 }
+
+/// The input as the workers share it. A file has `all` pictures; from the standard input they come one after the other.
+priv struct Feed { piped: bool, next: u64, all: u64, ended: bool, trouble: Option<str> }
+
+/// Memory that all workers together may take, roughly.
+priv const MEMORY: u64 = 1073741824
+
+/// Workers for pictures of this size: all that were asked for, unless they would fill the memory. A worker holds its picture,
+/// if it comes from a pipe, and two bytes for each token; ten tokens for 64 samples are many, and 64 are the most.
+pub fn workers_for(threads: u64, s: Shape) -> u64 { std.num.clamp(MEMORY / (s.bytes() * 3 + 4194304), 1, std.num.max(threads, 1)) }
+
+/// Appends `count` bytes of a file from `at` on.
+priv fn read_part(fd: std.os.Fd, at: u64, count: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let end = into.len() + count
+    while into.len() < end {
+        let have = into.len()
+        if (std.sys.Fs.read_at(fd, at + count - (end - have), end - have, mut into) ?? 0) == 0 { return false }
+    }
+    true
+}
+
+/// The number of the next picture. If it comes from the standard input, it is read into `into`.
+priv fn Feed.take(mut f: Feed, size: u64, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } fails { std.sys.IoError, Bad } {
+    if f.ended { return .None }
+    if f.piped {
+        into.clear()
+        while into.len() < size { if std.sys.Stdio.read_in_max(mut into, size - into.len())? == 0 { break } }
+        if into.len() > 0 && into.len() < size { fail Bad { why: "the input ends in the middle of picture ${f.next + 1}: ${into.len()} of $size bytes are there" } }
+    }
+    if (f.piped && into.is_empty()) || (!f.piped && f.next == f.all) {
+        f.ended = true
+        return .None
+    }
+    f.next += 1
+    .Some(f.next - 1)
+}
+
+/// Makes a file of every picture in the file `input`, or of every one that comes from the standard input if that is nothing. The
+/// first file has the number `first`.
+pub fn encode_files(o: Options, input: Option<std.os.Fd>, name: Name, first: u64, threads: u64) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    o.check()?
+    let size = o.shape.bytes()
+    let single = name.digits is .None
+    let here: u64 = if input is .Some(fd) { std.sys.Fs.size(fd) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the input: ${kind.message()}" } } } else { 0 }
+    if input is .Some(fd) {
+        if here == 0 { fail Bad { why: "the input has no picture in it" } }
+        if here % size != 0 { fail Bad { why: "the input has $here bytes, which is not a whole number of pictures of $size bytes" } }
+        if single && here > size { fail Bad { why: "there are ${here / size} pictures, so the file name needs a number like %05d" } }
+        if o.restart > 0 && here / size < threads {
+            let map = std.sys.Fs.mmap_ro_fd(fd) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the input: ${kind.message()}" } }
+            defer std.ReadMap.close(move map) ?? ()
+            let r = Report { pictures: 0, bytes: 0 }
+            for i in 0..here / size {
+                let b = encode_wide(o, map.view_of()[i * size..(i + 1) * size], threads)
+                save(name.at(first + i), b)?
+                r.pictures += 1
+                r.bytes += b.len()
+            }
+            return r
+        }
+    }
+    let feed = std.sync.Mutex.new(Feed { piped: input is .None, next: 0, all: here / size, ended: false, trouble: .None })
+    let made = std.tasks.run_workers(workers_for(threads, o.shape)) { _ => worker(o, feed, input, name, first) }
+    let total = Report { pictures: 0, bytes: 0 }
+    for r in made {
+        total.pictures += r.pictures
+        total.bytes += r.bytes
+    }
+    if feed.into_inner().trouble is .Some(why) { fail Bad { why: why.clone() } }
+    if total.pictures == 0 { fail Bad { why: "the input has no picture in it" } }
+    total
+}
+
+/// Makes files until there are no more pictures, or something went wrong anywhere.
+priv fn worker(o: Options, feed: std.sync.Mutex<Feed>, input: Option<std.os.Fd>, name: Name, first: u64) -> Report needs { std.sys.Fs, std.sys.Stdio } {
+    let size = o.shape.bytes()
+    let m = Maker.new(o)
+    let buf = std.bytes.Bytes.new()
+    let r = Report { pictures: 0, bytes: 0 }
+    loop {
+        let taken = feed.with(|mut f: Feed| -> Option<u64> {
+            try { f.take(size, mut buf)? } catch {
+                Bad { why } => {
+                    f.stop(why)
+                    .None
+                }
+                std.sys.IoError { kind, .. } => {
+                    f.stop("cannot read the input: ${kind.message()}")
+                    .None
+                }
+            }
+        })
+        let .Some(i) = taken else { return r }
+        if i > 0 && name.digits is .None {
+            feed.with(|mut f: Feed| f.stop("there is more than one picture, so the file name needs a number like %05d"))
+            return r
+        }
+        let made: Option<[u8]> = if input is .Some(fd) {
+            m.make_from() { (at: u64, count: u64, mut b: std.bytes.Bytes) -> bool => read_part(fd, i * size + at, count, mut b) }
+        } else { .Some(m.make(buf)) }
+        let .Some(b) = made else {
+            feed.with(|mut f: Feed| f.stop("cannot read the input"))
+            return r
+        }
+        try {
+            save(name.at(first + i), b)?
+            r.pictures += 1
+            r.bytes += b.len()
+        } catch { Bad { why } => {
+            feed.with(|mut f: Feed| f.stop(why))
+            return r
+        } }
+    }
+}
+
+/// Keeps the first thing that went wrong and ends the input.
+priv fn Feed.stop(mut f: Feed, why: str) {
+    if f.trouble is .None { f.trouble = .Some(why.clone()) }
+    f.ended = true
+}
+
+/// How decoded pictures are written: PPM files for colour and PGM files for gray, or the bare samples of each component as they are in the file,
+/// one plane after the other, without enlarging and without filling up.
+@derive(Copy, Eq)
+pub enum Shown { Pixels, Planes }
+
+/// Where decoded pictures go: files in a folder, named like those they come from, or one file.
+pub enum Target { Folder { path: str }, File { path: str } }
+
+/// The name of the file for a picture: its own name with another ending.
+pub fn Target.name(t: Target, input: str, ending: str) -> str {
+    match t {
+        .File { path } => path.clone()
+        .Folder { path } => {
+            let from: u64 = 0
+            let to = input.len()
+            for i in 0..input.len() {
+                if input.byte(i) == '/' {
+                    from = i + 1
+                    to = input.len()
+                } else if input.byte(i) == '.' && i > from { to = i }
+            }
+            "$path/${input[from..to]}.$ending"
+        }
+    }
+}
+
+/// Bytes of a file that are written at once: they are still in the cache then.
+priv const PIECE: u64 = 262144
+
+/// Pictures that take more memory than this are read one at a time.
+priv const HEAVY: u64 = 134217728
+
+/// Decodes files. Each one is the work of one core; only if there are fewer files than threads, larger pictures with restart markers are
+/// divided. Returns what was made, and what went wrong with which file; other files are made all the same.
+pub fn decode_files(inputs: Vec<str>, target: Target, shown: Shown, threads: u64) -> (Report, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    if inputs.len() < threads && shown == .Pixels {
+        let total = Report { pictures: 0, bytes: 0 }
+        let wrong: Vec<str> = []
+        let others: Vec<str> = []
+        for input in inputs {
+            try {
+                if decode_divided(input, target, threads)? is .Some(n) {
+                    total.pictures += 1
+                    total.bytes += n
+                } else { others.push(input.clone()) }
+            } catch { Bad { why } => wrong.push("$input: $why") }
+        }
+        if !others.is_empty() {
+            let (r, w) = decode_each(others, target, shown, threads)
+            total.pictures += r.pictures
+            total.bytes += r.bytes
+            for x in w { wrong.push(x.clone()) }
+        }
+        return (total, move wrong)
+    }
+    decode_each(inputs, target, shown, threads)
+}
+
+/// Pictures with fewer pixels are not worth dividing.
+priv const DIVIDED_FROM: u64 = 1000000
+
+/// Decodes a file on several cores if it can be divided, and returns the size of the result.
+priv fn decode_divided(input: str, target: Target, threads: u64) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input)) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot be read: ${kind.message()}" } }
+    defer std.ReadMap.close(move map) ?? ()
+    let d = map.view_of()
+    let h = inspect(d)?
+    if h.progressive || h.restart == 0 || h.w * h.h < DIVIDED_FROM { return .None }
+    let p = Picture.open(d, false)?
+    if !p.divides() { return .None }
+    let starts = p.intervals(d)?
+    let gray = h.parts.len() == 1
+    let path = target.name(input, if gray { "pgm" } else { "ppm" })
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $part: ${kind.message()}" } }
+    let head = head_of(h)
+    let line = h.w * (if gray { 1 } else { 3 })
+    let parts = std.num.min(threads * 4, h.units_down)
+    let done = std.tasks.for_n_bounded(parts, threads) { i =>
+        let r: Result<(), str> = try {
+            let own = Picture.open(d, false)?
+            let (from, to) = (h.units_down * i / parts, h.units_down * (i + 1) / parts)
+            own.go(d, starts, from)
+            let end = own.edge(to)
+            let at = head.len() + own.edge(from) * line
+            let out = Output.new()
+            while own.y < end {
+                let _ = own.rows(d, mut out)?
+                if out.used >= PIECE || own.y == end {
+                    write_there(fd, at, out.view())?
+                    at += out.used
+                    out.used = 0
+                }
+            }
+            .Ok(())
+        } catch {
+            Bad { why } => .Err(why)
+            std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}")
+        }
+        r
+    }
+    let wrote: Result<(), str> = try {
+        write_there(fd, 0, std.bytes.of_str(head))?
+        .Ok(())
+    } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    for r in done { if r is .Err(why) { if wrote is .Ok(_) { wrote = .Err(why.clone()) } } }
+    finish(move fd, part, path, move wrote)?
+    .Some(head.len() + line * h.h)
+}
+
+priv fn write_there(fd: std.os.Fd, at: u64, b: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    while n < b.len() { n += std.sys.Fs.write_at(fd, at + n, b[n..b.len()])? }
+}
+
+/// The first lines of a PPM or PGM file.
+priv fn head_of(h: Header) -> str { "${if h.parts.len() == 1 { "P5" } else { "P6" }}\n${h.w} ${h.h}\n255\n" }
+
+/// Decodes files, each on one core.
+priv fn decode_each(inputs: Vec<str>, target: Target, shown: Shown, threads: u64) -> (Report, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let next = std.sync.Atomic.new(0u64)
+    let heavy = std.sync.Mutex.new(())
+    let made = std.tasks.run_workers(std.num.clamp(inputs.len(), 1, std.num.max(threads, 1))) { _ =>
+        let r = Report { pictures: 0, bytes: 0 }
+        let wrong: Vec<(u64, str)> = []
+        let out = Output.new()
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= inputs.len() { break }
+            try {
+                r.bytes += decode_file(inputs[i], target, shown, heavy, mut out)?
+                r.pictures += 1
+            } catch { Bad { why } => wrong.push((i, "${inputs[i]}: $why")) }
+        }
+        (r, move wrong)
+    }
+    let total = Report { pictures: 0, bytes: 0 }
+    let wrong: Vec<(u64, str)> = []
+    for (r, w) in made {
+        total.pictures += r.pictures
+        total.bytes += r.bytes
+        for x in w { wrong.push((x.0, x.1.clone())) }
+    }
+    wrong.sort_by { (a: (u64, str), b: (u64, str)) -> Ordering => a.0.cmp(b.0) }
+    heavy.into_inner()
+    (total, [x.1.clone() for x in wrong])
+}
+
+/// Decodes one file and returns the size of the result.
+priv fn decode_file(input: str, target: Target, shown: Shown, heavy: std.sync.Mutex<()>, mut out: Output) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input)) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot be read: ${kind.message()}" } }
+    defer std.ReadMap.close(move map) ?? ()
+    let h = inspect(map.view_of())?
+    if h.memory(shown == .Pixels) > HEAVY {
+        let r: Result<u64, str> = heavy.with(|mut _x: ()| -> Result<u64, str> { try { .Ok(write_picture(map.view_of(), h, input, target, shown, mut out)?) } catch { Bad { why } => .Err(why) } })
+        match r {
+            .Ok(n) => n
+            .Err(why) => fail Bad { why: why.clone() }
+        }
+    } else { write_picture(map.view_of(), h, input, target, shown, mut out)? }
+}
+
+priv fn write_picture(d: [u8], h: Header, input: str, target: Target, shown: Shown, mut out: Output) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let p = Picture.open(d, shown == .Planes)?
+    let gray = h.parts.len() == 1
+    let path = target.name(input, if shown == .Planes { "yuv" } else if gray { "pgm" } else { "ppm" })
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $part: ${kind.message()}" } }
+    let wrote: Result<u64, str> = try { .Ok(write_rows(mut p, d, fd, shown, mut out)?) } catch {
+        Bad { why } => .Err(why)
+        std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}")
+    }
+    let n = if wrote is .Ok(n) { n } else { 0 }
+    finish(move fd, part, path, if wrote is .Err(why) { .Err(why.clone()) } else { .Ok(()) })?
+    n
+}
+
+priv fn write_rows(mut p: Picture, d: [u8], fd: std.os.Fd, shown: Shown, mut out: Output) -> u64 needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let n: u64 = 0
+    out.used = 0
+    if shown == .Planes {
+        for k in 0..p.h.parts.len() {
+            let row: u64 = 0
+            while row < p.h.parts[k].down {
+                p.plane(k, row, row + 8, mut out)
+                row += 8
+                std.sys.Fs.write_all(fd, out.view())?
+                n += out.used
+                out.used = 0
+            }
+        }
+        return n
+    }
+    out.push(std.bytes.of_str(head_of(p.h)))
+    while p.rows(d, mut out)? {
+        if out.used >= PIECE {
+            std.sys.Fs.write_all(fd, out.view())?
+            n += out.used
+            out.used = 0
+        }
+    }
+    std.sys.Fs.write_all(fd, out.view())?
+    n + out.used
+}

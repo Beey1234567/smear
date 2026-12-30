@@ -1,0 +1,189 @@
+/// Writes one FFV1 track into a Matroska file (RFC 9559, and RFC 9043, 4.3.4). Reading is the work of the package mkv.
+namespace ffv1
+
+/// Frames per second as a fraction.
+@derive(Copy)
+pub struct Rate { pub over: u64, pub under: u64 }
+
+pub struct Writer {
+    rate: Rate
+    /// The head of the file until it is written with the first frame.
+    head: Vec<u8> = []
+    /// Bytes written, and where the segment begins.
+    at: u64 = 0
+    segment: u64 = 0
+    /// Where the length of the segment, the place of the index and the length of the film stand.
+    index_field: u64 = 0
+    length_field: u64 = 0
+    frames: u64 = 0
+    /// The place of each cluster in the segment that the index names.
+    marks: Vec<(u64, u64)> = []
+}
+
+/// The number of an element, then a length of eight bytes.
+priv fn put_head(mut b: Vec<u8>, id: u64, size: u64) {
+    put_id(mut b, id)
+    b.push_u64_be(0x0100_0000_0000_0000 | size)
+}
+
+priv fn put_id(mut b: Vec<u8>, id: u64) {
+    let shift: u64 = 32
+    while shift > 0 {
+        shift -= 8
+        if id >> shift != 0 { b.push((id >> shift).to_u8()) }
+    }
+}
+
+/// An element with a short length.
+priv fn put(mut b: Vec<u8>, id: u64, body: [u8]) {
+    put_id(mut b, id)
+    let n = body.len()
+    if n < 127 { b.push(0x80 | n.to_u8()) } else { b.push_u32_be(0x1000_0000 | n.to_u32()) }
+    b.push_bytes(body)
+}
+
+priv fn put_uint(mut b: Vec<u8>, id: u64, v: u64) {
+    let d: Vec<u8> = []
+    let shift: u64 = 64
+    while shift > 8 && v >> (shift - 8) == 0 { shift -= 8 }
+    while shift > 0 {
+        shift -= 8
+        d.push((v >> shift).to_u8())
+    }
+    put(mut b, id, d)
+}
+
+/// A number of eight bytes that is filled in later; gives its place in `b`.
+priv fn put_later(mut b: Vec<u8>, id: u64) -> u64 {
+    put_id(mut b, id)
+    b.push(0x88)
+    let at = b.len()
+    b.push_u64_be(0)
+    at
+}
+
+/// Milliseconds from the start to frame `n`, rounded.
+fn Rate.time(r: Rate, n: u64) -> u64 {
+    // Whole seconds first, so that nothing overflows.
+    let part = n * r.under
+    part / r.over * 1000 + (part % r.over * 1000 + r.over / 2) / r.over
+}
+
+pub fn Writer.start(p: Picture, rate: Rate, settings: [u8]) -> Writer {
+    let w = Writer { rate }
+    let b: Vec<u8> = []
+    let e: Vec<u8> = []
+    put_uint(mut e, 0x4286, 1)
+    put_uint(mut e, 0x42F7, 1)
+    put_uint(mut e, 0x42F2, 4)
+    put_uint(mut e, 0x42F3, 8)
+    put(mut e, 0x4282, b"matroska")
+    put_uint(mut e, 0x4287, 4)
+    put_uint(mut e, 0x4285, 2)
+    put(mut b, 0x1A45DFA3, e)
+    put_id(mut b, 0x18538067)
+    // The length is not known yet: all ones.
+    b.push_u64_be(0x01FF_FFFF_FFFF_FFFF)
+    w.segment = b.len()
+
+    // Where to find what: information, tracks and the index.
+    let info: Vec<u8> = []
+    put_uint(mut info, 0x2AD7B1, 1_000_000)
+    put(mut info, 0x4D80, b"bbffv1")
+    put(mut info, 0x5741, b"bbffv1")
+    let length = put_later(mut info, 0x4489)
+    let track: Vec<u8> = []
+    put_uint(mut track, 0xD7, 1)
+    put_uint(mut track, 0x73C5, 1)
+    put_uint(mut track, 0x83, 1)
+    put_uint(mut track, 0x9C, 0)
+    put(mut track, 0x86, b"V_FFV1")
+    put_uint(mut track, 0x23E383, (1_000_000_000 * rate.under + rate.over / 2) / rate.over)
+    let video: Vec<u8> = []
+    put_uint(mut video, 0xB0, p.width)
+    put_uint(mut video, 0xBA, p.height)
+    put_uint(mut video, 0x9A, 2)
+    put(mut track, 0xE0, video)
+    put(mut track, 0x63A2, settings)
+    let entry: Vec<u8> = []
+    put(mut entry, 0xAE, track)
+
+    let places: [u64; 3] = [0; 3]
+    let seek: Vec<u8> = []
+    let ids: [u64; 3] = [0x1549A966, 0x1654AE6B, 0x1C53BB6B]
+    for i in 0..3u64 {
+        let one: Vec<u8> = []
+        let id: Vec<u8> = []
+        put_id(mut id, ids[i])
+        put(mut one, 0x53AB, id)
+        let at = put_later(mut one, 0x53AC)
+        put_id(mut seek, 0x4DBB)
+        seek.push(0x80 | one.len().to_u8())
+        places[i] = seek.len() + at
+        seek.push_bytes(one)
+    }
+    put(mut b, 0x114D9B74, seek)
+    let from = b.len() - seek.len()
+    let here = b.len() - w.segment
+    std.bytes.store_u64_be_slice(mut b, from + places[0], here)
+    put(mut b, 0x1549A966, info)
+    w.length_field = b.len() - info.len() + length
+    here = b.len() - w.segment
+    std.bytes.store_u64_be_slice(mut b, from + places[1], here)
+    put(mut b, 0x1654AE6B, entry)
+    w.index_field = from + places[2]
+    w.at = b.len()
+    w.head = move b
+    w
+}
+
+/// Writes the next frame as a cluster of its own.
+pub fn Writer.frame(mut w: Writer, fd: std.os.Fd, packet: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let time = w.rate.time(w.frames)
+    // The index names about one frame per second.
+    if w.marks.is_empty() || time >= w.marks[w.marks.len() - 1].0 + 1000 { w.marks.push((time, w.at - w.segment)) }
+    let inner: Vec<u8> = []
+    put_uint(mut inner, 0xE7, time)
+    put_id(mut inner, 0xA3)
+    inner.push_u64_be(0x0100_0000_0000_0000 | (packet.len() + 4))
+    // Track 1, no time difference, a key frame.
+    inner.push_u32_be(0x8100_0080)
+    let b = std.mem.replace(mut w.head, [])
+    let before = b.len()
+    put_head(mut b, 0x1F43B675, inner.len() + packet.len())
+    b.push_bytes(inner)
+    std.sys.Fs.write_all(fd, b)?
+    std.sys.Fs.write_all(fd, packet)?
+    w.at += b.len() - before + packet.len()
+    w.frames += 1
+}
+
+/// Writes the index and what was left open. `fd` must be a file, not a pipe.
+pub fn Writer.finish(w: Writer, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cues: Vec<u8> = []
+    for m in w.marks {
+        let place: Vec<u8> = []
+        put_uint(mut place, 0xF7, 1)
+        put_uint(mut place, 0xF1, m.1)
+        let point: Vec<u8> = []
+        put_uint(mut point, 0xB3, m.0)
+        put(mut point, 0xB7, place)
+        put(mut cues, 0xBB, point)
+    }
+    let b: Vec<u8> = []
+    put_head(mut b, 0x1C53BB6B, cues.len())
+    b.push_bytes(cues)
+    // Without any frame the head is still to be written.
+    std.sys.Fs.write_all(fd, w.head)?
+    std.sys.Fs.write_all(fd, b)?
+    let end = w.at + b.len()
+    put_at(fd, w.segment - 8, 0x0100_0000_0000_0000 | (end - w.segment))?
+    put_at(fd, w.index_field, w.at - w.segment)?
+    put_at(fd, w.length_field, std.f64.to_bits(w.rate.time(w.frames).to_f64()))?
+}
+
+priv fn put_at(fd: std.os.Fd, at: u64, v: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b: Vec<u8> = []
+    b.push_u64_be(v)
+    let _ = std.sys.Fs.write_at(fd, at, b)?
+}

@@ -1,0 +1,381 @@
+/// The work itself: pictures go from the decoder through the resizer into the encoder and on to the file, all in one process.
+///
+/// Three kinds of threads share the processors. Some decode whole pictures ([[h264.Crew.work]]). Some encode them, and whoever encodes a row of
+/// macroblocks first makes its samples from the rows of the decoded picture ([[Bench.give]]), so that resizing is no stage of its own and no resized
+/// picture ever lies in memory. The thread that began everything reads the input, hands pictures from the decoder to the encoder in the order
+/// in which they are shown, and writes finished ones and the sound to the file.
+///
+/// Memory stays bounded, because the decoder works only a few pictures ahead of those that were taken, the encoder takes only a few more than it
+/// has threads, and what is written leaves the memory.
+namespace convert
+
+/// What to make.
+pub struct Job {
+    pub width: u64
+    pub height: u64
+    /// The shape of a pixel, or 0 when nothing is told.
+    pub across: u64
+    pub down: u64
+    pub quality: u64
+    pub bitrate: Option<u64>
+    /// The most bytes that the whole file may have.
+    pub most: Option<u64> = .None
+    /// Whether every picture is decoded as the standard says. Else the edges of blocks stay unsmoothed in pictures that no other refers to, which
+    /// cannot be seen in the smaller picture: about 50 dB lie between both.
+    pub exact: bool = false
+    /// For a file that is kept: smaller, and slower.
+    pub final: bool = false
+    pub threads: u64
+}
+
+/// What came out.
+@derive(Copy)
+pub struct Made { pub pictures: u64 = 0, pub video: u64 = 0, pub size: u64 = 0, pub tries: u64 = 1 }
+
+/// The pictures that wait for the encoder, or are in it. Number i lies at place i % [[PLACES]].
+pub struct Bench {
+    places: Vec<std.sync.Mutex<Option<h264.Frame>>>
+    /// What the resizer keeps of the picture at each place.
+    tables: Vec<std.sync.Mutex<Table>>
+    /// One for each size that pictures of the input have; nearly always there is only one.
+    sizes: std.sync.Mutex<Vec<std.sync.Shared<Resizer>>>
+    to: (u64, u64)
+    siting: Siting
+}
+
+/// More than the encoder ever has at a time: it takes at most two more than its threads, which are at most [[MOST_THREADS]].
+priv const PLACES: u64 = 72
+pub const MOST_THREADS: u64 = 64
+/// So many sizes of pictures may one video have.
+priv const MOST_SIZES: u64 = 16
+
+pub fn Bench.new(to: (u64, u64), siting: Siting) -> Bench {
+    let places: Vec<std.sync.Mutex<Option<h264.Frame>>> = []
+    let tables: Vec<std.sync.Mutex<Table>> = []
+    for _ in 0..PLACES {
+        places.push(std.sync.Mutex.new(.None))
+        tables.push(std.sync.Mutex.new(Table {}))
+    }
+    Bench { places: move places, tables: move tables, sizes: std.sync.Mutex.new(Vec.new_linear()), to, siting }
+}
+
+pub fn Bench.close(move b: Bench, crew: h264.Crew) {
+    let Bench { places, sizes, tables, .. } = move b
+    places.drain_with { move m =>
+        let old = std.sync.Mutex.into_inner(move m)
+        if move old is .Some(f) { crew.give_back(move f) }
+    }
+    std.sync.Mutex.into_inner(move sizes).drain_with { move z => z.release() }
+    tables.drain_with { move m => let _ = std.sync.Mutex.into_inner(move m) }
+}
+
+/// Makes sure that there is a [[Resizer]] for pictures of this size, before others ask for it.
+pub fn Bench.know(b: Bench, width: u64, height: u64) fails { Bad } {
+    check_shrink((width, height), b.to)?
+    let full = b.sizes.with { mut l =>
+        for z in l { if z.with({ x => x.from.0 == width && x.from.1 == height }) { return false } }
+        if l.len() == MOST_SIZES { return true }
+        l.push_linear(std.sync.Shared.new(Resizer.new((width, height), b.to, b.siting)))
+        false
+    }
+    if full { fail bad("the video changes its size more than $MOST_SIZES times") }
+}
+
+/// Refuses what [[Resizer.new]] cannot do.
+pub fn check_shrink(from: (u64, u64), to: (u64, u64)) fails { Bad } {
+    if from.0 > to.0 * MOST_SHRINK || from.1 > to.1 * MOST_SHRINK { fail bad("${from.0}x${from.1} to ${to.0}x${to.1} is more than $MOST_SHRINK times smaller, which is not supported in one step") }
+}
+
+/// Gives the encoder the samples of macroblock row `y` of picture `id`; see [[h264enc.Crew.work_with]]. After its last row the picture goes back to
+/// the decoder.
+pub fn Bench.give(b: Bench, crew: h264.Crew, id: u64, y: u64, mut luma: [u8], mut tint: [u8], stride: u64) -> bool {
+    let (_, h) = b.to
+    let from = y * 16
+    let to = std.num.min(from + 16, h)
+    // Only this thread has to do with this picture until it is given back, so it can be taken out of its place for a while.
+    let got = b.places[id % PLACES].with { mut p => std.mem.replace(mut p, .None) }
+    let .Some(f) = move got else { return false }
+    let fine = b.fill(f, id % PLACES, from, to, mut luma, mut tint, stride)
+    if to == h || !fine {
+        crew.give_back(move f)
+    } else {
+        let old = b.places[id % PLACES].with { mut p => std.mem.replace(mut p, .Some(move f)) }
+        if move old is .Some(g) { crew.give_back(move g) }
+    }
+    fine
+}
+
+/// Makes the rows of luma `from` up to `to`, and the rows of chroma that go with them.
+pub fn Bench.fill(b: Bench, f: h264.Frame, place: u64, from: u64, to: u64, mut luma: [u8], mut tint: [u8], stride: u64) -> bool {
+    let (w, h) = b.to
+    if f.width == w && f.height == h && b.siting.right == 0.0 && b.siting.below == 0.5 {
+        f.copy_rows(false, from.to_i64(), to.to_i64(), mut luma, stride)
+        f.copy_rows(true, (from / 2).to_i64(), (to / 2).to_i64(), mut tint, stride)
+        return true
+    }
+    let z: Option<std.sync.Shared<Resizer>> = b.sizes.with { mut l =>
+        if l.find_index({ x => x.with({ x => x.from.0 == f.width && x.from.1 == f.height }) }) is .Some(i) { Option.Some(l[i].share()) } else { Option<std.sync.Shared<Resizer>>.None }
+    }
+    let .Some(r) = move z else { return false }
+    let t = b.tables[place].with { mut t => std.mem.replace(mut t, Table {}) }
+    r.with { r =>
+        make_rows(r, mut t, f, false, from, to, mut luma, stride)
+        make_rows(r, mut t, f, true, from / 2, to / 2, mut tint, stride)
+    }
+    r.release()
+    let _ = b.tables[place].with { mut old => std.mem.replace(mut old, move t) }
+    true
+}
+
+/// Makes rows of luma, or of chroma with `tint`, out of a decoded picture.
+priv fn make_rows(z: Resizer, mut t: Table, f: h264.Frame, tint: bool, from: u64, to: u64, mut out: [u8], stride: u64) {
+    let n = z.to.0
+    for y in from..to {
+        let (a, b) = z.wants(mut t, tint, y, to)
+        if a < b { if !f.see_rows(tint, a, b, { _, row => z.take(mut t, tint, row) }) { take_cropped(z, mut t, f, tint, a, b) } }
+        let at = (y - from) * stride
+        z.make(t, tint, y, mut out[at..at + n])
+    }
+}
+
+/// Gives the resizer rows of a picture that is cropped at a side, which need a margin of their own.
+priv fn take_cropped(z: Resizer, mut t: Table, f: h264.Frame, tint: bool, from: i64, to: i64) {
+    let row: Vec<u8> = Vec.zeroed_u8(f.width + 2 * MARGIN)
+    let group: u64 = if tint { 2 } else { 1 }
+    for r in from..to {
+        f.copy_rows(tint, r, r + 1, mut row[MARGIN..], f.width)
+        for x in 0..MARGIN {
+            row[x] = row[MARGIN + x % group]
+            row[MARGIN + f.width + x] = row[MARGIN + f.width - group + x % group]
+        }
+        z.take(mut t, tint, row)
+    }
+}
+
+/// What is told about the time and the rate of the new video.
+priv struct Rate { rate: u64, per: u64, steady: bool }
+
+/// The rate that the encoder is told: the true one when all pictures are shown equally long, else the mean.
+priv fn Rate.of(p: Picture) -> Rate {
+    if p.steady is .Some(d) {
+        let g = mp4.gcd(p.timescale, d)
+        // What the encoder can say in its header, and what makes sense.
+        if p.timescale / d < 1000 && d / p.timescale < 1000 { return Rate { rate: p.timescale / g, per: d / g, steady: true } }
+    }
+    // In thousandths of a picture. The count is below 2^21 and a time scale below 2^32.
+    let end = std.num.max(p.end, 1).to_u64()
+    let milli = std.num.clamp((p.count * p.timescale).to_f64() * 1000.0 / end.to_f64(), 1000.0, 240_000.0).round().to_u64()
+    Rate { rate: milli, per: 1000, steady: false }
+}
+
+/// The options and the shape for the encoder.
+pub fn setup(x: Input, j: Job) -> (h264enc.Options, h264enc.Shape) fails { Bad } {
+    let r = Rate.of(x.picture)
+    let o = h264enc.Options {
+        width: j.width, height: j.height, rate: r.rate, per: r.per, quality: j.quality, bitrate: j.bitrate, count: .Some(x.picture.count),
+        threads: if j.threads == 1 { 1 } else { encoders(j.threads) },
+    }
+    let s = o.shape() catch { h264enc.Bad { why } => fail Bad { why } }
+    s.steady = r.steady
+    s.full_range = x.picture.look.full_range ?? false
+    s.colour = new_colours(x.picture, j)
+    s.set_pixel(j.across, j.down)
+    if j.final { s.keep(h264enc.MOST_KEPT) }
+    (move o, s)
+}
+
+/// The colours that the new video is said to have: those of the input. When the input tells none, players go by its height; if they would guess
+/// something else for the new size, the new file tells what they assumed before.
+priv fn new_colours(p: Picture, j: Job) -> h264enc.Colour {
+    if p.look.codes is .Some((a, b, c)) { return .Codes(a, b, c) }
+    let old = guessed(p.width, p.height)
+    if old == guessed(j.width, j.height) { .Unknown } else { old }
+}
+
+priv fn guessed(width: u64, height: u64) -> h264enc.Colour { if width >= 1280 || height > 576 { .Bt709 } else if height == 576 { .Bt470 } else { .Bt601 } }
+
+/// How many threads encode and how many decode. A picture often has to wait for another one, and then another thread can go on; so there are more
+/// than processors.
+priv fn encoders(threads: u64) -> u64 { std.num.min(threads, MOST_THREADS) }
+priv fn decoders(threads: u64) -> u64 { std.num.min(2 * threads, MOST_THREADS) }
+
+/// A file that must not be larger than some size is accepted when it has at least this share of it, in hundredths; else it is made again.
+priv const FULL: u64 = 93
+/// What the first attempt aims at, in hundredths.
+priv const AIM: u64 = 97
+/// How often a file is made at most.
+priv const TRIES: u64 = 5
+
+/// Makes the new video at `path`. `d` is the whole input. The file gets its name only when it is complete and as it was asked for, so that one that was there
+/// before stays when something fails.
+pub fn make(d: [u8], x: Input, j: Job, path: str) -> Made needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let part = "$path.part"
+    let r = try {
+        let made = make_part(d, x, j, part)?
+        std.sys.Fs.rename(part, path) catch { e => fail told(e) }
+        made
+    }
+    if r is .Err(_) { std.sys.Fs.remove(part) ?? () }
+    r?
+}
+
+/// The same at `path`, which is a name for a while; what lies there after a failure is worthless.
+priv fn make_part(d: [u8], x: Input, j: Job, path: str) -> Made needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    // For a final file with a rate all pictures are looked at first.
+    let none: Vec<h264enc.Load> = []
+    let loads = if j.final && (j.most is .Some(_) || j.bitrate is .Some(_)) { survey(d, x, j, path)? } else { none.clone() }
+    let .Some(most) = j.most else { return make_once(d, x, j, loads, path)? }
+    // Everything but the pictures. How large the headers really are is known after the first attempt.
+    let rest = headers_of(x) + (if x.sound is .Some(a) { a.size } else { 0 })
+    if rest + 1000 > most * AIM / 100 {
+        fail bad(if x.sound is .Some(_) { "$most bytes are not enough: the sound and the headers alone take about $rest; --no-sound leaves the sound out" } else { "$most bytes are not enough: the headers alone take about $rest" })
+    }
+    let aim = most * AIM / 100 - rest
+    let end = std.num.max(x.picture.end, 1).to_f64() / x.picture.timescale.to_f64()
+    // Attempts that came out too small and too large, with what they aimed at: the next one lies between them.
+    let (low, high): (Option<(u64, u64)>, Option<(u64, u64)>) = (.None, .None)
+    let last: u64 = 0
+    for n in 1..TRIES + 1 {
+        let made = make_once(d, x, j.with_rate(aim, end), loads, path)?
+        made.tries = n
+        last = made.size
+        if made.size <= most {
+            // When more bits hardly change anything, the pictures are as good as they get.
+            let enough = if low is .Some((a, v)) { aim > a * 5 / 4 && made.video < v + v / 50 } else { false }
+            if made.size >= most * FULL / 100 || enough { return made }
+            low = .Some((aim, made.video))
+        } else {
+            high = .Some((aim, made.video))
+        }
+        let want = most * AIM / 100 - std.num.min(made.size - made.video, most / 2)
+        let next = if low is .Some((a, v)) && high is .Some((b, w)) {
+            // Where a straight line through both says.
+            let part = (want.to_f64() - v.to_f64()) / std.num.max(w.to_f64() - v.to_f64(), 1.0)
+            a.to_f64() + (b.to_f64() - a.to_f64()) * std.f64.clamp(part, 0.1, 0.9)
+        } else {
+            aim.to_f64() * std.f64.clamp(want.to_f64() / std.num.max(made.video, 1).to_f64(), 0.2, 3.0)
+        }
+        aim = std.num.max(next.to_u64(), 100)
+    }
+    // Then the best that fits, which is made once more, because a later attempt has taken its place.
+    if low is .Some((a, _)) {
+        let made = make_once(d, x, j.with_rate(a, end), loads, path)?
+        made.tries = TRIES + 1
+        if made.size <= most { return made }
+    }
+    // The control always leaves some room; the coarsest quality may just fit.
+    let coarse = Job { width: j.width, height: j.height, across: j.across, down: j.down, quality: h264enc.MOST_QP, bitrate: .None, exact: j.exact, threads: j.threads }
+    coarse.final = j.final
+    let made = make_once(d, x, coarse, none, path)?
+    made.tries = TRIES + 1
+    if made.size <= most { return made }
+    last = made.size
+    fail bad("the video cannot be made as small as $most bytes at ${j.width}x${j.height}; with the coarsest quality it has $last. A smaller --height helps")
+}
+
+/// About how many bytes the headers of the new file take: the fixed boxes, and tables with four bytes for the size of each packet, eight for the time of each
+/// picture if they differ, and some for each turn of picture and sound.
+priv fn headers_of(x: Input) -> u64 {
+    let n = 1500 + x.movie.user.len + x.picture.count * (if x.picture.steady is .Some(_) { 4 } else { 12 })
+    n += (std.num.max(x.picture.end, 0).to_u64() * TURNS / x.picture.timescale + 1) * 20
+    if x.sound is .Some(a) { n += a.packets.len() * 4 }
+    n
+}
+
+/// The same job with the bit rate that spends `bytes` on pictures that take `seconds`.
+priv fn Job.with_rate(j: Job, bytes: u64, seconds: f64) -> Job {
+    let rate = std.f64.clamp(bytes.to_f64() * 8.0 / seconds, 1000.0, 1e9).to_u64()
+    Job { width: j.width, height: j.height, across: j.across, down: j.down, quality: j.quality, bitrate: .Some(rate), exact: j.exact, final: j.final, threads: j.threads }
+}
+
+/// Makes the new video once.
+priv fn make_once(d: [u8], x: Input, j: Job, loads: Vec<h264enc.Load>, path: str) -> Made needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (o, shape) = setup(x, j)?
+    check_shrink((x.picture.width, x.picture.height), (j.width, j.height))?
+    let units = h264.Units.of(x.movie.clone(), false) catch { h264.Bad { why } => fail Bad { why } }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { e => fail told(e) }
+    let out = Film.new(x, shape)
+    out.final = j.final
+    let r: Result<(), Bad> = if j.final {
+        try {
+            let _ = carry_final(d, x, aim_of(o), shape, j.exact, move units, loads, true, mut out, fd)?
+        }
+    } else { try carry(d, x, move o, shape, j.threads, j.exact, move units, mut out, fd) }
+    let r2: Result<Made, Bad> = match move r {
+        .Ok(_) => try out.finish(fd, x, d, shape, j)
+        .Err(e) => .Err(move e)
+    }
+    let shut = try std.sys.Fs.close(move fd)
+    let made = r2?
+    if move shut is .Err(e) { fail told(e) }
+    made
+}
+
+/// What went wrong with a file, in words.
+pub fn told(e: std.sys.IoError) -> Bad { Bad { why: if e.path == "" { "${e.kind}" } else { "${e.path}: ${e.kind}" } } }
+
+/// Starts the threads, takes all pictures through, and ends the threads.
+priv fn carry(d: [u8], x: Input, move o: h264enc.Options, shape: h264enc.Shape, threads: u64, exact: bool, move units: h264.Units, mut out: Film, fd: std.os.Fd) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (many_e, many_d) = (o.threads, if threads == 1 { 1 } else { decoders(threads) })
+    let bench = Bench.new((shape.width, shape.height), x.picture.look.siting)
+    let reader = h264.Crew.new()
+    let writer = h264enc.Crew.new()
+    let v = h264.Video.new(move units, h264.Options { threads: many_d, smoothing: if exact { .Everywhere } else { .Referred } })
+    let e = h264enc.Encoder.new(move o, shape)
+    // The encoder can read files, but here it never does.
+    let nothing: Option<std.os.Fd> = .None
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 {
+            for _ in 0..many_d { tasks.push_linear(fork { reader.work(d) }) }
+            for _ in 0..many_e {
+                tasks.push_linear(fork { writer.work_with(b"", nothing) { id, y, a, b, n => bench.give(reader, id, y, mut a, mut b, n) } })
+            }
+        }
+        let r = try pass(d, x, bench, reader, writer, mut v, mut e, mut out, fd)
+        reader.stop()
+        writer.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    e.finish(writer)
+    writer.close()
+    bench.close(reader)
+    v.close(reader)
+    reader.close()
+    r?
+}
+
+/// Takes the pictures from the decoder to the encoder, and finished ones to the file.
+priv fn pass(d: [u8], x: Input, bench: Bench, reader: h264.Crew, writer: h264enc.Crew, mut v: h264.Video, mut e: h264enc.Encoder, mut out: Film, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    let count: u64 = 0
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    loop {
+        let next = v.next(reader, d) catch { h264.Bad { why } => fail Bad { why } }
+        let .Some(f) = move next else { break }
+        let known = try bench.know(f.width, f.height)
+        if move known is .Err(b) {
+            reader.give_back(move f)
+            fail move b
+        }
+        out.times.push(f.time ?? 0)
+        let old = bench.places[count % PLACES].with { mut p => std.mem.replace(mut p, .Some(move f)) }
+        if move old is .Some(g) { reader.give_back(move g) }
+        e.push_with(writer, b"", nothing, .Asked(count)) { id, y, a, b, n => bench.give(reader, id, y, mut a, mut b, n) } catch { h264enc.Bad { why } => fail Bad { why } }
+        count += 1
+        take_ready(writer, mut e, false, x, d, mut out, fd)?
+    }
+    take_ready(writer, mut e, true, x, d, mut out, fd)?
+    if count == 0 { fail bad("the video has no pictures") }
+}
+
+/// Writes what the encoder has finished.
+priv fn take_ready(writer: h264enc.Crew, mut e: h264enc.Encoder, all: bool, x: Input, d: [u8], mut out: Film, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    while e.pull(writer, all) is .Some(p) {
+        let r: Result<(), Bad> = if p.trouble is .Some(why) { .Err(Bad { why: why.clone() }) } else { try out.add(p.unit, p.key, out.packets.len(), x, d, fd) }
+        writer.give_back(move p)
+        r?
+    }
+}

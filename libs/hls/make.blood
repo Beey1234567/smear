@@ -1,0 +1,796 @@
+namespace hls
+
+/// The most packets in one segment. Their tables are kept in memory.
+priv const SEGMENT_PACKETS: u64 = 1_500_000
+/// The largest picture that is put into a transport stream.
+priv const PICTURE_LIMIT: u64 = 32 * 1024 * 1024
+/// Data goes to the disk in pieces of about this size.
+priv const FLUSH: u64 = 4 * 1024 * 1024
+
+/// One track on its way into the segments, with times as the file presents them.
+pub struct Flow {
+    track: u64
+    rate: u64
+    walk: mp4.Samples
+    part: mp4.Part
+    lead: i64
+    /// Packets read so far, and the first one that is taken.
+    done: u64 = 0
+    first: u64 = 0
+    next: Option<mp4.Packet> = .None
+}
+
+/// Starts a flow. Sound keeps one packet before the first one that is heard, because its decoder needs that to
+/// warm up. Sound that goes with hidden pictures comes along: `since` is when the first picture is shown,
+/// and the scale of that time.
+pub fn start_flow(m: mp4.Movie, track: u64, since: Option<(i64, u64)>) -> Flow fails { mp4.Bad } {
+    let plan = mp4.plan(m, track)?
+    if plan.parts.len() != 1 { fail mp4.Bad { why: "track $track is put together from ${plan.parts.len()} edits, which is not supported" } }
+    let f = Flow { track, rate: m.tracks[track].timescale, walk: mp4.Samples.new(track), part: plan.parts[0], lead: plan.lead }
+    f.first = f.part.first
+    if m.tracks[track].handler == mp4.AUDIO {
+        let walk = mp4.Samples.new(track)
+        let i: u64 = 0
+        let early = std.i64.MAX
+        if since is .Some(x) { early = mp4.scale_signed(x.0, f.rate, x.1)? }
+        while i < f.part.last && walk.next(m)? is .Some(p) {
+            if !f.part.hides(p) || p.pts + f.part.shift + p.duration.to_i64() > early { break }
+            i += 1
+        }
+        f.first = std.num.max(f.first, i.saturating_sub(1))
+    }
+    advance(mut f, m)?
+    if f.next is .None { fail mp4.Bad { why: "track $track shows nothing" } }
+    f
+}
+
+/// Loads the next packet of a flow.
+pub fn advance(mut f: Flow, m: mp4.Movie) fails { mp4.Bad } {
+    f.next = .None
+    while f.done < f.part.last && f.walk.next(m)? is .Some(found) {
+        f.done += 1
+        if f.done <= f.first { continue }
+        let p = found
+        p.pts += f.part.shift
+        p.dts += f.part.shift - f.lead
+        f.next = .Some(p)
+        return
+    }
+}
+
+/// Where a segment starts.
+@derive(Copy)
+priv struct Border {
+    /// The number of its first packet in the leading track.
+    index: u64
+    /// When that packet is shown, in the scale of its track.
+    pts: i64
+    dts: i64
+    clean: bool
+}
+
+/// The borders and the end of the leading track.
+priv struct Borders {
+    list: Vec<Border>
+    end: i64
+    /// Whether the first picture is a place to start.
+    good: bool = true
+}
+
+/// Finds the places to cut: the first keyframe at or after each multiple of the wanted length. The file
+/// must agree that it is one, because tables of keyframes can be wrong.
+priv fn find_borders(fd: std.os.Fd, m: mp4.Movie, track: u64, nanos: u64, settings: Vec<(Vec<u8>, u64)>) -> Borders needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let f = start_flow(m, track, .None)?
+    let video = m.tracks[track].handler == mp4.VIDEO
+    let hevc = m.tracks[track].codec == "hevc"
+    let out = Borders { list: [], end: std.i64.MIN }
+    let index: u64 = 0
+    let limit: i64 = 0
+    let near = Window {}
+    let false_keys: u64 = 0
+    while f.next is .Some(p) {
+        let first = out.list.is_empty()
+        if first || (p.key && p.pts >= limit && p.pts > out.list[out.list.len() - 1].pts) {
+            let start = if video { look_at(fd, p, hevc, settings, mut near)? } else { Start.Clean }
+            if first || start != Start.No {
+                if out.list.len() == FILES_LIMIT { fail mp4.Bad { why: "there would be more than $FILES_LIMIT segments; use a larger --seconds" } }
+                if start == Start.No { out.good = false }
+                out.list.push(Border { index, pts: p.pts, dts: p.dts, clean: start == Start.Clean })
+                limit = out.list[0].pts + mp4.time(mp4.scale(out.list.len() * nanos, f.rate, SECOND)?)?
+            } else {
+                false_keys += 1
+                if false_keys == FALSE_LIMIT { fail mp4.Bad { why: "more than $FALSE_LIMIT packets are called keyframes and are none" } }
+            }
+        }
+        out.end = std.num.max(out.end, p.pts + p.duration.to_i64())
+        index += 1
+        advance(mut f, m)?
+    }
+    out
+}
+
+/// The bytes that the length of a NAL unit takes in packets of sample entry `entry`.
+priv fn length_width(settings: Vec<(Vec<u8>, u64)>, entry: u64) -> u64 fails { mp4.Bad } {
+    if entry == 0 || entry > settings.len() { fail mp4.Bad { why: "a packet uses sample entry $entry, which is not there" } }
+    settings[entry - 1].1
+}
+
+/// Reads as much of a packet as shows what kind of picture it is.
+priv fn look_at(fd: std.os.Fd, p: mp4.Packet, hevc: bool, settings: Vec<(Vec<u8>, u64)>, mut near: Window) -> Start needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let width = length_width(settings, p.entry)?
+    let at: u64 = 0
+    let before = near.reads
+    let empty: u64 = 0
+    for _ in 0..64 {
+        if at > p.size || p.size - at <= width { break }
+        // Tables can call very many packets keyframes, so none gets much time.
+        if near.reads - before > 8 { break }
+        let n = std.num.min(width + 16, p.size - at)
+        let x = near.fetch(fd, p.pos + at, n)?
+        let len: u64 = 0
+        for i in 0..width { len = (len << 8) | near.bytes.byte(x + i).to_u64() }
+        if len == 0 {
+            empty += 1
+            if empty == 8 { break }
+        } else {
+            let nal = near.bytes.view_of()[x + width..x + n]
+            let kind = nal_kind(nal, hevc)
+            if if hevc { kind < 32 } else { kind >= SLICE && kind <= IDR } { return start_of_slice(nal, hevc, true) }
+        }
+        at += width + len
+    }
+    .No
+}
+
+/// The part of the file that was read last. Where reads follow each other, more and more is read at once, so that
+/// very many small packets do not need as many reads.
+priv struct Window {
+    at: u64 = 0
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    ahead: u64 = 0
+    reads: u64 = 0
+}
+
+/// Makes `n` bytes from `pos` on available, and returns where they are in the window.
+pub fn Window.fetch(mut w: Window, fd: std.os.Fd, pos: u64, n: u64) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let end = w.at + w.bytes.len()
+    if pos >= w.at && pos <= end && n <= end - pos { return pos - w.at }
+    w.ahead = if pos >= w.at && pos <= end { std.num.min(w.ahead * 2, 65536) } else { 128 }
+    w.at = pos
+    w.bytes.clear()
+    w.reads += 1
+    if std.sys.Fs.read_at(fd, pos, std.num.max(n, w.ahead), mut w.bytes)? < n { fail shorter() }
+    0
+}
+
+@cold
+priv fn shorter() -> mp4.Bad { mp4.Bad { why: "the file became shorter while it was read" } }
+
+/// What `make` did.
+pub struct Made {
+    pub segments: u64 = 0
+    /// How long the stream is, in milliseconds.
+    pub length: u64 = 0
+    pub notes: Vec<str> = []
+}
+
+/// The tracks and settings that all segments share.
+pub struct Plant {
+    video: Option<u64> = .None
+    audio: Option<u64> = .None
+    hevc: bool = false
+    /// Parameter sets and width of a length, for each sample entry of the picture.
+    pictures: Vec<(Vec<u8>, u64)> = []
+    voices: Vec<Voice> = []
+    /// This many parts of a second, of which there are `grid`, are added to all times, so that none is below
+    /// zero. The grid divides the scales of both tracks, so both move by exactly the same time.
+    ahead: u64 = 0
+    grid: u64 = 1
+    /// For stream copy, compensate negative decode times on the TS clock.
+    copy_offset: Option<u64> = .None
+}
+
+/// What [[Plant.ahead]] is in the scale of a flow.
+priv fn shift_of(w: Plant, f: Flow) -> i64 fails { mp4.Bad } { mp4.time(mp4.scale(w.ahead, f.rate, w.grid)?)? }
+
+/// Cuts the movie, which is open as `fd`, into segments of about `nanos` nanoseconds and writes them to
+/// `folder` with a playlist. A failure leaves no segment behind.
+pub fn make(fd: std.os.Fd, input: mp4.Input, m: mp4.Movie, nanos: u64, fragments: Option<bool>, folder: str, stream_copy: bool = false) -> Made needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let made = Made {}
+    let w = choose(m, mut made.notes)?
+    let boxed = fragments ?? w.hevc
+    if w.hevc && !boxed { fail mp4.Bad { why: "HEVC goes into fragmented MP4 only (--fmp4); that is what players of HLS support" } }
+    if w.video is .Some(v) {
+        for x in mp4.decoder_settings(m, v)? {
+            if x.is_empty() { fail mp4.Bad { why: "track $v has no decoder settings" } }
+            w.pictures.push(read_setup(x, w.hevc)?)
+        }
+    }
+    if boxed && w.pictures.len() > 1 { made.notes.push("warning: the settings of the picture change in this file; many players do not follow that in fragmented MP4, but in transport streams (--ts)") }
+    if w.audio is .Some(a) {
+        for x in mp4.decoder_settings(m, a)? {
+            if x.is_empty() { fail mp4.Bad { why: "track $a has no decoder settings" } }
+            if !boxed { w.voices.push(voice_of(x)?) }
+        }
+    }
+    let lead = w.video ?? w.audio ?? 0
+    let borders = find_borders(fd, m, lead, nanos, w.pictures)?
+    let count = borders.list.len()
+
+    // The start of both tracks, and how far it is below zero.
+    let flows: Vec<Flow> = []
+    if w.video is .Some(v) { flows.push(start_flow(m, v, .None)?) }
+    if w.audio is .Some(a) {
+        let since: Option<(i64, u64)> = if w.video is .Some(v) { .Some((borders.list[0].pts, m.tracks[v].timescale)) } else { .None }
+        flows.push(start_flow(m, a, since)?)
+    }
+    w.grid = if flows.len() == 2 { mp4.gcd(flows[0].rate, flows[1].rate) } else { flows[0].rate }
+    for f in flows {
+        let dts = if f.next is .Some(p) { p.dts } else { 0 }
+        if dts < 0 {
+            let part = f.rate / w.grid
+            w.ahead = std.num.max(w.ahead, ((- dts).to_u64() + part - 1) / part)
+        }
+    }
+
+    if stream_copy && !boxed {
+        // Rescale before shifting: rounding a negative start up to a tick
+        // common to video and audio can move the whole film by milliseconds.
+        let first = 0i64
+        for f in flows { if f.next is .Some(p) { first = std.num.min(first, mp4.scale_signed(p.dts, CLOCK, f.rate)?) } }
+        w.copy_offset = .Some(2 * EARLY + (- first).to_u64())
+    }
+    std.sys.Fs.make_dir_all(folder)?
+    let names: Vec<str> = [std.path.join(folder, PLAYLIST)]
+    if boxed { names.push(std.path.join(folder, "init.mp4")) }
+    for i in 0..count { names.push(std.path.join(folder, segment_name(i, boxed))) }
+    for name in names {
+        if input.is_at(name) || input.is_at("$name.part") { fail mp4.Bad { why: "writing $name would destroy the input file" } }
+    }
+    let started: u64 = 0
+    let end = borders.end
+    try {
+        if boxed {
+            // No edit hides the start: some players skip too much sound for one, and others do not look at it.
+            let init = mp4.init_segment(m, [mp4.Take { track: f.track, packets: [] } for f in flows], mp4.Look { timescale: 1000 })?
+            std.sys.Fs.write_atomic(std.path.join(folder, "init.mp4"), init)?
+        }
+        write_segments(fd, input, m, w, boxed, borders.list, mut flows, folder, mut started, mut end)?
+        // Times are those of the leading track.
+        let rate = m.tracks[lead].timescale
+        let lengths: Vec<u64> = []
+        for i in 0..count {
+            let stop = if i + 1 < count { borders.list[i + 1].pts } else { end }
+            lengths.push(mp4.scale(std.num.max(stop - borders.list[i].pts, 0).to_u64(), SECOND, rate)?)
+        }
+        let clean = true
+        for b in borders.list { if !b.clean { clean = false } }
+        std.sys.Fs.write_atomic(std.path.join(folder, PLAYLIST), playlist_text(lengths, boxed, clean))?
+        made.length = mp4.scale(std.num.max(end - borders.list[0].pts, 0).to_u64(), 1000, rate)?
+        if !borders.good { made.notes.push("warning: the file does not start with a picture that stands alone") }
+    } catch {
+        mp4.Bad { why } => {
+            discard(folder, boxed, started)
+            fail mp4.Bad { why: why.clone() }
+        }
+        std.sys.IoError { kind, path } => {
+            discard(folder, boxed, started)
+            fail std.sys.IoError { kind, path: path.clone() }
+        }
+    }
+    made.segments = count
+    made
+}
+
+/// Removes what a failed run wrote.
+priv fn discard(folder: str, fragments: bool, started: u64) needs { std.sys.Fs } {
+    if fragments { std.sys.Fs.remove(std.path.join(folder, "init.mp4")) ?? () }
+    for i in 0..started {
+        let name = std.path.join(folder, segment_name(i, fragments))
+        std.sys.Fs.remove("$name.part") ?? ()
+        std.sys.Fs.remove(name) ?? ()
+    }
+}
+
+/// Picks the first picture and the first sound track that can be used.
+pub fn choose(m: mp4.Movie, mut notes: Vec<str>) -> Plant fails { mp4.Bad } {
+    let w = Plant {}
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        let taken = false
+        if mp4.count(m, i) > 0 {
+            let picture = t.codec == "h264" || t.codec == "hevc"
+            if t.handler == mp4.VIDEO && w.video is .None && picture {
+                w.video = .Some(i)
+                w.hevc = t.codec == "hevc"
+                taken = true
+            } else if t.handler == mp4.AUDIO && w.audio is .None && t.codec == "aac" && t.frames == 1 {
+                w.audio = .Some(i)
+                taken = true
+            }
+        }
+        if taken && t.outside { fail mp4.Bad { why: "the data of track $i is in another file" } }
+        if !taken { notes.push("track $i (${t.codec}) is not in the stream") }
+    }
+    if w.video is .None && w.audio is .None { fail mp4.Bad { why: "the file has no H.264, HEVC or AAC track" } }
+    w
+}
+
+/// The packets of a flow that belong to segment `i`: up to the border in the leading track, and those shown
+/// before that moment in the other one.
+priv fn belongs(f: Flow, p: mp4.Packet, leads: bool, borders: Vec<Border>, i: u64, stop: i64) -> bool {
+    if i + 1 >= borders.len() { return true }
+    // One packet was counted ahead.
+    if leads { f.done - f.first - 1 < borders[i + 1].index } else { p.pts < stop }
+}
+
+/// Later segments start here in the scale of `f`.
+priv fn stop_of(f: Flow, rate: u64, borders: Vec<Border>, i: u64, decode: bool = false) -> i64 fails { mp4.Bad } {
+    if i + 1 >= borders.len() { return std.i64.MAX }
+    // Stream copy interleaves by decode time: sound at or after the
+    // next keyframe DTS belongs to the next segment, even with B-frames.
+    let edge = borders[i + 1]
+    mp4.scale_signed(if decode { edge.dts } else { edge.pts }, f.rate, rate)?
+}
+
+/// Moves the end of the stream, in the scale `rate`, behind packet `p` of a flow.
+priv fn stretch(mut end: i64, f: Flow, p: mp4.Packet, rate: u64) fails { mp4.Bad } {
+    end = std.num.max(end, mp4.scale_signed(p.pts + p.duration.to_i64(), rate, f.rate)?)
+}
+
+/// The most segments that are written.
+priv const FILES_LIMIT: u64 = 20_000
+/// Packets that the tables call keyframes and that are none cost a read each.
+priv const FALSE_LIMIT: u64 = 400_000
+/// Segments that are written at the same time.
+priv const HANDS: u64 = 4
+/// More packets than this in one round are not planned, except for a single segment.
+priv const ROUND_PACKETS: u64 = 400_000
+
+/// More NAL units without content are not in a picture that an encoder wrote.
+priv const EMPTY_LIMIT: u64 = 32
+
+/// Pictures of this size together may be in memory at once.
+priv const PICTURE_ROOM: u64 = 40 * 1024 * 1024
+
+/// How long before its decode time a packet arrives, in ticks: 0.7 s.
+pub const EARLY: u64 = 63000
+/// The clock must come at least every 0.1 s (H.222.0, 2.7.2); it does so every 0.08 s where packets are rare.
+priv const CLOCK_STEP: u64 = 7200
+/// Over a longer pause the clock jumps.
+priv const CLOCK_PAUSE: u64 = 900_000
+/// The most that is written beside the packets: more than 60 hours of clock, or the settings of 9 million keyframes.
+priv const ADDED_LIMIT: u64 = 512 * 1024 * 1024
+/// Sound frames that share a PES packet, and their size.
+priv const GROUP: u64 = 8
+priv const GROUP_BYTES: u64 = 2900
+
+/// A packet with its times in ticks of the stream.
+@derive(Copy)
+priv struct Due { pts: u64 = 0, dts: u64 = 0 }
+
+/// Leave room before the first decode time for the transport clock.
+priv fn due(f: Flow, shift: i64, p: mp4.Packet, offset: u64) -> Due fails { mp4.Bad } {
+    let pts = mp4.scale_signed(p.pts + shift, CLOCK, f.rate)?
+    let dts = mp4.scale_signed(p.dts + shift, CLOCK, f.rate)?
+    Due { pts: (std.num.max(pts, dts) + offset.to_i64()).to_u64(), dts: (dts + offset.to_i64()).to_u64() }
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Clock, Picture, Sound }
+
+/// One PES packet of a transport stream, or a packet with nothing but the clock.
+@derive(Copy)
+priv struct Cue {
+    kind: Kind
+    time: Due = Due {}
+    /// Its packets in [[Job.packets]].
+    first: u64 = 0
+    count: u64 = 0
+    clock: Option<u64> = .None
+    /// Whether the parameter sets must come with this picture if it has none itself.
+    sets: bool = false
+    /// Of a picture: whether it has parameter sets, the size of its own delimiter, and whether each length in it
+    /// can become a start code where it is.
+    has_sets: bool = false
+    /// Offset of the first IDR after replacing lengths with start codes.
+    idr: Option<u64> = .None
+    delimiter: u64 = 0
+    has_aud: bool = false
+    plain: bool = true
+}
+
+/// One segment: what goes into it, and the worker's memory.
+priv struct Job {
+    index: u64 = 0
+    path: str = ""
+    /// Packets with the numbers of their tracks, for each track in a take or, for a transport stream, together.
+    takes: Vec<mp4.Take> = []
+    packets: Vec<mp4.Packet> = []
+    cues: Vec<Cue> = []
+    /// Transport packets of picture and sound in this segment, and those before it.
+    count: (u64, u64)
+    before: (u64, u64)
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    head: std.bytes.Bytes = std.bytes.Bytes.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    spare: std.bytes.Bytes = std.bytes.Bytes.new()
+    near: Window = Window {}
+    sound: Window = Window {}
+    fault: Option<str> = .None
+}
+
+/// What the plan of a segment needs from those before it.
+@derive(Copy)
+priv struct Thread {
+    /// The last value of the clock.
+    clock: Option<u64> = .None
+    /// The sample entry whose parameter sets were sent last.
+    entry: u64 = 0
+    /// All bytes that were planned. Damaged tables can name the same ones again and again.
+    total: u64 = 0
+    /// Bytes that a transport stream has and the file does not: the clock between pictures that are far apart,
+    /// and parameter sets in front of keyframes.
+    added: u64 = 0
+    /// The largest picture.
+    largest: u64 = 0
+}
+
+/// Writes all segments, several at a time. `started` counts them, and `end` becomes the end of the last packet.
+priv fn write_segments(fd: std.os.Fd, input: mp4.Input, m: mp4.Movie, w: Plant, boxed: bool, borders: Vec<Border>, mut flows: Vec<Flow>, folder: str, mut started: u64, mut end: i64) needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad } {
+    let thread = Thread {}
+    let jobs: Vec<Job> = []
+    for _ in 0..std.num.clamp(std.tasks.Tasks.width(), 1, HANDS) { jobs.push(Job { count: (0, 0), before: (0, 0) }) }
+    let i: u64 = 0
+    let before: (u64, u64) = (0, 0)
+    while i < borders.len() {
+        let n: u64 = 0
+        let planned: u64 = 0
+        thread.largest = 1
+        while n < jobs.len() && i + n < borders.len() && planned < ROUND_PACKETS {
+            jobs[n].index = i + n
+            jobs[n].path = std.path.join(folder, segment_name(i + n, boxed))
+            if boxed { plan_fragment(m, w, borders, mut flows, mut thread, mut jobs[n], mut end)? } else { plan_stream(m, w, borders, mut flows, mut thread, mut jobs[n], mut end)? }
+            planned += std.num.max(jobs[n].packets.len(), jobs[n].cues.len())
+            for t in jobs[n].takes { planned += t.packets.len() }
+            n += 1
+        }
+        started = i + n
+        if boxed {
+            std.tasks.par_for_chunks_mut(mut jobs[0..n], 1) { _, j => write_fragment(input, m, mut j[0]) }
+        } else {
+            std.tasks.par_for_chunks_mut(mut jobs[0..n], 1) { _, j => measure(fd, w, mut j[0]) }
+            check_jobs(jobs, n)?
+            for k in 0..n {
+                jobs[k].before = before
+                before = (before.0 + jobs[k].count.0, before.1 + jobs[k].count.1)
+            }
+            // Very large pictures are not all in memory at once.
+            let hands = std.num.clamp(PICTURE_ROOM / thread.largest, 1, n)
+            let k: u64 = 0
+            while k < n {
+                let to = std.num.min(k + hands, n)
+                std.tasks.par_for_chunks_mut(mut jobs[k..to], 1) { _, j => write_stream(fd, w, mut j[0]) }
+                k = to
+            }
+        }
+        check_jobs(jobs, n)?
+        i += n
+    }
+}
+
+/// Fails with the first fault of the workers.
+priv fn check_jobs(jobs: Vec<Job>, n: u64) fails { mp4.Bad } {
+    for i in 0..n { if jobs[i].fault is .Some(why) { fail mp4.Bad { why: why.clone() } } }
+}
+
+/// Damaged tables can name the same bytes in every packet, and a small file would fill a disk.
+priv fn check_total(s: Thread, m: mp4.Movie) fails { mp4.Bad } {
+    if s.total > 2 * m.size + 65536 { fail mp4.Bad { why: "the packets overlap: together they are larger than the file" } }
+    if s.added > ADDED_LIMIT { fail mp4.Bad { why: "the stream would need more than ${ADDED_LIMIT / 1048576} MiB for its clock and for decoder settings" } }
+}
+
+/// Collects the packets of a segment of fragmented MP4.
+priv fn plan_fragment(m: mp4.Movie, w: Plant, borders: Vec<Border>, mut flows: Vec<Flow>, mut s: Thread, mut j: Job, mut end: i64) fails { mp4.Bad } {
+    let rate = flows[0].rate
+    j.takes = []
+    for k in 0..flows.len() {
+        let shift = shift_of(w, flows[k])?
+        let stop = stop_of(flows[k], rate, borders, j.index)?
+        let packets: Vec<mp4.Packet> = []
+        while flows[k].next is .Some(found) {
+            let p = found
+            if !belongs(flows[k], p, k == 0, borders, j.index, stop) { break }
+            if packets.len() == SEGMENT_PACKETS / 2 { fail too_long() }
+            stretch(mut end, flows[k], p, rate)?
+            s.total += p.size
+            p.pts += shift
+            p.dts += shift
+            packets.push(p)
+            advance(mut flows[k], m)?
+        }
+        if !packets.is_empty() { j.takes.push(mp4.Take { track: flows[k].track, packets: move packets }) }
+    }
+    check_total(s, m)?
+}
+
+@cold
+priv fn too_long() -> mp4.Bad { mp4.Bad { why: "a segment would have more than ${SEGMENT_PACKETS / 2} packets of a track; keyframes are too rare" } }
+
+priv fn write_fragment(input: mp4.Input, m: mp4.Movie, mut j: Job) needs { std.sys.Fs } {
+    j.fault = .None
+    try { let _ = mp4.write_segment(input, m, j.takes, j.index + 1, j.path)? } catch {
+        mp4.Bad { why } => j.fault = .Some(why.clone()),
+        std.sys.IoError { kind, path } => j.fault = .Some("$path: $kind"),
+    }
+}
+
+/// Adds clock packets up to `t`, where the packets around are too far apart.
+priv fn keep_clock(mut s: Thread, mut j: Job, t: u64) {
+    if s.clock is .Some(sent) {
+        let last = sent
+        if t > last + CLOCK_PAUSE { return }
+        while t > last + CLOCK_STEP + CLOCK_STEP / 8 {
+            last += CLOCK_STEP
+            j.cues.push(Cue { kind: .Clock, clock: .Some(last) })
+            s.added += PACKET
+            s.clock = .Some(last)
+        }
+    }
+}
+
+/// Puts the packets of a segment of a transport stream in order.
+priv fn plan_stream(m: mp4.Movie, w: Plant, borders: Vec<Border>, mut flows: Vec<Flow>, mut s: Thread, mut j: Job, mut end: i64) fails { mp4.Bad } {
+    let rate = flows[0].rate
+    let copy = w.copy_offset is .Some(_)
+    let shifts: Vec<i64> = [if copy { 0i64 } else { shift_of(w, f)? } for f in flows]
+    // Sixteen TS payloads, less the PES header.
+    let limit = if copy { 16 * ROOM - 14 } else { GROUP_BYTES }
+    let stops: Vec<i64> = [stop_of(f, rate, borders, j.index, copy)? for f in flows]
+    j.packets.clear()
+    j.cues.clear()
+    loop {
+        // The packet that is decoded first goes first.
+        let turn: Option<u64> = .None
+        let time = Due {}
+        for k in 0..flows.len() {
+            if flows[k].next is .Some(p) {
+                if !belongs(flows[k], p, k == 0, borders, j.index, stops[k]) { continue }
+                let d = due(flows[k], shifts[k], p, w.copy_offset ?? CLOCK)?
+                if turn is .None || d.dts < time.dts {
+                    turn = .Some(k)
+                    time = d
+                }
+            }
+        }
+        let .Some(k) = turn else { break }
+        let .Some(p) = flows[k].next else { break }
+        if j.packets.len() >= SEGMENT_PACKETS { fail too_long() }
+        let first = j.packets.len()
+        let clock = time.dts - EARLY
+        if m.tracks[flows[k].track].handler == mp4.VIDEO {
+            if p.size > PICTURE_LIMIT { fail mp4.Bad { why: "a picture is larger than ${PICTURE_LIMIT / 1048576} MiB, which is not supported" } }
+            let _ = length_width(w.pictures, p.entry)?
+            keep_clock(mut s, mut j, clock)
+            s.clock = .Some(clock)
+            s.total += p.size
+            s.largest = std.num.max(s.largest, p.size)
+            stretch(mut end, flows[k], p, rate)?
+            j.packets.push(p)
+            let sets = p.key || p.entry != s.entry
+            j.cues.push(Cue { kind: .Picture, time, first, count: 1, clock: .Some(clock), sets })
+            if sets { s.added += w.pictures[p.entry - 1].0.len() }
+            s.entry = p.entry
+            advance(mut flows[k], m)?
+        } else {
+            // Only frames that follow each other without a gap can share a PES packet, because the later ones
+            // get their time by counting.
+            let bytes: u64 = 0
+            let next: i64 = 0
+            while flows[k].next is .Some(x) {
+                let n = j.packets.len() - first
+                if !belongs(flows[k], x, k == 0, borders, j.index, stops[k]) { break }
+                if n > 0 && ((!copy && n == GROUP) || x.pts != next || bytes + x.size + 7 > limit) { break }
+                if x.size + 7 > ADTS_LIMIT { fail mp4.Bad { why: "a sound packet is too large for a transport stream" } }
+                if x.entry == 0 || x.entry > w.voices.len() { fail mp4.Bad { why: "a packet uses sample entry ${x.entry}, which is not there" } }
+                stretch(mut end, flows[k], x, rate)?
+                bytes += x.size + 7
+                next = x.pts + mp4.scale(FRAME, flows[k].rate, RATES[w.voices[x.entry - 1].rate])?.to_i64()
+                j.packets.push(x)
+                advance(mut flows[k], m)?
+            }
+            s.total += bytes - 7 * (j.packets.len() - first)
+            let own: Option<u64> = .None
+            if w.video is .None {
+                own = .Some(clock)
+                s.clock = own
+            } else {
+                keep_clock(mut s, mut j, clock)
+            }
+            j.cues.push(Cue { kind: .Sound, time, first, count: j.packets.len() - first, clock: own })
+        }
+        check_total(s, m)?
+        if j.cues.len() > SEGMENT_PACKETS { fail mp4.Bad { why: "a segment would last too long; keyframes are too rare" } }
+    }
+}
+
+/// How many transport packets a PES packet of `total` bytes takes.
+priv fn count_packets(total: u64, clock: bool, key: bool) -> u64 {
+    let first = ROOM - (if clock { 8 } else if key { 2 } else { 0 })
+    if total <= first { 1 } else { 1 + (total - first + ROOM - 1) / ROOM }
+}
+
+/// The size of a PES header.
+priv fn pes_header_size(t: Due) -> u64 { if t.pts == t.dts { 14 } else { 19 } }
+
+/// Counts the transport packets of a segment. The packets of the next segment go on with the numbers, so this
+/// has to be known before that one is written.
+priv fn measure(fd: std.os.Fd, w: Plant, mut j: Job) needs { std.sys.Fs } {
+    j.fault = .None
+    j.count = (0, 0)
+    try {
+        for i in 0..j.cues.len() {
+            let c = j.cues[i]
+            if c.kind == Kind.Clock { continue }
+            let total = pes_header_size(c.time)
+            if c.kind == Kind.Sound {
+                total = 14
+                for k in c.first..c.first + c.count { total += 7 + j.packets[k].size }
+                j.count.1 += count_packets(total, c.clock is .Some(_), true)
+                continue
+            }
+            let p = j.packets[c.first]
+            total += survey(fd, p, length_width(w.pictures, p.entry)?, mut c, mut j.near, w.copy_offset is .Some(_))?
+            if c.sets && !c.has_sets {
+                total += w.pictures[p.entry - 1].0.len()
+                if c.idr == .Some(0) { total -= 1 }
+            }
+            if !c.has_aud { total += 6 }
+            j.count.0 += count_packets(total, true, p.key)
+            j.cues[i] = c
+        }
+    } catch {
+        mp4.Bad { why } => j.fault = .Some(why.clone()),
+        std.sys.IoError { kind, path } => j.fault = .Some("$path: $kind"),
+    }
+}
+
+/// Walks over the NAL units of a picture, reading little more than their lengths. Returns the size of the picture
+/// with start codes, and notes in `c` what it has.
+priv fn survey(fd: std.os.Fd, p: mp4.Packet, width: u64, mut c: Cue, mut near: Window, copy: bool) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let size: u64 = 0
+    let at: u64 = 0
+    let empty: u64 = 0
+    c.plain = width == 4
+    while at < p.size {
+        if p.size - at < width { fail torn(p) }
+        let x = near.fetch(fd, p.pos + at, std.num.min(width + 1, p.size - at))?
+        let len: u64 = 0
+        for i in 0..width { len = (len << 8) | near.bytes.byte(x + i).to_u64() }
+        if len > p.size - at - width { fail torn(p) }
+        if len == 0 {
+            c.plain = false
+            empty += 1
+            // Zeros in place of a picture are millions of these.
+            if empty > EMPTY_LIMIT { fail mp4.Bad { why: "the picture at byte ${p.pos} has more than $EMPTY_LIMIT empty NAL units" } }
+        } else {
+            let kind = near.bytes.byte(x + width).to_u64() & 31
+            if kind == SPS { c.has_sets = true }
+            if copy && kind == IDR && c.idr is .None { c.idr = .Some(size) }
+            if kind == DELIMITER && at == 0 { c.delimiter = 4 + len }
+            if kind == DELIMITER && (copy || at == 0) { c.has_aud = true }
+            if copy && short_code(size, kind) {
+                c.plain = false
+                size += 3 + len
+            } else { size += 4 + len }
+        }
+        at += width + len
+    }
+    size
+}
+
+@cold
+priv fn torn(p: mp4.Packet) -> mp4.Bad { mp4.Bad { why: "the NAL units of the picture at byte ${p.pos} do not fit into it" } }
+
+/// Writes a segment of a transport stream.
+priv fn write_stream(fd: std.os.Fd, w: Plant, mut j: Job) needs { std.sys.Fs } {
+    try {
+        let part = "${j.path}.part"
+        render(fd, w, mut j, part)?
+        std.sys.Fs.rename(part, j.path)?
+    } catch {
+        mp4.Bad { why } => j.fault = .Some(why.clone()),
+        std.sys.IoError { kind, path } => j.fault = .Some("$path: $kind"),
+    }
+}
+
+priv fn render(fd: std.os.Fd, w: Plant, mut j: Job, path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close(move file)?
+    let out = std.mem.take(mut j.out)
+    out.clear()
+    let x = Mux {
+        out: move out, has_video: w.video is .Some(_), has_audio: w.audio is .Some(_),
+        pat: j.index & 15, map: j.index & 15, video: j.before.0 & 15, audio: j.before.1 & 15,
+    }
+    x.tables()
+    for c in j.cues {
+        if c.kind == Kind.Clock {
+            x.clock(c.clock ?? 0)
+        } else if c.kind == Kind.Sound {
+            j.body.clear()
+            for k in c.first..c.first + c.count {
+                let p = j.packets[k]
+                put_adts(mut j.body, w.voices[p.entry - 1], p.size)
+                let x = j.sound.fetch(fd, p.pos, p.size)?
+                j.body.push_bytes(j.sound.bytes.view_range(x, x + p.size))
+            }
+            j.head.clear()
+            put_pes_header(mut j.head, 0xC0, j.body.len(), c.time.pts, c.time.pts)
+            x.pes(false, j.head, j.body, c.clock, true)
+        } else {
+            let p = j.packets[c.first]
+            read_picture(fd, p, w.pictures[p.entry - 1].1, c.plain, w.copy_offset is .Some(_), mut j)?
+            let own = std.num.min(c.delimiter, j.body.len())
+            j.head.clear()
+            put_pes_header(mut j.head, 0xE0, 0, c.time.pts, c.time.dts)
+            // H.222.0 (2.14.1) wants a delimiter in front of every picture. This one allows all kinds of slices.
+            if own > 0 { j.head.push_bytes(j.body.view_range(0, own)) } else if !c.has_aud { j.head.push_bytes(b"\x00\x00\x00\x01\x09\xF0") }
+            if c.sets && !c.has_sets {
+                // Leave leading SEI before the inserted SPS/PPS. The following
+                // IDR is no longer the first unit, so use a three-byte prefix.
+                if c.idr is .Some(at) {
+                    if at < own || at + 4 >= j.body.len() { fail torn(p) }
+                    j.head.push_bytes(j.body.view_range(own, at))
+                    own = if at == 0 { 1 } else { at }
+                }
+                j.head.push_bytes(w.pictures[p.entry - 1].0)
+            }
+            x.pes(true, j.head, j.body.view_of()[own..], c.clock, p.key)
+        }
+        if x.out.len() >= FLUSH {
+            std.sys.Fs.write_all(file, x.out)?
+            x.out.clear()
+        }
+    }
+    std.sys.Fs.write_all(file, x.out)?
+    j.out = std.mem.take(mut x.out)
+    // The room for a very large picture is not kept.
+    if j.out.cap() + j.body.cap() + j.spare.cap() > 4 * FLUSH {
+        j.out = std.bytes.Bytes.new()
+        j.body = std.bytes.Bytes.new()
+        j.spare = std.bytes.Bytes.new()
+    }
+}
+
+/// Annex B requires a zero byte before the first unit and parameter sets.
+priv fn short_code(before: u64, kind: u64) -> bool { before != 0 && kind != SPS && kind != PPS }
+
+/// Reads a picture into the body of the job, with start codes (H.264, Annex B) in place of the lengths.
+priv fn read_picture(fd: std.os.Fd, p: mp4.Packet, width: u64, plain: bool, copy: bool, mut j: Job) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    j.body.clear()
+    if p.size <= 4096 {
+        let x = j.near.fetch(fd, p.pos, p.size)?
+        j.body.push_bytes(j.near.bytes.view_range(x, x + p.size))
+    } else if std.sys.Fs.read_at(fd, p.pos, p.size, mut j.body)? != p.size {
+        fail shorter()
+    }
+    if !plain { j.spare.clear() }
+    let at: u64 = 0
+    while at < p.size {
+        if p.size - at < width { fail torn(p) }
+        let len: u64 = 0
+        for i in 0..width { len = (len << 8) | j.body.byte(at + i).to_u64() }
+        if len > p.size - at - width { fail torn(p) }
+        if plain {
+            j.body.put_u32_be(at, 1)
+        } else if len > 0 {
+            if copy && short_code(j.spare.len(), j.body.byte(at + width).to_u64() & 31) {
+                j.spare.push_bytes(b"\x00\x00\x01")
+            } else { j.spare.push_u32_be(1) }
+            j.spare.push_bytes(j.body.view_range(at + width, at + width + len))
+        }
+        at += width + len
+    }
+    if !plain { std.mem.swap(mut j.body, mut j.spare) }
+}

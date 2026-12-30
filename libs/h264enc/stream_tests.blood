@@ -1,0 +1,442 @@
+/// What is written, read back; and whole encodes. That real decoders agree is checked by tools/check.py.
+namespace h264enc
+
+priv struct Bits { d: Vec<u8>, at: u64 = 0 }
+
+priv fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n {
+        x = x * 2 + ((b.d[b.at / 8] >> (7 - b.at % 8).to_u8()) & 1).to_u64()
+        b.at += 1
+    }
+    x
+}
+
+priv fn Bits.ue(mut b: Bits) -> u64 {
+    let zeros: u64 = 0
+    while b.take(1) == 0 { zeros += 1 }
+    (1u64 << zeros) - 1 + b.take(zeros)
+}
+
+/// Finds the code that comes next in a table of length | code << `shift`.
+priv fn Bits.code(mut b: Bits, table: [u32], shift: u32) -> u64 {
+    let start = b.at
+    for n in 1..17 {
+        b.at = start
+        let x = b.take(n)
+        for i in 0..table.len() {
+            if table[i] & ((1 << shift) - 1) == n.to_u32() && (table[i] >> shift).to_u64() == x { return i }
+        }
+    }
+    999
+}
+
+/// Reads a block as 9.2 describes it and returns its levels in their places.
+priv fn Bits.block(mut b: Bits, most: u64, class: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.filled(most, 0)
+    let token = b.code(TOKENS[class * 68..class * 68 + 68], 8)
+    let (n, ones) = (token / 4, token % 4)
+    if n == 0 { return out }
+    let levels: Vec<i64> = []
+    for _ in 0..ones { levels.push(1 - 2 * b.take(1).to_i64()) }
+    let suffix: u64 = if n > 10 && ones < 3 { 1 } else { 0 }
+    for k in ones..n {
+        let prefix: u64 = 0
+        while b.take(1) == 0 { prefix += 1 }
+        let size = if prefix == 14 && suffix == 0 { 4 } else if prefix == 15 { 12 } else { suffix }
+        let code = (std.num.min(prefix, 15) << suffix) + b.take(size)
+        if prefix == 15 && suffix == 0 { code += 15 }
+        if k == ones && ones < 3 { code += 2 }
+        let v = if code % 2 == 0 { (code / 2 + 1).to_i64() } else { 0 - (code / 2 + 1).to_i64() }
+        levels.push(v)
+        if suffix == 0 { suffix = 1 }
+        if std.num.max(v, 0 - v) > 3 << (suffix - 1).to_i64() && suffix < 6 { suffix += 1 }
+    }
+    let left: u64 = 0
+    if n < most {
+        let row: Vec<u32> = if class == 4 { [x.to_u32() for x in TOTAL_ZEROS_DC[(n - 1) * 4..n * 4]] } else { [x.to_u32() for x in TOTAL_ZEROS[(n - 1) * 16..n * 16]] }
+        left = b.code(row, 4)
+    }
+    let place = left + n
+    for k in 0..n {
+        place -= 1
+        out[place] = levels[k]
+        if left > 0 && k + 1 < n {
+            let row: Vec<u32> = [x.to_u32() for x in RUN_BEFORE[(std.num.min(left, 7) - 1) * 16..std.num.min(left, 7) * 16]]
+            let run = b.code(row, 4)
+            left -= run
+            place -= run
+        }
+    }
+    out
+}
+
+/// Numbers that look random and are the same in every run.
+priv fn next(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+test "blocks of levels are read back as they were" {
+    let seed: u64 = 3
+    for round in 0..3000 {
+        // Mostly small levels in few places, but also full blocks and very large levels.
+        let class = round % 5
+        let most: u64 = if class == 4 { 4 } else if round % 3 == 0 { 15 } else { 16 }
+        let full = next(mut seed) % 8
+        let v: [i16; 16] = [0; 16]
+        for i in 0..most {
+            if next(mut seed) % 8 > full { continue }
+            let size = (1 + next(mut seed) % (if next(mut seed) % 4 == 0 { 40 } else { 2 })).to_i16()
+            if round % 7 == 0 && next(mut seed) % 5 == 0 { size = (next(mut seed) % 2000 + 1).to_i16() }
+            v[i] = if next(mut seed) % 2 == 0 { size } else { 0 - size }
+        }
+        let l = Levels {}
+        l.take_flat(v, most, FLAT_LUMA)
+        let p = Pen {}
+        p.start()
+        p.room(200)
+        p.levels(l, FLAT_LUMA, 0, most, class)
+        let bits = p.bits()
+        p.close()
+        let b = Bits { d: p.view().to_vec() }
+        let got = b.block(most, class)
+        assert b.at == bits
+        for i in 0..most { assert got[i] == v[i].to_i64() }
+    }
+}
+
+test "numbers of any length in the bits" {
+    let p = Pen {}
+    p.start()
+    p.room(4000)
+    for x in 0..300 { p.ue(x * 7) }
+    for x in 0..200 { p.se(100 - x.to_i64()) }
+    p.put(32, 0xFFFF_FFFF)
+    p.put(1, 0)
+    p.close()
+    let b = Bits { d: p.view().to_vec() }
+    for x in 0..300 { assert b.ue() == x * 7 }
+    for x in 0..200 {
+        let k = b.ue()
+        let v = if k % 2 == 1 { ((k + 1) / 2).to_i64() } else { 0 - (k / 2).to_i64() }
+        assert v == 100 - x.to_i64()
+    }
+    assert b.take(32) == 0xFFFF_FFFF && b.take(2) == 1
+}
+
+test "no start code can appear inside a unit" {
+    let seed: u64 = 5
+    for round in 0..200 {
+        let d: Vec<u8> = []
+        for _ in 0..next(mut seed) % 200 + 1 { d.push(if next(mut seed) % 4 == 0 { (next(mut seed) % 5).to_u8() } else if round % 2 == 0 { 0 } else { next(mut seed).to_u8() }) }
+        d.push(128)
+        let out = std.bytes.Bytes.new()
+        put_unit(mut out, 0x65, d)
+        // Taking out every 3 behind two zeros gives the bytes again, and never do two zeros come before something below 3.
+        let back: Vec<u8> = []
+        let zeros: u64 = 0
+        for i in 1..out.len() {
+            let x = out.byte(i)
+            if zeros >= 2 {
+                assert x >= 3
+                if x == 3 {
+                    zeros = 0
+                    continue
+                }
+            }
+            zeros = if x == 0 { zeros + 1 } else { 0 }
+            back.push(x)
+        }
+        assert back == d
+    }
+}
+
+test "levels and sizes" {
+    assert Shape.new(1920, 1080, 25, 1, 0)?.level == 41
+    assert Shape.new(1920, 1080, 60, 1, 0)?.level == 42
+    assert Shape.new(1280, 720, 30, 1, 0)?.level == 31
+    assert Shape.new(3840, 2160, 30000, 1001, 0)?.level == 51
+    assert Shape.new(3840, 2160, 60, 1, 0)?.level == 52
+    assert Shape.new(176, 144, 15, 1, 0)?.level == 10
+    // The bit rate counts too.
+    assert Shape.new(176, 144, 15, 1, 20000)?.level == 32
+    assert Shape.new(16, 4096, 25, 1, 0)?.level == 41
+    for (w, h, r, p) in [(15u64, 16u64, 25u64, 1u64), (16, 14, 25, 1), (17, 16, 25, 1), (16, 17, 25, 1), (16386, 16, 25, 1), (16384, 16384, 25, 1), (64, 64, 0, 1), (64, 64, 1, 0), (64, 64, 5000, 1)] {
+        assert (try Shape.new(w, h, r, p, 0)) is .Err(_)
+    }
+}
+
+test "Y4M headers, good and bad" {
+    let h = Header.read(b"YUV4MPEG2 W1920 H1080 F30000:1001 Ip A1:1 C420jpeg XYSCSS=420JPEG XCOLORRANGE=FULL\nFRAME\n")?
+    assert h.width == 1920 && h.height == 1080 && h.rate == 30000 && h.per == 1001 && h.across == 1 && h.full_range
+    assert h.length == 83
+    assert Header.read(b"YUV4MPEG2 W64 H48\n")?.rate == 0
+    for bad in [
+        "YUV4MPEG2 W64 H48", "YUV4MPEG2 H48\n", "YUV4MPEG2 W0 H48\n", "YUV4MPEG2 W64 H48 C444\n", "YUV4MPEG2 W64 H48 C420p10\n", "YUV4MPEG2 W64 H48 It\n",
+        "YUV4MPEG2 W9999999999 H48\n", "YUV4MPEG2 W-4 H48\n", "YUV4MPEG2 W64 H48 F25\n", "YUV4MPEG2 W H48\n", "YUV4MPEG \n", "",
+    ] {
+        assert (try Header.read(bad)) is .Err(_)
+    }
+    assert after_frame_line(b"FRAME\nabc", 0)? == 6
+    assert after_frame_line(b"FRAME Ix\nabc", 0)? == 9
+    assert (try after_frame_line(b"FRAMX\n", 0)) is .Err(_)
+    assert (try after_frame_line(b"FRAME", 0)) is .Err(_)
+}
+
+/// A small film: a gradient that moves, a bright square, and some noise.
+priv fn film(width: u64, height: u64, count: u64) -> Vec<Vec<u8>> {
+    let seed: u64 = 11
+    let out: Vec<Vec<u8>> = []
+    for n in 0..count {
+        let d: Vec<u8> = Vec.with_capacity(width * height * 3 / 2)
+        for y in 0..height {
+            for x in 0..width {
+                let inside = x >= 20 + 3 * n && x < 44 + 3 * n && y >= 10 + n && y < 30 + n
+                d.push(if inside { 220 } else { ((x * 2 + y + 5 * n) % 200 + next(mut seed) % 5).to_u8() })
+            }
+        }
+        for c in 0..2 { for y in 0..height / 2 { for x in 0..width / 2 { d.push((100 + (x + n) / 2 % 40 + 20 * c + y % 2).to_u8()) } } }
+        out.push(move d)
+    }
+    out
+}
+
+/// Encodes a film and returns the units, one after the other, and how close the pictures are: the mean square error of luma.
+priv fn encode_film(f: Vec<Vec<u8>>, o: Options) -> (Vec<Vec<u8>>, f64) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let shape = o.shape()?
+    let threads = o.threads
+    let crew = Crew.new()
+    let e = Encoder.new(o.clone(), shape)
+    let file: Option<std.os.Fd> = .None
+    defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let units: Vec<Vec<u8>> = []
+    let far: f64 = 0.0
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(b"", file) }) } }
+        let r = try {
+            for i in 0..f.len() + 1 {
+                if i < f.len() { e.push(crew, b"", file, .Own(f[i].clone()))? }
+                while e.pull(crew, i == f.len()) is .Some(d) {
+                    let b = std.bytes.Bytes.new()
+                    d.picture(shape, mut b)
+                    let source: view Vec<u8> = f[units.len()]
+                    for k in 0..shape.width * shape.height {
+                        let v = b.byte(k).to_f64() - source[k].to_f64()
+                        far += v * v
+                    }
+                    units.push(d.unit.view_of().to_vec())
+                    crew.give_back(move d)
+                }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    r?
+    (units, far / (shape.width * shape.height * f.len()).to_f64())
+}
+
+test "the same bytes for any number of threads, with a quality and with a bit rate" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = film(130, 82, 20)
+        for bitrate in [Option<u64>.None, .Some(300_000)] {
+            let o = Options { width: 130, height: 82, rate: 25, gop: 8, quality: 30, bitrate }
+            let (one, far) = encode_film(f, o)?
+            assert one.len() == 20
+            // Key pictures where they were asked for.
+            for i in 0..20 { assert one[i][0] == (if i % 8 == 0 { 0x65 } else { 0x61 }) }
+            assert far < 60.0
+            for threads in [2u64, 3, 8] {
+                o.threads = threads
+                let (more, _) = encode_film(f, o)?
+                assert more == one
+            }
+        }
+    }
+}
+
+/// Gives a row of macroblocks of the picture `d`.
+priv fn give(d: Vec<u8>, w: u64, h: u64, y: u64, mut luma: [u8], mut tint: [u8], stride: u64) -> bool {
+    for r in 0..std.num.min(16, h - y * 16) { for x in 0..w { luma[r * stride + x] = d[(y * 16 + r) * w + x] } }
+    for r in 0..std.num.min(8, h / 2 - y * 8) { for x in 0..w { tint[r * stride + x] = d[w * h + (x % 2) * (w / 2) * (h / 2) + (y * 8 + r) * (w / 2) + x / 2] } }
+    true
+}
+
+/// Encodes a film whose pictures are asked for row by row.
+priv fn encode_asked(f: Vec<Vec<u8>>, o: Options) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let shape = o.shape()?
+    let (w, h) = (o.width, o.height)
+    let threads = o.threads
+    let crew = Crew.new()
+    let e = Encoder.new(o.clone(), shape)
+    let file: Option<std.os.Fd> = .None
+    defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let units: Vec<Vec<u8>> = []
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work_with(b"", file) { id, y, a, b, n => give(f[id], w, h, y, mut a, mut b, n) } }) } }
+        let r = try {
+            for i in 0..f.len() + 1 {
+                if i < f.len() { e.push_with(crew, b"", file, .Asked(i)) { id, y, a, b, n => give(f[id], w, h, y, mut a, mut b, n) }? }
+                while e.pull(crew, i == f.len()) is .Some(d) {
+                    if d.trouble is .Some(why) { units.push(std.bytes.of_str(why)) } else { units.push(d.unit.view_of().to_vec()) }
+                    crew.give_back(move d)
+                }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    r?
+    units
+}
+
+test "pictures that are asked for row by row give the same bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for (width, height) in [(130u64, 82u64), (64, 48), (34, 66)] {
+            let f = film(width, height, 9)
+            let o = Options { width, height, rate: 25, gop: 5 }
+            let (whole, _) = encode_film(f, o)?
+            for threads in [1u64, 3] {
+                o.threads = threads
+                assert encode_asked(f, o)? == whole
+            }
+        }
+    }
+}
+
+test "a better quality is closer and larger" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = film(96, 64, 6)
+        let last_size: u64 = std.u64.MAX
+        let last_far = 0.0
+        for quality in [12u64, 20, 28, 36, 44, 51] {
+            let (units, far) = encode_film(f, Options { width: 96, height: 64, rate: 25, quality })?
+            let size: u64 = 0
+            for u in units { size += u.len() }
+            assert size < last_size
+            assert far > last_far
+            last_size = size
+            last_far = far
+        }
+        // At the best quality the error is that of rounding with a step of 2.5.
+        assert encode_film(f, Options { width: 96, height: 64, rate: 25, quality: 12 })?.1 < 1.5
+    }
+}
+
+test "wrong wishes are refused" {
+    for o in [
+        Options { width: 64, height: 64, rate: 25, quality: 11 }, Options { width: 64, height: 64, rate: 25, quality: 52 }, Options { width: 64, height: 64, rate: 25, gop: 0 },
+        Options { width: 64, height: 64, rate: 25, bitrate: .Some(10) }, Options { width: 63, height: 64, rate: 25 }, Options { width: 64, height: 64, rate: 0 },
+    ] { assert (try o.shape()) is .Err(_) }
+}
+
+/// Runs the command on a Y4M film in memory.
+priv fn command(film: Vec<Vec<u8>>, head: str, more: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let d = std.bytes.Bytes.new()
+    d.push_str(head)
+    for p in film {
+        d.push_str("FRAME\n")
+        d.push_bytes(p)
+    }
+    std.sys.Fs.write("in.y4m", d.into_vec())?
+    let args: Vec<str> = ["in.y4m"]
+    for a in more { args.push(a.clone()) }
+    h264enc.cli.run(args)
+}
+
+test "the command makes an MP4 file with the right pictures" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let f = film(80, 50, 11)
+        assert command(f, "YUV4MPEG2 W80 H50 F30000:1001 Ip A4:3\n", ["--gop", "5", "--threads", "3", "-o", "out.mp4"])? == 0
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let m = mp4.Movie.read(fd)?
+        assert m.tracks.len() == 1
+        let t: view mp4.Track = m.tracks[0]
+        assert t.codec == "h264" && t.timescale == 30000
+        let c = mp4.Samples.new(0)
+        let n: u64 = 0
+        while c.next(m)? is .Some(p) {
+            assert p.duration == 1001 && p.pts == n.to_i64() * 1001 && p.key == (n % 5 == 0)
+            let head = std.sys.Fs.read_exact_at(fd, p.pos, 5)?
+            assert std.bytes.load_u32_le(head, 0).swap_bytes().to_u64() == p.size - 4
+            assert head[4] == (if p.key { 0x65 } else { 0x61 })
+            n += 1
+        }
+        assert n == 11
+        // A stream with start codes has its parameter sets in front of every key picture.
+        assert command(f, "YUV4MPEG2 W80 H50 F25:1\n", ["--gop", "5", "-o", "out.h264"])? == 0
+        let s = std.sys.Fs.read("out.h264")?
+        assert std.slice.eq(s[0..5], b"\x00\x00\x00\x01\x67")
+        let sets: u64 = 0
+        for i in 4..s.len() { if s[i] == 0x67 && s[i - 1] == 1 && s[i - 2] == 0 && s[i - 3] == 0 { sets += 1 } }
+        assert sets == 3
+    }
+}
+
+test "the command refuses what it cannot do, and keeps what came before a cut" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let f = film(64, 48, 3)
+        let good = "YUV4MPEG2 W64 H48 F25:1\n"
+        assert command(f, good, ["-o", "out.mp4", "--quality", "99"])? == 1
+        assert command(f, good, ["-o", "out.mp4", "--quality", "x"])? == 2
+        assert command(f, good, [])? == 2
+        assert command(f, good, ["-o", "in.y4m"])? == 1
+        assert command(f, "YUV4MPEG2 W64 H48 F25:1 C444\n", ["-o", "out.mp4"])? == 1
+        assert command(f, "YUV4MPEG2 W66 H48 F25:1\n", ["-o", "out.mp4"])? == 1
+        let cut = film(64, 48, 3)
+        cut[2].truncate(100)
+        assert command(cut, good, ["-o", "out.mp4"])? == 1
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let m = mp4.Movie.read(fd)?
+        let c = mp4.Samples.new(0)
+        let n: u64 = 0
+        while c.next(m)? is .Some(_) { n += 1 }
+        assert n == 2
+    }
+}
+
+test "the budget finds the rate for pictures that cost what the model says, and for others" {
+    for power in [0.8f64, 1.0, 1.3] {
+        let b = Budget.new(4_000_000, 25, 1, 1920 * 1080, .None)
+        let sizes: Vec<u64> = []
+        let sum: u64 = 0
+        for n in 0..300 {
+            while n > 0 && b.counted < n - delay(n) + 1 { b.count(sizes[b.counted]) }
+            let key = n % 100 == 0
+            let qp = b.choose(key).to_f64()
+            // Pictures become twice as hard in the middle.
+            let work = (if key { 6.0 } else { 1.0 }) * (if n > 150 { 2.0 } else { 1.0 }) * 250_000.0
+            let bits = (work * std.f64.exp2((30.0 - qp) / 5.2 * power)).to_u64()
+            sizes.push(bits)
+            sum += bits
+        }
+        let share = sum.to_f64() / (4_000_000.0 * 12.0)
+        assert share > 0.95 && share < 1.05
+    }
+}
+
+test "the decoder of this repository gets the encoder's own pictures" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        for (width, height, options) in [(130u64, 82u64, ["--quality", "24"]), (96, 64, ["--quality", "40"]), (64, 50, ["--quality", "12"]), (16, 80, ["--quality", "26"]), (32, 80, ["--quality", "35"]), (178, 98, ["--bitrate", "200k"])] {
+            let f = film(width, height, 9)
+            let more: Vec<str> = ["--gop", "4", "--recon", "own.yuv", "-o", "out.mp4"]
+            for o in options { more.push(o.clone()) }
+            assert command(f, "YUV4MPEG2 W$width H$height F25:1\n", more)? == 0
+            assert h264.cli.run(["decode", "out.mp4", "-o", "decoded.yuv"]) == 0
+            let (own, decoded) = (std.sys.Fs.read("own.yuv")?, std.sys.Fs.read("decoded.yuv")?)
+            assert own.len() == width * height * 3 / 2 * 9
+            assert own == decoded
+        }
+    }
+}

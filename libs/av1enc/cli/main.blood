@@ -1,0 +1,347 @@
+/// The bbav1enc command.
+namespace av1enc.cli
+
+priv const USAGE: str = """
+    bbav1enc [--size WxH --fps N[/D]] [--quality Q] [--speed S] [--gop N] [--group N] [--threads N] [--colour C] [--full-range] [--recon FILE] IN -o OUT
+        IN is raw 4:2:0 video with 8 bits, plain or as Y4M; - is the standard input. Y4M brings its size and frame rate along.
+        OUT is an IVF file with the ending .ivf, plain units with .obu, else an MP4 file; - is the standard output, as IVF.
+        --quality: from 1, very good and large, to 255; 140 if nothing is said.
+        --speed: 2, or 1 for files that are 3 to 6 % smaller and take half as much time more; 2 if nothing is said.
+        --threads: from 1 to 64; twice as many as there are processors if nothing is said, because many wait for others. The file does not depend on it.
+        --gop: the most pictures from one key frame to the next, 240 if nothing is said.
+        --group: how many pictures refer to each other in both directions: 1, 2, 4, 8, 16 or 32; 16 if nothing is said.
+        --recon: also writes the pictures as decoders will show them, raw.
+        --colour: what the numbers stand for, 709, 601, pal or unknown; if nothing is said, what players assume for the size.
+        --full-range: samples use all values from 0 to 255. Y4M files can say that themselves.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        av1enc.Bad { why } => {
+            if why != "" { std.sys.Stdio.eprintln("bbav1enc: $why") }
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x > 0xFFFF_FFFF { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+/// The codes for primaries, transfer and matrix.
+priv fn colour(s: str) -> (u8, u8, u8) fails { Usage } {
+    if s == "709" { return (1, 1, 1) }
+    if s == "601" { return (6, 6, 6) }
+    if s == "pal" { return (5, 6, 5) }
+    if s == "unknown" { return (2, 2, 2) }
+    fail Usage {}
+}
+
+/// What the command line says.
+priv struct Wish {
+    input: str = ""
+    output: str = ""
+    recon: str = ""
+    size: Option<(u64, u64)> = .None
+    fps: Option<(u64, u64)> = .None
+    quality: Option<u64> = .None
+    speed: u64 = 2
+    gop: u64 = 240
+    group: u64 = 16
+    threads: u64 = 0
+    colour: Option<(u8, u8, u8)> = .None
+    full_range: bool = false
+}
+
+priv fn Wish.read(args: Vec<str>) -> Wish fails { Usage } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--full-range" {
+            w.full_range = true
+            i += 1
+        } else if a == "-o" || a.starts_with("--") {
+            if i + 1 == args.len() { fail Usage {} }
+            let v = args[i + 1].clone()
+            if a == "-o" { w.output = v.clone() } else if a == "--size" { w.size = .Some(two(v, "x", false)?) } else if a == "--fps" { w.fps = .Some(two(v, "/", true)?) }
+            else if a == "--quality" { w.quality = .Some(number(v)?) } else if a == "--speed" { w.speed = number(v)? }
+            else if a == "--gop" { w.gop = number(v)? } else if a == "--group" { w.group = number(v)? }
+            else if a == "--threads" { w.threads = number(v)? } else if a == "--recon" { w.recon = v.clone() }
+            else if a == "--colour" { w.colour = .Some(colour(v)?) }
+            else { fail Usage {} }
+            i += 2
+        } else {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            i += 1
+        }
+    }
+    if w.input == "" || w.output == "" { fail Usage {} }
+    w
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { Usage, av1enc.Bad } {
+    let w = Wish.read(args)?
+    if w.threads == 0 { w.threads = std.num.clamp(2 * std.tasks.Tasks.width(), 1, 64) }
+    if w.input != "-" {
+        if same_file(w.input, w.output) || same_file(w.input, w.recon) || same_file(w.input, av1enc.names(w.output).1) { fail av1enc.Bad { why: "input and output are the same file" } }
+        let s = std.sys.Fs.stat(w.input) catch { e => fail av1enc.said(e) }
+        if s.kind is .File {
+            let file: Option<std.os.Fd> = .Some(std.sys.Fs.open(w.input, .Read) catch { e => fail av1enc.said(e) })
+            defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            from_file(w, file, s.len)?
+            return
+        }
+    }
+    let f = av1enc.Feed.open(w.input)?
+    let r = try from_pipe(w, mut f)
+    f.close()
+    r?
+}
+
+/// Whether two names lead to one file, whatever they look like. Writing would destroy the video before it is read.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    if b == "" || b == "-" { return false }
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+/// What the video is like, from the command line and a Y4M header.
+priv fn plan(w: Wish, d: [u8]) -> (av1enc.Options, av1enc.Shape, u64, bool) fails { av1enc.Bad } {
+    let h = av1enc.Y4m {}
+    let y4m = av1enc.is_y4m(d)
+    if y4m { h = av1enc.Y4m.read(d)? }
+    if w.size is .Some((a, b)) {
+        if y4m && (a != h.width || b != h.height) { fail av1enc.Bad { why: "the file says that its size is ${h.width}x${h.height}" } }
+        h.width = a
+        h.height = b
+    }
+    if w.fps is .Some((a, b)) {
+        h.rate = a
+        h.per = b
+    }
+    if h.width == 0 { fail av1enc.Bad { why: "plain video needs --size" } }
+    if h.rate == 0 { fail av1enc.Bad { why: "--fps is needed" } }
+    let o = av1enc.Options { quality: w.quality ?? 140, gop: w.gop, group: w.group, threads: w.threads, speed: w.speed }
+    o.check()?
+    let s = av1enc.Shape.new(h.width, h.height, h.rate, h.per)?
+    s.colour.full_range = h.full_range || w.full_range
+    // What players assume when nothing is said.
+    let (p, t, m) = w.colour ?? if h.width >= 1280 || h.height > 576 { (1u8, 1u8, 1u8) } else if h.height == 576 { (5u8, 6u8, 5u8) } else { (6u8, 6u8, 6u8) }
+    s.colour = av1enc.Colour { primaries: p, transfer: t, matrix: m, full_range: s.colour.full_range }
+    if h.across > 0 && h.down > 0 && h.across <= 65535 && h.down <= 65535 && h.across <= 10 * h.down && h.down <= 10 * h.across {
+        s.across = h.across
+        s.down = h.down
+    }
+    (move o, s, h.length, y4m)
+}
+
+/// Where the pictures come from.
+priv enum Way {
+    /// A file of this length, behind a header of that length.
+    File(u64, u64)
+    Pipe
+}
+
+priv fn from_file(w: Wish, file: Option<std.os.Fd>, length: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { av1enc.Bad } {
+    let head = std.bytes.Bytes.new()
+    if file is .Some(fd) { let _ = std.sys.Fs.read_at(fd, 0, av1enc.MOST_LINE, mut head) catch { e => fail av1enc.said(e) } }
+    let (o, shape, at, y4m) = plan(w, head)?
+    let f = av1enc.Feed { fd: .None }
+    let r = try encode(w, move o, shape, file, .File(length, at), mut f, y4m)
+    f.close()
+    r?
+}
+
+priv fn from_pipe(w: Wish, mut f: av1enc.Feed) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { av1enc.Bad } {
+    let (o, shape, at, y4m) = plan(w, f.line()?)?
+    f.pass(at)
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    encode(w, move o, shape, nothing, .Pipe, mut f, y4m)?
+}
+
+/// Encodes everything with as many threads as were asked for.
+priv fn encode(w: Wish, move o: av1enc.Options, shape: av1enc.Shape, file: Option<std.os.Fd>, way: Way, mut f: av1enc.Feed, y4m: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, std.sys.Process } fails { av1enc.Bad } {
+    let recon: Option<std.os.Fd> = if w.recon == "" { .None } else { .Some(std.sys.Fs.open(w.recon, .ReadWriteCreateTrunc) catch { e => fail av1enc.said(e) }) }
+    let opened = try av1enc.Output.open(w.output)
+    let out = match move opened {
+        .Ok(x) => move x
+        .Err(x) => {
+            if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            fail move x
+        }
+    }
+    // Before there are threads, which do not get these signals then.
+    let watch = std.sync.Channel.unbounded<std.sys.SignalWatcher>()
+    if out.part != "" { if (try std.sys.Signals.open([.Int, .Term, .Hup])).ok() is .Some(s) { send_quiet(watch, move s) } }
+    watch.close()
+    let part = out.part.clone()
+    let done = std.sync.Atomic.new(false)
+    let some = false
+    let crew = av1enc.Crew.new()
+    let e = av1enc.Encoder.new(move o, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work(file) }) } }
+        tasks.push_linear(fork { stop_when_told(watch, part, done) })
+        let r = match way {
+            .File(length, at) => try pictures(mut e, crew, file, length, at, y4m, mut out, recon, mut some)
+            .Pipe => try piped(mut e, crew, mut f, y4m, mut out, recon, mut some)
+        }
+        done.store(true, .Release)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.close(crew)
+    crew.close()
+    if move recon is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    // Also after a failure: what came before it can be played.
+    watch.close_drain { move s => std.sys.Signals.close(move s) ?? () }
+    let s = try out.close(shape, some)
+    r?
+    s?
+}
+
+/// Hands on what tells of signals.
+priv fn send_quiet(c: std.sync.Channel<std.sys.SignalWatcher>, move s: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    match c.send(move s) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => std.sys.Signals.close(move item) ?? (),
+        .Err(.Closed { item }) => std.sys.Signals.close(move item) ?? (),
+    }
+}
+
+/// How long, in billionths of a second, one look for signals takes, and so the most that the end of a run waits for it.
+priv const LOOK: u64 = 4_000_000
+
+/// Ends the program when it is told to (Ctrl-C, SIGTERM, SIGHUP), also while it waits for input, and leaves nothing of the unfinished file.
+priv fn stop_when_told(watch: std.sync.Channel<std.sys.SignalWatcher>, part: str, done: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Signals, std.sys.Process } {
+    let .Some(s) = (try watch.recv()).ok() else { return }
+    while !done.load(.Acquire) {
+        let x = std.sys.Signals.wait(s, .Some(LOOK)) catch { _ => break }
+        let number: u8 = match x {
+            .Some(.Int) => 2
+            .Some(.Term) => 15
+            .Some(_) => 1
+            .None => continue
+        }
+        std.sys.Fs.remove(part) ?? ()
+        std.sys.Process.exit(128 + number)
+    }
+    std.sys.Signals.close(move s) ?? ()
+}
+
+/// Encodes the pictures in a file of `length` bytes from `from` on. `some` says whether there was a picture.
+priv fn pictures(mut e: av1enc.Encoder, crew: av1enc.Crew, file: Option<std.os.Fd>, length: u64, from: u64, y4m: bool, mut out: av1enc.Output, recon: Option<std.os.Fd>, mut some: bool) needs { std.sys.Fs, std.sys.Stdio } fails { av1enc.Bad } {
+    let size = e.shape.frame_size()
+    let at = from
+    let .Some(fd) = file else { return }
+    if at > length || length - at < size { fail av1enc.Bad { why: "the file has not even one picture" } }
+    let line = std.bytes.Bytes.new()
+    // What is wrong with the input is told after the pictures before it are written.
+    let wrong: Option<str> = .None
+    while at < length {
+        if y4m {
+            line.clear()
+            let _ = std.sys.Fs.read_at(fd, at, av1enc.MOST_LINE, mut line) catch { x => fail av1enc.said(x) }
+            match try av1enc.after_frame_line(line, 0) {
+                .Ok(n) => at += n,
+                .Err(av1enc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        if at > length || length - at < size {
+            wrong = .Some("the last picture is not complete")
+            break
+        }
+        e.push(crew, file, .File(at))
+        some = true
+        at += size
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    e.end(crew, file)
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail av1enc.Bad { why: why.clone() } }
+}
+
+/// Encodes what comes through a pipe until it ends.
+priv fn piped(mut e: av1enc.Encoder, crew: av1enc.Crew, mut f: av1enc.Feed, y4m: bool, mut out: av1enc.Output, recon: Option<std.os.Fd>, mut some: bool) needs { std.sys.Fs, std.sys.Stdio } fails { av1enc.Bad } {
+    let size = e.shape.frame_size()
+    let wrong: Option<str> = .None
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    loop {
+        if y4m {
+            let head = f.line()?
+            if head.is_empty() { break }
+            match try av1enc.after_frame_line(head, 0) {
+                .Ok(n) => f.pass(n),
+                .Err(av1enc.Bad { why }) => {
+                    wrong = .Some(why.clone())
+                    break
+                }
+            }
+        }
+        let d = f.see(size)?
+        if d.is_empty() && !y4m { break }
+        if d.len() < size {
+            if some { wrong = .Some("the last picture is not complete") }
+            break
+        }
+        let v = d[0..size].to_vec()
+        f.pass(size)
+        e.push(crew, nothing, .Own(move v))
+        some = true
+        write_ready(mut e, crew, false, mut out, recon)?
+    }
+    e.end(crew, nothing)
+    write_ready(mut e, crew, true, mut out, recon)?
+    if wrong is .Some(why) { fail av1enc.Bad { why: why.clone() } }
+    if !some { fail av1enc.Bad { why: "the input has not even one picture" } }
+}
+
+priv fn write_ready(mut e: av1enc.Encoder, crew: av1enc.Crew, all: bool, mut out: av1enc.Output, recon: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { av1enc.Bad } {
+    while e.pull(crew, all) is .Some(p) {
+        let r = try out.add(p.bytes, p.key, e.shape)
+        let q: Result<(), av1enc.Bad> = if recon is .Some(fd) {
+            let b = std.bytes.Bytes.new()
+            p.write_picture(mut b)
+            try av1enc.put_all(fd, b)
+        } else { .Ok(()) }
+        p.close(crew)
+        r?
+        q?
+        if e.trouble is .Some(why) { fail av1enc.Bad { why: why.clone() } }
+    }
+}

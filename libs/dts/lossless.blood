@@ -1,0 +1,392 @@
+/// The lossless extension (XLL), clause 8 of ETSI TS 102 114: channel sets of whole numbers, taken apart into segments, with
+/// prediction, pairs of channels and low bits kept apart.
+///
+/// Supported are channel sets of one frequency band (up to 96000 Hz) that need no core. The document does not say how a core must be
+/// rounded, and without that nothing on top of a core can be lossless; nor does it give the filters that join frequency bands.
+///
+/// Two numbers are missing in the text and were found by letting ffmpeg decode streams of our own: the factor of a channel pair counts
+/// in eighths, and places of isolated samples have as many bits as it takes to count the samples of a segment.
+///
+/// Functions marked `@overflow(wrap)` run without overflow checks: a damaged file may then give wrong samples, but places in the data
+/// and in the lists are compared with their ends, and Blood checks every index.
+namespace dts
+
+pub const LL_CHANNELS: u64 = 8
+/// Samples of a frame at most. The document allows 512 in a segment.
+const LL_SAMPLES: u64 = 16384
+
+const TANH: [i32; 128] = [
+    0, 3070, 5110, 7140, 9156, 11154, 13132, 15085, 17010, 18904, 20764, 22588, 24373, 26117, 27818, 29474, 31085, 32648, 34164, 35631, 37049, 38418, 39738,
+    41008, 42230, 43404, 44530, 45609, 46642, 47630, 48575, 49477, 50337, 51157, 51937, 52681, 53387, 54059, 54697, 55302, 55876, 56421, 56937, 57426, 57888,
+    58326, 58741, 59132, 59502, 59852, 60182, 60494, 60789, 61066, 61328, 61576, 61809, 62029, 62236, 62431, 62615, 62788, 62951, 63105, 63250, 63386, 63514,
+    63635, 63749, 63855, 63956, 64051, 64140, 64224, 64302, 64376, 64446, 64512, 64573, 64631, 64686, 64737, 64785, 64830, 64873, 64913, 64950, 64986, 65019,
+    65050, 65079, 65107, 65133, 65157, 65180, 65202, 65222, 65241, 65259, 65275, 65291, 65306, 65320, 65333, 65345, 65357, 65368, 65378, 65387, 65396, 65405,
+    65413, 65420, 65427, 65434, 65440, 65446, 65451, 65456, 65461, 65466, 65470, 65474, 65478, 65481, 65485, 65488, 65491,
+]
+
+/// The sub-header of a channel set.
+struct ChannelSet {
+    /// Its first channel among all.
+    first: u64 = 0
+    channels: u64 = 0
+    bits: u64 = 0
+    width: u64 = 0
+    rate: u64 = 0
+    mask: u64 = 0
+    paired: bool = false
+    order: [u64; 8] = [0; 8]
+    factor: [i32; 8] = [0; 8]
+    adaptive: [u64; 8] = [0; 8]
+    fixed: [u64; 8] = [0; 8]
+    reflections: [i32; 128] = [0; 128]
+    low_size: u64 = 0
+    low_bits: [u64; 8] = [0; 8]
+    cut: [u64; 8] = [0; 8]
+    size_bits: u64 = 0
+    /// Of the segment that was read last.
+    joint: bool = false
+    rice: [bool; 8] = [false; 8]
+    alone: [u64; 8] = [0; 8]
+    bits0: [u64; 8] = [0; 8]
+    bits1: [u64; 8] = [0; 8]
+    front: [u64; 8] = [0; 8]
+}
+
+/// The common header, and the samples of a frame.
+pub struct Lossless {
+    sets: Vec<ChannelSet> = []
+    pub channels: u64 = 0
+    pub rate: u64 = 0
+    /// Loudspeakers of table 6-22.
+    pub speakers: u64 = 0
+    pub samples: u64 = 0
+    pub width: u64 = 0
+    segments: u64 = 0
+    each_log: u64 = 0
+    fixed_low: u64 = 0
+    checks: u64 = 0
+    /// One list for each channel, and the low bits.
+    pub x: Vec<Vec<i32>> = []
+    low: Vec<Vec<i32>> = []
+    navi: Vec<u32> = []
+}
+
+pub fn Lossless.new() -> Lossless { Lossless {} }
+
+@inline(always)
+priv fn signed(v: u64) -> i32 { ((v >> 1).to_i64() ^ (0 - (v & 1).to_i64())).to_i32() }
+
+/// Reads the headers of the frame in `d`, `size` bytes that are followed by [[SLACK]] more. Returns where the data begins.
+pub fn Lossless.heads(mut x: Lossless, d: [u8], size: u64) -> u64 fails { Bad } {
+    if size < 20 || std.bytes.load_u32_be(d, 0) != 0x41A29547 { fail wrong("no lossless frame where one should be") }
+    let r = Reader { at: 32, end: size * 8 }
+    if take(d, mut r, 4) != 0 { fail wrong("a newer version of the lossless extension") }
+    let head = take(d, mut r, 8) + 1
+    let size_bits = take(d, mut r, 5) + 1
+    let whole = take(d, mut r, size_bits) + 1
+    let sets = take(d, mut r, 4) + 1
+    let segments_log = take(d, mut r, 4)
+    x.each_log = take(d, mut r, 4)
+    let navi_bits = take(d, mut r, 5) + 1
+    x.checks = take(d, mut r, 2)
+    let split = take(d, mut r, 1) == 1
+    let mask_bits = take(d, mut r, 5) + 1
+    x.fixed_low = if split { take(d, mut r, 4) } else { 0 }
+    if whole > size || head > whole || head < 13 { fail wrong("the lossless frame is cut off") }
+    if check_word(d[4..head]) != 0 { fail wrong("the header of the lossless frame is damaged") }
+    x.segments = 1u64 << segments_log.to_u32()
+    x.samples = x.segments << x.each_log.to_u32()
+    if x.samples > LL_SAMPLES || x.each_log > 9 { fail wrong("too many samples in a lossless frame") }
+    r = Reader { at: head * 8, end: whole * 8 }
+    x.sets.clear()
+    x.channels = 0
+    x.speakers = 0
+    for n in 0..sets {
+        let s = read_set(d, mut r, split, mask_bits, navi_bits, sets)?
+        s.first = x.channels
+        x.channels += s.channels
+        if x.channels > LL_CHANNELS { fail wrong("more than $LL_CHANNELS lossless channels") }
+        if s.mask.popcount() != s.channels || (x.speakers & s.mask) != 0 { fail wrong("loudspeakers that do not fit the channels") }
+        x.speakers |= s.mask
+        if n > 0 && (s.rate != x.rate || s.width != x.width) { fail wrong("channel sets with different rates or widths, which are not supported") }
+        x.rate = s.rate
+        x.width = s.width
+        x.sets.push(s)
+    }
+    let begin = r.at / 8
+    x.navi.clear()
+    for _ in 0..x.segments * sets {
+        x.navi.push((take(d, mut r, navi_bits) + 1).to_u32())
+        if r.over() { fail wrong("the lossless frame ends inside its table") }
+    }
+    r.at = (r.at + 7) / 8 * 8 + 16
+    if r.over() { fail wrong("the lossless frame ends inside its table") }
+    if check_word(d[begin..r.at / 8]) != 0 { fail wrong("the table of the lossless frame is damaged") }
+    r.at / 8
+}
+
+/// A sub-header, clause 8.3.2. The reader stands behind it afterwards.
+priv fn read_set(d: [u8], mut r: Reader, split: bool, mask_bits: u64, navi_bits: u64, sets: u64) -> ChannelSet fails { Bad } {
+    let begin = r.at / 8
+    let size = take(d, mut r, 10) + 1
+    if begin + size > r.end / 8 || size < 8 { fail wrong("the lossless frame ends inside a header") }
+    if check_word(d[begin..begin + size]) != 0 { fail wrong("the header of a channel set is damaged") }
+    let end = (begin + size - 2) * 8
+    let s = ChannelSet { channels: take(d, mut r, 4) + 1 }
+    if s.channels > LL_CHANNELS { fail wrong("more than $LL_CHANNELS lossless channels") }
+    // A zero stands for a channel on top of the core.
+    if take(d, mut r, s.channels) != (1u64 << s.channels.to_u32()) - 1 { fail wrong(ON_CORE) }
+    s.bits = take(d, mut r, 5) + 1
+    s.width = take(d, mut r, 5) + 1
+    if s.bits > s.width || s.width > 24 { fail wrong("samples of ${s.bits} bits in ${s.width}") }
+    s.rate = SOURCE_RATES[take(d, mut r, 4)]
+    if s.rate > 96000 { fail wrong("lossless sound above 96000 Hz, which is not supported") }
+    if take(d, mut r, 2) != 0 { fail wrong("a lossless channel set at a lower rate, which is not supported") }
+    if take(d, mut r, 2) != 0 { fail wrong("lossless channel sets that replace each other, which are not supported") }
+    r.at += 1
+    if take(d, mut r, 1) == 1 { fail wrong("lossless channel sets with a mix inside, which are not supported") }
+    r.at += 1
+    if take(d, mut r, 1) == 0 { fail wrong("lossless channels without a place for their loudspeakers") }
+    s.mask = take(d, mut r, mask_bits)
+    let order_bits: u64 = 0
+    while 1u64 << order_bits.to_u32() < s.channels { order_bits += 1 }
+    s.paired = take(d, mut r, 1) == 1
+    let seen: u64 = 0
+    for c in 0..s.channels {
+        s.order[c] = if s.paired { take(d, mut r, order_bits) } else { c }
+        seen |= 1u64 << s.order[c].to_u32()
+    }
+    if seen != (1u64 << s.channels.to_u32()) - 1 { fail wrong("channels in an order that does not exist") }
+    if s.paired { for p in 0..s.channels / 2 { if take(d, mut r, 1) == 1 { s.factor[p] = signed(take(d, mut r, 7)) } } }
+    for c in 0..s.channels { s.adaptive[c] = take(d, mut r, 4) }
+    for c in 0..s.channels { s.fixed[c] = if s.adaptive[c] == 0 { take(d, mut r, 2) } else { 0 } }
+    for c in 0..s.channels {
+        for k in 0..s.adaptive[c] {
+            let v = signed(take(d, mut r, 8))
+            if v == -128 { fail wrong("a predictor that does not exist") }
+            s.reflections[16 * c + k] = v
+        }
+    }
+    if split {
+        s.low_size = take(d, mut r, navi_bits)
+        for c in 0..s.channels { s.low_bits[c] = take(d, mut r, 4) }
+        for c in 0..s.channels { s.cut[c] = take(d, mut r, 4) }
+    }
+    s.size_bits = if s.width > 16 { 5 } else if s.width > 8 { 4 } else { 3 }
+    if sets > 1 && s.size_bits < 5 { s.size_bits += 1 }
+    if r.at > end { fail wrong("the lossless frame ends inside a header") }
+    r.at = end + 16
+    s
+}
+
+pub const ON_CORE: str = "lossless data on top of a core: the document does not say how the core must be rounded, so it cannot be lossless"
+
+/// Decodes the frame in `d`, `size` bytes that are followed by [[SLACK]] more.
+pub fn Lossless.run(mut x: Lossless, d: [u8], size: u64) fails { Bad } {
+    let at = x.heads(d, size)?
+    while x.x.len() < x.channels {
+        x.x.push(Vec.filled(LL_SAMPLES, 0))
+        x.low.push(Vec.filled(LL_SAMPLES, 0))
+    }
+    let n: u64 = 0
+    for g in 0..x.segments {
+        for k in 0..x.sets.len() {
+            let len = x.navi[n].to_u64()
+            n += 1
+            if len > size - at { fail wrong("the lossless frame ends inside a segment") }
+            segment(d, at, len, g, x.each_log, x.checks, mut x.sets[k], mut x.x, mut x.low)?
+            at += len
+        }
+    }
+    for k in 0..x.sets.len() { x.finish(k) }
+}
+
+/// The number of zeros in front of the next one, which is passed over, too.
+@inline(always)
+@overflow(wrap)
+priv fn zeros(d: [u8], mut r: Reader) -> u64 {
+    let n = peek(d, r).leading_zeros()
+    if n < 57 {
+        r.at += n + 1
+        return n
+    }
+    many_zeros(d, mut r)
+}
+
+@inline(never)
+priv fn many_zeros(d: [u8], mut r: Reader) -> u64 {
+    let n: u64 = 0
+    while r.at < r.end {
+        r.at += 1
+        if ((d[(r.at - 1) >> 3] >> (7 - ((r.at - 1) & 7)).to_u8()) & 1) == 1 { return n }
+        n += 1
+    }
+    n
+}
+
+/// Reads `out.len()` numbers. With `alone` > 0 those marked with 1 in `out` have that many bits.
+@inline(always)
+@overflow(wrap)
+priv fn numbers(d: [u8], mut r: Reader, rice: bool, bits: u64, alone: u64, mut out: [i32]) fails { Bad } {
+    for i in 0..out.len() {
+        let v: u64 = 0
+        if !rice {
+            v = take(d, mut r, bits)
+        } else if alone > 0 && out[i] == 1 {
+            v = take(d, mut r, alone)
+        } else {
+            let high = zeros(d, mut r)
+            v = high << bits.to_u32() | take(d, mut r, bits)
+        }
+        out[i] = ((v >> 1).to_i64() ^ (0 - (v & 1).to_i64())).to_i32()
+        // Eight numbers of at most 32 bits, or zeros that are looked at one by one, stay within the bytes behind the end.
+        if (i & 7) == 7 && r.at > r.end { fail wrong("a lossless segment ends too early") }
+    }
+    if r.at > r.end { fail wrong("a lossless segment ends too early") }
+}
+
+/// Clauses 8.5.2.2 to 8.5.2.5: one channel set in segment `g`.
+priv fn segment(d: [u8], at: u64, len: u64, g: u64, each_log: u64, checks: u64, mut s: ChannelSet, mut x: Vec<Vec<i32>>, mut low: Vec<Vec<i32>>) fails { Bad } {
+    let r = Reader { at: at * 8, end: (at + len) * 8 }
+    let each = 1u64 << each_log.to_u32()
+    let from = g << each_log.to_u32()
+    if g == 0 || take(d, mut r, 1) == 0 {
+        s.joint = take(d, mut r, 1) == 1
+        let sets = if s.joint { 1 } else { s.channels }
+        for i in 0..sets {
+            s.rice[i] = take(d, mut r, 1) == 1
+            s.alone[i] = if !s.joint && s.rice[i] && take(d, mut r, 1) == 1 { take(d, mut r, s.size_bits) + 1 } else { 0 }
+        }
+        for i in 0..sets {
+            if g == 0 {
+                s.bits0[i] = take(d, mut r, s.size_bits)
+                if !s.rice[i] && s.bits0[i] > 0 { s.bits0[i] += 1 }
+            }
+            s.bits1[i] = take(d, mut r, s.size_bits)
+            if !s.rice[i] && s.bits1[i] > 0 { s.bits1[i] += 1 }
+        }
+        // A segment that goes on with these settings has as many samples in front, too. So says the pseudo-code, and so does ffmpeg;
+        // the text says that only the first segment has them.
+        let most: u64 = 0
+        for c in 0..s.channels { most = std.num.max(most, s.adaptive[c]) }
+        for c in 0..s.channels { s.front[c] = if g > 0 { 0 } else if s.joint { most } else { s.adaptive[c] } }
+    }
+    for c in 0..s.channels {
+        let i = if s.joint { 0 } else { c }
+        if s.front[c] > each { fail wrong("a predictor that is longer than its segment") }
+        let out = x[s.first + c].items.slice_mut(from, from + each)
+        for k in 0..each { out[k] = 0 }
+        numbers(d, mut r, s.rice[i], s.bits0[i], 0, mut out[0..s.front[c]])?
+        if s.rice[i] && s.alone[i] > 0 {
+            let count = take(d, mut r, each_log)
+            for _ in 0..count {
+                let place = s.front[c] + take(d, mut r, each_log)
+                if place >= each { fail wrong("a sample behind the end of its segment") }
+                out[place] = 1
+                if r.over() { fail wrong("a lossless segment ends too early") }
+            }
+        }
+        numbers(d, mut r, s.rice[i], s.bits1[i], s.alone[i], mut out[s.front[c]..each])?
+    }
+    // The low bits stand at the end, whole numbers without a sign.
+    let check: u64 = if checks >= 2 { 2 } else { 0 }
+    if s.low_size > 0 {
+        if s.low_size + check > len { fail wrong("the low bits are longer than their segment") }
+        let w = Reader { at: (at + len - check - s.low_size) * 8, end: (at + len - check) * 8 }
+        for c in 0..s.channels {
+            let out = low[s.first + c].items.slice_mut(from, from + each)
+            for k in 0..each {
+                out[k] = take(d, mut w, s.low_bits[c]).to_i32()
+                if (k & 31) == 31 && w.over() { fail wrong("the low bits end too early") }
+            }
+            if w.over() { fail wrong("the low bits end too early") }
+        }
+    } else {
+        for c in 0..s.channels { if s.low_bits[c] > 0 { fail wrong("low bits without a place") } }
+    }
+}
+
+/// Clauses 8.5.3 to 8.6.1: from residuals to samples, for channel set `k`.
+priv fn Lossless.finish(mut x: Lossless, k: u64) {
+    let n = x.samples
+    let s = x.sets[k]
+    for c in 0..s.channels {
+        let y = x.x[s.first + c].items.slice_mut(0, n)
+        if s.adaptive[c] > 0 { adaptive(s.reflections[16 * c..16 * c + s.adaptive[c]], mut y) }
+        for _ in 0..s.fixed[c] { sums(mut y) }
+    }
+    for p in 0..s.channels / 2 { if s.factor[p] != 0 { pair(s.factor[p], s.first + 2 * p, n, mut x.x) } }
+    if s.paired {
+        // Channel c belongs at place order[c].
+        let at = s.order
+        for c in 0..s.channels {
+            while at[c] != c {
+                let to = at[c]
+                swap_lists(mut x.x, s.first + c, s.first + to)
+                at[c] = at[to]
+                at[to] = to
+            }
+        }
+    }
+    for c in 0..s.channels {
+        let up = if x.fixed_low > 0 { x.fixed_low } else if s.cut[c] > 0 && s.low_bits[c] > 0 { s.low_bits[c] - 1 + s.cut[c] } else { s.low_bits[c] + s.cut[c] }
+        let empty = s.width - s.bits
+        shift(up.to_u32(), if up > 0 { s.cut[c].to_u32() } else { 0 }, empty.to_u32(), s.low_bits[c] > 0, x.low[s.first + c].view_of()[0..n], mut x.x[s.first + c].items.slice_mut(0, n))
+    }
+}
+
+priv fn swap_lists(mut x: Vec<Vec<i32>>, a: u64, b: u64) { x.swap(a, b) }
+
+@overflow(wrap)
+priv fn sums(mut y: [i32]) {
+    let a: i32 = 0
+    for i in 0..y.len() {
+        a += y[i]
+        y[i] = a
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn adaptive(q: [i32], mut y: [i32]) {
+    let c: [i64; 16] = [0; 16]
+    let t: [i64; 16] = [0; 16]
+    let n = q.len()
+    for k in 0..n {
+        let g = if q[k] >= 0 { TANH[q[k].to_u64()].to_i64() } else { 0 - TANH[(0 - q[k]).to_u64()].to_i64() }
+        for m in 0..k { t[m] = c[m] + ((g * c[k - 1 - m] + 32768) >> 16) }
+        t[k] = g
+        c = t
+    }
+    // The coefficient for the sample before stands last.
+    let f: [i64; 16] = [0; 16]
+    for k in 0..n { f[k] = c[n - 1 - k] }
+    let i = n
+    while i < y.len() {
+        let sum: i64 = 32768
+        let past: [i32] = y[i - n..i]
+        for k in 0..n { sum += past[k].to_i64() * f[k] }
+        let p = std.num.clamp(sum >> 16, -8388608, 8388607).to_i32()
+        y[i] = y[i] - p
+        i += 1
+    }
+}
+
+/// The second channel of a pair was sent as the difference to a part of the first.
+@overflow(wrap)
+priv fn pair(f: i32, a: u64, n: u64, mut x: Vec<Vec<i32>>) {
+    for i in 0..n {
+        let v = (x[a][i].to_i64() * f.to_i64() + 4) >> 3
+        x[a + 1][i] = x[a + 1][i] + v.to_i32()
+    }
+}
+
+@overflow(wrap)
+priv fn shift(up: u32, cut: u32, empty: u32, has_low: bool, low: [i32], mut y: [i32]) {
+    if up == 0 && empty == 0 { return }
+    for i in 0..y.len() {
+        let v = y[i] << up.to_i32()
+        if has_low { v += low[i] << cut.to_i32() }
+        y[i] = v << empty.to_i32()
+    }
+}

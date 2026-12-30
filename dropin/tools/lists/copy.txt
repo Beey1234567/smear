@@ -1,0 +1,111 @@
+# Copying, cutting, joining: command lines on the files of `media.py small`.
+-y -i a.mp4 -c copy o.mp4
+-y -i a.mp4 -codec copy o.mov
+-y -i a.mov -c copy o.mp4
+-y -i b.mp4 -c:v copy -c:a copy o.mp4
+-y -i b.mp4 -vcodec copy -acodec copy -movflags +faststart o.mp4
+-y -i nob.mp4 -c copy o.mp4
+-y -i silent.mp4 -c copy o.mp4
+-y -i vfr.mp4 -c copy o.mp4
+-y -i hevc.mp4 -c copy o.mp4
+-y -i tall.mp4 -c copy o.mp4
+-y -i turned.mp4 -c copy o.mp4
+-y -i full.mp4 -c copy o.mp4
+-y -i sar.mp4 -c copy o.mp4
+-y -i ten.mp4 -c copy o.mp4
+-y -i cut.mp4 -c copy o.mp4
+-y -i born.mp4 -c copy o.mp4
+-y -i late.mp4 -c copy o.mp4
+-y -i frag.mp4 -c copy o.mp4
+-y -i two.mp4 -c copy o.mp4
+-y -i two.mp4 -map 0:v -map 0:a:1 -c copy o.mp4
+-y -i two.mp4 -map 0 -c copy o.mp4
+-y -i chap.mp4 -c copy o.mp4
+-y -i subs.mp4 -c copy o.mp4
+-y -i subs.mp4 -map 0:v -map 0:a -c copy o.mp4
+-y -i cover.m4a -c copy o.m4a
+-y -i a.m4a -c copy o.m4a
+-y -i a.m4a -c copy o.mp4
+-y -i a.mp4 -an -c copy o.mp4
+-y -i a.mp4 -an -c:v copy o.mp4
+-y -i a.mp4 -vn -c copy o.m4a
+-y -i a.mp4 -vn -c:a copy o.m4a
+-y -i b.mp4 -vn -acodec copy o.m4a
+-y -i a.mp4 -map 0:a -c copy o.m4a
+-y -i a.mp4 -map 0:a -map 0:v -c copy o.mp4
+-y -i a.mp4 -map 0:1 -c copy o.mp4
+-y -i a.mp4 -map 0:v:0 -map 0:a:0? -c copy o.mp4
+-y -i silent.mp4 -map 0:v -map 0:a? -c copy o.mp4
+-y -ss 3 -i a.mp4 -c copy o.mp4
+-y -ss 3.5 -i a.mp4 -t 2 -c copy o.mp4
+-y -ss 00:00:04 -i a.mp4 -to 00:00:06 -c copy o.mp4
+-y -ss 1.99 -i a.mp4 -t 1 -c copy o.mp4
+-y -ss 0 -i a.mp4 -t 2 -c copy o.mp4
+-y -ss 0.5 -i a.mp4 -c copy o.mp4
+-y -ss 2 -i b.mp4 -t 3 -c copy o.mp4
+-y -ss 3.05 -i b.mp4 -t 3.33 -c copy o.mp4
+-y -ss 8.5 -i b.mp4 -c copy o.mp4
+-y -ss 2 -i nob.mp4 -t 2 -c copy o.mp4
+-y -ss 2 -i silent.mp4 -c copy o.mp4
+-y -ss 2 -i vfr.mp4 -t 2.5 -c copy o.mp4
+-y -ss 2 -i hevc.mp4 -t 3 -c copy o.mp4
+-y -ss 1 -i cut.mp4 -t 2 -c copy o.mp4
+-y -ss 3 -i a.mp4 -an -c copy o.mp4
+-y -ss 3 -i a.mp4 -vn -c copy o.m4a
+-y -ss 3 -i a.m4a -c copy o.m4a
+-y -ss 3 -i a.m4a -t 1.5 -c copy o.m4a
+-y -i a.mp4 -t 3 -c copy o.mp4
+-y -i a.mp4 -to 3 -c copy o.mp4
+-y -i a.mp4 -t 1500ms -c copy o.mp4
+-y -t 3 -i a.mp4 -c copy o.mp4
+-y -i a.mp4 -ss 3 -c copy o.mp4
+-y -i a.mp4 -ss 3 -t 2 -c copy o.mp4
+-y -i a.mp4 -ss 3 -to 5 -c copy o.mp4
+-y -i b.mp4 -ss 1 -to 7.7 -c copy o.mp4
+-y -i a.m4a -ss 1 -to 4 -c copy o.m4a
+-y -i cut.mp4 -ss 1 -t 2 -c copy o.mp4
+-y -ss 2 -i a.mp4 -ss 1 -t 2 -c copy o.mp4
+-y -ss 20 -i a.mp4 -c copy o.mp4
+-y -i a.mp4 -ss 20 -c copy o.mp4
+-y -i a.mp4 -t 0 -c copy o.mp4
+-y -i a.mp4 -vn -acodec copy o.aac
+-y -i b.mp4 -c:a copy o.aac
+-y -i a.m4a -c copy o.aac
+-y -i a.mkv -c copy o.mp4
+-y -i b.mkv -c copy o.mp4
+-y -i b.mkv -codec copy -movflags +faststart o.mp4
+-y -i hevc.mkv -c copy o.mp4
+-y -i a.mkv -an -c copy o.mp4
+-y -i a.mkv -map 0:a -c copy o.mp4
+-y -i vp9.webm -c copy o.mp4
+-y -ss 3 -i a.mkv -c copy o.mp4
+-y -i a.ts -c copy o.mp4
+-y -i b.ts -c copy o.mp4
+-y -i a.ts -c copy -bsf:a aac_adtstoasc o.mp4
+-y -i a.m3u8 -c copy o.mp4
+-y -f concat -safe 0 -i list.txt -c copy o.mp4
+-y -f concat -i twice.txt -c copy o.mp4
+-y -f concat -safe 0 -i mixed.txt -c copy o.mp4
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_playlist_type vod o.m3u8
+-y -i a.mp4 -c copy -hls_time 4 -hls_list_size 0 o.m3u8
+-y -i a.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_segment_filename o_%03d.ts o.m3u8
+-y -i b.mp4 -c copy -f hls -hls_time 3 -hls_playlist_type vod o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 o.m3u8
+-y -i a.mp4 -i nob.mp4 -map 0:v -map 1:a -c copy o.mp4
+-y -i silent.mp4 -i a.m4a -c copy o.mp4
+-y -i silent.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c copy -shortest o.mp4
+-y -i a.mp4 -c copy o.mkv
+-y -i a.mp4 -c copy o.ts
+-y -i silent.mp4 -i a.m4a -map 0:v -map 1:a -c copy o.mp4
+-y -i a.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy o.mp4
+-y -i a.m4a -i silent.mp4 -c copy o.mp4
+-y -i a.mp4 -i nob.mp4 -c copy o.mp4
+-y -i a.mp4 -i nob.mp4 -map 1:v -map 0:a -c copy o.mov
+-y -i a.mp4 -map 0:a -map 0:a -c copy o.mp4
+-y -i cut.mp4 -i a.m4a -map 0:v -map 1:a -c copy o.mp4
+-y -i place.mp4 -c copy o.mp4
+-y -i place.mp4 -c copy o.mov
+-y -i synopsis.mp4 -c copy o.mp4
+-y -i b.mov -c copy o.mp4
+-y -i b.mov -c copy o.mov
+-y -i b.mov -vn -c:a copy o.m4a

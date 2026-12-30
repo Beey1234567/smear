@@ -1,0 +1,311 @@
+/// The layers of RTMP below its commands: opening, and messages in pieces ("Adobe's Real Time Messaging Protocol",
+/// version 1.0, 2012).
+namespace net
+
+/// Kinds of messages (5.4, 6.2 and 7.1 of the specification).
+pub const SET_CHUNK: u8 = 1
+pub const ABORT: u8 = 2
+pub const RECEIVED: u8 = 3
+pub const EVENT: u8 = 4
+pub const SET_WINDOW: u8 = 5
+pub const SET_PEER: u8 = 6
+pub const SOUND: u8 = 8
+pub const PICTURE: u8 = 9
+pub const DATA3: u8 = 15
+pub const COMMAND3: u8 = 17
+pub const DATA: u8 = 18
+pub const COMMAND: u8 = 20
+pub const TOGETHER: u8 = 22
+
+pub struct Message { pub kind: u8, pub time: u32, pub stream: u32, pub body: std.bytes.Bytes }
+
+/// The largest message has 24 bits for its size. All that are being put together may take this much.
+priv const PENDING: u64 = 33_554_432
+/// The most streams of pieces that one connection uses. The specification allows 65,597.
+priv const LANES: u64 = 64
+/// What we send is cut into pieces of this size.
+pub const CHUNK_OUT: u64 = 65_536
+
+/// One stream of pieces: what the last header said, and the message that is being put together.
+priv struct Lane {
+    id: u64
+    time: u32 = 0
+    delta: u32 = 0
+    long: bool = false
+    len: u64 = 0
+    kind: u8 = 0
+    stream: u32 = 0
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// When the message began.
+    since: u64 = 0
+}
+
+pub linear struct Rtmp {
+    pub wire: Wire
+    buf: std.bytes.Bytes
+    at: u64 = 0
+    chunk_in: u64 = 128
+    chunk_out: u64 = 128
+    lanes: Vec<Lane> = []
+    pending: u64 = 0
+    /// After this many bytes the other side wants to hear that they came.
+    window: u64 = 2_500_000
+    told: u64 = 0
+    /// The number that the server gave our stream.
+    stream: u32 = 0
+}
+
+pub fn Rtmp.of(move w: Wire) -> Rtmp { Rtmp { wire: move w, buf: std.bytes.Bytes.new() } }
+
+pub fn Rtmp.close(move r: Rtmp) needs { Machine } {
+    let Rtmp { wire, .. } = move r
+    wire.close()
+}
+
+/// Makes `n` bytes available from `at` on. Returns false when nothing came until `until` and no byte of them is there,
+/// and `.End` when the other side is done between two messages.
+priv fn Rtmp.need(mut r: Rtmp, n: u64, until: u64, inside: bool) -> Got needs { Machine } fails { Broken } {
+    if r.at > 0 && (r.at == r.buf.len() || r.at > 1_048_576) {
+        r.buf.consume(r.at)
+        r.at = 0
+    }
+    let began = std.sys.Clock.now()
+    while r.buf.len() - r.at < n {
+        let started = inside || r.buf.len() > r.at
+        // A message that has begun gets the usual patience, whatever the caller waits for.
+        let end = if started { std.num.max(until, began + r.wire.patience.silence) } else { until }
+        match r.wire.read_until(mut r.buf, 65536, end)? {
+            .Some => {}
+            .Nothing => {
+                if started { fail Broken { why: "${r.wire.peer} stopped in the middle of a message" } }
+                return .Nothing
+            }
+            .End => {
+                if started { fail Broken { why: "${r.wire.peer} closed the connection in the middle of a message" } }
+                return .End
+            }
+        }
+    }
+    .Some
+}
+
+/// The opening as the side that calls (5.2). The simple form of the published specification.
+pub fn Rtmp.call(mut r: Rtmp) needs { Machine } fails { Bad, Broken } {
+    let hello = opening()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(3)
+    out.push_bytes(hello)
+    r.wire.write(out)?
+    let until = std.sys.Clock.now() + r.wire.patience.silence
+    if r.need(3073, until, true)? != .Some { fail Broken { why: "${r.wire.peer} did not open RTMP" } }
+    if r.buf.byte(r.at) != 3 { fail Bad { why: "${r.wire.peer} does not speak RTMP" } }
+    // Their opening goes back to them. Whether they sent ours back right is not checked, as servers differ there.
+    let echo = r.buf.view_range(r.at + 1, r.at + 1537).to_vec()
+    r.at += 3073
+    r.wire.write(echo)?
+}
+
+/// The opening as the side that is called.
+pub fn Rtmp.answer(mut r: Rtmp) needs { Machine } fails { Bad, Broken } {
+    let until = std.sys.Clock.now() + r.wire.patience.silence
+    if r.need(1537, until, true)? != .Some { fail Broken { why: "a caller did not open RTMP" } }
+    // Version 6 would be the encrypted form.
+    if r.buf.byte(r.at) != 3 { fail Bad { why: "a caller does not speak plain RTMP" } }
+    let out = std.bytes.Bytes.new()
+    out.push_byte(3)
+    out.push_bytes(opening())
+    out.push_bytes(r.buf.view_range(r.at + 1, r.at + 1537))
+    r.at += 1537
+    r.wire.write(out)?
+    let until = std.sys.Clock.now() + r.wire.patience.silence
+    if r.need(1536, until, true)? != .Some { fail Broken { why: "a caller did not finish opening RTMP" } }
+    r.at += 1536
+}
+
+/// 1536 bytes: a time of zero, four zeros, and bytes that need not be secret or hard to guess.
+priv fn opening() -> Vec<u8> needs { std.sys.Clock } {
+    let out: Vec<u8> = Vec.filled(1536, 0u8)
+    let x = std.sys.Clock.now() | 1
+    for i in 8..1536 {
+        // Xorshift, as Marsaglia published it.
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        out[i] = (x & 255).to_u8()
+    }
+    out
+}
+
+/// The next message that is not about the connection itself. `.None` at the time `until`.
+/// `over` becomes true when the other side has closed the connection between two messages.
+pub fn Rtmp.read(mut r: Rtmp, until: u64, mut over: bool) -> Option<Message> needs { Machine } fails { Bad, Broken } {
+    loop {
+        match r.need(1, until, false)? {
+            .Some => {}
+            .Nothing => return .None
+            .End => {
+                over = true
+                return .None
+            }
+        }
+        let piece = r.piece()?
+        if r.wire.came - r.told >= r.window / 2 {
+            r.told = r.wire.came
+            let b = std.bytes.Bytes.new()
+            b.push_u32_be((r.told & 0xFFFF_FFFF).to_u32())
+            r.write(2, RECEIVED, 0, 0, b)?
+        }
+        let .Some(m) = piece else { continue }
+        if r.own(m)? { continue }
+        return .Some(m)
+    }
+}
+
+/// Reads one piece (5.3.1). Returns the message if it is complete with it.
+priv fn Rtmp.piece(mut r: Rtmp) -> Option<Message> needs { Machine } fails { Bad, Broken } {
+    let first = r.byte()?
+    let form = first >> 6
+    let id: u64 = (first & 63).to_u64()
+    if id == 0 { id = 64 + r.byte()?.to_u64() } else if id == 1 {
+        let low = r.byte()?.to_u64()
+        id = 64 + low + 256 * r.byte()?.to_u64()
+    }
+    let i: u64 = 0
+    while i < r.lanes.len() && r.lanes[i].id != id { i += 1 }
+    if i == r.lanes.len() {
+        if i == LANES { fail Bad { why: "${r.wire.peer} uses more than $LANES streams of pieces" } }
+        r.lanes.push(Lane { id })
+    }
+    let fresh = r.lanes[i].body.is_empty()
+    if form < 3 {
+        if !fresh { fail Bad { why: "${r.wire.peer} began a message before the last one was complete" } }
+        let x = r.three()?
+        if form < 2 {
+            r.lanes[i].len = r.three()?
+            r.lanes[i].kind = r.byte()?
+        }
+        if form == 0 {
+            // The only number in RTMP with the low byte first.
+            let _ = r.need(4, 0, true)?
+            r.lanes[i].stream = std.bytes.load_u32_le(r.buf, r.at)
+            r.at += 4
+        }
+        r.lanes[i].long = x == 0xFF_FFFF
+        let t = if x == 0xFF_FFFF { r.four()? } else { x.to_u32() }
+        // Times wrap around after 49 days.
+        if form == 0 {
+            r.lanes[i].time = t
+            r.lanes[i].delta = 0
+        } else {
+            r.lanes[i].delta = t
+            r.lanes[i].time = r.lanes[i].time.wrapping_add(t)
+        }
+    } else {
+        if r.lanes[i].kind == 0 { fail Bad { why: "${r.wire.peer} goes on with a message that never began" } }
+        // The long time stands in every piece.
+        if r.lanes[i].long { let _ = r.four()? }
+        if fresh { r.lanes[i].time = r.lanes[i].time.wrapping_add(r.lanes[i].delta) }
+    }
+    let now = std.sys.Clock.now()
+    if fresh { r.lanes[i].since = now }
+    // One byte now and then is no stream.
+    if now - r.lanes[i].since > 4 * r.wire.patience.silence { fail Broken { why: "${r.wire.peer} sends too slowly" } }
+    let have = r.lanes[i].body.len()
+    let n: u64 = std.num.min(r.lanes[i].len - have, r.chunk_in)
+    if r.pending + n > PENDING { fail Bad { why: "${r.wire.peer} has more than $PENDING bytes of messages open" } }
+    let left = n
+    while left > 0 {
+        let part = std.num.min(left, 65536)
+        let _ = r.need(part, 0, true)?
+        r.lanes[i].body.push_bytes(r.buf.view_range(r.at, r.at + part))
+        r.at += part
+        left -= part
+    }
+    r.pending += n
+    if have + n < r.lanes[i].len { return .None }
+    r.pending -= r.lanes[i].len
+    let body = std.mem.replace(mut r.lanes[i].body, std.bytes.Bytes.new())
+    .Some(Message { kind: r.lanes[i].kind, time: r.lanes[i].time, stream: r.lanes[i].stream, body: move body })
+}
+
+priv fn Rtmp.byte(mut r: Rtmp) -> u8 needs { Machine } fails { Broken } {
+    let _ = r.need(1, 0, true)?
+    r.at += 1
+    r.buf.byte(r.at - 1)
+}
+
+priv fn Rtmp.three(mut r: Rtmp) -> u64 needs { Machine } fails { Broken } {
+    let _ = r.need(3, 0, true)?
+    r.at += 3
+    r.buf.byte(r.at - 3).to_u64() << 16 | std.bytes.load_u16_be(r.buf, r.at - 2).to_u64()
+}
+
+priv fn Rtmp.four(mut r: Rtmp) -> u32 needs { Machine } fails { Broken } {
+    let _ = r.need(4, 0, true)?
+    r.at += 4
+    std.bytes.load_u32_be(r.buf, r.at - 4)
+}
+
+/// Follows a message about the connection itself (5.4 and 7.1.7). Returns whether it was one.
+priv fn Rtmp.own(mut r: Rtmp, m: Message) -> bool needs { Machine } fails { Bad, Broken } {
+    if m.kind != SET_CHUNK && m.kind != ABORT && m.kind != RECEIVED && m.kind != EVENT && m.kind != SET_WINDOW && m.kind != SET_PEER { return false }
+    let n = m.body.len()
+    if m.kind == EVENT {
+        // Event 6 asks whether we are there; 7 answers with the same time.
+        if n >= 6 && std.bytes.load_u16_be(m.body, 0) == 6 {
+            let b = std.bytes.Bytes.new()
+            b.push_u16_be(7)
+            b.push_bytes(m.body.view_range(2, 6))
+            r.write(2, EVENT, 0, 0, b)?
+        }
+        return true
+    }
+    if n < 4 { fail Bad { why: "${r.wire.peer} sent a control message that is too short" } }
+    let x: u64 = std.bytes.load_u32_be(m.body, 0).to_u64()
+    if m.kind == SET_CHUNK {
+        if x == 0 || x > 0x7FFF_FFFF { fail Bad { why: "${r.wire.peer} wants pieces of $x bytes" } }
+        r.chunk_in = std.num.min(x, 0xFF_FFFF)
+    } else if m.kind == ABORT {
+        for l in mut r.lanes {
+            if l.id == x {
+                r.pending -= l.body.len()
+                l.body.clear()
+            }
+        }
+    } else if m.kind == SET_WINDOW { r.window = std.num.max(x, 4096) }
+    true
+}
+
+/// Sends a message on the stream of pieces `lane`, from 2 to 63.
+pub fn Rtmp.write(mut r: Rtmp, lane: u8, kind: u8, time: u32, stream: u32, body: [u8]) needs { Machine } fails { Broken } {
+    let out = std.bytes.Bytes.with_capacity(body.len() + body.len() / r.chunk_out * 5 + 64)
+    out.push_byte(lane)
+    let long = time >= 0xFF_FFFF
+    out.push_u24_be(if long { 0xFF_FFFF } else { time })
+    out.push_u24_be(body.len().to_u32())
+    out.push_byte(kind)
+    out.push_u32_le(stream)
+    if long { out.push_u32_be(time) }
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(r.chunk_out, body.len() - at)
+        out.push_bytes(body[at..at + n])
+        at += n
+        if at == body.len() { break }
+        out.push_byte(0xC0 | lane)
+        if long { out.push_u32_be(time) }
+    }
+    r.wire.write(out)?
+}
+
+/// Announces the size of our pieces.
+pub fn Rtmp.set_chunk(mut r: Rtmp, n: u64) needs { Machine } fails { Broken } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(n.to_u32())
+    r.write(2, SET_CHUNK, 0, 0, b)?
+    r.chunk_out = n
+}
+
+pub fn Rtmp.command(mut r: Rtmp, stream: u32, list: Vec<Value>) needs { Machine } fails { Broken } {
+    r.write(3, COMMAND, 0, stream, values(list))?
+}

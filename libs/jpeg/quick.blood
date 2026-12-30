@@ -1,0 +1,200 @@
+/// From samples to quantized coefficients in zigzag order, two blocks at a time, in 16 bits. Two blocks lie side by side in a vector of
+/// sixteen numbers: the first in the lower half, the second in the upper half. This runs without overflow checks: samples are
+/// bytes, and every step says how large its numbers can become.
+///
+/// [[fill]] is one long function with a single helper for a reason. Blood 0.0.25 compiles a program in several parts, and `@inline(always)`
+/// reaches from one part into another only for small functions that are called directly; which functions share a part depends on
+/// the whole program. With more helpers this loop took between the same time and twice as long, depending on who called it.
+namespace jpeg.quick
+
+/// Where the bytes of two vectors go when their 16-bit numbers are woven: 128 for places of the other vector.
+priv const FIRST_LOW: [u8; 32] = woven(0, 0)
+priv const SECOND_LOW: [u8; 32] = woven(1, 0)
+priv const FIRST_HIGH: [u8; 32] = woven(0, 8)
+priv const SECOND_HIGH: [u8; 32] = woven(1, 8)
+
+priv fn woven(which: u64, from: u64) -> [u8; 32] {
+    let t: [u8; 32] = [128; 32]
+    for i in 0..32u64 { if i / 2 % 2 == which { t[i] = (from + i % 16 / 4 * 2 + i % 2).to_u8() } }
+    t
+}
+
+/// Which byte of the coefficients in columns 2 * from and 2 * from + 1, which lie by turns, goes to the places 16 * to and further, or
+/// 128 for none.
+priv const PICK: [u8; 512] = pick()
+
+priv fn pick() -> [u8; 512] {
+    let p: [u8; 512] = [128; 512]
+    for k in 0..64u64 {
+        let v = (jpeg.ZIGZAG[k] / 8).to_u64()
+        let u = (jpeg.ZIGZAG[k] % 8).to_u64()
+        p[(k / 16 * 4 + u / 2) * 32 + k % 16] = (v * 2 + u % 2).to_u8()
+        p[(k / 16 * 4 + u / 2) * 32 + k % 16 + 16] = (v * 2 + u % 2).to_u8()
+    }
+    p
+}
+
+/// Everything but the first coefficient of both blocks, in vector 0.
+priv const OTHERS: [i16; 16] = [0, -1, -1, -1, -1, -1, -1, -1, 0, -1, -1, -1, -1, -1, -1, -1]
+
+/// The 128 that the standard takes off every sample changes only the first coefficient: by this.
+priv const MIDDLE: [i16; 16] = [16384, 0, 0, 0, 0, 0, 0, 0, 16384, 0, 0, 0, 0, 0, 0, 0]
+
+/// The factors of the transform: cos(4 pi / 16) = 0.70711; cos(6 pi / 16) = 0.38268; the difference of cos(2 pi / 16) and that, 0.54120; their
+/// sum, 1.30656; and the first again. Times 65536, less 65536 if that is above one half; the number itself is added then.
+priv const FACTORS: [i16; 5] = [-19195, 25080, -30068, 20091, -19195]
+
+/// The upper 16 bits of the products.
+@inline(always)
+@overflow(wrap)
+priv fn mul_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16u64 { r[i] = ((x[i].to_i32() * y[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Transforms and divides pairs of blocks. With `given` the coefficients of one pair are in `b.pair` already.
+///
+/// The transform is that of Arai, Agui and Nakajima (Transactions of the IEICE E71, 1988) with five multiplications. Its results are
+/// 16 * SCALE[row] * SCALE[column] times the coefficients of the standard.
+@inline(never)
+@overflow(wrap)
+pub fn fill(mut b: jpeg.Batch, w: jpeg.Pairs, px: [u8], stride: u64, d: jpeg.Divider, given: bool) {
+    // Slices of one length, so that one check in the loop is enough for all eight rows.
+    let n = w.count * 16
+    let r0 = px[w.at..w.at + n]
+    let r1 = px[w.at + stride..w.at + stride + n]
+    let r2 = px[w.at + 2 * stride..w.at + 2 * stride + n]
+    let r3 = px[w.at + 3 * stride..w.at + 3 * stride + n]
+    let r4 = px[w.at + 4 * stride..w.at + 4 * stride + n]
+    let r5 = px[w.at + 5 * stride..w.at + 5 * stride + n]
+    let r6 = px[w.at + 6 * stride..w.at + 6 * stride + n]
+    let r7 = px[w.at + 7 * stride..w.at + 7 * stride + n]
+    let zero = std.simd.i16x16.splat(0)
+    let none = std.simd.u8x32.splat(0)
+    for pair in 0..w.count {
+        let at = pair * 16
+        let bytes = [
+            std.simd.u8x16.load(r0, at), std.simd.u8x16.load(r1, at), std.simd.u8x16.load(r2, at), std.simd.u8x16.load(r3, at),
+            std.simd.u8x16.load(r4, at), std.simd.u8x16.load(r5, at), std.simd.u8x16.load(r6, at), std.simd.u8x16.load(r7, at),
+        ]
+        let x = [zero, zero, zero, zero, zero, zero, zero, zero]
+        // 0 to 510. The first pass gives 0 to 4080 for sums and at most 2575 either way for the rest, the second pass eight times that: 0 to
+        // 32640, and 20600. Sums on the way are of eight such numbers at most, half of them taken off: 16 bits are enough.
+        for y in 0..8u64 {
+            let v = std.simd.i16x16.widen_u8(bytes[y])
+            x[y] = v + v
+        }
+        for pass in 0..2u64 {
+            let (a0, a7) = (x[0] + x[7], x[0] - x[7])
+            let (a1, a6) = (x[1] + x[6], x[1] - x[6])
+            let (a2, a5) = (x[2] + x[5], x[2] - x[5])
+            let (a3, a4) = (x[3] + x[4], x[3] - x[4])
+            let (b0, b3) = (a0 + a3, a0 - a3)
+            let (b1, b2) = (a1 + a2, a1 - a2)
+            let (o0, o1, o2) = (a4 + a5, a5 + a6, a6 + a7)
+            let v = [b2 + b3, o0 - o2, o0, o2, o1]
+            for j in 0..5u64 {
+                let product = mul_high(v[j], std.simd.i16x16.splat(FACTORS[j]))
+                v[j] = if j == 1 { product } else { product + v[j] }
+            }
+            let (g, h) = (v[2] + v[1], v[3] + v[1])
+            let (p, q) = (a7 + v[4], a7 - v[4])
+            x = [b0 + b1, p + h, b3 + v[0], q - g, b0 - b1, q + g, b3 - v[0], p - h]
+            if pass == 1 { break }
+            // Rows become columns: three times, the first four vectors are woven with the last four. The steps are written as byte
+            // shuffles, because the compiler makes five times as many instructions of lists of elements here.
+            for _ in 0..3u64 {
+                let y = x
+                for i in 0..4u64 {
+                    let t: [u8; 64] = [0; 64]
+                    x[i].store(mut t, 0)
+                    x[i + 4].store(mut t, 32)
+                    let (one, two) = (std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32))
+                    (one.swizzle(std.simd.u8x32.from_array(FIRST_LOW)) | two.swizzle(std.simd.u8x32.from_array(SECOND_LOW))).store(mut t, 0)
+                    (one.swizzle(std.simd.u8x32.from_array(FIRST_HIGH)) | two.swizzle(std.simd.u8x32.from_array(SECOND_HIGH))).store(mut t, 32)
+                    y[2 * i] = std.simd.i16x16.load(t, 0)
+                    y[2 * i + 1] = std.simd.i16x16.load(t, 32)
+                }
+                x = y
+            }
+        }
+        x[0] = x[0] - std.simd.i16x16.from_array(MIDDLE)
+        if given { for u in 0..8u64 { x[u] = std.simd.i16x16.load_slice(b.pair, u * 16) } }
+
+        let first = (w.slot + pair * w.next) & 127
+        let second = (first + w.apart) & 127
+        let all = zero
+        let p = [none, none, none, none]
+        for i in 0..4u64 {
+            let k = i * 32
+            let (c, e) = (x[2 * i], x[2 * i + 1])
+            let (sign_c, sign_e) = (c >> std.simd.i16x16.splat(15), e >> std.simd.i16x16.splat(15))
+            // Sizes are at most 20600 and half a step, 3924: no overflow. The quotient is at most 1024.
+            let q = mul_high((c ^ sign_c) - sign_c + std.simd.i16x16.load_slice(d.lift, k), std.simd.i16x16.load_slice(d.factor, k))
+            let r = mul_high((e ^ sign_e) - sign_e + std.simd.i16x16.load_slice(d.lift, k + 16), std.simd.i16x16.load_slice(d.factor, k + 16))
+            if i == 0 {
+                let v = (q ^ sign_c) - sign_c
+                b.first[first] = v.lane(0)
+                b.first[second] = v.lane(8)
+                q = q & std.simd.i16x16.from_array(OTHERS)
+            }
+            all = all | q | r
+            // Bytes of both columns by turns, with their signs. Where a quotient needs more than seven bits, this is wrong and not used.
+            let m: [u8; 64] = [0; 64]
+            (q | (r << std.simd.i16x16.splat(8))).store(mut m, 0)
+            ((sign_c & std.simd.i16x16.splat(255)) | (sign_e & std.simd.i16x16.splat(-256))).store(mut m, 32)
+            let s = std.simd.u8x32.load(m, 32)
+            p[i] = (std.simd.u8x32.load(m, 0) ^ s) - s
+        }
+        // The zigzag order, sixteen places at a time for both blocks, and then each block for itself.
+        let z = [none, none, none, none]
+        for to in 0..4u64 {
+            for from in 0..4u64 { z[to] = z[to] | p[from].swizzle(std.simd.u8x32.load(PICK, to * 128 + from * 32)) }
+        }
+        let masks: [u64; 4] = [0; 4]
+        for half in 0..2u64 {
+            let (g, h) = (z[2 * half].to_array(), z[2 * half + 1].to_array())
+            let one: [u8; 32] = [0; 32]
+            let two: [u8; 32] = [0; 32]
+            for i in 0..16u64 {
+                one[i] = g[i]
+                one[16 + i] = h[i]
+                two[i] = g[16 + i]
+                two[16 + i] = h[16 + i]
+            }
+            let (v, t) = (std.simd.u8x32.from_array(one), std.simd.u8x32.from_array(two))
+            v.store(mut b.z, first * 64 + half * 32)
+            t.store(mut b.z, second * 64 + half * 32)
+            masks[half] = (v == none).bitmask().to_u64()
+            masks[2 + half] = (t == none).bitmask().to_u64()
+        }
+        b.mask[first] = ~(masks[0] | (masks[1] << 32))
+        b.mask[second] = ~(masks[2] | (masks[3] << 32))
+        let large = (all > std.simd.i16x16.splat(127)).bitmask() != 0
+        b.wide[first] = large
+        b.wide[second] = large
+        if large {
+            for u in 0..8u64 { x[u].store_slice(mut b.pair, u * 16) }
+            keep(mut b, first, second, d)
+        }
+    }
+}
+
+/// Divides a pair again and keeps all numbers as they are, in zigzag order.
+@inline(never)
+@overflow(wrap)
+priv fn keep(mut b: jpeg.Batch, one: u64, two: u64, d: jpeg.Divider) {
+    for k in 0..64u64 {
+        let at = (jpeg.ZIGZAG[k] % 8).to_u64() * 16 + (jpeg.ZIGZAG[k] / 8).to_u64()
+        for (slot, half) in [(one, 0u64), (two, 8u64)] {
+            let c = b.pair[at + half].to_i32()
+            let q = (((if c < 0 { -c } else { c }) + d.lift[at].to_i32()) * d.factor[at].to_i32()) >> 16
+            b.full[slot * 64 + k] = (if c < 0 { -q } else { q }).to_i16()
+        }
+    }
+    b.mask[one] = b.mask[one] | (1u64 << 63)
+    b.mask[two] = b.mask[two] | (1u64 << 63)
+}

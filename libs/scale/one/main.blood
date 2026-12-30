@@ -1,0 +1,38 @@
+/// Times the scaling of one plane in memory, without files.
+namespace scale.one
+
+priv fn number(a: Vec<str>, i: u64) -> u64 { std.num.parse_u64(a[i]) ?? 1 }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        let (wi, hi, wo, ho, runs) = (number(a, 0), number(a, 1), number(a, 2), number(a, 3), number(a, 5))
+        let f = if a[4] == "bilinear" { scale.Filter.Bilinear } else if a[4] == "bicubic" { scale.Filter.Bicubic } else { scale.Filter.Lanczos }
+        try {
+            let p = scale.Plan.new(scale.Shape { from: (wi, hi), to: (wo, ho), big_from: (wi, hi), big_to: (wo, ho), gap: 1, bits: 8, left: false }, f)?
+            let src: Vec<u8> = Vec.filled(wi * hi, 0)
+            let v: u32 = 1
+            for i in 0..wi * hi {
+                v = v.wrapping_mul(1664525).wrapping_add(1013904223)
+                src[i] = (v >> 24).to_u8()
+            }
+            let dst: Vec<u8> = Vec.filled(wo * ho, 0)
+            let w = p.work()
+            let best = std.u64.MAX
+            for _ in 0..runs {
+                let t = std.perf.now_ns()
+                p.band(src, wi, 0, ho, mut dst, wo, mut w)?
+                best = std.num.min(best, std.perf.now_ns() - t)
+            }
+            let sum: u64 = 0
+            for x in dst { sum = sum + x.to_u64() }
+            std.sys.Stdio.eprintln("${best / 1000} us, sum $sum, taps ${p.across.axis.taps} ${p.down.taps}")
+            0
+        } catch {
+            scale.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,270 @@
+/// The two jobs as chains of kernels: tables and memory on the card, and the launches for one picture.
+namespace nvidia
+
+/// What the user wants to be done with the pictures.
+@derive(Copy)
+pub enum Task {
+    /// Non-local means with the meaning that ffmpeg gives to s, p and r.
+    Denoise { strength: f64, patch: u64, range: u64 }
+    /// HDR (PQ) to SDR in BT.709; `peak` in cd/m2, or 0 for what the file says.
+    Sdr { peak: f64 }
+}
+
+/// The task in words, for messages.
+pub fn Task.text(t: Task) -> str {
+    match t {
+        .Denoise { strength, patch, range } => "noise reduction s=$strength p=$patch r=$range"
+        .Sdr { peak } => "HDR to SDR, peak ${if peak == 0.0 { "from the file" } else { "$peak" }}"
+    }
+}
+
+/// Where pictures come from and go to. Chroma follows luma after the given number of lines.
+@derive(Copy)
+pub struct Shape {
+    pub width: u64
+    pub height: u64
+    pub pitch: u64
+    pub lines: u64
+    pub out_width: u64
+    pub out_height: u64
+    pub out_pitch: u64
+    pub out_lines: u64
+    /// Noise reduction only: U and V are planes of their own, one behind the other, with half the bytes from line to line.
+    pub planar: bool = false
+}
+
+/// One kernel of a chain. Places named FROM and TO are filled in for each picture.
+priv struct Launch { kernel: str, across: u64, down: u64, values: Vec<u64>, holes: Vec<(u64, Hole)> }
+
+@derive(Copy)
+priv struct Hole { source: bool, offset: u64 }
+
+/// A chain of kernels that is ready for pictures of one shape.
+pub struct Chain { store: Store, launches: Vec<Launch>, shape: Shape }
+
+/// A buffer as a kernel takes it: its place and how many samples or numbers it has.
+priv fn give(mut v: Vec<u64>, place: u64, count: u64) {
+    v.push(place)
+    v.push(count)
+}
+
+/// The same for a part of the picture that comes in or goes out.
+priv fn hole(mut l: Launch, source: bool, offset: u64, count: u64) {
+    l.holes.push((l.values.len(), Hole { source, offset }))
+    give(mut l.values, 0, count)
+}
+
+/// Where the lane's pictures must lie for the kernels' arithmetic in 32 bits.
+priv fn check_shape(s: Shape) fails { Bad } {
+    for side in [s.width, s.height, s.out_width, s.out_height] {
+        if side < 48 || side > 8192 || side % 2 != 0 { fail Bad { why: "pictures must have even sides from 48 to 8192, not ${s.width}x${s.height} to ${s.out_width}x${s.out_height}" } }
+    }
+    if s.pitch > 65536 || s.out_pitch > 65536 || s.pitch % 4 != 0 || s.out_pitch % 4 != 0 || s.out_pitch < s.out_width || s.lines < s.height || s.lines > 8192 + 64 || s.out_lines < s.out_height || s.out_lines > 8192 + 64 {
+        fail Bad { why: "the card lays pictures out in a way that is not supported" }
+    }
+}
+
+/// The same chain with a fault on purpose: noise reduction of luma is told that its padded plane ends earlier than it reads.
+pub fn Chain.shortened(c: Chain) -> Chain {
+    let bad = Chain { store: Store.new(c.store.card), launches: [], shape: c.shape }
+    for l in c.launches {
+        let x = Launch { kernel: l.kernel.clone(), across: l.across, down: l.down, values: l.values.clone(), holes: l.holes.clone() }
+        // Six lines: at this height the widest search leaves three of the margin unread.
+        if bad.launches.len() == 1 { x.values[1] -= 6 * ((c.shape.width + 2 * MARGIN.to_u64() + 3) / 4) }
+        bad.launches.push(x)
+    }
+    bad
+}
+
+pub fn Chain.close(c: Chain) needs { Driver } { c.store.close() }
+
+/// Starts all kernels for one picture.
+pub fn Chain.run(c: Chain, lane: LaneHandle, from: u64, to: u64) needs { Driver, std.mem.Arena } fails { Bad } {
+    for l in c.launches {
+        let values = l.values.clone()
+        for h in l.holes { values[h.0] = (if h.1.source { from } else { to }) + h.1.offset }
+        let name = std.ffi.CStr.from_str(l.kernel) catch { _ => fail Bad { why: "a kernel's name is broken" } }
+        check(Driver.lane_run(lane, name, l.across.to_u32(), l.down.to_u32(), values))?
+    }
+}
+
+// ---- Noise reduction
+
+/// The largest search to each side. The padded planes have [[MARGIN]] samples around them: a patch reaches 3 further, and the last block of 4x4
+/// sticks out by up to 3.
+pub const REACH: u64 = 12
+
+pub fn Chain.denoise(card: CardHandle, s: Shape, strength: f64, patch: u64, range: u64) -> Chain needs { Driver } fails { Bad } {
+    check_shape(s)?
+    if s.width != s.out_width || s.height != s.out_height { fail Bad { why: "noise reduction does not change the size" } }
+    if s.pitch < s.width || (s.planar && (s.pitch % 8 != 0 || s.out_pitch % 8 != 0)) { fail Bad { why: "the card lays pictures out in a way that is not supported" } }
+    if patch != 3 && patch != 5 && patch != 7 { fail Bad { why: "patches can have 3, 5 or 7 samples, not $patch" } }
+    if range % 2 == 0 || range < 3 || range > 2 * REACH + 1 { fail Bad { why: "the search must be odd, from 3 to ${2 * REACH + 1}, not $range" } }
+    if !(strength >= 1.0 && strength <= 30.0) { fail Bad { why: "the strength must lie between 1 and 30" } }
+    let c = Chain { store: Store.new(card), launches: [], shape: s }
+    errdefer c.close()
+    // 2^(fall * D) = exp(-D / (10 s)^2)
+    let fall = (-1.0 / (100.0 * strength * strength * LN2)).to_f32()
+    let kernel = "bbn_denoise$patch"
+    let made: Vec<(u64, u64)> = []
+    for plane in 0u64..3 {
+        let half: u64 = if plane == 0 { 1 } else { 2 }
+        let w = s.width / half
+        let h = s.height / half
+        let words = (w + 2 * MARGIN.to_u64() + 3) / 4
+        let lines = h + 2 * MARGIN.to_u64()
+        let padded = c.store.room(4 * words * lines)?
+        // Mixed chroma has two bytes from sample to sample, and V starts with the second one.
+        let mixed = plane > 0 && !s.planar
+        let pitch = if plane > 0 && s.planar { s.pitch / 2 } else { s.pitch }
+        let source = if plane == 0 { 0 } else { s.pitch * s.lines } + (if plane == 2 && s.planar { pitch * h } else { 0 })
+        let job = c.store.words([w.to_u32(), h.to_u32(), pitch.to_u32(), if mixed { 2 } else { 1 }, if mixed && plane == 2 { 1 } else { 0 }, words.to_u32()])?
+        let pad = Launch { kernel: "bbn_pad", across: words, down: lines, values: [], holes: [] }
+        hole(mut pad, true, source, pitch * h)
+        give(mut pad.values, padded, words * lines)
+        pad.values.push(job)
+        c.launches.push(pad)
+
+        // Luma goes straight to its place, and so do chroma planes of their own. For mixed chroma the two meet in the last kernel.
+        let out_words = if mixed { (w + 3) / 4 } else { s.out_pitch / 4 / half }
+        let task = c.store.words([w.to_u32(), h.to_u32(), words.to_u32(), out_words.to_u32(), (range / 2).to_u32(), std.f32.to_bits(fall)])?
+        let l = Launch { kernel: kernel.clone(), across: (w + 3) / 4, down: (h + 3) / 4, values: [padded, words * lines], holes: [] }
+        if !mixed {
+            hole(mut l, false, if plane == 0 { 0 } else { s.out_pitch * s.out_lines + (plane - 1) * 4 * out_words * h }, out_words * h)
+        } else {
+            let place = c.store.room(4 * out_words * h)?
+            made.push((place, out_words * h))
+            give(mut l.values, place, out_words * h)
+        }
+        l.values.push(task)
+        c.launches.push(l)
+    }
+    if s.planar { return c }
+    let w = s.width / 2
+    let h = s.height / 2
+    let job = c.store.words([w.to_u32(), h.to_u32(), ((w + 3) / 4).to_u32(), s.out_pitch.to_u32()])?
+    let l = Launch { kernel: "bbn_mix", across: (w + 1) / 2, down: h, values: [made[0].0, made[0].1, made[1].0, made[1].1], holes: [] }
+    hole(mut l, false, s.out_pitch * s.out_lines, s.out_pitch / 4 * h)
+    l.values.push(job)
+    c.launches.push(l)
+    c
+}
+
+priv const LN2: f64 = 0.693147180559945309
+
+// ---- HDR to SDR
+
+/// How a source looks, for the tone curve and the matrices.
+@derive(Copy)
+pub struct Light { pub primaries: i32, pub transfer: i32, pub matrix: i32, pub full: bool, pub max_cll: f64, pub mastering: f64, pub peak: f64 }
+
+pub fn Chain.sdr(card: CardHandle, s: Shape, light: Light) -> Chain needs { Driver } fails { Bad } {
+    check_shape(s)?
+    if s.pitch < 2 * s.width { fail Bad { why: "the card lays pictures out in a way that is not supported" } }
+    // A smaller result needs a wider filter. This limit keeps the tables small.
+    if s.width > 8 * s.out_width || s.height > 8 * s.out_height { fail Bad { why: "the result may be at most 8 times smaller than the source" } }
+    if light.transfer != smear.PQ { fail Bad { why: "HDR to SDR needs video with the PQ curve; this has ${if light.transfer == smear.HLG { "HLG" } else { "transfer code ${light.transfer}" }}" } }
+    if light.full { fail Bad { why: "full range video is not supported" } }
+    // Tables, colours and the tone curve are those of the Mac tool.
+    let source = smear.SourceInfo {
+        width: s.width.to_i32(), height: s.height.to_i32(), bit_depth: 10, matrix: light.matrix, transfer: light.transfer,
+        primaries: light.primaries, max_cll: light.max_cll, mastering_peak: light.mastering,
+    }
+    let plan = smear.plan_color(source, true, light.peak) catch { smear.Error { message } => fail Bad { why: message.clone() } }
+    let picture = smear.Picture { source, width: s.out_width, height: s.out_height, to_sdr: true }
+    let t = smear.tables(picture, plan.mode)
+    let p = plan.params
+
+    let c = Chain { store: Store.new(card), launches: [], shape: s }
+    errdefer c.close()
+    let starts: Vec<u64> = []
+    let weights: Vec<u64> = []
+    for x in t {
+        starts.push(c.store.words([a.to_u32() for a in x.starts])?)
+        weights.push(c.store.reals(x.weights)?)
+    }
+    let half = s.height / 2
+    let mid_y = c.store.room(4 * s.out_width * s.height)?
+    let mid_c = c.store.room(8 * s.out_width * half)?
+    let full_c = c.store.room(8 * s.out_width * s.out_height)?
+
+    let job = c.store.words([s.out_width.to_u32(), s.height.to_u32(), (s.pitch / 2).to_u32(), t[0].taps.to_u32()])?
+    let l = Launch { kernel: "bbn_across1", across: s.out_width, down: s.height, values: [], holes: [] }
+    hole(mut l, true, 0, s.pitch / 2 * s.height)
+    give(mut l.values, starts[0], t[0].starts.len())
+    give(mut l.values, weights[0], t[0].weights.len())
+    give(mut l.values, mid_y, s.out_width * s.height)
+    l.values.push(job)
+    c.launches.push(l)
+
+    job = c.store.words([s.out_width.to_u32(), half.to_u32(), (s.pitch / 2).to_u32(), t[2].taps.to_u32()])?
+    l = Launch { kernel: "bbn_across2", across: s.out_width, down: half, values: [], holes: [] }
+    hole(mut l, true, s.pitch * s.lines, s.pitch / 2 * half)
+    give(mut l.values, starts[2], t[2].starts.len())
+    give(mut l.values, weights[2], t[2].weights.len())
+    give(mut l.values, mid_c, 2 * s.out_width * half)
+    l.values.push(job)
+    c.launches.push(l)
+
+    // The Mac's kernels see samples as fractions of 65535, these as they are.
+    let whole: f32 = 65535.0
+    let words: Vec<u32> = [s.out_width.to_u32(), s.out_height.to_u32(), s.out_pitch.to_u32(), t[1].taps.to_u32(), t[3].taps.to_u32()]
+    for x in [p.in_y_mul / whole, p.in_y_add, p.in_c_mul / whole, p.in_c_add, p.r_cr, p.g_cb, p.g_cr, p.b_cb] { words.push(std.f32.to_bits(x)) }
+    for x in p.gamut { words.push(std.f32.to_bits(x)) }
+    job = c.store.words(words)?
+    let curves = curves_for(plan.peak)
+    let bends = c.store.reals(curves)?
+    l = Launch { kernel: "bbn_tone", across: s.out_width, down: s.out_height, values: [], holes: [] }
+    give(mut l.values, mid_y, s.out_width * s.height)
+    give(mut l.values, mid_c, 2 * s.out_width * half)
+    give(mut l.values, starts[1], t[1].starts.len())
+    give(mut l.values, weights[1], t[1].weights.len())
+    give(mut l.values, starts[3], t[3].starts.len())
+    give(mut l.values, weights[3], t[3].weights.len())
+    give(mut l.values, bends, curves.len())
+    hole(mut l, false, 0, s.out_pitch * s.out_height)
+    give(mut l.values, full_c, 2 * s.out_width * s.out_height)
+    l.values.push(job)
+    c.launches.push(l)
+
+    job = c.store.words([s.out_width.to_u32(), s.out_height.to_u32(), s.out_pitch.to_u32()])?
+    l = Launch { kernel: "bbn_shrink", across: s.out_width / 2, down: s.out_height / 2, values: [], holes: [] }
+    give(mut l.values, full_c, 2 * s.out_width * s.out_height)
+    hole(mut l, false, s.out_pitch * s.out_lines, s.out_pitch * (s.out_height / 2))
+    l.values.push(job)
+    c.launches.push(l)
+    c
+}
+
+/// The three curves of the tone kernel for a source peak in cd/m2.
+pub fn curves_for(peak: f64) -> Vec<f32> {
+    let n = CURVE.to_u64()
+    let out: Vec<f32> = Vec.with_capacity(3 * (n + 1))
+    for i in 0..n + 1 { out.push(pq_to_nits(i.to_f64() / n.to_f64()).to_f32()) }
+    // Mapped light over light, in units of SDR white. At zero light the curve is a straight line.
+    let first = 1.0 / smear.SDR_WHITE_NITS
+    for i in 0..n + 1 {
+        let nits = pq_to_nits(i.to_f64() / n.to_f64())
+        out.push((if nits > 0.0 { tone_mapped(i.to_f64() / n.to_f64(), peak) / nits * first } else { first }).to_f32())
+    }
+    for i in 0..n + 1 { out.push(std.f64.pow(i.to_f64() / n.to_f64(), 4.0 / 2.4).to_f32()) }
+    out
+}
+
+/// SMPTE ST 2084: signal 0..1 to cd/m2.
+priv fn pq_to_nits(e: f64) -> f64 {
+    let p = std.f64.pow(e, 32.0 / 2523.0)
+    10000.0 * std.f64.pow(std.f64.max(p - 3424.0 / 4096.0, 0.0) / (2413.0 / 128.0 - 2392.0 / 128.0 * p), 16384.0 / 2610.0)
+}
+
+/// The EETF of BT.2390 with black level 0, from a PQ signal to cd/m2 on a display of 203 cd/m2.
+priv fn tone_mapped(e: f64, peak: f64) -> f64 {
+    let top = smear.pq_from_nits(peak)
+    let most = smear.pq_from_nits(smear.SDR_WHITE_NITS) / top
+    let knee = 1.5 * most - 0.5
+    let x = std.f64.min(e / top, 1.0)
+    if x <= knee || knee >= 1.0 { return pq_to_nits(x * top) }
+    let t = (x - knee) / (1.0 - knee)
+    let y = ((2.0 * t - 3.0) * t * t + 1.0) * knee + ((t - 2.0) * t + 1.0) * t * (1.0 - knee) + (3.0 - 2.0 * t) * t * t * most
+    pq_to_nits(y * top)
+}

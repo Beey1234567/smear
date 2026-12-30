@@ -1,0 +1,351 @@
+/// The encoders of films under one form: H.264, HEVC, VP9 and AV1. Each has a crew of threads, takes one picture after the other, and gives packets in the order of coding.
+///
+/// To add an encoder: a case in [[Ink]], its settings in [[Plan]], and a function that runs it.
+namespace dropin
+
+@derive(Copy, Eq, Show)
+pub enum Ink { H264, Hevc, Vp9, Av1 }
+
+/// The name of the format that it writes.
+pub fn Ink.name(i: Ink) -> str { match i { .H264 => "h264", .Hevc => "hevc", .Vp9 => "vp9", .Av1 => "av1" } }
+
+/// What an encoder is told. All of it was checked before.
+pub struct Plan {
+    pub ink: Ink
+    pub w: u64
+    pub h: u64
+    /// Pictures in a second.
+    pub rate: Rate
+    /// The number of the encoder's own scale; for H.264 it can lie between two whole ones.
+    pub quality: f64
+    pub bitrate: Option<u64> = .None
+    /// Bitrate estimate for choosing the H.264 level in constant-quality mode.
+    pub level_kbps: u64 = 0
+    pub speed: u64 = 0
+    pub gop: u64 = 250
+    pub both_ways: bool = true
+    pub high: bool = true
+    /// Primaries, transfer and matrix by ITU-T H.273, 2 is unknown; and whether samples use the full range.
+    pub codes: [u8; 3] = [2; 3]
+    pub full: bool = false
+    pub pixel: [u64; 2] = [0; 2]
+    pub threads: u64 = 1
+}
+
+/// A picture that is ready to be encoded: its number from 0 on, how many times it is shown, and its samples.
+pub struct Canvas { pub first: u64, pub count: u64, pub px: Vec<u8> }
+
+/// The way from the threads that paint to the encoder, and what can be told in between.
+pub struct Tray {
+    pub canvases: std.sync.Channel<Canvas>
+    /// Pictures that are written, and their bytes.
+    pub gauge: std.sync.Mutex<[u64; 2]>
+    /// Memory of pictures that are done.
+    pub spare: std.sync.Mutex<Vec<Vec<u8>>>
+    pub chain: Chain
+}
+
+pub fn Tray.new(move chain: Chain) -> Tray { Tray { canvases: std.sync.Channel<Canvas>.new(8), gauge: std.sync.Mutex.new([0u64; 2]), spare: std.sync.Mutex.new([]), chain: move chain } }
+
+pub fn Tray.close(move t: Tray) {
+    let Tray { canvases, gauge, spare, .. } = move t
+    std.sync.Channel.close_drain(move canvases) { move c =>
+        let Canvas { .. } = move c
+    }
+    let _ = std.sync.Mutex.into_inner(move gauge)
+    let _ = std.sync.Mutex.into_inner(move spare)
+}
+
+/// Memory for the next picture.
+pub fn Tray.sheet(t: Tray) -> Vec<u8> { t.spare.with { mut l => (try l.pop()).ok() } ?? [] }
+
+fn Tray.give_back(t: Tray, move px: Vec<u8>) { t.spare.with { mut l => if l.len() < 32 { l.push(move px) } } }
+
+/// Puts pictures back into their order.
+struct Feeder { held: Vec<Canvas> = [], next: u64 = 0, captions: Vec<titles.Burner> = [] }
+
+fn Feeder.take(mut f: Feeder, t: Tray) -> Option<Canvas> {
+    loop {
+        for i in 0..f.held.len() {
+            if f.held[i].first != f.next { continue }
+            let c = f.held.swap_remove(i) catch { _ => return .None }
+            f.next += c.count
+            return .Some(move c)
+        }
+        let r = (try t.canvases.recv()).ok()
+        if move r is .Some(c) { f.held.push(move c) } else { return .None }
+    }
+}
+
+/// Draw captions after reordering so the subtitle reader always moves forward.
+priv fn Feeder.painted(mut f: Feeder, t: Tray, p: Plan) -> Option<Canvas> needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let next = f.take(t)
+    if t.chain.caption is .None { return move next }
+    if move next is .Some(c) {
+        if f.captions.is_empty() { f.captions = captions_for(p, t)? }
+        paint_caption(mut f.captions, p, mut c)?
+        return .Some(move c)
+    }
+    .None
+}
+
+/// One packet: its size with what stands in front of it, the number of the picture that it shows, and whether players can begin there.
+@derive(Copy)
+pub struct Inked { pub size: u64, pub shown: u64, pub key: bool }
+
+/// A finished stream: its packets lie one behind the other in a file.
+pub struct Roll {
+    pub packets: Vec<Inked> = []
+    /// Settings for decoders: the box of MP4, or what Matroska keeps.
+    pub setup: Vec<u8> = []
+    /// The name of the kind in MP4.
+    pub mark: str = ""
+    pub bytes: u64 = 0
+    /// Pictures come out so many places later than they go in.
+    pub delay: u64 = 0
+    /// What the stream says about itself.
+    pub profile: str = ""
+    pub level: str = ""
+}
+
+priv struct Pot { roll: Roll, fd: std.os.Fd, held: std.bytes.Bytes }
+
+/// Data is written in pieces of about this size.
+priv const PORTION: u64 = 1 << 20
+
+/// Adds a packet. `sized` puts its length in front, as MP4 wants it for H.264 and HEVC.
+priv fn Pot.add(mut p: Pot, t: Tray, d: [u8], shown: u64, key: bool, sized: bool) needs { std.sys.Fs } fails { Hand } {
+    if d.len() > 0x7FFF_FFFF { fail hand("a picture is too large") }
+    if sized { p.held.push_u32_be(d.len().to_u32()) }
+    p.held.push_bytes(d)
+    let size = d.len() + (if sized { 4 } else { 0 })
+    p.roll.packets.push(Inked { size, shown, key })
+    p.roll.bytes += size
+    let (n, all) = (p.roll.packets.len(), p.roll.bytes)
+    t.gauge.with { mut g => g = [n, all] }
+    if p.held.len() >= PORTION { p.flush()? }
+}
+
+priv fn Pot.flush(mut p: Pot) needs { std.sys.Fs } fails { Hand } {
+    std.sys.Fs.write_all(p.fd, p.held.view_of()) catch { _ => fail hand("the output cannot be written") }
+    p.held.clear()
+}
+
+/// Encodes all pictures that come through the tray and writes the packets to `path`. Whatever happens, the tray is closed at the end, so nobody waits for it.
+pub fn Plan.run(p: Plan, t: Tray, path: str) -> Roll needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let r = try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { _ => fail hand("the output cannot be written") }
+        let pot = Pot { roll: Roll {}, fd: move fd, held: std.bytes.Bytes.new() }
+        let r = match p.ink {
+            .H264 => try p.run_h264(t, mut pot)
+            .Hevc => try p.run_hevc(t, mut pot)
+            .Vp9 => try p.run_vp9(t, mut pot)
+            .Av1 => try p.run_av1(t, mut pot)
+        }
+        let last = if r is .Ok(_) { try pot.flush() } else { Result<(), Hand>.Ok(()) }
+        let Pot { roll, fd: f, .. } = move pot
+        std.sys.Fs.close_quiet(move f)
+        r?
+        last?
+        move roll
+    }
+    std.sync.Channel.close(t.canvases)
+    r?
+}
+
+priv fn hand_of(why: str) -> Hand { hand("the encoder: $why") }
+
+priv fn Plan.run_h264(p: Plan, t: Tray, mut pot: Pot) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let whole = std.f64.floor(p.quality)
+    let habits = if p.speed == 2 { h264enc.Habits.quick() } else { h264enc.Habits {} }
+    habits.more = p.quality - whole
+    if p.speed == 2 && p.bitrate is .None { habits.texture = 2 }
+    let aim = h264enc.Aim { width: p.w, height: p.h, rate: p.rate.n, per: p.rate.per, quality: std.f64.clamp(whole, 12.0, 51.0).to_u64(), bitrate: p.bitrate, gop: p.gop, threads: p.threads, both_ways: p.both_ways, high: p.high, habits }
+    let shape = try {
+        aim.check()?
+        h264enc.Shape.new(p.w, p.h, p.rate.n, p.rate.per, if p.bitrate is .Some(b) { b / 1000 } else { p.level_kbps })?
+    } catch { h264enc.Bad { why } => fail hand_of(why) }
+    shape.colour = if p.codes == [2u8; 3] { .Unknown } else { .Codes(p.codes[0], p.codes[1], p.codes[2]) }
+    shape.full_range = p.full
+    shape.set_pixel(p.pixel[0], p.pixel[1])
+    shape.keep(h264enc.MOST_KEPT)
+    // The encoder can read files, but here it never does.
+    let nothing: Option<std.os.Fd> = .None
+    let studio = h264enc.Studio.new()
+    let film = h264enc.Film.new(move aim, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if p.threads > 1 { for _ in 0..p.threads { tasks.push_linear(fork { studio.work(nothing) }) } }
+        let r = try {
+            let feed = Feeder {}
+            while feed.painted(t, p)? is .Some(c) {
+                let Canvas { count, px, .. } = move c
+                for i in 1..count {
+                    film.push(studio, nothing, h264enc.Still { samples: px.clone() }) catch { h264enc.Bad { why } => fail hand_of(why) }
+                    let _ = i
+                }
+                film.push(studio, nothing, h264enc.Still { samples: move px }) catch { h264enc.Bad { why } => fail hand_of(why) }
+                take_h264(t, studio, nothing, mut film, false, mut pot)?
+            }
+            take_h264(t, studio, nothing, mut film, true, mut pot)?
+        }
+        studio.stop()
+        tasks.drain_with { move x => x.join_ok() }
+        r
+    }
+    let last = film.shape
+    film.finish(studio)
+    studio.close()
+    if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    r?
+    pot.roll.mark = "avc1"
+    pot.roll.setup = h264enc.film_box(last, p.high)
+    pot.roll.delay = if p.both_ways { h264enc.DELAY } else { 0 }
+    pot.roll.profile = if p.high { "High" } else { "Main" }
+    pot.roll.level = "${last.level / 10}.${last.level % 10}"
+}
+
+priv fn take_h264(t: Tray, studio: h264enc.Studio, nothing: Option<std.os.Fd>, mut film: h264enc.Film, all: bool, mut pot: Pot) needs { std.sys.Fs } fails { Hand } {
+    while film.pull(studio, nothing, all) is .Some(d) {
+        let slot = film.slot(0)
+        let r = if d.trouble is .Some(why) { Result<(), Hand>.Err(hand_of(why)) } else { try pot.add(t, d.unit.view_of(), slot.id, slot.key, true) }
+        studio.give_back(move d)
+        r?
+    }
+}
+
+priv fn Plan.run_hevc(p: Plan, t: Tray, mut pot: Pot) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let o = hevcenc.Options { width: p.w, height: p.h, rate: p.rate.n, per: p.rate.per, quality: std.f64.clamp(std.f64.round(p.quality), 8.0, 51.0).to_u64(), bitrate: p.bitrate, gop: p.gop, threads: p.threads, speed: p.speed }
+    let shape = o.shape() catch { hevcenc.Bad { why } => fail hand_of(why) }
+    shape.colour = .Codes(p.codes[0], p.codes[1], p.codes[2])
+    shape.full_range = p.full
+    shape.set_pixel(p.pixel[0], p.pixel[1])
+    let crew = hevcenc.Crew.new()
+    let e = hevcenc.Encoder.new(move o, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if p.threads > 1 { for _ in 0..p.threads { tasks.push_linear(fork { crew.work() }) } }
+        let r = try {
+            let feed = Feeder {}
+            while feed.painted(t, p)? is .Some(c) {
+                for _ in 0..c.count { e.push(crew, c.px) catch { hevcenc.Bad { why } => fail hand_of(why) } }
+                t.give_back(move c.px)
+                take_hevc(t, crew, mut e, false, mut pot)?
+            }
+            e.end(crew)
+            take_hevc(t, crew, mut e, true, mut pot)?
+        }
+        crew.stop()
+        tasks.drain_with { move x => x.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    r?
+    pot.roll.mark = "hvc1"
+    pot.roll.setup = hevcenc.setup_box(shape)
+    pot.roll.delay = hevcenc.MOST_WAITING
+    pot.roll.profile = "Main"
+    pot.roll.level = "${shape.level / 30}.${shape.level % 30 / 3}"
+}
+
+priv fn take_hevc(t: Tray, crew: hevcenc.Crew, mut e: hevcenc.Encoder, all: bool, mut pot: Pot) needs { std.sys.Fs } fails { Hand } {
+    while e.pull(crew, all) is .Some(d) {
+        let r = try pot.add(t, d.unit.view_of(), d.place, d.key, true)
+        crew.give_back(move d)
+        r?
+    }
+}
+
+fn Plan.vp9_colours(p: Plan) -> vp9enc.Colours fails { Hand } {
+    let space: u64 = match (p.codes[0], p.codes[1], p.codes[2]) { (1, 1, 1) => 2, (6, 6, 6) => 1, (2, 2, 2) => 0, _ => fail hand("the colours of the film are of a kind that is not written here") }
+    vp9enc.Colours { space, full_range: p.full }
+}
+
+priv fn Plan.run_vp9(p: Plan, t: Tray, mut pot: Pot) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let colours = p.vp9_colours()?
+    let o = vp9enc.Options { width: p.w, height: p.h, rate: p.rate.n, per: p.rate.per, quality: std.f64.clamp(std.f64.round(p.quality), 1.0, 63.0).to_u64(), bitrate: p.bitrate, gop: p.gop, speed: p.speed, threads: p.threads, colours }
+    let size = o.size() catch { vp9enc.Bad { why } => fail hand_of(why) }
+    let crew = vp9enc.Crew.new()
+    let e = vp9enc.Encoder.new(move o, size)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if p.threads > 1 { for _ in 0..p.threads { tasks.push_linear(fork { crew.work(size) }) } }
+        let r = try {
+            let feed = Feeder {}
+            while feed.painted(t, p)? is .Some(c) {
+                for _ in 0..c.count { e.push(crew, c.px) catch { vp9enc.Bad { why } => fail hand_of(why) } }
+                t.give_back(move c.px)
+                take_vp9(t, crew, mut e, false, mut pot)?
+            }
+            e.end(crew)
+            take_vp9(t, crew, mut e, true, mut pot)?
+        }
+        crew.stop()
+        tasks.drain_with { move x => x.join_ok() }
+        r
+    }
+    e.close(crew)
+    crew.close()
+    r?
+    pot.roll.mark = "vp09"
+    pot.roll.profile = "Profile 0"
+}
+
+priv fn take_vp9(t: Tray, crew: vp9enc.Crew, mut e: vp9enc.Encoder, all: bool, mut pot: Pot) needs { std.sys.Fs } fails { Hand } {
+    while e.pull(crew, all) is .Some(d) { pot.add(t, d.data.view_of(), d.number, d.key, false)? }
+}
+
+priv fn Plan.run_av1(p: Plan, t: Tray, mut pot: Pot) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let o = av1enc.Options { quality: std.f64.clamp(std.f64.round(p.quality), 1.0, 255.0).to_u64(), gop: p.gop, threads: p.threads, speed: p.speed }
+    let shape = try {
+        o.check()?
+        av1enc.Shape.new(p.w, p.h, p.rate.n, p.rate.per)?
+    } catch { av1enc.Bad { why } => fail hand_of(why) }
+    shape.colour = av1enc.Colour { primaries: p.codes[0], transfer: p.codes[1], matrix: p.codes[2], full_range: p.full }
+    if p.pixel[0] != p.pixel[1] {
+        shape.across = p.pixel[0]
+        shape.down = p.pixel[1]
+    }
+    let nothing: Option<std.os.Fd> = .None
+    let crew = av1enc.Crew.new()
+    let e = av1enc.Encoder.new(move o, shape)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if p.threads > 1 { for _ in 0..p.threads { tasks.push_linear(fork { crew.work(nothing) }) } }
+        let r = try {
+            let feed = Feeder {}
+            while feed.painted(t, p)? is .Some(c) {
+                let Canvas { count, px, .. } = move c
+                for _ in 1..count { e.push(crew, nothing, .Own(px.clone())) }
+                e.push(crew, nothing, .Own(move px))
+                take_av1(t, crew, mut e, false, mut pot)?
+            }
+            e.end(crew, nothing)
+            take_av1(t, crew, mut e, true, mut pot)?
+        }
+        crew.stop()
+        tasks.drain_with { move x => x.join_ok() }
+        r
+    }
+    let wrong = e.trouble.clone()
+    e.close(crew)
+    crew.close()
+    if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    r?
+    if wrong is .Some(why) { fail hand_of(why) }
+    pot.roll.mark = "av01"
+    pot.roll.setup = shape.setup()
+    pot.roll.profile = "Main"
+    pot.roll.level = "${2 + shape.level / 4}.${shape.level % 4}"
+}
+
+priv fn take_av1(t: Tray, crew: av1enc.Crew, mut e: av1enc.Encoder, all: bool, mut pot: Pot) needs { std.sys.Fs } fails { Hand } {
+    while e.pull(crew, all) is .Some(u) {
+        // The unit that says that a new moment begins, two bytes at the front, is left out in files.
+        let n = pot.roll.packets.len()
+        let r = if u.bytes.len() < 2 { Result<(), Hand>.Err(hand("the encoder gave an empty packet")) } else { try pot.add(t, u.bytes[2..], n, u.key, false) }
+        u.close(crew)
+        r?
+    }
+}

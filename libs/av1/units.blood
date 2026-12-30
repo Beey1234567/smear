@@ -1,0 +1,237 @@
+/// Finds the units (OBUs) of a stream: in MP4 files, in IVF files, and in plain files, with sizes in every unit (section 5) or around them (Annex B).
+namespace av1
+
+/// Walks through the units of a file. The file's bytes are given to each call, so nothing here borrows them.
+pub struct Units {
+    priv form: Form
+    /// The rest of the current chunk: a sample of a movie, a frame of an IVF file, a frame unit, or all of a plain file.
+    priv at: u64 = 0
+    priv end: u64 = 0
+    /// Where the next chunk is looked for, and the end of the temporal unit (Annex B).
+    priv next: u64 = 0
+    priv outer: u64 = 0
+    /// Whether the next unit is the first of its chunk.
+    priv fresh: bool = true
+    priv moment: Moment = Moment {}
+    priv movie: Option<mp4.Movie> = .None
+    priv samples: mp4.Samples
+    priv track: u64 = 0
+    /// What the file's edit list presents, part after part, and which part and sample come next.
+    priv parts: Vec<mp4.Part> = []
+    priv part: u64 = 0
+    priv sample: u64 = 0
+    /// Units that the movie has apart from its samples (configOBUs), until they are read.
+    priv settings: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+priv enum Form { Movie, Ivf, Plain, Lengths }
+
+/// How a picture of a movie is presented: not at all, or at a time that counts in units of the track's time scale.
+@derive(Copy)
+pub struct Moment { pub hidden: bool = false, pub time: Option<i64> = .None }
+
+/// One unit without its header.
+@derive(Copy)
+pub struct Obu {
+    pub kind: u64
+    /// Whether it says to which layer it belongs, and which.
+    pub layered: bool = false
+    pub temporal: u64 = 0
+    pub spatial: u64 = 0
+    pub from: u64
+    pub to: u64
+    /// Whether a new temporal unit begins with it.
+    pub fresh: bool
+    pub moment: Moment
+}
+
+priv const CUT_OFF: str = "the file ends inside a picture"
+
+/// Whether the bytes begin like an MP4 or QuickTime file.
+priv fn is_movie(d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    for kind in ["ftyp", "moov", "mdat", "free", "skip", "wide", "styp"] {
+        if (mp4.get32(d, mp4.Span { at: 0, len: 8 }, 4) ?? 0) == mp4.tag(kind) { return true }
+    }
+    false
+}
+
+/// The units of a video file, whose bytes are `d` and which is open as `fd`.
+pub fn Units.open(d: [u8], fd: std.os.Fd) -> Units needs { std.sys.Fs } fails { Bad } {
+    if !is_movie(d) { return Units.plain(d)? }
+    let movie = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, .. } => fail Bad { why: "the file cannot be read: $kind" }
+    }
+    Units.of(move movie)?
+}
+
+/// The units of a file that is no movie.
+pub fn Units.plain(d: [u8]) -> Units fails { Bad } {
+    let n = d.len()
+    let u = Units { form: .Plain, end: n, samples: mp4.Samples.new(0) }
+    if n >= 32 && std.bytes.load_u32_be(d, 0) == mp4.tag("DKIF") {
+        if std.bytes.load_u32_be(d, 8) != mp4.tag("AV01") { fail Bad { why: "the video in this IVF file is not AV1" } }
+        u.form = .Ivf
+        u.next = std.bytes.load_u16_le(d, 6).to_u64()
+        u.end = 0
+        return u
+    }
+    // A temporal delimiter with its size.
+    if n >= 2 && d[0] == 0x12 && d[1] == 0 { return u }
+    // Or the same behind the sizes of the temporal unit, the frame unit and itself.
+    let r = Reader.new(0, n)
+    let (a, b, c) = (r.leb(d) ?? 0, r.leb(d) ?? 0, r.leb(d) ?? 0)
+    let head = r.bits(d, 8) ?? 0
+    if c >= 1 && b > c && a > b && head >> 3 == 2 {
+        u.form = .Lengths
+        u.end = 0
+        return u
+    }
+    fail Bad { why: "this is not an MP4, IVF or AV1 file" }
+}
+
+/// The units of the first AV1 track of a movie.
+pub fn Units.of(move movie: mp4.Movie) -> Units fails { Bad } {
+    let found: Option<u64> = .None
+    let other: str = ""
+    for t in 0..movie.tracks.len() {
+        if movie.tracks[t].handler != mp4.tag("vide") && movie.tracks[t].handler != mp4.tag("pict") { continue }
+        if movie.tracks[t].codec == "av1" {
+            if found is .None { found = .Some(t) }
+        } else {
+            other = movie.tracks[t].codec.clone()
+        }
+    }
+    let .Some(t) = found else {
+        if other.is_empty() { fail Bad { why: "the file has no video" } }
+        fail Bad { why: "the video in this file is $other, not AV1" }
+    }
+    let plan = mp4.plan(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
+    let mp4.Plan { parts, .. } = move plan
+    let settings = settings_of(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
+    Units { form: .Movie, movie: .Some(move movie), samples: mp4.Samples.new(t), track: t, parts: move parts, settings: move settings }
+}
+
+/// The units in the first sample entry of a track (av1C); nothing when there are none.
+priv fn settings_of(m: mp4.Movie, track: u64) -> Vec<u8> fails { mp4.Bad } {
+    let d: [u8] = m.head
+    let list = m.tracks[track].entries
+    let at = list.at + 8
+    let .Some(a) = mp4.next_atom(d, mut at, list.at + list.len)? else { return [] }
+    if a.body.len <= 78 { return [] }
+    let .Some(c) = mp4.find_atom(d, mp4.tail(a.body, 78)?, mp4.tag("av1C")) else { return [] }
+    if c.len <= 4 { return [] }
+    d[c.at + 4..c.at + c.len].to_vec()
+}
+
+/// How many units of time a second has, for a movie.
+pub fn Units.timescale(u: Units) -> Option<u64> {
+    if u.movie is .Some(m) { return .Some(m.tracks[u.track].timescale) }
+    .None
+}
+
+/// The next unit; none at the end of the file.
+pub fn Units.take(mut u: Units, d: [u8]) -> Option<Obu> fails { Bad } {
+    while u.at >= u.end { if !u.chunk(d)? { return .None } }
+    let r = Reader.new(u.at, u.end)
+    let length: u64 = 0
+    if u.form == .Lengths {
+        length = r.leb(d)?
+        if length == 0 || length > u.end - r.at / 8 { fail Bad { why: CUT_OFF } }
+    }
+    let start = r.at / 8
+    let x = head(d, mut r, if u.form == .Lengths { start + length } else { u.end })?
+    x.fresh = u.fresh || (u.form == .Plain && x.kind == 2)
+    x.moment = u.moment
+    u.fresh = false
+    u.at = if u.form == .Lengths { start + length } else { x.to }
+    .Some(x)
+}
+
+/// Reads the header of a unit (5.3.2) that ends at byte `end` at the latest.
+pub fn head(d: [u8], mut r: Reader, end: u64) -> Obu fails { Bad } {
+    if r.bits(d, 1)? != 0 { fail Bad { why: "the stream is damaged: a unit begins with a forbidden bit" } }
+    let kind = r.bits(d, 4)?
+    let layered = r.flag(d)?
+    let sized = r.flag(d)?
+    let _ = r.bits(d, 1)?
+    let x = Obu { kind, layered, from: 0, to: end, fresh: false, moment: Moment {} }
+    if layered {
+        x.temporal = r.bits(d, 3)?
+        x.spatial = r.bits(d, 2)?
+        let _ = r.bits(d, 3)?
+    }
+    if sized {
+        let n = r.leb(d)?
+        if r.at / 8 > end || n > end - r.at / 8 { fail Bad { why: CUT_OFF } }
+        x.to = r.at / 8 + n
+    }
+    x.from = r.at / 8
+    if x.from > x.to { fail Bad { why: CUT_OFF } }
+    x
+}
+
+/// Goes on to the next chunk. False at the end.
+priv fn Units.chunk(mut u: Units, d: [u8]) -> bool fails { Bad } {
+    u.fresh = true
+    if u.form == .Plain { return false }
+    if u.form == .Movie {
+        let movie = std.mem.take(mut u.movie)
+        let r = try { if movie is .Some(m) { u.movie_chunk(d, m)? } else { false } }
+        u.movie = move movie
+        return r?
+    }
+    if u.next >= d.len() { return false }
+    if u.form == .Ivf {
+        if d.len() - u.next < 12 { fail Bad { why: CUT_OFF } }
+        let n = std.bytes.load_u32_le(d, u.next).to_u64()
+        u.at = u.next + 12
+        if n > d.len() - u.at { fail Bad { why: CUT_OFF } }
+        u.end = u.at + n
+        u.next = u.end
+        return true
+    }
+    let r = Reader.new(u.next, d.len())
+    u.fresh = u.next >= u.outer
+    if u.fresh {
+        let n = r.leb(d)?
+        if n > d.len() - r.at / 8 { fail Bad { why: CUT_OFF } }
+        u.outer = r.at / 8 + n
+        if n == 0 {
+            u.next = u.outer
+            u.at = u.end
+            return true
+        }
+    }
+    let n = r.leb(d)?
+    if r.at / 8 > u.outer || n > u.outer - r.at / 8 { fail Bad { why: CUT_OFF } }
+    u.at = r.at / 8
+    u.end = u.at + n
+    u.next = u.end
+    true
+}
+
+priv fn Units.movie_chunk(mut u: Units, d: [u8], m: mp4.Movie) -> bool fails { Bad } {
+    loop {
+        if u.part >= u.parts.len() { return false }
+        let part = u.parts[u.part]
+        if u.sample >= part.last {
+            // Every part begins anew at its own key frame.
+            u.part += 1
+            u.samples = mp4.Samples.new(u.track)
+            u.sample = 0
+            continue
+        }
+        let next = u.samples.next(m) catch { mp4.Bad { why } => fail Bad { why } }
+        let .Some(s) = next else { return false }
+        u.sample += 1
+        if u.sample <= part.first { continue }
+        u.moment = Moment { hidden: part.hides(s), time: .Some(s.pts + part.shift) }
+        if s.pos > d.len() || s.size > d.len() - s.pos { fail Bad { why: CUT_OFF } }
+        u.at = s.pos
+        u.end = s.pos + s.size
+        if s.size > 0 { return true }
+    }
+}

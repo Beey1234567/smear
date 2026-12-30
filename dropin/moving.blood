@@ -1,0 +1,155 @@
+/// GIF files out of films, and films out of films.
+namespace dropin
+
+/// Pixels of all pictures together, at most. They lie in a file while the colour table is made.
+priv const MOST_RAW: u64 = 4_000_000_000
+
+/// Takes the filters of a GIF: a chain with fps and scale, and behind it the usual way to make a colour table in one command:
+/// `split[a][b];[a]palettegen[p];[b][p]paletteuse`. Returns the chain and how colours are mixed.
+priv fn read_gif_filters(text: str) -> (str, gif.Dither) fails { Hand } {
+    let s = text.clone()
+    for front in ["[0:v]", "[0]", "[0:v:0]"] { if s.starts_with(front) { s = s[front.len()..].clone() } }
+    s = s.replace("; ", ";").replace(", ", ",")
+    if !s.contains("palettegen") { return (move s, .Diffusion) }
+    let (chain, rest) = split_at(s, "split")
+    let parts = rest.split(";")
+    if parts.len() != 3 || (chain != "" && !chain.ends_with(",")) { fail hand("the filters '$text' are not ours") }
+    let names = parts[0].replace("[", "").split("]")
+    if names.len() != 3 || names[2] != "" || parts[0] != "[${names[0]}][${names[1]}]" { fail hand("the filters '$text' are not ours") }
+    let (a, b) = (names[0].clone(), names[1].clone())
+    let table = "palettegen["
+    let (from, name) = split_at(parts[1], table)
+    let p = name.replace("]", "")
+    if name != "$p]" || (from != "[$a]" && from != "[$b]") { fail hand("the filters '$text' are not ours") }
+    let other = if from == "[$a]" { b } else { a }
+    let use = "[$other][$p]paletteuse"
+    let dither: gif.Dither = if parts[2] == use { .Diffusion } else if parts[2] == "$use=dither=none" { .Plain } else { fail hand("the filters '$text' are not ours") }
+    (if chain == "" { "" } else { chain[..chain.len() - 1].clone() }, dither)
+}
+
+/// Where the last filter of a chain begins.
+priv fn last_filter(chain: str) -> u64 {
+    let at = chain.len()
+    while at > 0 && chain.byte(at - 1) != ',' { at -= 1 }
+    at
+}
+
+pub fn gif_job(mut c: Command, w: Wish, place: str, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    if c.inputs.len() != 1 { fail hand("a GIF is made from one input only") }
+    let kind = container_of(c.inputs[0].name)?
+    if kind != .Movie && kind != .Matroska { fail hand("the input is neither MP4 nor Matroska") }
+    if c.outputs[0].take_for("c", "v") is .Some(x) { if x != "gif" { fail hand("the codec $x for GIF") } }
+    for k in ["an", "sn", "dn"] { let _ = c.outputs[0].take(k, "") }
+    let loops = c.outputs[0].take("loop", "") ?? "0"
+    let repeats = if loops == "-1" { 0 } else { whole_of(loops, "the number of loops")? }
+    if repeats > 65535 { fail hand("-loop $loops") }
+    let whole = c.whole.take("filter_complex", "")
+    let own = c.outputs[0].take_for("filter", "v")
+    if whole is .Some(_) && own is .Some(_) { fail hand("filters are given twice") }
+    let (chain, dither) = read_gif_filters(whole ?? own ?? "")?
+    let f = if chain == "" { Filters {} } else { Filters.read(chain)? }
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    // So large a film as a whole would be refused in the end, and reading its headers takes a while.
+    if part.long is .None && !net.is_address(c.inputs[0].name) { if (std.sys.Fs.stat(c.inputs[0].name) catch { _ => fail hand("the input cannot be read") }).len > 500_000_000 { fail hand("the GIF would be very long") } }
+    let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: "gif" }))?
+    if c.leftover() is .Some(z) { fail hand("$z is not used for GIF here") }
+    let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
+    if f.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
+    let (x, y) = f.size_for(film.sheet.w, film.sheet.h)
+    // The picture rate: that of the filter, or that of the film.
+    let (num, den) = if f.rate is .Some(r) { r } else {
+        let (d, s) = film.step ?? (1, 25)
+        let g = mp4.gcd(d, s)
+        (s / g, d / g)
+    }
+    if num > 50 * den { fail hand("a GIF with more than 50 pictures in a second") }
+    let seconds = std.num.min(part.long ?? std.u64.MAX, mp4.scale(std.num.max(film.end, 0).to_u64(), 1_000_000, film.scale) ?? std.u64.MAX).to_f64() / 1e6
+    if seconds * num.to_f64() / den.to_f64() * (x * y * 3).to_f64() > MOST_RAW.to_f64() { fail hand("the GIF would be very long") }
+    let b = Batch.new(place)?
+    let r = try {
+        // The empty scratch file is filled by positional writes and discarded with the batch.
+        stage_picture("${b.folder}/raw", []) catch { _ => fail hand("the output cannot be written") }
+        let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate }
+        film.check_part(part, mut wanted, true)?
+        if pulse.m.info {
+            let page = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, film.movie, input.size)? }
+            let from = page.lines[number].clone()
+            let palette = (whole ?? own ?? "").contains("palettegen")
+            let map: Vec<str> = [turned_line(0, number, from.codec, "gif")]
+            // A graph for the whole command stands between input and output, and what the stream was called is lost in it.
+            if whole is .Some(_) {
+                map = ["#0:$number (${split_at(from.codec, " ").0}) -> ${if chain == "" { "split:default" } else { "${split_at(split_at(chain, ",").0, "=").0}:default" }}"]
+                from.tags = []
+                from.language = ""
+                from.main = false
+            }
+            let output = picture_page(from, page.tags, film.sheet, x, y, Rate { n: num, per: den }, "gif", if palette { "pal8" } else { "bgr8" }, c.outputs[0].name)?
+            pulse.opening = Speech { inputs: [move page], output: move output, map: move map, last: if whole is .Some(_) { "  ${if palette { "paletteuse" } else { split_at(chain[last_filter(chain)..].clone(), "=").0 }}:default -> Stream #0:0 (gif)\n" } else { "" } }.text(pulse.m)
+        }
+        let n = film.make(input, wanted, Finish { paper: .Raw, w: x, h: y, filter: f.filter }, b.folder, "", .None, mut pulse)?
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str("${b.folder}/raw")) catch { _ => fail hand("the output cannot be written") }
+        let out = std.sys.Fs.open(place, .ReadWriteCreateTrunc) catch { _ => {
+            std.ReadMap.close(move map) ?? ()
+            fail hand("the output cannot be written")
+        } }
+        let source: gif.Source = .File { map: move map }
+        let o = gif.Options {
+            w: x, h: y, rate: num, per: den, loops: if loops == "-1" { .None } else { .Some(repeats) }, style: gif.style_of(dither), scope: .Clip,
+            threads: std.tasks.Tasks.width(), memory: 536_870_912,
+        }
+        let made: Result<gif.Report, gif.Bad> = try gif.make(o, source, out)
+        match move source {
+            .File { map } => std.ReadMap.close(move map) ?? ()
+            .Stdin => ()
+        }
+        std.sys.Fs.close_quiet(move out)
+        if made is .Err(e) { fail hand(e.why) }
+        n
+    }
+    b.forget()
+    let n = r?
+    let size = size_of_new(place)?
+    Told { format: "gif", frames: .Some(n), size, until: .Some((n - 1) * 1_000_000 * den / num), video: size ?? 0 }
+}
+
+/// H.264 to H.264 by the package convert, for the one setting of x264 that means the same there: a constant quantiser with the preset ultrafast. The rules give it to ffmpeg unless
+/// the user asks for ours.
+pub fn film_job(mut c: Command, w: Wish, format: str, place: str) -> Told needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    if c.inputs.len() != 1 || format != "mp4" { fail hand("a film is made from one input into MP4 only") }
+    if c.outputs[0].take_for("c", "v") != .Some("libx264") { fail hand("the pictures would be encoded") }
+    let .Some(q) = c.outputs[0].take("qp", "") else { fail hand("libx264 without -qp") }
+    if (c.outputs[0].take("preset", "") ?? "medium") != "ultrafast" { fail hand("libx264 with another preset than ultrafast") }
+    let quality = whole_of(q, "the quantiser")?
+    if quality < 12 || quality > 51 { fail hand("-qp $q") }
+    if c.outputs[0].take("pix_fmt", "") is .Some(f) { if f != "yuv420p" { fail hand("-pix_fmt $f") } }
+    if c.outputs[0].take("movflags", "") is .Some(f) { if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") } }
+    let silent = c.outputs[0].is_on("an")
+    if !silent && c.outputs[0].take_for("c", "a") != .Some("copy") { fail hand("the sound would be encoded beside the pictures") }
+    let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
+    if f.rate is .Some(_) { fail hand("another picture rate for a film") }
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_) { fail hand("a part of a film is encoded") }
+    if c.leftover() is .Some(z) { fail hand("$z is not used for films here") }
+    ask(w, "film to h264")?
+    if container_of(c.inputs[0].name)? != .Movie { fail hand("the input is not an MP4 file") }
+    let Opened { movie: m, input, track, .. } = look_at_film(c.inputs[0].name, false, .None)?
+    if m.tracks[track].codec != "h264" { fail hand("the pictures are ${m.tracks[track].codec}") }
+    check_movie(m, [track], true)?
+    if tags_of_movie(m).odd != "" { fail hand("the input has metadata that are not carried") }
+    try {
+        let x = convert.Input.of(move m, convert.Window {}, silent)?
+        if !x.notes.is_empty() { fail hand(x.notes[0]) }
+        let (a, b) = f.size_for(x.picture.width, x.picture.height)
+        if a % 2 != 0 || b % 2 != 0 || a < 16 || b < 16 { fail hand("a film of ${a}x$b") }
+        if (x.picture.across != 0 && x.picture.across != x.picture.down) || (a * x.picture.height != b * x.picture.width) { fail hand("the pixels would not be square") }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input.path))?
+        defer std.ReadMap.close(move map) ?? ()
+        let j = convert.Job { width: a, height: b, across: 0, down: 0, quality, bitrate: .None, threads: std.tasks.Tasks.width() }
+        let made = convert.make(map.view_of(), x, j, place)?
+        Told { format: "mp4", frames: .Some(made.pictures), size: .Some(made.size), video: made.video, audio: made.size - std.num.min(made.video, made.size), until: .Some(mp4.scale(std.num.max(x.picture.end, 0).to_u64(), 1_000_000, std.num.max(x.picture.timescale, 1)) ?? 0) }
+    } catch {
+        convert.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read or the output not written")
+        _ => ?
+    }
+}

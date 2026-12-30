@@ -1,0 +1,237 @@
+/// Answers of X servers and camera drivers, right and wrong ones.
+namespace capture
+
+@overflow(wrap)
+priv fn roll(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+test "names of displays" {
+    assert Display.read(":0")?.number == 0
+    let d = Display.read("unix:12.1")?
+    assert d.number == 12 && d.screen == 1
+    for wrong in ["", "0", "host:0", "localhost:10.0", ":", ":x", ":123456", ":1.", ":-1", "::1", "unix:"] { assert (try Display.read(wrong)) is .Err(_) }
+}
+
+/// One entry of an authority file.
+priv fn entry(family: u64, host: str, number: str, name: str, secret: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(family.to_u16())
+    for x in [host.clone(), number.clone(), name.clone()] {
+        b.push_u16_be(x.len().to_u16())
+        b.push_str(x)
+    }
+    b.push_u16_be(secret.len().to_u16())
+    b.push_bytes(secret)
+    b.into_vec()
+}
+
+test "the right secret is found, and damaged files do no harm" {
+    let d: Vec<u8> = []
+    d.append_copy(entry(256, "other", "5", "MIT-MAGIC-COOKIE-1", b"aaaa"))
+    d.append_copy(entry(256, "here", "6", "MIT-MAGIC-COOKIE-1", b"bbbb"))
+    d.append_copy(entry(256, "here", "5", "SOMETHING-ELSE", b"cccc"))
+    d.append_copy(entry(256, "here", "5", "MIT-MAGIC-COOKIE-1", b"dddd"))
+    d.append_copy(entry(65535, "", "", "MIT-MAGIC-COOKIE-1", b"eeee"))
+    assert std.slice.eq(cookie_of(d, 5, b"here"), b"dddd")
+    assert std.slice.eq(cookie_of(d, 6, b"here"), b"bbbb")
+    assert std.slice.eq(cookie_of(d, 7, b"here"), b"eeee")
+    for n in 0..d.len() { let _ = cookie_of(d.view_of()[0..n], 5, b"here") }
+    let seed: u64 = 1
+    for _ in 0..3000 {
+        let e = d.clone()
+        for _ in 0..4 { e[roll(mut seed) % e.len()] = roll(mut seed).to_u8() }
+        let _ = cookie_of(e, 5, b"here")
+    }
+    assert hello(b"").len() == 12
+    assert hello(b"0123456789abcdef").len() == 12 + 20 + 16
+}
+
+/// The answer of a server with two screens; the second has 1366x768.
+priv fn welcome() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_le(1)
+    b.push_u16_le(11)
+    b.push_u16_le(0)
+    b.push_u16_le(0)
+    for x in [12101004u32, 0x40_0000, 0x1F_FFFF, 256] { b.push_u32_le(x) }
+    // Five letters for the maker, two screens, two formats, low byte first.
+    b.push_u16_le(5)
+    b.push_u16_le(65535)
+    for x in [2u8, 2, 0, 0, 32, 32, 8, 255, 0, 0, 0, 0] { b.push_byte(x) }
+    b.push_bytes(b"Maker\x00\x00\x00")
+    b.push_bytes(b"\x01\x01\x20\x00\x00\x00\x00\x00\x18\x20\x20\x00\x00\x00\x00\x00")
+    for (root, w, h) in [(1000u32, 640u16, 480u16), (2000, 1366, 768)] {
+        for x in [root, 1, 0xFFFFFF, 0, 0] { b.push_u32_le(x) }
+        for x in [w, h, 300, 200, 1, 1] { b.push_u16_le(x) }
+        b.push_u32_le(33)
+        for x in [0u8, 0, 24, 2] { b.push_byte(x) }
+        b.push_bytes(b"\x01\x00\x00\x00\x00\x00\x00\x00")
+        b.push_bytes(b"\x18\x00\x01\x00\x00\x00\x00\x00")
+        b.push_u32_le(33)
+        b.push_bytes(b"\x04\x08\x00\x01")
+        for x in [0xFF0000u32, 0xFF00, 0xFF, 0] { b.push_u32_le(x) }
+    }
+    let v = b.into_vec()
+    let words = (v.len() - 8) / 4
+    v[6] = words.to_u8()
+    v[7] = (words >> 8).to_u8()
+    v
+}
+
+test "the welcome of a server, and lies in it" {
+    let d = welcome()
+    assert welcome_length(d)? == d.len()
+    let one = Welcome.read(d, 1)?
+    assert one.root == 2000 && one.width == 1366 && one.height == 768 && one.plain && one.base == 0x40_0000
+    assert Welcome.read(d, 0)?.width == 640
+    assert (try Welcome.read(d, 2)) is .Err(_)
+    for n in 0..d.len() - 4 { assert (try Welcome.read(d.view_of()[0..n], 1)) is .Err(_) }
+    let seed: u64 = 2
+    for _ in 0..20000 {
+        let e = d.clone()
+        for _ in 0..3 { e[roll(mut seed) % e.len()] = (if roll(mut seed) % 2 == 0 { 255 } else { roll(mut seed) }).to_u8() }
+        let _ = try Welcome.read(e, 1)
+    }
+    let no = b"\x00\x0a\x0b\x00\x00\x00\x03\x00not \x07today.."
+    match try Welcome.read(no, 0) {
+        .Err(Bad { why }) => assert why.contains("not ?today")
+        .Ok(_) => assert false
+    }
+}
+
+test "messages are cut where they end" {
+    let d: Vec<u8> = Vec.zeroed_u8(100)
+    d[0] = 1
+    d[2] = 7
+    d[4] = 3
+    match next_message(d)? {
+        .Some((.Answer { number, len }, n)) => assert number == 7 && len == 44 && n == 44
+        _ => assert false
+    }
+    assert next_message(d.view_of()[0..43])? is .None
+    // An answer that claims gigabytes.
+    d[7] = 200
+    assert (try next_message(d)) is .Err(_)
+    d[0] = 0
+    d[1] = 8
+    d[10] = 130
+    match next_message(d)? {
+        .Some((.Trouble { code, major, .. }, 32)) => assert code == 8 && major == 130
+        _ => assert false
+    }
+    d[0] = 91 + 128
+    d[21] = 5
+    d[22] = 9
+    match next_message(d)? {
+        .Some((.Event { kind, wide, high }, 32)) => assert kind == 91 && wide == 1280 && high == 9
+        _ => assert false
+    }
+    let b = std.bytes.Bytes.new()
+    ask_extension(mut b, "MIT-SHM")
+    assert b.len() == 16 && b.byte(2) == 4 && b.byte(4) == 7
+    b.clear()
+    request(mut b, 130, 4, [1, 2, 3])
+    assert b.len() == 16 && b.byte(0) == 130 && b.byte(1) == 4 && b.byte(2) == 4
+}
+
+test "a pointer is drawn where it is, also over the edges, and never outside" {
+    let d: Vec<u8> = Vec.zeroed_u8(32 + 4 * 4 * 4)
+    d[0] = 1
+    // At 10,20 with its tip at 1,2: four by four pixels, red and opaque, the last row half transparent.
+    for (at, v) in [(8u64, 10u8), (10, 20), (12, 4), (14, 4), (16, 1), (18, 2)] { d[at] = v }
+    for i in 0..16u64 {
+        d[32 + 4 * i + 2] = if i < 12 { 255 } else { 128 }
+        d[32 + 4 * i + 3] = if i < 12 { 255 } else { 128 }
+    }
+    let p = Pointer.read(d)?
+    assert p.x == 9 && p.y == 18 && p.width == 4
+    for from in [0i64, 7, 10, 12, 13, 100] {
+        for y in 16..24i64 {
+            let row: Vec<u8> = Vec.filled(8 * 4, 100)
+            p.draw(y, from, mut row)
+            for x in 0..8u64 {
+                let inside = x.to_i64() + from >= 9 && x.to_i64() + from < 13 && y >= 18 && y < 22
+                let want: [u8; 3] = if !inside { [100, 100, 100] } else if y < 21 { [0, 0, 255] } else { [50, 50, 178] }
+                for c in 0..3u64 { assert row[4 * x + c] == want[c] }
+            }
+        }
+    }
+    // A size that the answer does not hold.
+    d[13] = 200
+    assert (try Pointer.read(d)) is .Err(_)
+    for n in 0..40u64 { assert (try Pointer.read(d.view_of()[0..n])) is .Err(_) }
+    d[12] = 0
+    for n in 0..32u64 { assert (try Pointer.read(d.view_of()[0..n])) is .Err(_) }
+}
+
+test "monitors and names" {
+    let d: Vec<u8> = Vec.zeroed_u8(32 + 28 + 24)
+    d[12] = 2
+    d[32] = 77
+    d[36] = 1
+    d[38] = 1
+    d[44] = 128
+    d[45] = 7
+    d[60] = 78
+    d[60 + 8] = 128
+    d[60 + 9] = 7
+    let all = Monitor.read_all(d)?
+    assert all.len() == 2 && all[0].name == 77 && all[0].width == 1920 && all[0].first && all[1].x == 1920
+    d[12] = 9
+    assert (try Monitor.read_all(d)) is .Err(_)
+    d[8] = 5
+    let _ = atom_name(d)?
+    for n in 0..32u64 { assert (try atom_name(d.view_of()[0..n])) is .Err(_) }
+    d[9] = 5
+    assert (try atom_name(d)) is .Err(_)
+}
+
+priv fn put32(mut d: [u8; 256], at: u64, v: u64) { for i in 0..4u64 { d[at + i] = (v >> (8 * i)).to_u8() } }
+
+test "a camera's answers, and what a driver must not say" {
+    let d: [u8; 256] = [0; 256]
+    for (i, c) in [(0u64, 67u8), (1, 97), (2, 109)] { d[16 + i] = c }
+    put32(mut d, 84, 0x8520_0001)
+    put32(mut d, 88, 0x0520_0001)
+    let device = Device.read(d)
+    assert device.camera && device.name == "Cam"
+    put32(mut d, 88, 0x0520_0002)
+    assert !Device.read(d).camera
+    let yuyv = 0x5659_5559u64
+    assert letters(yuyv) == "YUYV"
+    assert kind_of(yuyv) is .Some((.Yuyv, _))
+    assert kind_of(1234) is .None
+    // 1280x720 as YUYV, and a driver that leaves out how long a row is.
+    let f = wish_format(yuyv, 1280, 720)
+    let l = Look.read(f)?
+    assert l.line == 2560 && l.size == 2560 * 720 && !l.full && !l.hd
+    put32(mut f, 32, 3)
+    assert Look.read(f)?.hd
+    for (at, v) in [(8u64, 1281u64), (8, 0), (12, 100_000), (16, 7), (20, 4), (24, 1 << 30), (28, 1 << 31)] {
+        let g = f
+        put32(mut g, at, v)
+        assert (try Look.read(g)) is .Err(_)
+    }
+    // Pictures: the time only counts if it is on the right clock.
+    let b = buffer(2)
+    put32(mut b, 8, 5000)
+    put32(mut b, 12, 0x2000)
+    put32(mut b, 24, 7)
+    put32(mut b, 32, 500_000)
+    let t = Taken.read(b, 4, 4096)?
+    assert t.index == 2 && t.used == 4096 && !t.broken && t.time is .Some(7_500_000_000)
+    put32(mut b, 12, 0x40)
+    let t = Taken.read(b, 4, 4096)?
+    assert t.broken && t.time is .None
+    assert (try Taken.read(b, 2, 4096)) is .Err(_)
+    assert rate_of(wish_rate(30, 1)) is .Some((30, 1))
+    assert rate_of(wish_rate(30, 0)) is .None
+    let seed: u64 = 4
+    for _ in 0..20000 {
+        let r = f
+        for _ in 0..6 { put32(mut r, roll(mut seed) % 14 * 4, if roll(mut seed) % 3 == 0 { roll(mut seed) } else { roll(mut seed) % 5000 }) }
+        if (try Look.read(r)) is .Ok(x) { assert x.size > 0 && x.size <= MOST_PICTURE && x.line >= x.kind.row(x.width) }
+    }
+}

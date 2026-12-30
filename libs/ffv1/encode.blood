@@ -1,0 +1,506 @@
+/// The encoder. Eight slices of a frame go through one thread at the same time.
+///
+/// The work is split in two. [[ffv1.model]] turns samples into binary values with their states, one slice after the
+/// other, and moves all states of a context forward with a few vector instructions. That needs nothing from the range
+/// coder. [[ffv1.code]] then runs eight range coders side by side, one per slice, without a branch per value.
+namespace ffv1
+
+/// Slices that are coded side by side.
+const LANES: u64 = 8
+/// Binary values per slice that are coded in one go, and the room for them: a step of samples can go beyond.
+const BATCH: u64 = 4096
+const STEP: u64 = 128
+const SPAN: u64 = 7488
+/// Room of one slice for the states of luma and chroma. Not a power of two, so that slices do not share cache lines.
+const LANE_STATES: u64 = 2 * PLANE_STATES + 2112
+
+/// Where the encoder keeps a state of RFC 9043: 0, the exponent and five signs in the first half, the mantissa and the
+/// other signs in the second.
+fn place(s: u64) -> u64 { if s < 16 { s } else if s < 22 { s + 10 } else { s - 6 } }
+
+/// What a value from -127 to 127 does to its context: which states move down, and its binary values in coding order.
+priv struct Moves { down: [u8; 8192], ones: [u8; 4096], class: [u8; 256] }
+
+priv fn make_moves() -> Moves {
+    let m = Moves { down: [0; 8192], ones: [0; 4096], class: [0; 256] }
+    for i in 1..256u64 {
+        let v = i.to_i32() - 128
+        let b = bins_of(v, true)
+        for k in 0..b.n {
+            if b.one[k] { m.ones[i * 16 + k] = 255 } else { m.down[i * 32 + place(b.at[k].to_u64())] = 255 }
+        }
+        m.class[i] = if v == 0 { 0 } else { ((b.n - 1) / 2).to_u8() }
+    }
+    m
+}
+
+priv const MOVES: Moves = make_moves()
+
+/// What depends on the size of a value only (0, 1, 2 to 3, 4 to 7, up to 64 to 127): the states it uses, and how to bring
+/// them into coding order from each half of the context.
+priv struct Shapes { used: [u8; 256], low: [u8; 128], high: [u8; 128], count: [u8; 8] }
+
+priv fn make_shapes() -> Shapes {
+    let s = Shapes { used: [0; 256], low: [255; 128], high: [255; 128], count: [0; 8] }
+    for c in 0..8u64 {
+        let b = bins_of(if c == 0 { 0 } else { 1i32 << (c - 1).to_i32() }, true)
+        for k in 0..b.n {
+            let p = place(b.at[k].to_u64())
+            s.used[c * 32 + p] = 255
+            if p < 16 { s.low[c * 16 + k] = p.to_u8() } else { s.high[c * 16 + k] = (p - 16).to_u8() }
+        }
+        s.count[c] = b.n.to_u8()
+    }
+    s
+}
+
+priv const SHAPES: Shapes = make_shapes()
+priv const STEPS_TWICE: [u8; 32] = [12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1, 1, 12, 12, 11, 10, 9, 8, 8, 7, 6, 5, 4, 4, 3, 2, 1, 1]
+
+/// The level of a difference: its sign and how many of 1, 2, 5, 12 and 35 it reaches, from its low eight bits.
+@inline(always)
+@overflow(wrap)
+priv fn level(g: simd<i16, 16>) -> simd<i16, 16> {
+    let eight = std.simd.i16x16.splat(8)
+    let one = std.simd.i16x16.splat(1)
+    let zero = std.simd.i16x16.splat(0)
+    let d = (g << eight) >> eight
+    let sign = d >> std.simd.i16x16.splat(15)
+    let a = (d ^ sign) - sign
+    let n = std.simd.i16x16.select(a > zero, one, zero)
+        + std.simd.i16x16.select(a > one, one, zero)
+        + std.simd.i16x16.select(a > std.simd.i16x16.splat(4), one, zero)
+        + std.simd.i16x16.select(a > std.simd.i16x16.splat(11), one, zero)
+        + std.simd.i16x16.select(a > std.simd.i16x16.splat(34), one, zero)
+    (n ^ sign) - sign
+}
+
+/// Predicts a row (RFC 9043, 3.3 and 3.5). `cur[0]` and `up[0]` are the samples left of it, `up[w + 1]` the one right of
+/// the row above. `v` becomes the differences, with the sign the context asks for, `c` the place of the context in bytes.
+@inline(never)
+@overflow(wrap)
+fn predict(cur: [i16], up: [i16], w: u64, bits: u64, mut v: [i16], mut c: [i16]) {
+    let to = (w + 15) / 16 * 16
+    assert cur.len() >= to + 18 && up.len() >= to + 18 && v.len() >= to && c.len() >= to
+    let fold = std.simd.i16x16.splat((16 - bits).to_i16())
+    let eleven = std.simd.i16x16.splat(LEVELS.to_i16())
+    let x: u64 = 0
+    while x < to {
+        let l = std.simd.i16x16.load_slice(cur, x)
+        let s = std.simd.i16x16.load_slice(cur, x + 1)
+        let tl = std.simd.i16x16.load_slice(up, x)
+        let t = std.simd.i16x16.load_slice(up, x + 1)
+        let tr = std.simd.i16x16.load_slice(up, x + 2)
+        let guess = l.min(t).max(l.max(t).min(l + t - tl))
+        let q = level(l - tl) + eleven * (level(tl - t) + eleven * level(t - tr))
+        let sign = q >> std.simd.i16x16.splat(15)
+        let d = ((s - guess) ^ sign) - sign
+        std.simd.i16x16.store_slice((d << fold) >> fold, mut v, x)
+        std.simd.i16x16.store_slice(((q ^ sign) - sign) << std.simd.i16x16.splat(5), mut c, x)
+        x += 16
+    }
+}
+
+/// Adds the binary values of the samples `from..to` to those of a slice and moves its states. Gives the new count.
+@inline(never)
+@overflow(wrap)
+fn model(mut st: [u8], v: [i16], c: [i16], from: u64, to: u64, mut states: [u8], mut ones: [u8], start: u64) -> u64 {
+    assert st.len() >= PLANE_STATES && to <= v.len() && to <= c.len()
+    let four = std.simd.u8x32.splat(4)
+    let nibble = std.simd.u8x32.splat(15)
+    let top = std.simd.u8x32.splat(TOP)
+    let steps = std.simd.u8x32.load(STEPS_TWICE, 0)
+    let n = start
+    for x in from..to {
+        let i = (v[x].to_i32() + 128).to_u32().to_u64()
+        let base = c[x].to_u64() & 0x7FE0
+        if i - 1 >= 255 {
+            n = model_large(mut st[base..base + CONTEXT], v[x].to_i32(), mut states, mut ones, n)
+            continue
+        }
+        let k = MOVES.class[i].to_u64() & 7
+        let low = std.simd.u8x16.load(st, base)
+        let high = std.simd.u8x16.load(st, base + 16)
+        let order = low.swizzle(std.simd.u8x16.load(SHAPES.low, k * 16)) | high.swizzle(std.simd.u8x16.load(SHAPES.high, k * 16))
+        std.simd.u8x16.store(order, mut states, n)
+        std.simd.u8x16.store(std.simd.u8x16.load(MOVES.ones, i * 16), mut ones, n)
+        n += SHAPES.count[k].to_u64()
+        // A 0 moves a state as a 1 moves its mirror image, so those are mirrored before and after.
+        let down = std.simd.u8x32.load(MOVES.down, i * 32)
+        let old = (std.simd.u8x32.load(st, base) ^ down) - down
+        let step = steps.swizzle((old >> four) & nibble) & std.simd.u8x32.load(SHAPES.used, k * 32)
+        let new = (old + step).min(top)
+        std.simd.u8x32.store((new ^ down) - down, mut st, base)
+    }
+    n
+}
+
+/// The same for values beyond 127, which are rare.
+@cold
+fn model_large(mut context: [u8], v: i32, mut states: [u8], mut ones: [u8], start: u64) -> u64 {
+    let b = bins_of(v, true)
+    for k in 0..b.n {
+        let p = place(b.at[k].to_u64())
+        push_bin(mut context[p], b.one[k], mut states, mut ones, start + k)
+    }
+    start + b.n
+}
+
+priv fn push_bin(mut state: u8, one: bool, mut states: [u8], mut ones: [u8], at: u64) {
+    states[at] = state
+    ones[at] = if one { 255 } else { 0 }
+    state = OWN_NEXT[(if one { 256u64 } else { 0 }) + state.to_u64()]
+}
+
+/// Eight range coders. `low` holds 16 bits; what is above is already in the output. `at` is the place of the next byte.
+struct Coders { low: [i32; 8], range: [i32; 8], at: [u64; 8] }
+
+/// One binary value in each coder. `over` takes the bytes that leave `low`, `count` says how many bits those are.
+@inline(always)
+@overflow(wrap)
+priv fn step(mut low: simd<i32, 8>, mut range: simd<i32, 8>, mut over: simd<i32, 8>, mut count: simd<i32, 8>, state: simd<i32, 8>, one: simd<i32, 8>) {
+    let eight = std.simd.i32x8.splat(8)
+    let part = (range * state) >> eight
+    let rest = range - part
+    low += rest & one
+    range = rest ^ ((rest ^ part) & one)
+    let small = std.simd.i32x8.select(range < std.simd.i32x8.splat(256), eight, std.simd.i32x8.splat(0))
+    over += low >> std.simd.i32x8.splat(16)
+    low = low & std.simd.i32x8.splat(0xFFFF)
+    // Both numbers move together: the top byte of `low` goes to `over`, or nothing does.
+    low = low << small
+    over = (over << small) | (low >> std.simd.i32x8.splat(16))
+    low = low & std.simd.i32x8.splat(0xFFFF)
+    range = range << small
+    count += small
+}
+
+/// Codes `n` values of each slice; `n` is a multiple of four. A state of zero changes nothing, so slices that have fewer
+/// values are filled up with it. Slice `k` writes into `out[k * room..]` and must have room for `n` more bytes and 16.
+@inline(never)
+@overflow(wrap)
+fn code(states: [u8], ones: [u8], n: u64, mut c: Coders, mut out: [u8]) {
+    assert states.len() == LANES * SPAN && ones.len() == LANES * SPAN && n <= SPAN && n % 4 == 0
+    let low = std.simd.i32x8.load_slice(c.low, 0)
+    let range = std.simd.i32x8.load_slice(c.range, 0)
+    let zero = std.simd.i32x8.splat(0)
+    let byte = std.simd.i32x8.splat(255)
+    let end = std.simd.i32x8.splat(31)
+    let i: u64 = 0
+    while i + 4 <= n {
+        let s = words(states, i)
+        let b = words(ones, i)
+        let over = zero
+        let count = zero
+        step(mut low, mut range, mut over, mut count, s & byte, (b << std.simd.i32x8.splat(24)) >> end)
+        step(mut low, mut range, mut over, mut count, (s >> std.simd.i32x8.splat(8)) & byte, (b << std.simd.i32x8.splat(16)) >> end)
+        step(mut low, mut range, mut over, mut count, (s >> std.simd.i32x8.splat(16)) & byte, (b << std.simd.i32x8.splat(8)) >> end)
+        step(mut low, mut range, mut over, mut count, (s >> std.simd.i32x8.splat(24)) & byte, b >> end)
+        // With states from 6 to 250 at most three bytes leave in four steps, so `over` has at most 25 bits: the bytes and
+        // a carry. The last four bytes written are read again to add it.
+        let bytes = over.to_array()
+        let bits = count.to_array()
+        for k in 0..8u64 {
+            let p = c.at[k]
+            let before = std.bytes.load_u64_be(out, p - 4) & 0xFFFF_FFFF_0000_0000
+            let now = before + (bytes[k].to_u64() << (32 - bits[k].to_u64()))
+            std.bytes.store_u64_be_slice(mut out, p - 4, now)
+            if now < before { carry(mut out, p - 4) }
+            c.at[k] = p + (bits[k].to_u64() >> 3)
+        }
+        i += 4
+    }
+    std.simd.i32x8.store_slice(low, mut c.low, 0)
+    std.simd.i32x8.store_slice(range, mut c.range, 0)
+}
+
+/// Four bytes at `at` of each slice.
+@inline(always)
+@overflow(wrap)
+priv fn words(d: [u8], at: u64) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([
+        std.bytes.load_i32_le(d, at), std.bytes.load_i32_le(d, SPAN + at),
+        std.bytes.load_i32_le(d, 2 * SPAN + at), std.bytes.load_i32_le(d, 3 * SPAN + at),
+        std.bytes.load_i32_le(d, 4 * SPAN + at), std.bytes.load_i32_le(d, 5 * SPAN + at),
+        std.bytes.load_i32_le(d, 6 * SPAN + at), std.bytes.load_i32_le(d, 7 * SPAN + at),
+    ])
+}
+
+/// Adds one to the number that ends before `at`.
+@cold
+priv fn carry(mut out: [u8], at: u64) {
+    let i = at
+    while i > 0 {
+        i -= 1
+        if out[i] != 255 {
+            out[i] += 1
+            return
+        }
+        out[i] = 0
+    }
+}
+
+/// Where a slice is while it is modelled.
+priv struct Lane {
+    cell: Cell
+    plane: u64 = 0
+    y: u64 = 0
+    /// Samples of the row that are modelled, and its length.
+    x: u64 = 0
+    w: u64 = 0
+    /// Binary values that are not coded yet.
+    count: u64 = 0
+    done: bool = false
+    /// The row and the one above it, each with a sample left and right of it.
+    cur: Vec<i16> = []
+    up: Vec<i16> = []
+    v: Vec<i16> = []
+    c: Vec<i16> = []
+}
+
+/// What one thread needs. It is made once and used for all its frames.
+pub struct Encoder {
+    picture: Picture
+    columns: u64
+    rows: u64
+    lanes: Vec<Lane>
+    /// The starting states of a plane in the encoder's order, and the states of all lanes.
+    start: Vec<u8>
+    st: Vec<u8>
+    states: Vec<u8>
+    ones: Vec<u8>
+    out: Vec<u8>
+    /// The bytes of `out` for one slice.
+    room: u64
+}
+
+/// Bytes in front of a slice in `out`, which are read but never changed.
+priv const FRONT: u64 = 8
+/// A slice says its length in three bytes.
+priv const MOST_SLICE: u64 = 16_777_215
+
+pub fn Encoder.new(p: Picture, columns: u64, rows: u64) -> Encoder {
+    let side = p.width / columns + 1 + 40
+    let lanes: Vec<Lane> = []
+    for _ in 0..LANES {
+        lanes.push(Lane {
+            cell: Cell { x: 0, y: 0, w: 1, h: 1 },
+            cur: Vec.filled(side, 0), up: Vec.filled(side, 0), v: Vec.filled(side, 0), c: Vec.filled(side, 0),
+        })
+    }
+    let given = own_start()
+    let start = Vec.zeroed_u8(given.len())
+    for i in 0..given.len() { start[i / CONTEXT * CONTEXT + place(i % CONTEXT)] = given[i] }
+    let room = p.bytes() / (columns * rows) * 5 / 4 + 4 * BATCH
+    Encoder {
+        picture: p, columns, rows, lanes: move lanes, start: move start, st: Vec.zeroed_u8(LANES * LANE_STATES), states: Vec.zeroed_u8(LANES * SPAN),
+        ones: Vec.zeroed_u8(LANES * SPAN), out: Vec.zeroed_u8(LANES * room), room,
+    }
+}
+
+/// Codes a raw frame and appends the packet to `packet`.
+pub fn Encoder.frame(mut e: Encoder, px: [u8], mut packet: Vec<u8>) fails { Bad } {
+    if px.len() != e.picture.bytes() { fail Bad { why: "the raw frame has the wrong length" } }
+    let all = e.columns * e.rows
+    let first: u64 = 0
+    while first < all {
+        let n = std.num.min<u64>(LANES, all - first)
+        e.group(px, first, n, mut packet)?
+        first += n
+    }
+}
+
+/// Codes the slices `first..first + n` side by side.
+priv fn Encoder.group(mut e: Encoder, px: [u8], first: u64, n: u64, mut packet: Vec<u8>) fails { Bad } {
+    for k in 0..n {
+        for from in [k * LANE_STATES, k * LANE_STATES + PLANE_STATES] { e.st.copy_from_slice(from, e.start, 0, e.start.len()) }
+    }
+    std.slice.fill(mut e.states, 0)
+    let c = Coders { low: [0; 8], range: [0xFF00; 8], at: [0; 8] }
+    for k in 0..LANES { c.at[k] = k * e.room + FRONT }
+    for k in 0..n { e.open(k, first + k) }
+    loop {
+        let most: u64 = 0
+        let going = false
+        for k in 0..n {
+            let base = k * SPAN
+            let from = k * LANE_STATES
+            e.lanes[k].fill(e.picture, e.columns, e.rows, px, mut e.st.slice_mut(from, from + LANE_STATES), mut e.states.slice_mut(base, base + SPAN), mut e.ones.slice_mut(base, base + SPAN))?
+            going = going || !e.lanes[k].done || e.lanes[k].count > BATCH
+            most = std.num.max<u64>(most, e.lanes[k].count)
+        }
+        let size = if going { BATCH } else { (most + 3) / 4 * 4 }
+        e.make_room(mut c)?
+        code(e.states, e.ones, size, mut c, mut e.out)
+        for k in 0..n {
+            // What is left moves to the front, zeros follow.
+            let have = e.lanes[k].count
+            let left = have.saturating_sub(size)
+            let base = k * SPAN
+            if left > 0 {
+                std.slice.copy_within(mut e.states, base, base + size, left)
+                std.slice.copy_within(mut e.ones, base, base + size, left)
+            }
+            std.slice.fill(mut e.states.slice_mut(base + left, base + std.num.max<u64>(have, left)), 0)
+            std.slice.fill(mut e.ones.slice_mut(base + left, base + std.num.max<u64>(have, left)), 0)
+            e.lanes[k].count = left
+        }
+        if !going { break }
+    }
+    for k in 0..n {
+        let at = c.at[k]
+        let from = k * e.room + FRONT
+        // Behind the last value, which stands for the end, a reader has taken in one byte more than the slice has
+        // (RFC 9043, 3.8.1.1.1, sentinel mode), and ffmpeg takes a slice for damaged where that is not so. The range has
+        // at least 256 values, so one of them ends with a byte of zero, and that byte is left out.
+        let last = c.low[k] + 255
+        if last > 0xFFFF { carry(mut e.out, at) }
+        e.out[at] = ((last >> 8) & 255).to_u8()
+        let size = at + 1 - from
+        if size > MOST_SLICE { fail too_large() }
+        let start = packet.len()
+        packet.push_bytes(e.out[from..at + 1])
+        packet.push((size >> 16).to_u8())
+        packet.push((size >> 8).to_u8())
+        packet.push(size.to_u8())
+        packet.push(0)
+        let sum = crc32(0, packet[start..])
+        packet.push_u32_be(sum)
+    }
+}
+
+priv fn too_large() -> Bad { Bad { why: "a slice became larger than 16 MB; more slices are needed" } }
+
+/// Makes the output larger when a batch might not fit.
+priv fn Encoder.make_room(mut e: Encoder, mut c: Coders) fails { Bad } {
+    let most: u64 = 0
+    for k in 0..LANES { most = std.num.max<u64>(most, c.at[k] - k * e.room) }
+    if most + BATCH + 64 <= e.room { return }
+    if e.room > 2 * MOST_SLICE { fail too_large() }
+    let room = e.room * 2
+    let new = Vec.zeroed_u8(LANES * room)
+    for k in 0..LANES {
+        let used = c.at[k] - k * e.room
+        new.copy_from_slice(k * room, e.out, k * e.room, used)
+        c.at[k] = k * room + used
+    }
+    e.out = move new
+    e.room = room
+}
+
+/// Starts slice number `number` in lane `k` with its header (RFC 9043, 4.4 and 4.6).
+priv fn Encoder.open(mut e: Encoder, k: u64, number: u64) {
+    let cell = Cell { x: number % e.columns, y: number / e.columns, w: 1, h: 1 }
+    let base = k * SPAN
+    let n = base
+    if number == 0 {
+        let key: u8 = 128
+        push_bin(mut key, true, mut e.states, mut e.ones, n)
+        n += 1
+    }
+    let s: [u8; 32] = [128; 32]
+    // Place, size, the two sets of quantization tables, progressive, no aspect ratio.
+    for v in [cell.x, cell.y, 0, 0, 0, 0, 3, 0, 0] {
+        let b = bins_of(v.to_i32(), false)
+        for i in 0..b.n { push_bin(mut s[b.at[i].to_u64()], b.one[i], mut e.states, mut e.ones, n + i) }
+        n += b.n
+    }
+    e.lanes[k].start(cell, n - base)
+}
+
+priv fn Lane.start(mut l: Lane, cell: Cell, count: u64) {
+    l.cell = cell
+    l.plane = 0
+    l.y = 0
+    l.x = 0
+    l.w = 0
+    l.count = count
+    l.done = false
+    std.slice.fill(mut l.cur, 0)
+    std.slice.fill(mut l.up, 0)
+}
+
+/// Models a slice until it has a batch of values or ends. `st`, `states` and `ones` are the parts of its lane.
+priv fn Lane.fill(mut l: Lane, p: Picture, columns: u64, rows: u64, px: [u8], mut st: [u8], mut states: [u8], mut ones: [u8]) fails { Bad } {
+    while l.count < BATCH && !l.done {
+        if l.x == l.w {
+            let a = area(p, columns, rows, l.cell, l.plane)
+            if l.y == a.h {
+                l.plane += 1
+                l.y = 0
+                if l.plane == 3 {
+                    let end: u8 = 129
+                    push_bin(mut end, false, mut states, mut ones, l.count)
+                    l.count += 1
+                    l.done = true
+                    break
+                }
+                a = area(p, columns, rows, l.cell, l.plane)
+                std.slice.fill(mut l.cur, 0)
+                std.slice.fill(mut l.up, 0)
+            }
+            next_row(mut l, px, a, p.bits)?
+        }
+        let to = std.num.min<u64>(l.x + STEP, l.w)
+        let from = if l.plane == 0 { 0u64 } else { PLANE_STATES }
+        l.count = model(mut st[from..from + PLANE_STATES], l.v, l.c, l.x, to, mut states, mut ones, l.count)
+        l.x = to
+    }
+}
+
+/// Reads the next row and predicts it.
+priv fn next_row(mut l: Lane, px: [u8], a: Area, bits: u64) fails { Bad } {
+    std.mem.swap(mut l.cur, mut l.up)
+    let from = a.at + l.y * a.stride
+    // Left of a row is the first sample of the row above, right of it its own last one (RFC 9043, 3.1).
+    l.cur[0] = l.up[1]
+    if bits == 8 {
+        load_bytes(px[from..from + a.w], mut l.cur)
+    } else if !load_words(px[from..from + 2 * a.w], mut l.cur, (1u64 << bits).to_i16()) {
+        fail Bad { why: "a sample has more than $bits bits" }
+    }
+    l.cur[a.w + 1] = l.cur[a.w]
+    l.w = a.w
+    l.x = 0
+    l.y += 1
+    predict(l.cur, l.up, a.w, bits, mut l.v, mut l.c)
+}
+
+@inline(never)
+priv fn load_bytes(row: [u8], mut to: [i16]) {
+    let n = row.len()
+    assert to.len() >= n + 1
+    let x: u64 = 0
+    while x + 16 <= n {
+        std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load(row, x)), mut to, x + 1)
+        x += 16
+    }
+    while x < n {
+        to[x + 1] = row[x].to_i16()
+        x += 1
+    }
+}
+
+/// False when a sample is not below `limit`.
+@inline(never)
+priv fn load_words(row: [u8], mut to: [i16], limit: i16) -> bool {
+    let n = row.len() / 2
+    assert to.len() >= n + 1
+    let seen = std.simd.i16x16.splat(0)
+    let x: u64 = 0
+    while x + 16 <= n {
+        let s = std.simd.i16x16.load(row, 2 * x)
+        seen = seen | s
+        std.simd.i16x16.store_slice(s, mut to, x + 1)
+        x += 16
+    }
+    let all: i16 = 0
+    for s in seen.to_array() { all |= s }
+    while x < n {
+        let s = std.bytes.load_i16_le(row, 2 * x)
+        all |= s
+        to[x + 1] = s
+        x += 1
+    }
+    all >= 0 && all < limit
+}

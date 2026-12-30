@@ -1,0 +1,563 @@
+/// Whole streams, written here bit by bit: pictures of plain samples (pcm_flag) and pictures that repeat them.
+namespace hevc
+
+/// Writes the bits of units, and bins with the arithmetic encoder of clause 9.3.5.
+priv struct Pen {
+    out: Vec<u8> = []
+    held: u64 = 0
+    count: u64 = 0
+    low: u64 = 0
+    range: u64 = 510
+    waiting: u64 = 0
+    first: bool = true
+    states: [u8; 256] = [0; 256]
+}
+
+priv fn Pen.bits(mut p: Pen, n: u64, x: u64) {
+    for i in 0..n {
+        p.held = p.held * 2 + ((x >> (n - 1 - i)) & 1)
+        p.count += 1
+        if p.count == 8 {
+            p.out.push(p.held.to_u8())
+            p.held = 0
+            p.count = 0
+        }
+    }
+}
+
+priv fn Pen.ue(mut p: Pen, x: u64) {
+    let n = 64 - std.u64.leading_zeros(x + 1)
+    p.bits(n - 1, 0)
+    p.bits(n, x + 1)
+}
+
+priv fn Pen.se(mut p: Pen, x: i64) { p.ue(if x > 0 { x.to_u64() * 2 - 1 } else { (0 - x).to_u64() * 2 }) }
+
+/// Fills the byte with zeros.
+priv fn Pen.align(mut p: Pen) { while p.count != 0 { p.bits(1, 0) } }
+
+/// Puts the unit behind `out` with a start code and emulation prevention bytes.
+priv fn Pen.close(mut p: Pen, mut out: Vec<u8>) {
+    p.align()
+    for b in [0u8, 0, 1] { out.push(b) }
+    let zeros: u64 = 0
+    for b in p.out {
+        if zeros >= 2 && b <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    p.out.clear()
+}
+
+/// The same for a unit that ends with a one and zeros.
+priv fn Pen.end(mut p: Pen, mut out: Vec<u8>) {
+    p.bits(1, 1)
+    p.close(mut out)
+}
+
+priv fn Pen.start(mut p: Pen) {
+    p.low = 0
+    p.range = 510
+    p.waiting = 0
+    p.first = true
+}
+
+priv fn Pen.put(mut p: Pen, b: u64) {
+    if p.first { p.first = false } else { p.bits(1, b) }
+    for _ in 0..p.waiting { p.bits(1, 1 - b) }
+    p.waiting = 0
+}
+
+priv fn Pen.renew(mut p: Pen) {
+    while p.range < 256 {
+        if p.low < 256 {
+            p.put(0)
+        } else if p.low >= 512 {
+            p.low -= 512
+            p.put(1)
+        } else {
+            p.low -= 256
+            p.waiting += 1
+        }
+        p.range *= 2
+        p.low *= 2
+    }
+}
+
+/// A bin with the context `k`.
+priv fn Pen.bin(mut p: Pen, k: u64, b: u64) {
+    let s = p.states[k].to_u64()
+    let less = LESS_RANGE[s * 4 + ((p.range >> 6) & 3)].to_u64()
+    p.range -= less
+    let likely = b == s % 2
+    if !likely {
+        p.low += p.range
+        p.range = less
+    }
+    p.states[k] = NEXT_STATE[if likely { s + 128 } else { s }]
+    p.renew()
+}
+
+/// The bin that ends something; after a one the encoder has to be started again.
+priv fn Pen.last(mut p: Pen, b: bool) {
+    p.range -= 2
+    if !b {
+        p.renew()
+        return
+    }
+    p.low += p.range
+    p.range = 2
+    p.renew()
+    p.put((p.low >> 9) & 1)
+    p.bits(2, ((p.low >> 7) & 3) | 1)
+}
+
+/// What the parameter sets say that the tests change.
+pub struct Form {
+    wide: u64 = 32
+    high: u64 = 32
+    profile: u64 = 1
+    chroma: u64 = 1
+    depth: u64 = 8
+    crop: [u64; 4] = [0, 0, 0, 0]
+    layers: u64 = 1
+    /// How many pictures the buffer holds, and how many wait for others.
+    buffer: u64 = 3
+    reorder: u64 = 1
+    /// sps_range_extension_flag, sps_multilayer_extension_flag, sps_3d_extension_flag and sps_scc_extension_flag.
+    extensions: u64 = 0
+    dependent: bool = false
+    /// Display information that lacks a flag, as an old encoder wrote it.
+    odd_display: bool = false
+}
+
+priv fn unit(mut p: Pen, kind: u64) { p.bits(16, (kind << 9) | 1) }
+
+/// The three parameter sets: blocks of 16x16 that are plain or repeat others. The filters are off, so that samples stay as they are.
+priv fn sets(f: Form, mut out: Vec<u8>) {
+    let p = Pen {}
+    unit(mut p, 32)
+    p.bits(4, 0)
+    p.bits(2, 3)
+    p.bits(6, f.layers - 1)
+    p.bits(4, 1)
+    p.bits(16, 0xFFFF)
+    p.end(mut out)
+
+    unit(mut p, 33)
+    p.bits(4, 0)
+    p.bits(4, 1)
+    p.bits(8, f.profile)
+    p.bits(32, if f.profile < 4 { 0x6000_0000 } else { 1u64 << (31 - f.profile) })
+    p.bits(48, 0)
+    p.bits(8, 93)
+    p.ue(0)
+    p.ue(f.chroma)
+    if f.chroma == 3 { p.bits(1, 0) }
+    p.ue(f.wide)
+    p.ue(f.high)
+    let cropped = f.crop[0] + f.crop[1] + f.crop[2] + f.crop[3] > 0
+    p.bits(1, if cropped { 1 } else { 0 })
+    if cropped { for x in f.crop { p.ue(x) } }
+    p.ue(f.depth - 8)
+    p.ue(f.depth - 8)
+    // Eight bits for the order.
+    p.ue(4)
+    p.bits(1, 1)
+    p.ue(f.buffer - 1)
+    p.ue(f.reorder)
+    p.ue(0)
+    // Coding blocks from 8 to 16, transform blocks from 4 to 16.
+    for x in [0u64, 1, 0, 2, 0, 0] { p.ue(x) }
+    // No scaling lists, no uneven parts, no offsets; plain blocks from 8 to 16 with all bits.
+    p.bits(4, 1)
+    p.bits(8, (f.depth - 1) * 17)
+    p.ue(0)
+    p.ue(1)
+    p.bits(1, 0)
+    p.ue(0)
+    p.bits(3, 0)
+    p.bits(1, if f.odd_display { 1 } else { 0 })
+    if f.odd_display {
+        // Seven flags instead of eight, then the time of a picture and three flags.
+        p.bits(8, 1)
+        p.bits(32, 2000)
+        p.bits(32, 48000)
+        p.bits(3, 0)
+    }
+    p.bits(1, if f.extensions != 0 { 1 } else { 0 })
+    if f.extensions != 0 { p.bits(8, f.extensions << 4) }
+    p.end(mut out)
+
+    unit(mut p, 34)
+    p.ue(0)
+    p.ue(0)
+    p.bits(1, if f.dependent { 1 } else { 0 })
+    p.bits(6, 0)
+    p.ue(0)
+    p.ue(0)
+    p.se(0)
+    p.bits(3, 0)
+    p.se(0)
+    p.se(0)
+    p.bits(6, 0)
+    p.bits(1, 0)
+    // The filter across edges is off.
+    p.bits(3, 5)
+    p.bits(2, 0)
+    p.ue(0)
+    p.bits(2, 0)
+    p.end(mut out)
+}
+
+/// The sample at x, y of component `c` in picture `n` of the tests.
+@overflow(wrap)
+priv fn sample(f: Form, n: u64, c: u64, x: u64, y: u64) -> u64 { ((n * 37 + c * 91 + x * 5 + y * 11) ^ (x * y)) & ((1u64 << f.depth) - 1) }
+
+/// Coding tree blocks `from` up to `to` in a slice: plain ones of picture `n`, or with `repeat` those of the picture referred to.
+priv fn blocks(mut p: Pen, f: Form, n: u64, from: u64, to: u64, repeat: bool) {
+    let c = Coder {}
+    c.start_states(if repeat { 1 } else { 0 }, 26)
+    p.states = c.states
+    p.start()
+    let across = f.wide / 16
+    for b in from..to {
+        // No neighbour is ever divided further, but those in the same slice are repeated ones when this one is.
+        p.bin(AT_SPLIT, 0)
+        if repeat {
+            let near = (if b % across > 0 && b > from { 1 } else { 0 }) + (if b >= from + across { 1 } else { 0 })
+            p.bin(AT_SKIP + near, 1)
+        } else {
+            p.last(true)
+            p.align()
+            for part in 0..3 {
+                let size: u64 = if part == 0 { 16 } else { 8 }
+                for i in 0..size * size { p.bits(f.depth, sample(f, n, part, b % across * size + i % size, b / across * size + i / size)) }
+            }
+            p.start()
+        }
+        p.last(b + 1 == to)
+    }
+}
+
+/// The header of a slice. `kind` is nal_unit_type, `from` the first block, `before` the distances of the pictures before it that are kept, of
+/// which the first is used.
+priv fn slice_head(mut p: Pen, f: Form, kind: u64, from: u64, order: u64, before: Vec<u64>, after: Vec<u64>, repeat: bool) {
+    unit(mut p, kind)
+    p.bits(1, if from == 0 { 1 } else { 0 })
+    if kind >= 16 { p.bits(1, 0) }
+    p.ue(0)
+    if from > 0 {
+        if f.dependent { p.bits(1, 0) }
+        p.bits(bits_for((f.wide + 15) / 16 * ((f.high + 15) / 16)), from)
+    }
+    p.ue(if repeat { 1 } else { 2 })
+    if kind != 19 && kind != 20 {
+        p.bits(8, order & 255)
+        p.bits(1, 0)
+        p.ue(before.len())
+        p.ue(after.len())
+        let used = true
+        for list in [before.clone(), after.clone()] {
+            let last: u64 = 0
+            for x in list {
+                p.ue(x - last - 1)
+                p.bits(1, if used { 1 } else { 0 })
+                last = x
+                used = false
+            }
+        }
+    }
+    if repeat {
+        p.bits(1, 0)
+        // One candidate: a vector of zero.
+        p.ue(4)
+    }
+    p.se(0)
+    p.bits(1, 1)
+    p.align()
+}
+
+/// A whole picture in one slice.
+priv fn picture(f: Form, n: u64, kind: u64, order: u64, before: Vec<u64>, after: Vec<u64>, repeat: bool, mut out: Vec<u8>) {
+    let p = Pen {}
+    slice_head(mut p, f, kind, 0, order, before, after, repeat)
+    blocks(mut p, f, n, 0, (f.wide + 15) / 16 * ((f.high + 15) / 16), repeat)
+    p.close(mut out)
+}
+
+/// Picture `n` as raw samples.
+priv fn raw(f: Form, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for c in 0..3 {
+        let half: u64 = if c == 0 { 1 } else { 2 }
+        for y in f.crop[2] * 2 / half..(f.high - f.crop[3] * 2) / half {
+            for x in f.crop[0] * 2 / half..(f.wide - f.crop[1] * 2) / half {
+                let v = sample(f, n, c, x, y)
+                out.push(v.to_u8())
+                if f.depth > 8 { out.push((v >> 8).to_u8()) }
+            }
+        }
+    }
+    move out
+}
+
+priv fn add_bytes(mut out: Vec<u8>, d: [u8]) { for b in d { out.push(b) } }
+
+/// What comes out: all pictures behind each other, how many, and the message.
+priv struct Result { bytes: Vec<u8> = [], count: u64 = 0, why: str = "" }
+
+priv fn decode(d: Vec<u8>, threads: u64, keys_only: bool) -> Result needs { std.tasks.Tasks } {
+    let r = Result {}
+    match try Units.plain(d) {
+        .Ok(units) => {
+            let crew = Crew.new()
+            let v = Video.new(units.again(), Options { keys_only, threads })
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                let bytes = std.bytes.Bytes.new()
+                loop {
+                    match try v.next(crew, d) {
+                        .Ok(.Some(f)) => {
+                            f.write(mut bytes)
+                            r.count += 1
+                            crew.give_back(move f)
+                        }
+                        .Ok(.None) => break
+                        .Err(Bad { why }) => {
+                            r.why = why.clone()
+                            break
+                        }
+                    }
+                }
+                crew.stop()
+                tasks.drain_with { move t => t.join_ok() }
+                r.bytes = bytes.view_of().to_vec()
+            }
+            v.close(crew)
+            crew.close()
+        }
+        .Err(Bad { why }) => { r.why = why.clone() }
+    }
+    move r
+}
+
+/// Decodes with one thread and with four, which have to agree.
+priv fn both(d: Vec<u8>) -> Result needs { std.tasks.Tasks } {
+    let (one, four) = (decode(d, 1, false), decode(d, 4, false))
+    assert one.count == four.count && one.why == four.why && one.bytes.view_of().eq(four.bytes)
+    move one
+}
+
+/// The joined parameter sets of a form.
+pub fn setup_of(f: Form) -> Setup fails { Bad } {
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    let (s, p): (Option<Sequence>, Option<Picture>) = (.None, .None)
+    let out = std.bytes.Bytes.new()
+    let id: u64 = 0
+    for i in 0..d.len() - 4 {
+        if d[i] != 0 || d[i + 1] != 0 || d[i + 2] != 1 { continue }
+        let end = i + 3
+        while end < d.len() && !(end + 2 < d.len() && d[end] == 0 && d[end + 1] == 0 && d[end + 2] == 1) { end += 1 }
+        unescape(d.view_of()[i + 3..end], end, mut out)
+        if unit_kind(out) == 33 { s = .Some(Sequence.read(out, mut id)?) }
+        if unit_kind(out) == 34 { p = .Some(Picture.read(out, mut id)?) }
+    }
+    if s is .Some(a) { if p is .Some(b) { return Setup.new(a, b)? } }
+    fail Bad { why: "no parameter sets" }
+}
+
+test "plain samples come out as they went in" {
+    let forms = [Form {}, Form { depth: 10 }, Form { depth: 9 }, Form { wide: 48, crop: [1, 3, 2, 0] }, Form { wide: 16, high: 16 }, Form { wide: 80, high: 48, depth: 10, crop: [0, 1, 0, 5] }]
+    for f in forms {
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        for n in 0u64..3 { picture(f, n, 19, 0, [], [], false, mut d) }
+        let r = provide { std.tasks.PoolTasks } { both(d) }
+        assert r.why == "" && r.count == 3
+        let want: Vec<u8> = []
+        for n in 0u64..3 { want.append_move(raw(f, n)) }
+        assert r.bytes.view_of().eq(want)
+    }
+}
+
+test "pictures are shown in their order and repeat what they refer to" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 0, 19, 0, [], [], false, mut d)
+    picture(f, 1, 1, 2, [2], [], false, mut d)
+    // Between both: it repeats the one after it, then one that repeats the one before.
+    picture(f, 9, 0, 1, [1], [1], true, mut d)
+    picture(f, 9, 1, 3, [1], [], true, mut d)
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    assert r.why == "" && r.count == 4
+    let want: Vec<u8> = []
+    for n in [0u64, 0, 1, 1] { want.append_move(raw(f, n)) }
+    assert r.bytes.view_of().eq(want)
+}
+
+test "a long chain of pictures needs only a few places" {
+    let f = Form { reorder: 0 }
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 5, 19, 0, [], [], false, mut d)
+    for i in 1u64..400 { picture(f, 9, 1, i, [1], [], true, mut d) }
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    assert r.why == "" && r.count == 400
+    let one = raw(f, 5)
+    for i in [1u64, 200, 399] { assert r.bytes.view_of()[i * one.len()..(i + 1) * one.len()].eq(one) }
+}
+
+test "key frames only" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    for n in 0u64..3 {
+        picture(f, n, 19, 0, [], [], false, mut d)
+        picture(f, 9, 1, 1, [1], [], true, mut d)
+    }
+    provide { std.tasks.PoolTasks } {
+        let r = decode(d, 1, true)
+        let want: Vec<u8> = []
+        for n in 0u64..3 { want.append_move(raw(f, n)) }
+        assert r.why == "" && r.count == 3 && r.bytes.view_of().eq(want)
+    }
+}
+
+test "forms that are not supported are refused by name" {
+    let cases = [
+        (Form { chroma: 0 }, "4:0:0"), (Form { chroma: 2 }, "4:2:2"), (Form { chroma: 3 }, "4:4:4"), (Form { depth: 12 }, "12 bits"),
+        (Form { profile: 4 }, "profile 4"), (Form { layers: 2 }, "several layers"), (Form { extensions: 4 }, "several layers"),
+        (Form { extensions: 2 }, "several layers"), (Form { extensions: 1 }, "screen content"), (Form { wide: 16880, high: 16880 }, "16880x16880"),
+    ]
+    for (f, word) in cases {
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        if f.wide < 1000 { picture(Form {}, 0, 19, 0, [], [], false, mut d) }
+        let r = provide { std.tasks.PoolTasks } { both(d) }
+        assert r.count == 0 && r.why.contains(word)
+    }
+}
+
+test "display information that cannot be read does not matter" {
+    let f = Form { odd_display: true }
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 4, 19, 0, [], [], false, mut d)
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    assert r.why == "" && r.count == 1 && r.bytes.view_of().eq(raw(f, 4))
+}
+
+test "a second layer is refused" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    let at = d.len()
+    picture(f, 0, 19, 0, [], [], false, mut d)
+    // nuh_layer_id 1.
+    d[at + 4] = d[at + 4] | 8
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    assert r.count == 0 && r.why.contains("several layers")
+}
+
+test "slices: in order, missing at the start, missing at the end" {
+    let f = Form {}
+    for case in 0u64..3 {
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        picture(f, 7, 19, 0, [], [], false, mut d)
+        for i in 0u64..4 {
+            if (case == 1 && i == 0) || (case == 2 && i == 3) { continue }
+            let p = Pen {}
+            slice_head(mut p, f, 19, i, 0, [], [], false)
+            blocks(mut p, f, 1, i, i + 1, false)
+            p.close(mut d)
+        }
+        let r = provide { std.tasks.PoolTasks } { both(d) }
+        if case == 0 {
+            assert r.why == "" && r.count == 2 && r.bytes.view_of()[1536..].eq(raw(f, 1))
+        } else {
+            // Without its first slice, the others continue the picture before; without the last, blocks are missing.
+            assert r.why != "" && r.count <= 1
+        }
+    }
+}
+
+test "damage is told and later pictures do not come out" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 0, 19, 0, [], [], false, mut d)
+    let second = d.len()
+    picture(f, 1, 19, 0, [], [], false, mut d)
+    let third = d.len()
+    picture(f, 2, 19, 0, [], [], false, mut d)
+    // The second picture lacks its end.
+    let cut = d.view_of()[..third - 700].to_vec()
+    add_bytes(mut cut, d.view_of()[third..])
+    let r = provide { std.tasks.PoolTasks } { both(cut) }
+    assert r.count == 1 && r.why.contains("picture 1 is damaged") && r.bytes.view_of().eq(raw(f, 0))
+    // Something follows its last block.
+    let more = d.view_of()[..third].to_vec()
+    add_bytes(mut more, [5u8, 6, 7])
+    add_bytes(mut more, d.view_of()[third..])
+    let r = provide { std.tasks.PoolTasks } { both(more) }
+    assert r.count == 1 && r.why.contains("ends before its data")
+    // The file ends in the middle.
+    let r = provide { std.tasks.PoolTasks } { both(d.view_of()[..second + 300].to_vec()) }
+    assert r.count == 1 && r.why != ""
+}
+
+test "a reference picture that is missing is told" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 0, 19, 0, [], [], false, mut d)
+    picture(f, 9, 1, 4, [2], [], true, mut d)
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    assert r.count == 1 && r.why.contains("missing")
+}
+
+test "a stream that starts in the middle waits for an entry point" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 9, 1, 3, [1], [], true, mut d)
+    // A clean random access picture; the next one is shown before it and refers to one that is not there.
+    picture(f, 1, 21, 8, [], [], false, mut d)
+    picture(f, 9, 9, 7, [4], [1], true, mut d)
+    picture(f, 9, 1, 9, [1], [], true, mut d)
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    let want = raw(f, 1)
+    want.append_move(raw(f, 1))
+    assert r.why == "" && r.count == 2 && r.bytes.view_of().eq(want)
+}
+
+test "after the end of a sequence, waiting pictures are withdrawn by a random access picture" {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    picture(f, 0, 19, 0, [], [], false, mut d)
+    picture(f, 1, 1, 1, [1], [], false, mut d)
+    // End of sequence.
+    add_bytes(mut d, [0u8, 0, 1, 36 * 2, 1])
+    picture(f, 2, 21, 5, [], [], false, mut d)
+    let r = provide { std.tasks.PoolTasks } { both(d) }
+    let want = raw(f, 0)
+    want.append_move(raw(f, 2))
+    assert r.why == "" && r.count == 2 && r.bytes.view_of().eq(want)
+}
+
+test "this is no video" {
+    for d in ["", "\0", "\0\0\0\0", "hello, world", "\0\0\u{1}", "\0\0\u{1}B"] {
+        let bytes = std.bytes.of_str(d)
+        let r = provide { std.tasks.PoolTasks } { both(bytes) }
+        assert r.count == 0
+    }
+}

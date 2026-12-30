@@ -1,0 +1,359 @@
+/// The filters. The last one is a windowed sinc (Kaiser window) with one row of taps for every place an output sample can
+/// have between two input samples. Going far down, the rate is halved before that as often as possible, each time by a
+/// half-band filter; that takes about half the work.
+///
+/// J. F. Kaiser, "Nonrecursive digital filter design using the I0-sinh window function", 1974; the arrangement in rows is
+/// the usual polyphase form (R. E. Crochiere and L. R. Rabiner, "Multirate Digital Signal Processing", 1983).
+namespace resample
+
+/// How good the filters are.
+@derive(Copy)
+pub struct Grade {
+    /// Half the length of the last filter, in samples of the lower of the two rates.
+    reach: f64,
+    /// Shape of its window.
+    beta: f64,
+    /// What halving the rate lets through, in dB.
+    halving: f64,
+}
+
+/// For output in 16 bit, whose own noise is at -98 dB: what must not pass is at -110 dB.
+pub const PLAIN: Grade = Grade { reach: 64.0, beta: 11.0, halving: 118.0 }
+/// For output in 24 or 32 bit: what must not pass is at -145 dB, the noise of 24 bit.
+pub const FINE: Grade = Grade { reach: 96.0, beta: 15.5, halving: 155.0 }
+/// Where the last filter is 6 dB down, as a part of half the lower rate: going down in rate, and going up.
+const EDGE_DOWN: f64 = 0.97
+const EDGE_UP: f64 = 0.985
+/// With more places than this the rows are not stored one by one but worked out between those of a coarser grid.
+const MOST_ROWS: u64 = 2048
+/// Places in that grid. Third-order interpolation is then exact to about -190 dB.
+const GRID: u64 = 256
+/// Taps come in multiples of this.
+const WIDE: u64 = 16
+
+/// The rate is halved while what is left is at least this many times the output rate.
+const SPARE: f64 = 1.2
+
+/// Halves the rate. A half-band filter has a middle tap of one half, and every second one of the others is 0; `taps` holds
+/// those at distance 1, 3, 5 and so on, which are the same on both sides.
+pub struct Halver<T> { taps: Vec<T> }
+
+/// Where every output sample lies and what it needs. The rate is halved once for each number in `halvings`, which is the
+/// number of taps on one side. After that `up` output samples cover the time of `down` samples; the two have no common
+/// divisor. The last filter has rows of `taps` taps. With `exact` row `r` belongs to output samples `r`, `r + up`,
+/// `r + 2 up` and so on, otherwise to the place `(r - 1) / GRID` between two samples.
+pub struct Shape { halvings: Vec<u64>, ratio: f64, up: u64, down: u64, taps: u64, exact: bool }
+
+pub struct Filter<T> { halvers: Vec<Halver<T>>, rows: Vec<T> }
+
+/// The modified Bessel function of order 0, by its series; `h` is the square of half its argument.
+priv fn bessel(h: f64) -> f64 {
+    let sum: f64 = 1.0
+    let term: f64 = 1.0
+    for k in 1..200u64 {
+        term = term * h / (k * k).to_f64()
+        sum = sum + term
+        if term < sum * 1.0e-17 { break }
+    }
+    sum
+}
+
+priv fn common(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// The value at `v` (-1 to 1) of a window whose size is given by `beta`, not yet divided by that in the middle.
+priv fn window(beta: f64, v: f64) -> f64 { if v.abs() < 1.0 { bessel(beta * beta / 4.0 * (1.0 - v * v)) } else { 0.0 } }
+
+priv fn sinc(x: f64) -> f64 {
+    let a = std.f64.PI * x
+    if a.abs() < 1.0e-9 { 1.0 } else { std.f64.sin(a) / a }
+}
+
+/// Taps on one side for halving a rate that is `ratio` times the output rate, with Kaiser's formula.
+priv fn halving_taps(ratio: f64, g: Grade) -> u64 {
+    // What the last filter keeps must stay, and what would fall on it must go; everything between is up to the last filter.
+    let open = std.f64.TAU * (0.5 - 1.03 / ratio)
+    std.f64.ceil(((g.halving - 7.95) / (2.285 * open) + 1.0) / 4.0).to_u64()
+}
+
+priv fn halver<T: Real + std.Copy>(n: u64, g: Grade) -> Halver<T> {
+    let beta = 0.1102 * (g.halving - 8.7)
+    let half: Vec<f64> = []
+    let sum: f64 = 0.0
+    for j in 0..n {
+        let d = (2 * j + 1).to_f64()
+        let c = sinc(d / 2.0) * window(beta, d / (2 * n).to_f64())
+        half.push(c)
+        sum = sum + c
+    }
+    let taps: Vec<T> = []
+    for c in half { taps.push(Real.of<T>(c / sum * 0.25)) }
+    Halver { taps }
+}
+
+pub fn Shape.new(from: u64, to: u64, g: Grade) -> Shape {
+    let halvings: Vec<u64> = []
+    // The rate before the last filter, as a multiple of the output rate.
+    let ratio = from.to_f64() / to.to_f64()
+    while ratio >= 2.0 * SPARE {
+        halvings.push(halving_taps(ratio, g))
+        ratio = ratio / 2.0
+    }
+    let twos: u64 = to << halvings.len()
+    let most = common(from, twos)
+    let up = twos / most
+    let down = from / most
+    // Going down, the filter becomes longer and its edge lower by the same factor.
+    if ratio < 1.0 { ratio = 1.0 }
+    let taps = if up == down { WIDE } else { (2.0 * g.reach * ratio / WIDE.to_f64() + 0.5).to_u64() * WIDE }
+    Shape { halvings, ratio, up, down, taps, exact: up <= MOST_ROWS }
+}
+
+pub fn new_filter<T: Real + std.Copy>(s: Shape, g: Grade) -> Filter<T> {
+    make_filter<T>(s, g, false)
+}
+
+/// A full-band interpolator for peak detection. The original samples must stay unchanged.
+pub fn interpolator<T: Real + std.Copy>(s: Shape, g: Grade) -> Filter<T> {
+    make_filter<T>(s, g, true)
+}
+
+priv fn make_filter<T: Real + std.Copy>(s: Shape, g: Grade, full: bool) -> Filter<T> {
+    let halvers: Vec<Halver<T>> = []
+    for n in s.halvings { halvers.push(halver<T>(n, g)) }
+    let n = if s.exact { s.up } else { GRID + 3 }
+    let rows: Vec<T> = Vec.filled(n * s.taps, Real.of<T>(0.0))
+    let width = (s.taps / 2 - 1).to_f64()
+    if s.up == s.down {
+        // The row that changes nothing.
+        rows[s.taps / 2 - 1] = Real.of<T>(1.0)
+        return Filter { halvers, rows }
+    }
+    let edge = if s.ratio > 1.0 { EDGE_DOWN / s.ratio } else if full { 1.0 } else { EDGE_UP }
+    let row: Vec<f64> = Vec.filled(s.taps, 0.0)
+    for r in 0..n {
+        let place = if s.exact { (r * s.down % s.up).to_f64() / s.up.to_f64() } else { (r.to_f64() - 1.0) / GRID.to_f64() }
+        let sum: f64 = 0.0
+        for k in 0..s.taps {
+            let d = k.to_f64() - width - place
+            let c = sinc(d * edge) * window(g.beta, d / (if full { width + 1.0 } else { width }))
+            row[k] = c
+            sum = sum + c
+        }
+        // Every row passes a constant unchanged.
+        for k in 0..s.taps { rows[r * s.taps + k] = Real.of<T>(row[k] / sum) }
+    }
+    Filter { halvers, rows }
+}
+
+/// How many output samples `frames` input samples give: all whose time lies before the end of the input.
+pub fn Shape.count(s: Shape, frames: u64) -> u64 {
+    let down = s.down << s.halvings.len()
+    (frames * s.up + down - 1) / down
+}
+
+/// The input samples that output samples `first` to `first + count - 1` need, up to but not including the last.
+/// They can lie before the start of the sound and behind its end.
+pub fn Shape.span(s: Shape, first: u64, count: u64) -> (i64, i64) {
+    let lo = (first * s.down / s.up).to_i64() - (s.taps / 2 - 1).to_i64()
+    let hi = ((first + count - 1) * s.down / s.up + s.taps / 2 + 1).to_i64()
+    for i in 0..s.halvings.len() {
+        let n = s.halvings[s.halvings.len() - 1 - i].to_i64()
+        lo = 2 * lo - (2 * n - 1)
+        hi = 2 * hi + 2 * n - 2
+    }
+    (lo, hi)
+}
+
+/// Room for the samples between the halving filters.
+pub struct Room<T> { sides: Vec<T>, middles: Vec<T>, half: Vec<T> }
+
+/// `span` is the longest input that will come.
+pub fn new_room<T: Real + std.Copy>(s: Shape, span: u64) -> Room<T> {
+    let n = if s.halvings.is_empty() { 0 } else { span / 2 + 1 }
+    let zero = Real.of<T>(0.0)
+    Room { sides: Vec.filled(n, zero), middles: Vec.filled(n, zero), half: Vec.filled(n, zero) }
+}
+
+/// Puts out[i], the half-rate sample in the middle of x[2 i] to x[2 i + 4 n - 2], for all of `out`.
+@inline(never)
+priv fn halve<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: Halver<T>, x: [T], mut sides: [T], mut middles: [T], mut out: [T]) {
+    let n = h.taps.len()
+    let count = out.len()
+    let w = Wide.lanes<V>()
+    // The samples 0, 2, 4 and so on lie beside the middle ones, which are 1, 3, 5 and so on.
+    let all = count + 2 * n - 1
+    let i: u64 = 0
+    while i + w <= all && 2 * i + 2 * w <= x.len() {
+        let part = x[2 * i..2 * i + 2 * w]
+        let (a, b) = Wide.split<V>(Wide.load<V>(part, 0), Wide.load<V>(part, w))
+        Wide.store<V>(a, mut sides, i)
+        Wide.store<V>(b, mut middles, i)
+        i += w
+    }
+    while i < all {
+        sides[i] = Real.value<T>(x[2 * i])
+        if 2 * i + 1 < x.len() { middles[i] = Real.value<T>(x[2 * i + 1]) }
+        i += 1
+    }
+    let half: V = Wide.splat<V>(Real.of<T>(0.5))
+    let zero: V = Wide.splat<V>(Real.of<T>(0.0))
+    let taps = h.taps.view_of()
+    i = 0
+    while i + 2 * w <= count {
+        let mid = middles[i + n - 1..i + n - 1 + 2 * w]
+        let a = Wide.fma<V>(Wide.load<V>(mid, 0), half, zero)
+        let b = Wide.fma<V>(Wide.load<V>(mid, w), half, zero)
+        for j in 0..n {
+            let c: V = Wide.splat<V>(taps[j])
+            let l = sides[i + n - 1 - j..i + n - 1 - j + 2 * w]
+            let r = sides[i + n + j..i + n + j + 2 * w]
+            a = Wide.fma<V>(c, Wide.plus<V>(Wide.load<V>(l, 0), Wide.load<V>(r, 0)), a)
+            b = Wide.fma<V>(c, Wide.plus<V>(Wide.load<V>(l, w), Wide.load<V>(r, w)), b)
+        }
+        Wide.store<V>(a, mut out, i)
+        Wide.store<V>(b, mut out, i + w)
+        i += 2 * w
+    }
+    // The rest one by one: 1 * left + right is their sum.
+    let one = Real.of<T>(1.0)
+    while i < count {
+        let v = Real.fma<T>(middles[i + n - 1], Real.of<T>(0.5), Real.of<T>(0.0))
+        for j in 0..n { v = Real.fma<T>(taps[j], Real.fma<T>(one, sides[i + n - 1 - j], sides[i + n + j]), v) }
+        out[i] = v
+        i += 1
+    }
+}
+
+priv fn copy_over<T: Real>(from: [T], mut to: [T]) { for i in 0..from.len() { to[i] = Real.value<T>(from[i]) } }
+
+/// Output samples `first` and following; `first` is a multiple of `up` when the rows are exact. `x` holds the input
+/// samples named by `span`, and is overwritten. `line` is room for one row.
+pub fn run<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, f: Filter<T>, first: u64, mut x: [T], mut out: [T], mut room: Room<T>, mut line: Vec<T>) {
+    let len = x.len()
+    for h in f.halvers {
+        let n = (len + 3) / 2 - 2 * h.taps.len()
+        halve<T, V>(h, x[0..len], mut room.sides, mut room.middles, mut room.half.items.slice_mut(0, n))
+        copy_over<T>(room.half.view_of()[0..n], mut x)
+        len = n
+    }
+    if s.exact { run_exact<T, V>(s, f.rows, x[0..len], mut out) } else { run_between<T, V>(s, f.rows, first, x[0..len], mut out, mut line) }
+}
+
+/// One sum of products. `four` adds up in the same order, so it does not matter which of them works on a sample.
+@inline(always)
+priv fn one<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: [T], x: [T]) -> T {
+    let zero: V = Wide.splat<V>(Real.of<T>(0.0))
+    let a = zero
+    let b = zero
+    let w = Wide.lanes<V>()
+    let k: u64 = 0
+    while k + 2 * w <= h.len() {
+        a = Wide.fma<V>(Wide.load<V>(h, k), Wide.load<V>(x, k), a)
+        b = Wide.fma<V>(Wide.load<V>(h, k + w), Wide.load<V>(x, k + w), b)
+        k += 2 * w
+    }
+    Wide.total<V>(Wide.plus<V>(a, b))
+}
+
+/// The same row at four places of `x`, `step` samples apart.
+@inline(always)
+priv fn four<T: Real + std.Copy, V: Wide<T> + std.Copy>(h: [T], x: [T], step: u64) -> [T; 4] {
+    let zero: V = Wide.splat<V>(Real.of<T>(0.0))
+    let a0 = zero
+    let a1 = zero
+    let a2 = zero
+    let a3 = zero
+    let b0 = zero
+    let b1 = zero
+    let b2 = zero
+    let b3 = zero
+    let n = h.len()
+    let x0 = x[0..n]
+    let x1 = x[step..step + n]
+    let x2 = x[2 * step..2 * step + n]
+    let x3 = x[3 * step..3 * step + n]
+    let w = Wide.lanes<V>()
+    let k: u64 = 0
+    // Taking a piece first leaves one check of the bounds for two loads.
+    while k + 2 * w <= n {
+        let e = k + 2 * w
+        let t = h[k..e]
+        let p0 = x0[k..e]
+        let p1 = x1[k..e]
+        let p2 = x2[k..e]
+        let p3 = x3[k..e]
+        let c: V = Wide.load<V>(t, 0)
+        let d: V = Wide.load<V>(t, w)
+        a0 = Wide.fma<V>(c, Wide.load<V>(p0, 0), a0)
+        a1 = Wide.fma<V>(c, Wide.load<V>(p1, 0), a1)
+        a2 = Wide.fma<V>(c, Wide.load<V>(p2, 0), a2)
+        a3 = Wide.fma<V>(c, Wide.load<V>(p3, 0), a3)
+        b0 = Wide.fma<V>(d, Wide.load<V>(p0, w), b0)
+        b1 = Wide.fma<V>(d, Wide.load<V>(p1, w), b1)
+        b2 = Wide.fma<V>(d, Wide.load<V>(p2, w), b2)
+        b3 = Wide.fma<V>(d, Wide.load<V>(p3, w), b3)
+        k = e
+    }
+    [Wide.total<V>(Wide.plus<V>(a0, b0)), Wide.total<V>(Wide.plus<V>(a1, b1)), Wide.total<V>(Wide.plus<V>(a2, b2)), Wide.total<V>(Wide.plus<V>(a3, b3))]
+}
+
+@inline(never)
+priv fn run_exact<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, rows: [T], x: [T], mut out: [T]) {
+    let n = s.taps
+    let group = 4 * s.up
+    let at: u64 = 0
+    let base: u64 = 0
+    while at + group <= out.len() {
+        for p in 0..s.up {
+            let r = four<T, V>(rows[p * n..(p + 1) * n], x[base + p * s.down / s.up..], s.down)
+            for j in 0..4u64 { out[at + p + j * s.up] = Real.value<T>(r[j]) }
+        }
+        at += group
+        base += 4 * s.down
+    }
+    for i in at..out.len() {
+        let p = i % s.up
+        let from = i / s.up * s.down + p * s.down / s.up
+        out[i] = one<T, V>(rows[p * n..(p + 1) * n], x[from..from + n])
+    }
+}
+
+/// Third-order interpolation (Lagrange) of the rows.
+@inline(never)
+priv fn run_between<T: Real + std.Copy, V: Wide<T> + std.Copy>(s: Shape, rows: [T], first: u64, x: [T], mut out: [T], mut line: Vec<T>) {
+    let n = s.taps
+    let start = first * s.down / s.up
+    let zero: V = Wide.splat<V>(Real.of<T>(0.0))
+    let w = Wide.lanes<V>()
+    for i in 0..out.len() {
+        let at = (first + i) * s.down
+        let place = (at % s.up).to_f64() * GRID.to_f64() / s.up.to_f64()
+        let q = place.to_u64()
+        let t = place - q.to_f64()
+        let w0: V = Wide.splat<V>(Real.of<T>(-t * (t - 1.0) * (t - 2.0) / 6.0))
+        let w1: V = Wide.splat<V>(Real.of<T>((t + 1.0) * (t - 1.0) * (t - 2.0) / 2.0))
+        let w2: V = Wide.splat<V>(Real.of<T>(-(t + 1.0) * t * (t - 2.0) / 2.0))
+        let w3: V = Wide.splat<V>(Real.of<T>((t + 1.0) * t * (t - 1.0) / 6.0))
+        let r = rows[q * n..(q + 4) * n]
+        let k: u64 = 0
+        while k + w <= n {
+            let v = Wide.fma<V>(Wide.load<V>(r, k), w0, zero)
+            v = Wide.fma<V>(Wide.load<V>(r, n + k), w1, v)
+            v = Wide.fma<V>(Wide.load<V>(r, 2 * n + k), w2, v)
+            v = Wide.fma<V>(Wide.load<V>(r, 3 * n + k), w3, v)
+            Wide.store<V>(v, mut line, k)
+            k += w
+        }
+        let from = at / s.up - start
+        out[i] = one<T, V>(line, x[from..from + n])
+    }
+}

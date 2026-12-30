@@ -1,0 +1,383 @@
+/// What is found out about pictures before they are encoded: where their parts were in the pictures that they will refer to. This works on the pictures as they came in, at
+/// half and at an eighth of their size, so that no encoded picture has to be waited for.
+///
+/// Calculated without overflow checks: places have at most 13 bits and sums of absolute differences 14. Every access to memory is checked.
+namespace av1enc
+
+/// A picture at half and at an eighth of its size, luma only, with edges all around that repeat its last samples.
+pub struct Small {
+    pub half: Vec<u8> = []
+    pub tiny: Vec<u8> = []
+    pub half_line: u64 = 0
+    pub tiny_line: u64 = 0
+}
+
+/// The edges, in samples.
+pub const HALF_EDGE: u64 = 80
+pub const TINY_EDGE: u64 = 32
+
+/// Makes both from luma in rows of `line`, `line` x `high` samples.
+@overflow(wrap)
+pub fn Small.new(d: [u8], line: u64, high: u64) -> Small {
+    let s = Small { half_line: line / 2 + 2 * HALF_EDGE, tiny_line: line / 8 + 2 * TINY_EDGE }
+    s.half = Vec.zeroed_u8(s.half_line * (high / 2 + 2 * HALF_EDGE) + 64)
+    s.tiny = Vec.zeroed_u8(s.tiny_line * (high / 8 + 2 * TINY_EDGE) + 64)
+    for y in 0..high / 2 { halve(d[2 * y * line..(2 * y + 2) * line], line, mut s.half.slice_mut((y + HALF_EDGE) * s.half_line + HALF_EDGE, (y + HALF_EDGE + 1) * s.half_line)) }
+    // The mean of 4 x 4 samples of the half picture.
+    for y in 0..high / 8 {
+        for x in 0..line / 8 {
+            let sum: u32 = 8
+            for i in 0..4u64 {
+                let k = (4 * y + i + HALF_EDGE) * s.half_line + HALF_EDGE + 4 * x
+                let v = std.bytes.load_u32_le(s.half, k)
+                sum += (v & 255) + (v >> 8 & 255) + (v >> 16 & 255) + (v >> 24)
+            }
+            s.tiny[(y + TINY_EDGE) * s.tiny_line + TINY_EDGE + x] = (sum >> 4).to_u8()
+        }
+    }
+    surround(mut s.half, s.half_line, line / 2, high / 2, HALF_EDGE)
+    surround(mut s.tiny, s.tiny_line, line / 8, high / 8, TINY_EDGE)
+    s
+}
+
+/// The mean of 2 x 2 samples each, of two rows; `n` is a multiple of 64.
+@inline(never)
+@overflow(wrap)
+priv fn halve(d: [u8], n: u64, mut out: [u8]) {
+    let x: u64 = 0
+    let even = all(255)
+    while x < n {
+        let m = [all(0); 2]
+        for i in 0..2u64 {
+            let (a, b) = (shorts_of_bytes(std.simd.u8x32.load(d, x + 32 * i)), shorts_of_bytes(std.simd.u8x32.load(d, n + x + 32 * i)))
+            let eight = std.simd.u16x16.splat(8)
+            m[i] = ((a & even) + signed(unsigned(a) >> eight) + (b & even) + signed(unsigned(b) >> eight) + all(2)) >> all(2)
+        }
+        pack(m[0], m[1]).store(mut out, x / 2)
+        x += 64
+    }
+}
+
+/// Repeats the outermost samples of a picture of `w` x `h` samples all around.
+@overflow(wrap)
+priv fn surround(mut d: Vec<u8>, line: u64, w: u64, h: u64, edge: u64) {
+    for y in 0..h {
+        let at = (y + edge) * line
+        let (a, b) = (d[at + edge], d[at + edge + w - 1])
+        std.slice.fill(mut d.slice_mut(at, at + edge), a)
+        std.slice.fill(mut d.slice_mut(at + edge + w, at + line), b)
+    }
+    for y in 0..edge {
+        d.copy_within(y * line, edge * line, line)
+        d.copy_within((edge + h + y) * line, (edge + h - 1) * line, line)
+    }
+}
+
+/// Where each 16 x 16 samples of a picture were in its references, in samples of the half picture, and how much is left there.
+pub struct Look {
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub y: [Vec<i16>; 2] = [[], []]
+    pub x: [Vec<i16>; 2] = [[], []]
+    pub cost: [Vec<u16>; 2] = [[], []]
+    /// How much prediction from the samples around leaves.
+    pub alone: Vec<u16> = []
+}
+
+/// The largest motion that is looked for in tiny pictures.
+priv const MOST_TINY: i64 = 20
+
+/// Looks for the parts of `now` in `old`, which is `far` pictures away, and puts what it finds at list `r`.
+@overflow(wrap)
+pub fn Look.find(mut l: Look, r: u64, now: Small, old: Small, wide: u64, high: u64, far: u64, enough: u32) {
+    l.wide = wide * 4
+    l.high = high * 4
+    let n = l.wide * l.high
+    l.y[r] = Vec.filled(n, 0i16)
+    l.x[r] = Vec.filled(n, 0i16)
+    l.cost[r] = Vec.filled(n, 0u16)
+    let reach = std.num.min(3 + 2 * far.to_i64(), MOST_TINY)
+    for sy in 0..high {
+        for sx in 0..wide {
+            let (cy, cx) = coarse(now, old, sx, sy, wide, high, reach)
+            for i in 0..16u64 {
+                let (bx, by) = (sx * 4 + (i & 3), sy * 4 + (i >> 2))
+                let k = by * l.wide + bx
+                let a = Tile.of(now.half, (by * 8 + HALF_EDGE) * now.half_line + HALF_EDGE + bx * 8, now.half_line)
+                let home = ((by * 8 + HALF_EDGE) * old.half_line + HALF_EDGE + bx * 8).to_i64()
+                let line = old.half_line.to_i64()
+                // Vectors stay inside of the edges.
+                let (up, down) = (0 - (by * 8).to_i64() - 64, (l.high * 8 - by * 8 - 8).to_i64() + 64)
+                let (left, right) = (0 - (bx * 8).to_i64() - 64, (l.wide * 8 - bx * 8 - 8).to_i64() + 64)
+                let best: (i64, i64) = (0, 0)
+                let least = a.away(Tile.of(old.half, home.to_u64(), old.half_line))
+                let tried: [(i64, i64); 3] = [(cy * 4, cx * 4), (0, 0), (0, 0)]
+                if bx > 0 { tried[1] = (l.y[r][k - 1].to_i64(), l.x[r][k - 1].to_i64()) }
+                if by > 0 { tried[2] = (l.y[r][k - l.wide].to_i64(), l.x[r][k - l.wide].to_i64()) }
+                // Standing still, and what the neighbours do, is likelier than anything else.
+                for (y0, x0) in tried {
+                    let (y, x) = (std.num.clamp(y0, up, down), std.num.clamp(x0, left, right))
+                    if y == best.0 && x == best.1 { continue }
+                    let c = a.away(Tile.of(old.half, (home + y * line + x).to_u64(), old.half_line)) + 16
+                    if c < least {
+                        least = c
+                        best = (y, x)
+                    }
+                }
+                for step in [2i64, 1] {
+                    if least < enough { break }
+                    for _ in 0..4 {
+                        let (y0, x0) = best
+                        let around: [(i64, i64); 4] = [(y0, x0 - step), (y0, x0 + step), (y0 - step, x0), (y0 + step, x0)]
+                        for (y, x) in around {
+                            if y < up || y > down || x < left || x > right { continue }
+                            let c = a.away(Tile.of(old.half, (home + y * line + x).to_u64(), old.half_line)) + 16
+                            if c < least {
+                                least = c
+                                best = (y, x)
+                            }
+                        }
+                        if best.0 == y0 && best.1 == x0 { break }
+                    }
+                }
+                l.y[r][k] = best.0.to_i16()
+                l.x[r][k] = best.1.to_i16()
+                l.cost[r][k] = std.num.min(least, 65535).to_u16()
+            }
+        }
+    }
+}
+
+/// The best motion of a superblock between tiny pictures, of all up to `reach`.
+@inline(never)
+@overflow(wrap)
+priv fn coarse(now: Small, old: Small, sx: u64, sy: u64, wide: u64, high: u64, reach: i64) -> (i64, i64) {
+    let a = Tile.of(now.tiny, (sy * 8 + TINY_EDGE) * now.tiny_line + TINY_EDGE + sx * 8, now.tiny_line)
+    let home = ((sy * 8 + TINY_EDGE) * old.tiny_line + TINY_EDGE + sx * 8).to_i64()
+    let line = old.tiny_line.to_i64()
+    let (up, down) = (std.num.max(0 - reach, 0 - (sy * 8).to_i64() - 12), std.num.min(reach, (high * 8 - sy * 8 - 8).to_i64() + 12))
+    let (left, right) = (std.num.max(0 - reach, 0 - (sx * 8).to_i64() - 12), std.num.min(reach, (wide * 8 - sx * 8 - 8).to_i64() + 12))
+    let best: (i64, i64) = (0, 0)
+    let least = a.away(Tile.of(old.tiny, home.to_u64(), old.tiny_line))
+    // Good enough: about one step of a sample.
+    if least < 64 { return best }
+    // Straight up and down and to both sides every place, because text that is scrolled looks alike nowhere else.
+    for i in up..down + 1 {
+        let c = a.away(Tile.of(old.tiny, (home + i * line).to_u64(), old.tiny_line)) + (abs(i) << 1).to_u32()
+        if c < least {
+            least = c
+            best = (i, 0)
+        }
+    }
+    for i in left..right + 1 {
+        let c = a.away(Tile.of(old.tiny, (home + i).to_u64(), old.tiny_line)) + (abs(i) << 1).to_u32()
+        if c < least {
+            least = c
+            best = (0, i)
+        }
+    }
+    // Otherwise every second place, and then those around the best one.
+    for i in 0..((down - up) >> 1) + 1 {
+        for j in 0..((right - left) >> 1) + 1 {
+            let (y, x) = (up + 2 * i, left + 2 * j)
+            // Far away has to be clearly better.
+            let c = a.away(Tile.of(old.tiny, (home + y * line + x).to_u64(), old.tiny_line)) + ((abs(y) + abs(x)) << 1).to_u32()
+            if c < least {
+                least = c
+                best = (y, x)
+            }
+        }
+    }
+    let (cy, cx) = best
+    for i in 0..9i64 {
+        let (y, x) = (cy + i / 3 - 1, cx + i % 3 - 1)
+        if i == 4 || y < up || y > down || x < left || x > right { continue }
+        let c = a.away(Tile.of(old.tiny, (home + y * line + x).to_u64(), old.tiny_line)) + ((abs(y) + abs(x)) << 1).to_u32()
+        if c < least {
+            least = c
+            best = (y, x)
+        }
+    }
+    best
+}
+
+/// How much of a picture is new against the one before it: what prediction from that one leaves, at an eighth of the size, and what prediction from the samples around leaves.
+@derive(Copy)
+pub struct Change { pub left: u64 = 0, pub alone: u64 = 1 }
+
+@overflow(wrap)
+pub fn Change.new(now: Small, before: Small, wide: u64, high: u64) -> Change {
+    let c = Change {}
+    for sy in 0..high {
+        for sx in 0..wide {
+            let (y, x) = coarse(now, before, sx, sy, wide, high, 5)
+            let at = (sy * 8 + TINY_EDGE) * now.tiny_line + TINY_EDGE + sx * 8
+            let far = Tile.of(now.tiny, at, now.tiny_line).away(Tile.of(before.tiny, (at.to_i64() + y * before.tiny_line.to_i64() + x).to_u64(), before.tiny_line))
+            let own = alone_at(now.tiny, at, now.tiny_line)
+            c.alone += own.to_u64()
+            c.left += std.num.min(far, own).to_u64()
+        }
+    }
+    // Small text that moves looks new at this size. What may be a cut is looked at once more at half the size.
+    if c.left * 100 >= c.alone * 65 {
+        let l = Look {}
+        l.predict_alone(now, wide, high)
+        l.find(0, now, before, wide, high, 8, 0)
+        c = Change {}
+        for i in 0..l.alone.len() {
+            c.alone += l.alone[i].to_u64()
+            c.left += std.num.min(l.cost[0][i], l.alone[i]).to_u64()
+        }
+    }
+    c
+}
+
+/// Whether less than a third of what another picture has from the one before it is left here. That finds cuts beside scenes in which much is new all the time.
+@overflow(wrap)
+pub fn Change.keeps_less(c: Change, d: Change) -> bool { 3 * (c.alone - c.left) * d.alone < (d.alone - d.left) * c.alone }
+
+/// What the best of three predictions of 8 x 8 samples from those above and on the left leaves.
+@inline
+@overflow(wrap)
+priv fn alone_at(d: [u8], at: u64, line: u64) -> u32 {
+    let a = Tile.of(d, at, line)
+    let up = std.bytes.load_u64_le(d, at - line)
+    let v: [u8; 64] = [0; 64]
+    let sum: u32 = 8
+    for i in 0..8u64 {
+        let left = d[at + i * line - 1]
+        sum += left.to_u32() + ((up >> (8 * i)) & 255).to_u32()
+        std.bytes.store_u64_le_slice(mut v, 8 * i, left.to_u64() * 0x0101_0101_0101_0101)
+    }
+    let t: [u8; 32] = [0; 32]
+    for i in 0..4u64 { std.bytes.store_u64_le_slice(mut t, 8 * i, up) }
+    let u = std.simd.u8x32.load(t, 0)
+    let f = std.simd.u8x32.splat((sum >> 4).to_u8())
+    let left = Tile { a: std.simd.u8x32.load(v, 0), b: std.simd.u8x32.load(v, 32) }
+    std.num.min(std.num.min(a.away(Tile { a: u, b: u }), a.away(left)), a.away(Tile { a: f, b: f }))
+}
+
+/// Finds out how well each 8 x 8 samples of the half picture are predicted by the samples above and on the left of them.
+@overflow(wrap)
+pub fn Look.predict_alone(mut l: Look, now: Small, wide: u64, high: u64) {
+    l.alone = Vec.filled(wide * high * 16, 0u16)
+    for by in 0..high * 4 {
+        for bx in 0..wide * 4 {
+            let at = (by * 8 + HALF_EDGE) * now.half_line + HALF_EDGE + bx * 8
+            l.alone[by * wide * 4 + bx] = (alone_at(now.half, at, now.half_line) + 32).to_u16()
+        }
+    }
+}
+
+/// Where a picture stands in a group, for [[Worth.new]]: the numbers of the pictures it refers to, counted from 1 within the group; 0 is the end of the group before, 99 one that lies
+/// further back.
+@derive(Copy)
+pub struct Tie { pub a: u64 = 99, pub b: u64 = 99, pub number: u64 = 0 }
+
+/// How much more each superblock of a group is worth than what it takes itself, because others refer to it: the logarithm to the base of 2, times 64.
+pub struct Worth {
+    /// For each picture of the group from the first on; at 0 the end of the group before.
+    pub more: Vec<Vec<i16>> = []
+}
+
+/// How much finer superblocks with less texture than others get, because errors are seen better there. 0 is best for PSNR; more is better for SSIM and, from here on, worse for VMAF.
+priv const CALM_SHARE: f32 = 0.3
+
+/// Goes backwards through a group, from the pictures that nobody refers to on, and hands what each part is worth on to the parts it was predicted from: as much of it as
+/// the prediction saves. `looks` and `ties` are in coding order. `over` says that no later picture refers to this group.
+@overflow(wrap)
+pub fn Worth.new(looks: Vec<Option<std.sync.Shared<Look>>>, ties: Vec<Tie>, wide: u64, high: u64, over: bool) -> Worth {
+    let n = wide * 4 * high * 4
+    let count = ties.len()
+    // What each 16 x 16 samples of each picture get from others.
+    let sums: Vec<Vec<f32>> = []
+    for _ in 0..count + 1 { sums.push(Vec.filled(n, 0.0f32)) }
+    let k = count
+    while k > 0 {
+        k -= 1
+        let t = ties[k]
+        if looks[k] is .Some(h) { h.with { l =>
+            let mine = std.mem.take(mut sums[t.number])
+            let two = l.cost[1].len() == n
+            for by in 0..high * 4 {
+                for bx in 0..wide * 4 {
+                    let i = by * wide * 4 + bx
+                    let alone = l.alone[i].to_f32()
+                    let (p, q) = (l.cost[0][i].to_f32(), if two { l.cost[1][i].to_f32() } else { 65535.0 })
+                    // Both together are a little better than the better one of them.
+                    let least = std.num.min(p, q)
+                    let shared = two && p < 1.3 * q && q < 1.3 * p
+                    if shared { least = least * 0.85 }
+                    if least >= alone { continue }
+                    let give = (alone + mine[i]) * (alone - least) / alone
+                    for r in 0..2u64 {
+                        if !shared && ((r == 0) != (p <= q)) { continue }
+                        let to = if r == 0 { t.a } else { t.b }
+                        if to > count { continue }
+                        spread(mut sums[to], wide * 4, high * 4, (bx * 8).to_i64() + l.x[r][i].to_i64(), (by * 8).to_i64() + l.y[r][i].to_i64(), if shared { give * 0.5 } else { give })
+                    }
+                }
+            }
+            sums[t.number] = move mine
+        } }
+    }
+    // The end of the group will be referred to by the next group as its beginning was by this one, and so on from group to group, as far as motion goes on.
+    // Not if nothing refers to it, because the video cuts there or ends.
+    if over {} else if looks[0] is .Some(h) { h.with { l =>
+        for i in 0..n {
+            let alone = l.alone[i].to_f32()
+            let kept = std.num.max(0.0, 1.0 - l.cost[0][i].to_f32() / alone)
+            // From group to group less goes on than within one, but nearly all where nothing changes.
+            let on = std.num.max(0.6 * kept, 0.92 * std.f32.pow(kept, 8.0))
+            let all = (alone + sums[count][i] + sums[0][i]) / (1.0 - on)
+            sums[count][i] = all - alone
+            // The beginning has what follows from the end behind it, too.
+            sums[0][i] = sums[0][i] + on * all
+        }
+    } }
+    let w = Worth {}
+    for k in 0..count + 1 {
+        let v = Vec.filled(wide * high, 0i16)
+        let of: u64 = 0
+        for j in 0..count { if ties[j].number == k { of = j } }
+        // The parts of the beginning are compared with those of the end, which look alike.
+        if looks[of] is .Some(h) { h.with { l =>
+            // How much texture each superblock has, as a logarithm, and the mean of that.
+            let calm: Vec<f32> = []
+            let mean = 0.0f32
+            for sy in 0..high {
+                for sx in 0..wide {
+                    let (a, b) = (0.0f32, 0.0f32)
+                    for i in 0..16u64 {
+                        let p = (sy * 4 + (i >> 2)) * wide * 4 + sx * 4 + (i & 3)
+                        a = a + l.alone[p].to_f32()
+                        b = b + sums[k][p]
+                    }
+                    v[sy * wide + sx] = (std.f32.log2(1.0 + b / a) * 64.0).to_i16()
+                    let t = std.f32.log2(a + 16.0 * 40.0)
+                    calm.push(t)
+                    mean = mean + t
+                }
+            }
+            mean = mean / (wide * high).to_f32()
+            for i in 0..wide * high { v[i] = (v[i].to_f32() + CALM_SHARE * 64.0 * (mean - calm[i])).to_i16() }
+        } }
+        w.more.push(move v)
+    }
+    w
+}
+
+/// Adds to the four parts that 8 x 8 samples at (x, y) of the half picture lie on, to each as much as it covers.
+@inline(always)
+@overflow(wrap)
+priv fn spread(mut to: Vec<f32>, wide: u64, high: u64, x: i64, y: i64, what: f32) {
+    let (bx, by) = (x >> 3, y >> 3)
+    let (fx, fy) = ((x & 7).to_f32() * 0.125, (y & 7).to_f32() * 0.125)
+    for i in 0..4i64 {
+        let (cx, cy) = (bx + (i & 1), by + (i >> 1))
+        if cx < 0 || cy < 0 || cx >= wide.to_i64() || cy >= high.to_i64() { continue }
+        let part = (if i & 1 == 0 { 1.0 - fx } else { fx }) * (if i >> 1 == 0 { 1.0 - fy } else { fy })
+        let k = cy.to_u64() * wide + cx.to_u64()
+        to[k] = to[k] + what * part
+    }
+}

@@ -1,0 +1,61 @@
+/// Reading bits, the highest first. All data that is read is followed by [[PAD]] zero bytes, so that eight bytes can be loaded
+/// at any place in front of the end; whether the end was passed is checked after the fact.
+namespace flac
+
+pub const PAD: u64 = 64
+
+/// The data ends inside of a frame. When the file goes on, more of it is needed.
+pub struct Short {}
+
+/// Something is wrong with a frame.
+pub struct Wrong { why: str }
+
+/// The 64 bits from bit `at` on; the first 57 are valid. `at` must be in front of the padding.
+@inline(always)
+@overflow(wrap)
+pub fn peek(d: [u8], at: u64) -> u64 { std.bytes.load_u64_be(d, at >> 3) << (at & 7) }
+
+/// Places are bits in a piece of a file of at most 16 MB and a little more, so sums of them do not overflow.
+///
+/// A place in the bits of `d`. `end` is where the data ends and the padding begins.
+@derive(Copy)
+pub struct Get { at: u64, end: u64 }
+
+/// The next `n` bits, at most 56.
+@inline
+@overflow(wrap)
+pub fn Get.bits(mut g: Get, d: [u8], n: u64) -> u64 fails { Short } {
+    if n > g.end - g.at { fail Short {} }
+    if n == 0 { return 0 }
+    let x = peek(d, g.at) >> (64 - n)
+    g.at += n
+    x
+}
+
+/// The next `n` bits as a signed number, at most 56.
+@inline
+@overflow(wrap)
+pub fn Get.signed(mut g: Get, d: [u8], n: u64) -> i64 fails { Short } {
+    if n > g.end - g.at { fail Short {} }
+    if n == 0 { return 0 }
+    let x = peek(d, g.at).to_i64() >> (64 - n).to_i64()
+    g.at += n
+    x
+}
+
+/// Counts zeros up to the next one and goes behind it. The end of the data bounds the search.
+@overflow(wrap)
+pub fn Get.zeros(mut g: Get, d: [u8]) -> u64 fails { Short } {
+    let from = g.at
+    loop {
+        if g.at >= g.end { fail Short {} }
+        let w = peek(d, g.at)
+        let z = std.u64.leading_zeros(w)
+        if z < 57 {
+            g.at += z + 1
+            if g.at > g.end { fail Short {} }
+            return g.at - 1 - from
+        }
+        g.at += 57
+    }
+}

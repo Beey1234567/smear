@@ -1,0 +1,100 @@
+/// Opus in Matroska and WebM, with the reader of the package `mkv`.
+namespace opus
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Nanoseconds as samples at 48 kHz, rounded; at most a day.
+priv fn to_samples(ns: u64) -> u64 { (std.num.min(ns, 86400 * SECOND) * 48 + 500_000) / 1_000_000 }
+
+/// The length of a gap in whole steps of 2.5 ms. Both of its ends can be off by half a millisecond, which is less than half a step.
+priv fn whole_steps(gap: u64) -> u64 { (gap + SHORT / 2) / SHORT * SHORT }
+
+test "a gap between rounded times has the length of the packets that are missing" {
+    for packets in 1..60u64 {
+        for size in [480u64, 960, 1920, 2880] { for off in 0..97u64 { assert whole_steps(packets * size + off - 48) == packets * size } }
+    }
+}
+
+/// Which layers there are, and which packets have frames to be made up. The reader of `mkv` does not keep the bytes of the packets,
+/// so they are read again.
+priv fn look_inside(fd: std.os.Fd, mut s: Source, mut l: Link) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let window = std.bytes.Bytes.new()
+    let packet = std.bytes.Bytes.new()
+    let base: u64 = 0
+    for i in 0..s.pieces.len() {
+        let p = s.pieces[i]
+        if p.gap() || p.len == 0 { continue }
+        let len = p.len.to_u64()
+        if p.at < base || p.at + len > base + window.len() {
+            window.clear()
+            base = p.at
+            read_more(fd, base, std.num.max(1048576, len), mut window)?
+        }
+        let have = std.num.min(len, window.len())
+        packet.clear()
+        packet.push_bytes(s.front)
+        packet.push_bytes(window.view_of()[p.at - base..p.at - base + have])
+        let b = packet.view_of()
+        if b.is_empty() { continue }
+        if has_silk(b[0]) { l.silk = true }
+        if has_celt(b[0]) { l.celt = true }
+        s.pieces[i].rests = has_rest(b, len + s.front.len())
+    }
+}
+
+pub fn read_matroska(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let f = mkv.File.read(fd, .Storable) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let n: u64 = 0
+    while n < f.tracks.len() && f.tracks[n].codec != .Opus { n += 1 }
+    if n == f.tracks.len() { fail Bad { why: "no Opus track in this file" } }
+    let k = f.tracks[n]
+    if k.closed != "" { fail Bad { why: "the Opus track cannot be read: ${k.closed}" } }
+    let head = f.head.view_of()
+    let setup = read_setup(head[k.settings.at..k.settings.at + k.settings.len])?
+    let s = Source { kind: "matroska", links: [], pieces: [], packets: 0, missing: 0, bad: 0, junk: f.damaged, front: head[k.front.at..k.front.at + k.front.len].to_vec() }
+    if k.packets.len() > MOST_PACKETS { fail Bad { why: "more than $MOST_PACKETS packets" } }
+    let made: u64 = 0
+    // Where the sound is according to the times in the file; only steps forward count.
+    let next: Option<i64> = .None
+    let tick = std.num.min(f.tick, 1_000_000_000).to_i64()
+    for p in k.packets {
+        let samples: u64 = p.samples.to_u64()
+        if samples == 0 || p.size.to_u64() + s.front.len() > MOST_PACKET {
+            s.bad += 1
+            continue
+        }
+        if p.time != std.i64.MIN && p.time.abs() < 1_000_000_000_000_000 / tick * 80 {
+            // Samples, by way of microseconds, so that 64 bits are enough.
+            let t = p.time * tick / 1000 * 48 / 1000
+            if next is .Some(x) && t > x {
+                let gap = (t - x).to_u64()
+                // Times are rounded, in WebM to a millisecond.
+                if gap + 96 >= samples && gap >= 480 {
+                    let whole = whole_steps(gap)
+                    if whole <= MOST_GAP {
+                        s.add_gap(whole)
+                        made += whole
+                    }
+                    next = .Some(t)
+                }
+            } else if next is .None {
+                next = .Some(t)
+            }
+        }
+        if s.pieces.len() >= MOST_PACKETS { fail Bad { why: "more than $MOST_PACKETS packets" } }
+        s.pieces.push(Piece { at: p.pos, len: p.size, samples: samples.to_u16() })
+        s.packets += 1
+        made += samples
+        if next is .Some(x) { next = .Some(x + samples.to_i64()) }
+    }
+    let skip = setup.skip + to_samples(k.drop_front)
+    let drop = std.num.min(to_samples(k.drop_end), MOST_SAMPLES)
+    let heard = if made > skip + drop { made - skip - drop } else { 0 }
+    let l = Link { setup, first: 0, end: s.pieces.len(), made, skip, heard }
+    look_inside(fd, mut s, mut l)?
+    s.links.push(l)
+    s
+}

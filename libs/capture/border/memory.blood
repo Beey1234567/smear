@@ -1,0 +1,88 @@
+/// Memory that is shared with the X server or a camera driver, and calls to a device.
+///
+/// What keeps this right: `addr` is what shmat or mmap gave for `size` bytes, it is used only between opening and closing, and
+/// [[Shared.read]] refuses every range that is not inside. Others may write into this memory at any time, so it is only ever copied
+/// from, never lent as a slice, and what comes out of it is never trusted as a length or a place.
+namespace capture.border
+
+pub shareable extern service Kernel {
+    fn shmget(key: i32, size: u64, flags: i32) -> i32 fails { std.os.Errno } = "shmget"
+    fn shmat(id: i32, addr: u64, flags: i32) -> i64 fails { std.os.Errno } = "shmat"
+    fn shmdt(addr: u64) -> i32 = "shmdt"
+    fn shmctl(id: i32, command: i32, more: u64) -> i32 = "shmctl"
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, at: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_raw(to: u64, from: u64, n: u64) -> u64 = "memcpy"
+    fn copy_in(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+    fn length(from: u64, most: u64) -> u64 = "strnlen"
+    fn device(fd: i32, request: u64, ...@ptr mut x: [u8]) -> i32 fails { std.os.Errno } = "ioctl"
+}
+
+pub linear struct Shared { priv addr: u64, priv size: u64, priv id: i32 }
+
+pub fn Shared.size(s: Shared) -> u64 { s.size }
+
+/// The number that another program needs to get at this memory.
+pub fn Shared.id(s: Shared) -> u64 { s.id.to_u32().to_u64() }
+
+/// The most that is ever shared: a picture of 16384x16384.
+priv const MOST: u64 = 1 << 30
+
+/// New memory of System V that only this user can attach.
+pub fn Shared.new(size: u64) -> Shared needs { Kernel } fails { capture.Bad } {
+    if size == 0 || size > MOST { fail capture.Bad { why: "no memory can be shared for a picture of this size" } }
+    try {
+        // IPC_PRIVATE; IPC_CREAT and 0600.
+        let id = Kernel.shmget(0, size, 0x380)?
+        let addr = Kernel.shmat(id, 0, 0)?
+        Shared { addr: addr.to_u64(), size, id }
+    } catch { std.os.Errno { code } => fail capture.Bad { why: "no shared memory: error $code of the system" } }
+}
+
+/// Says that the memory goes away when nobody uses it any more, also if this program is killed. Others must have attached it before.
+pub fn Shared.forget(s: Shared) needs { Kernel } { let _ = Kernel.shmctl(s.id, 0, 0) }
+
+/// A buffer of a device, which says where it is.
+pub fn Shared.of_device(fd: std.os.Fd, at: u64, size: u64) -> Shared needs { Kernel } fails { capture.Bad } {
+    if size == 0 || size > MOST || at > 1 << 40 { fail capture.Bad { why: "the camera shares a buffer that makes no sense" } }
+    try {
+        // Readable and writable, shared.
+        let addr = Kernel.mmap(0, size, 3, 1, fd.borrow().raw_fd(), at.to_i64())?
+        Shared { addr: addr.to_u64(), size, id: -1 }
+    } catch { std.os.Errno { code } => fail capture.Bad { why: "the camera does not share its buffers: error $code of the system" } }
+}
+
+/// Memory of this program alone, full of zeros, for what C code hands over.
+pub fn Shared.own(size: u64) -> Shared needs { Kernel } fails { capture.Bad } {
+    // Readable and writable, private and without a file.
+    let addr = try { Kernel.mmap(0, size, 3, 0x22, -1, 0)? } catch { std.os.Errno { code } => fail capture.Bad { why: "no memory: error $code of the system" } }
+    Shared { addr: addr.to_u64(), size, id: -1 }
+}
+
+pub fn Shared.address(s: Shared) -> u64 { s.addr }
+
+/// Copies `to.len()` bytes from `at` on. False if they are not all inside; then nothing is copied.
+@inline
+pub fn Shared.read(s: Shared, at: u64, mut to: [u8]) -> bool needs { Kernel } {
+    let n = to.len()
+    if n == 0 || n > s.size || at > s.size - n { return false }
+    let _ = Kernel.copy_out(mut to, s.addr + at, n)
+    true
+}
+
+pub fn Shared.close(move s: Shared) needs { Kernel } {
+    let Shared { addr, size, id } = move s
+    let _ = if id >= 0 { Kernel.shmdt(addr) } else { Kernel.munmap(addr, size) }
+}
+
+/// Calls a device. The error number of the system, or 0. Every structure of [[capture]] fits into 256 bytes, and the kernel reads and writes only as many
+/// as the number of the request says, which is less.
+pub fn call(fd: std.os.Fd, request: u64, mut x: [u8; 256]) -> i32 needs { Kernel } {
+    loop {
+        try {
+            let _ = Kernel.device(fd.borrow().raw_fd(), request, mut x)?
+            return 0
+        } catch { std.os.Errno { code } => if code != std.os.EINTR { return code } }
+    }
+}

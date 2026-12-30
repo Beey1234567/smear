@@ -1,0 +1,378 @@
+/// Tests with a small font that is made here, so that no font file is needed.
+namespace titles
+
+/// Glyphs of the test font, 1000 units to the em, all 500 wide: 0 a box; 1 (A) a square of 400 at 50, 0; 2 (B) the
+/// square with a square hole; 3 (C) made of A moved by 100, 200; 4 the space; 5 (D) a round of parabolas.
+priv fn small_font(gpos: bool) -> Vec<u8> {
+    let glyphs: Vec<Vec<u8>> = []
+    let square: Vec<(i64, i64, bool)> = [(50, 0, true), (50, 400, true), (450, 400, true), (450, 0, true)]
+    let hole: Vec<(i64, i64, bool)> = [(150, 100, true), (350, 100, true), (350, 300, true), (150, 300, true)]
+    let round: Vec<(i64, i64, bool)> = [(50, 0, false), (50, 400, false), (450, 400, false), (450, 0, false)]
+    glyphs.push(glyph_of([square.clone()]))
+    glyphs.push(glyph_of([square.clone()]))
+    glyphs.push(glyph_of([square.clone(), hole.clone()]))
+    let c: Vec<u8> = []
+    for v in [65535u16, 150, 200, 550, 600, 3, 1, 100, 200] { c.push_u16_be(v) }
+    glyphs.push(move c)
+    glyphs.push([])
+    glyphs.push(glyph_of([round.clone()]))
+    let glyf: Vec<u8> = []
+    let loca: Vec<u8> = []
+    for g in glyphs {
+        loca.push_u32_be(glyf.len().to_u32())
+        glyf.push_bytes(g)
+        while glyf.len() % 4 != 0 { glyf.push(0) }
+    }
+    loca.push_u32_be(glyf.len().to_u32())
+    let head: Vec<u8> = Vec.filled(54, 0)
+    head.put_u16_be(18, 1000)
+    head.put_u16_be(50, 1)
+    let hhea: Vec<u8> = Vec.filled(36, 0)
+    hhea.put_u16_be(4, 800)
+    hhea.put_u16_be(6, 65336)
+    hhea.put_u16_be(34, 1)
+    let maxp: Vec<u8> = [0u8, 1, 0, 0, 0, 6]
+    let hmtx: Vec<u8> = []
+    for v in [500u16, 50, 50, 50, 150, 0, 50] { hmtx.push_u16_be(v) }
+    let tables: Vec<(str, Vec<u8>)> = []
+    tables.push(("cmap", small_letters()))
+    tables.push(("glyf", move glyf))
+    tables.push(("head", move head))
+    tables.push(("hhea", move hhea))
+    tables.push(("hmtx", move hmtx))
+    tables.push(("loca", move loca))
+    tables.push(("maxp", move maxp))
+    if gpos { tables.push(("GPOS", small_pairs())) } else {
+        // AB stands 100 closer.
+        let kern: Vec<u8> = []
+        for v in [0u16, 1, 0, 20, 1, 1, 0, 0, 0, 1, 2, 65436] { kern.push_u16_be(v) }
+        tables.push(("kern", move kern))
+    }
+    let out: Vec<u8> = []
+    out.push_u32_be(0x10000)
+    out.push_u16_be(tables.len().to_u16())
+    for _ in 0..3 { out.push_u16_be(0) }
+    let at = 12 + 16 * tables.len()
+    for (name, t) in tables {
+        out.push_bytes(name)
+        out.push_u32_be(0)
+        out.push_u32_be(at.to_u32())
+        out.push_u32_be(t.len().to_u32())
+        at += (t.len() + 3) / 4 * 4
+    }
+    for (_, t) in tables {
+        out.push_bytes(t)
+        while out.len() % 4 != 0 { out.push(0) }
+    }
+    out
+}
+
+/// Format 12: the space, A to C, and D.
+priv fn small_letters() -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in [0u16, 1, 3, 10, 0, 12, 12, 0] { b.push_u16_be(v) }
+    for v in [52u32, 0, 3, 32, 32, 4, 65, 67, 1, 68, 68, 5] { b.push_u32_be(v) }
+    b
+}
+
+/// GPOS with one pair, AB, 100 closer.
+priv fn small_pairs() -> Vec<u8> {
+    let b: Vec<u8> = []
+    // Header, scripts (one, DFLT), script, language, features (one, kern), feature, lookups (one), lookup, pairs, coverage.
+    for v in [1u16, 0, 10, 30, 44] { b.push_u16_be(v) }
+    b.push_u16_be(1)
+    b.push_bytes("DFLT")
+    for v in [8u16, 4, 0, 0, 65535, 1, 0] { b.push_u16_be(v) }
+    b.push_u16_be(1)
+    b.push_bytes("kern")
+    for v in [8u16, 0, 1, 0] { b.push_u16_be(v) }
+    for v in [1u16, 4, 2, 0, 1, 8] { b.push_u16_be(v) }
+    for v in [1u16, 18, 4, 0, 1, 12, 1, 2, 65436, 1, 1, 1] { b.push_u16_be(v) }
+    b
+}
+
+/// A simple glyph from closed curves.
+priv fn glyph_of(curves: Vec<Vec<(i64, i64, bool)>>) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for v in [curves.len(), 50, 0, 450, 400] { b.push_u16_be(v.to_u16()) }
+    let end: u64 = 0
+    for c in curves {
+        end += c.len()
+        b.push_u16_be((end - 1).to_u16())
+    }
+    b.push_u16_be(0)
+    for c in curves { for (_, _, on) in c { b.push(if on { 1 } else { 0 }) } }
+    let last: i64 = 0
+    for c in curves { for (x, _, _) in c {
+        b.push_u16_be((x - last).to_u16())
+        last = x
+    } }
+    last = 0
+    for c in curves { for (_, y, _) in c {
+        b.push_u16_be((y - last).to_u16())
+        last = y
+    } }
+    b
+}
+
+priv fn look(size: f64) -> Look { Look { size } }
+
+priv fn letters(s: str) -> Marked { read_markup(s, false) ?? Marked { letters: [], place: 0 } }
+
+priv fn words(b: Block) -> Vec<u64> {
+    let n: Vec<u64> = []
+    for r in b.rows { n.push(r.sets.len()) }
+    n
+}
+
+test "letters, widths and pairs" {
+    for gpos in [true, false] {
+        let f = Font.open("test", small_font(gpos))?
+        assert f.glyph(65) == 1 && f.glyph(68) == 5 && f.glyph(32) == 4 && f.glyph(69) == 0
+        assert f.advance(3) == 500
+        assert f.pair(1, 2) == -100
+        assert f.pair(2, 1) == 0
+        assert f.ascent == 800 && f.descent == 200
+        assert f.ink(1) == (50, 450)
+        assert f.ink(4) == (0, 0)
+    }
+}
+
+test "a square covers its pixels exactly" {
+    let f = Font.open("test", small_font(true))?
+    let p = Paper.new()
+    p.renew(MOST_WORK)
+    let lines: Vec<Line> = []
+    // 0.025 pixels to the unit: the square reaches from 1.25 to 11.25 and from 0 to 10 above the line.
+    flatten(f.outline(1)?, Placing { scale: 0.025 }, mut lines)?
+    let m = p.fill(lines, 0, -10, 12, 10)?
+    for y in 0..10u64 {
+        assert m.px[y * 12] == 0
+        assert m.px[y * 12 + 1] == 191
+        for x in 2..11u64 { assert m.px[y * 12 + x] == 255 }
+        assert m.px[y * 12 + 11] == 64
+    }
+}
+
+test "holes stay open and parts are moved" {
+    let f = Font.open("test", small_font(true))?
+    let p = Paper.new()
+    p.renew(MOST_WORK)
+    let lines: Vec<Line> = []
+    flatten(f.outline(2)?, Placing { scale: 0.02 }, mut lines)?
+    let m = p.fill(lines, 0, -8, 10, 8)?
+    assert m.px[4 * 10 + 5] == 0
+    assert m.px[4 * 10 + 2] == 255
+    lines.clear()
+    flatten(f.outline(3)?, Placing { scale: 0.02 }, mut lines)?
+    assert box_of(lines, 0.0) == (3, -12, 11, -4)
+}
+
+test "a shape that leaves the box is cut, not squeezed" {
+    let p = Paper.new()
+    p.renew(MOST_WORK)
+    // A triangle from far left to far right.
+    let lines: Vec<Line> = [Line { x0: -100.0, y0: 0.0, x1: 100.0, y1: 10.0 }, Line { x0: 100.0, y0: 10.0, x1: -100.0, y1: 10.0 }, Line { x0: -100.0, y0: 10.0, x1: -100.0, y1: 0.0 }]
+    let whole = p.fill(lines, -100, 0, 200, 10)?
+    let part = p.fill(lines, 0, 0, 20, 10)?
+    for y in 0..10u64 { for x in 0..20u64 {
+        let d = part.px[y * 20 + x].to_i64() - whole.px[y * 200 + 100 + x].to_i64()
+        assert d >= -1 && d <= 1
+    } }
+}
+
+test "an outline is round and as wide as asked" {
+    let p = Paper.new()
+    p.renew(MOST_WORK)
+    let lines: Vec<Line> = [Line { x0: 10.0, y0: 10.0, x1: 20.0, y1: 10.0 }, Line { x0: 20.0, y0: 10.0, x1: 20.0, y1: 20.0 }, Line { x0: 20.0, y0: 20.0, x1: 10.0, y1: 20.0 }, Line { x0: 10.0, y0: 20.0, x1: 10.0, y1: 10.0 }]
+    let m = p.fill(lines, 0, 0, 30, 30)?
+    p.widen(lines, mut m, 4.0)?
+    assert m.px[15 * 30 + 6] == 255
+    assert m.px[15 * 30 + 5] == 0
+    // The corner of the widened square is cut off by a circle of radius 4.
+    assert m.px[6 * 30 + 6] == 0
+    assert m.px[7 * 30 + 7] > 100
+}
+
+test "times of SubRip and WebVTT" {
+    assert times("00:01:02,345 --> 01:00:00,000", false) is .Some((62345, 3600000, _))
+    assert times("0:0:1,5 -> 0:0:2.50 X1:3", false) is .Some((1005, 2050, _))
+    assert times("00:01.500 --> 00:02.000 line:0", true) is .Some((1500, 2000, _))
+    for bad in ["", "-->", "1 --> 2", "00:00:61,000 --> 00:01:00,000", "00:00:01,000 --", "99999999999:00:00,000 --> 00:00:01,000", "00:00:01,0000000000000 --> 00:00:02,000"] {
+        assert times(bad, false) is .None
+    }
+}
+
+test "titles of a SubRip file" {
+    let c = read_cues(b"\xEF\xBB\xBF1\r\n00:00:01,000 --> 00:00:02,000\r\none\r\n\r\nstill one\r\n\r\n2\r\n00:00:05,000 --> 00:00:04,000\r\nturned round\r\n3\r\n00:00:03,000 --> 00:00:04,000glued\r\nthree\r\n\r\n4\r\n00:00:07,000 --> 00:00:07,000\r\nnever\r\n")?
+    assert c.len() == 3
+    assert c[0].text == "one\nstill one"
+    assert c[1].text == "glued\nthree" && c[1].from == 3000
+    // Until the next title begins, even if that is never seen.
+    assert c[2].from == 5000 && c[2].to == 7000
+}
+
+test "titles of a WebVTT file" {
+    let c = read_cues(b"WEBVTT\n\nSTYLE\n::cue { color: red }\n\nNOTE x --> y\n\nname\n00:01.000 --> 00:02.000 line:0\n<v Bob>Hi <c.a>there</c> &amp; &lt;you&gt; <00:01.500>now\n\n00:00:03.000 --> 00:00:04.000\n<ruby>base<rt>above</rt></ruby>\n")?
+    assert c.len() == 2 && c[0].web
+    assert plain(c[0]) == "Hi there & <you> now"
+    assert plain(c[1]) == "base"
+}
+
+priv fn plain(c: Cue) -> str { plain_of(read_markup(c.text, c.web) ?? Marked { letters: [], place: 0 }) }
+
+priv fn plain_of(m: Marked) -> str {
+    let s = std.bytes.Bytes.new()
+    for l in m.letters { s.push_byte(if l.c < 128 { l.c.to_u8() } else { 63 }) }
+    s.to_str() ?? "?"
+}
+
+test "markup is followed or dropped, never shown" {
+    assert plain_of(letters("a <b>b</b> <i>c</i> <x>d</x>")) == "a b c d"
+    assert plain_of(letters("I <3 you, a < b")) == "I <3 you, a < b"
+    assert plain_of(letters("{\\an8}{\\i1}top")) == "top" && letters("{\\an8}top").place == 8
+    // Very many beginnings without an end take no longer than others.
+    assert read_markup("<".repeat(4000), false)?.letters.len() == 4000
+    let m = letters("<font color=\"#ff8000\">a</font>b<u>c")
+    assert m.letters[0].colour == 0xFF8000 && m.letters[1].colour == PLAIN && m.letters[2].style == UNDER
+    assert letters("e\u{301}").letters[0].c == 0xE9
+}
+
+test "scripts that cannot be drawn are named" {
+    for (text, name) in [("\u{5E9}\u{5DC}", "Hebrew"), ("\u{633}\u{644}", "Arabic"), ("\u{939}\u{93F}", "Devanagari"), ("\u{E01}", "Thai")] {
+        let said = try {
+            let _ = read_markup(text, false)?
+            ""
+        } catch { Bad { why } => why }
+        assert said.contains(name)
+    }
+    assert refused_script(0x416) is .None && refused_script(0x3B1) is .None && refused_script(0x4E2D) is .None && refused_script(0xAC00) is .None
+}
+
+test "lines are few, and alike in length" {
+    let f = Fonts { plain: [Font.open("test", small_font(true))?] }
+    // Every letter is 10 pixels wide at 20 pixels to the em.
+    assert words(lay_out(letters("AA AA AA"), f, look(20.0), 200.0)) == [8u64]
+    assert words(lay_out(letters("AA AA AA AA"), f, look(20.0), 90.0)) == [5u64, 5u64]
+    assert words(lay_out(letters("A\nAA"), f, look(20.0), 90.0)) == [1u64, 2u64]
+    // A word that does not fit is cut.
+    assert words(lay_out(letters("AAAAAAAAAAAA"), f, look(20.0), 52.0)) == [5u64, 5u64, 2u64]
+}
+
+test "the time of a picture and back" {
+    let f = Film { w: 2, h: 2, rate: 30, per: 1, head: [] }
+    assert f.time(0) == 0 && f.time(30) == 1000 && f.time(111) == 3699
+    for (rate, per) in [(30u64, 1u64), (30000u64, 1001u64), (25u64, 1u64), (1u64, 7u64), (1000000u64, 1u64)] {
+        let g = Film { w: 2, h: 2, rate, per, head: [] }
+        for ms in [0u64, 1, 40, 999, 1000, 123456, 86400000] {
+            let n = g.first_at(ms)
+            assert g.time(n) >= ms && (n == 0 || g.time(n - 1) < ms)
+        }
+    }
+}
+
+test "the first line of a Y4M file" {
+    let .Some(f) = read_head(b"YUV4MPEG2 W64 H48 F30000:1001 Ip A1:1 C420jpeg\nFRAME\n")? else { return }
+    assert f.w == 64 && f.h == 48 && f.rate == 30000 && f.per == 1001 && f.head.len() == 47
+    assert read_head(b"raw pictures are no Y4M")? is .None
+    for bad in ["YUV4MPEG2 W64 H48 F25:1 C422\n", "YUV4MPEG2 H48 F25:1\n", "YUV4MPEG2 W64 H48 F25:1 C420p10\n", "YUV4MPEG2 W64 H48"] {
+        let refused = try {
+            let _ = read_head(std.bytes.of_str(bad))?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+}
+
+priv fn test_show(w: u64, h: u64) -> Show fails { Bad } {
+    let cues: Vec<Cue> = []
+    for i in 0..150u64 { cues.push(Cue { from: i * 40, to: i * 40 + 100, text: "A<i>B</i> <b>C</b>\nD" }) }
+    Show { fonts: Fonts { plain: [Font.open("test", small_font(true))?] }, look: Look { size: 9.0, outline: 1.0, boxed: true, pad: 2.0 }, space: BT601, w, h, cues: move cues }
+}
+
+priv fn burn_files(film: Film, show: Show, in_order: bool, threads: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let input = std.sys.Fs.open("/in", .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open("/out", .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move output)
+    burn(film, show, .Some(input), [], .Some(output), in_order, threads)?.pictures
+}
+
+test "the same bytes for any number of threads, in files and for one picture at a time" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let film = Film { w: 65, h: 47, rate: 25, per: 1, head: [] }
+        let size = picture_bytes(65, 47)
+        let raw: Vec<u8> = Vec.with_capacity(size * 160)
+        for i in 0..size * 160 { raw.push((i * 7 + i / 65 * 3).to_u8()) }
+        std.sys.Fs.write("/in", raw.clone())?
+        let first: Vec<u8> = []
+        for threads in [1u64, 2, 4] {
+            for in_order in [false, true] {
+                assert burn_files(film, test_show(65, 47)?, in_order, threads)? == 160
+                let made = std.sys.Fs.read("/out")?
+                if first.is_empty() { first = move made } else { assert made == first }
+            }
+        }
+        assert first != raw
+        let one = Burner.new(test_show(65, 47)?)
+        for n in 0..160u64 {
+            let p = raw.view_of()[n * size..(n + 1) * size].to_vec()
+            one.picture(mut p, film.time(n))?
+            assert p.view_of() == first.view_of()[n * size..(n + 1) * size]
+        }
+    }
+}
+
+test "a box covers whole and half samples alike in both sizes" {
+    provide { std.tasks.PoolTasks } {
+        // White on white: whatever the box covers by half must turn half as dark, in Y and in the samples of colour.
+        let show = Show { fonts: Fonts { plain: [Font.open("test", small_font(true))?] }, look: Look { size: 9.0, boxed: true, back: 0x0000FF, back_opacity: 255, colour: 0x0000FF, at: .Some((4, 4)) }, space: BT601, w: 32, h: 32, cues: [Cue { from: 0, to: 1, text: "AA" }] }
+        let blue = BT601.samples(0x0000FF)
+        let p: Vec<u8> = Vec.filled(picture_bytes(32, 32), 128)
+        // The text is 9 by 9 pixels, from 4 to 13.
+        let b = Burner.new(move show)
+        b.picture(mut p, 0)?
+        for y in 0..32u64 { for x in 0..32u64 { assert p[y * 32 + x].to_u32() == if x >= 4 && x < 13 && y >= 4 && y < 13 { blue[0] } else { 128 } } }
+        for y in 0..16u64 { for x in 0..16u64 {
+            let across: u32 = if x >= 2 && x < 6 { 2 } else if x == 6 { 1 } else { 0 }
+            let down: u32 = if y >= 2 && y < 6 { 2 } else if y == 6 { 1 } else { 0 }
+            let want = (blue[1] * across * down + 128 * (4 - across * down) + 2) / 4
+            let have = p[1024 + y * 16 + x].to_u32()
+            assert have + 1 >= want && have <= want + 1
+        } }
+    }
+}
+
+/// Whatever happens to a font, reading it ends with glyphs or with a message.
+priv fn try_font(move d: Vec<u8>) {
+    let p = Paper.new()
+    p.renew(MOST_WORK)
+    try {
+        let f = Font.open("damaged", move d)?
+        for c in [32u32, 65, 66, 67, 68, 0x4E00] {
+            let g = f.glyph(c)
+            let _ = f.pair(g, 1)
+            let _ = f.ink(g)
+            let lines: Vec<Line> = []
+            flatten(f.outline(g)?, Placing { scale: 0.02 }, mut lines)?
+            p.renew(MOST_WORK)
+            let _ = p.fill(lines, -5, -20, 40, 40)?
+        }
+    } catch { Bad { .. } => () }
+}
+
+test "damaged fonts" {
+    for gpos in [true, false] {
+        let good = small_font(gpos)
+        for n in 0..good.len() {
+            let d = good.clone()
+            d.truncate(n)
+            try_font(move d)
+            for v in [0u8, 1, 127, 128, 255] {
+                let e = good.clone()
+                e[n] = v
+                try_font(move e)
+            }
+        }
+    }
+}

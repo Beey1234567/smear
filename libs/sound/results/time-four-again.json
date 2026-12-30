@@ -1,0 +1,1071 @@
+{
+"commands": {
+"volume: bbsound": "/tmp/bbsound volume /dev/shm/m/hour.wav --gain -6 -o /dev/shm/m/o.wav",
+"volume: ffmpeg": "ffmpeg -v error -nostdin -y -max_size 131072 -i /dev/shm/m/hour.wav -af volume=-6dB /dev/shm/m/o.wav",
+"volume: ffmpeg fixed point": "ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af volume=-6dB:precision=fixed /dev/shm/m/o.wav",
+"mix: bbsound": "/tmp/bbsound mix /dev/shm/m/hour.wav /dev/shm/m/bed.wav:-3 -o /dev/shm/m/o.wav",
+"mix: ffmpeg": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/hour.wav -max_size 262144 -i /dev/shm/m/bed.wav -filter_complex '[1]volume=-3dB[b];[0][b]amix=inputs=2:normalize=0' /dev/shm/m/o.wav",
+"mix: ffmpeg held on one processor": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/hour.wav -max_size 262144 -i /dev/shm/m/bed.wav -filter_complex '[1]volume=-3dB[b];[0][b]amix=inputs=2:normalize=0' /dev/shm/m/o.wav",
+"fade: bbsound": "/tmp/bbsound fade /dev/shm/m/hour.wav --in 3 --out 3 -o /dev/shm/m/o.wav",
+"fade: ffmpeg": "ffmpeg -v error -nostdin -y -max_size 1048576 -i /dev/shm/m/hour.wav -af afade=t=in:d=3,afade=t=out:st=3597:d=3 /dev/shm/m/o.wav",
+"fade: ffmpeg 256 KB": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/hour.wav -af afade=t=in:d=3,afade=t=out:st=3597:d=3 /dev/shm/m/o.wav",
+"cut: bbsound": "/tmp/bbsound cut /dev/shm/m/hour.wav --from 300 --to 3300 -o /dev/shm/m/o.wav",
+"cut: ffmpeg copy": "ffmpeg -v error -nostdin -y -max_size 65536 -ss 300 -t 3000 -i /dev/shm/m/hour.wav -c copy /dev/shm/m/o.wav",
+"cut: ffmpeg copy 32 KB": "ffmpeg -v error -nostdin -y -max_size 32768 -ss 300 -t 3000 -i /dev/shm/m/hour.wav -c copy /dev/shm/m/o.wav",
+"join: bbsound": "/tmp/bbsound join /dev/shm/m/h1.wav /dev/shm/m/h2.wav -o /dev/shm/m/o.wav",
+"join: ffmpeg copy": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list64.txt -c copy /dev/shm/m/o.wav",
+"join: ffmpeg copy 32 KB": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list32.txt -c copy /dev/shm/m/o.wav"
+},
+"runs": [
+{
+"name": "volume: bbsound",
+"run": 1,
+"wall": 0.2304,
+"cpu": 0.8951,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 1,
+"wall": 1.0771,
+"cpu": 1.5543,
+"mb": 56.0
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 1,
+"wall": 0.8646,
+"cpu": 1.4949,
+"mb": 53.4
+},
+{
+"name": "mix: bbsound",
+"run": 1,
+"wall": 0.2284,
+"cpu": 0.8943,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 1,
+"wall": 2.4311,
+"cpu": 3.2252,
+"mb": 69.7
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 1,
+"wall": 1.9929,
+"cpu": 1.9923,
+"mb": 70.2
+},
+{
+"name": "fade: bbsound",
+"run": 1,
+"wall": 0.2225,
+"cpu": 0.4406,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 1,
+"wall": 1.0675,
+"cpu": 1.5536,
+"mb": 64.7
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 1,
+"wall": 1.0035,
+"cpu": 1.4249,
+"mb": 56.5
+},
+{
+"name": "cut: bbsound",
+"run": 1,
+"wall": 0.1803,
+"cpu": 0.3575,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 1,
+"wall": 0.5476,
+"cpu": 0.8328,
+"mb": 52.8
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 1,
+"wall": 0.4938,
+"cpu": 0.842,
+"mb": 51.0
+},
+{
+"name": "join: bbsound",
+"run": 1,
+"wall": 0.227,
+"cpu": 0.4504,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 1,
+"wall": 0.61,
+"cpu": 0.8977,
+"mb": 54.2
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 1,
+"wall": 0.8706,
+"cpu": 1.416,
+"mb": 51.7
+},
+{
+"name": "volume: bbsound",
+"run": 2,
+"wall": 0.2426,
+"cpu": 0.9148,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 2,
+"wall": 1.0319,
+"cpu": 1.623,
+"mb": 56.0
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 2,
+"wall": 0.8948,
+"cpu": 1.5531,
+"mb": 53.1
+},
+{
+"name": "mix: bbsound",
+"run": 2,
+"wall": 0.2286,
+"cpu": 0.8946,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 2,
+"wall": 2.3319,
+"cpu": 3.1348,
+"mb": 69.8
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 2,
+"wall": 2.018,
+"cpu": 2.0172,
+"mb": 70.4
+},
+{
+"name": "fade: bbsound",
+"run": 2,
+"wall": 0.212,
+"cpu": 0.4188,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 2,
+"wall": 0.9275,
+"cpu": 1.5181,
+"mb": 61.6
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 2,
+"wall": 1.2556,
+"cpu": 1.8449,
+"mb": 56.4
+},
+{
+"name": "cut: bbsound",
+"run": 2,
+"wall": 0.1895,
+"cpu": 0.3749,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 2,
+"wall": 0.5285,
+"cpu": 0.8112,
+"mb": 52.5
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 2,
+"wall": 0.6651,
+"cpu": 1.1144,
+"mb": 51.0
+},
+{
+"name": "join: bbsound",
+"run": 2,
+"wall": 0.2284,
+"cpu": 0.4523,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 2,
+"wall": 0.6833,
+"cpu": 1.0157,
+"mb": 54.2
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 2,
+"wall": 0.7153,
+"cpu": 1.2191,
+"mb": 52.0
+},
+{
+"name": "volume: bbsound",
+"run": 3,
+"wall": 0.2378,
+"cpu": 0.9218,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 3,
+"wall": 1.1642,
+"cpu": 1.6218,
+"mb": 55.8
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 3,
+"wall": 0.8672,
+"cpu": 1.3496,
+"mb": 53.2
+},
+{
+"name": "mix: bbsound",
+"run": 3,
+"wall": 0.2457,
+"cpu": 0.9654,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 3,
+"wall": 2.6306,
+"cpu": 3.5604,
+"mb": 69.9
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 3,
+"wall": 1.907,
+"cpu": 1.9063,
+"mb": 70.5
+},
+{
+"name": "fade: bbsound",
+"run": 3,
+"wall": 0.2261,
+"cpu": 0.4482,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 3,
+"wall": 1.0012,
+"cpu": 1.5604,
+"mb": 63.8
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 3,
+"wall": 1.0661,
+"cpu": 1.6188,
+"mb": 56.5
+},
+{
+"name": "cut: bbsound",
+"run": 3,
+"wall": 0.1907,
+"cpu": 0.3771,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 3,
+"wall": 0.4312,
+"cpu": 0.678,
+"mb": 52.5
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 3,
+"wall": 0.5832,
+"cpu": 0.9764,
+"mb": 50.9
+},
+{
+"name": "join: bbsound",
+"run": 3,
+"wall": 0.2384,
+"cpu": 0.4721,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 3,
+"wall": 0.7706,
+"cpu": 1.1884,
+"mb": 54.7
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 3,
+"wall": 0.8232,
+"cpu": 1.3753,
+"mb": 51.0
+},
+{
+"name": "volume: bbsound",
+"run": 4,
+"wall": 0.2528,
+"cpu": 0.9836,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 4,
+"wall": 1.3486,
+"cpu": 1.989,
+"mb": 56.3
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 4,
+"wall": 0.974,
+"cpu": 1.6992,
+"mb": 53.1
+},
+{
+"name": "mix: bbsound",
+"run": 4,
+"wall": 0.2306,
+"cpu": 0.9,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 4,
+"wall": 2.3933,
+"cpu": 3.3082,
+"mb": 69.8
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 4,
+"wall": 1.993,
+"cpu": 1.9923,
+"mb": 70.3
+},
+{
+"name": "fade: bbsound",
+"run": 4,
+"wall": 0.225,
+"cpu": 0.4453,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 4,
+"wall": 0.8726,
+"cpu": 1.3522,
+"mb": 64.4
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 4,
+"wall": 1.1713,
+"cpu": 1.7002,
+"mb": 56.3
+},
+{
+"name": "cut: bbsound",
+"run": 4,
+"wall": 0.1927,
+"cpu": 0.3804,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 4,
+"wall": 0.5329,
+"cpu": 0.8104,
+"mb": 52.7
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 4,
+"wall": 0.5331,
+"cpu": 0.9213,
+"mb": 50.9
+},
+{
+"name": "join: bbsound",
+"run": 4,
+"wall": 0.2486,
+"cpu": 0.4928,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 4,
+"wall": 0.7365,
+"cpu": 1.1119,
+"mb": 54.1
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 4,
+"wall": 0.856,
+"cpu": 1.3975,
+"mb": 51.3
+},
+{
+"name": "volume: bbsound",
+"run": 5,
+"wall": 0.2664,
+"cpu": 1.0395,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 5,
+"wall": 1.3322,
+"cpu": 2.0026,
+"mb": 56.3
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 5,
+"wall": 0.9994,
+"cpu": 1.6818,
+"mb": 53.0
+},
+{
+"name": "mix: bbsound",
+"run": 5,
+"wall": 0.2468,
+"cpu": 0.9694,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 5,
+"wall": 2.59,
+"cpu": 3.4055,
+"mb": 70.6
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 5,
+"wall": 2.0086,
+"cpu": 2.0016,
+"mb": 70.1
+},
+{
+"name": "fade: bbsound",
+"run": 5,
+"wall": 0.2259,
+"cpu": 0.445,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 5,
+"wall": 0.8072,
+"cpu": 1.1117,
+"mb": 64.2
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 5,
+"wall": 0.9013,
+"cpu": 1.3091,
+"mb": 56.6
+},
+{
+"name": "cut: bbsound",
+"run": 5,
+"wall": 0.1918,
+"cpu": 0.3799,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 5,
+"wall": 0.4922,
+"cpu": 0.7633,
+"mb": 52.6
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 5,
+"wall": 0.4789,
+"cpu": 0.8209,
+"mb": 50.9
+},
+{
+"name": "join: bbsound",
+"run": 5,
+"wall": 0.2462,
+"cpu": 0.4871,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 5,
+"wall": 0.6062,
+"cpu": 0.8797,
+"mb": 53.9
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 5,
+"wall": 0.8391,
+"cpu": 1.3778,
+"mb": 53.1
+},
+{
+"name": "volume: bbsound",
+"run": 6,
+"wall": 0.2419,
+"cpu": 0.9508,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 6,
+"wall": 1.0409,
+"cpu": 1.566,
+"mb": 56.4
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 6,
+"wall": 0.8885,
+"cpu": 1.5755,
+"mb": 53.4
+},
+{
+"name": "mix: bbsound",
+"run": 6,
+"wall": 0.2374,
+"cpu": 0.9335,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 6,
+"wall": 2.8143,
+"cpu": 3.7895,
+"mb": 70.0
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 6,
+"wall": 1.9843,
+"cpu": 1.9836,
+"mb": 70.1
+},
+{
+"name": "fade: bbsound",
+"run": 6,
+"wall": 0.2101,
+"cpu": 0.4153,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 6,
+"wall": 0.9555,
+"cpu": 1.4434,
+"mb": 65.8
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 6,
+"wall": 1.1503,
+"cpu": 1.6968,
+"mb": 56.4
+},
+{
+"name": "cut: bbsound",
+"run": 6,
+"wall": 0.1671,
+"cpu": 0.3301,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 6,
+"wall": 0.4678,
+"cpu": 0.7278,
+"mb": 52.9
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 6,
+"wall": 0.5999,
+"cpu": 1.0232,
+"mb": 51.0
+},
+{
+"name": "join: bbsound",
+"run": 6,
+"wall": 0.2269,
+"cpu": 0.4503,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 6,
+"wall": 0.6277,
+"cpu": 0.879,
+"mb": 54.2
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 6,
+"wall": 0.5663,
+"cpu": 0.9513,
+"mb": 51.6
+},
+{
+"name": "volume: bbsound",
+"run": 7,
+"wall": 0.2089,
+"cpu": 0.8127,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 7,
+"wall": 0.8073,
+"cpu": 1.311,
+"mb": 56.4
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 7,
+"wall": 0.6115,
+"cpu": 1.0211,
+"mb": 53.1
+},
+{
+"name": "mix: bbsound",
+"run": 7,
+"wall": 0.2028,
+"cpu": 0.792,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 7,
+"wall": 1.647,
+"cpu": 2.1546,
+"mb": 69.9
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 7,
+"wall": 1.9734,
+"cpu": 1.9728,
+"mb": 70.2
+},
+{
+"name": "fade: bbsound",
+"run": 7,
+"wall": 0.1973,
+"cpu": 0.3895,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 7,
+"wall": 0.729,
+"cpu": 0.9934,
+"mb": 64.8
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 7,
+"wall": 0.9026,
+"cpu": 1.369,
+"mb": 56.6
+},
+{
+"name": "cut: bbsound",
+"run": 7,
+"wall": 0.1684,
+"cpu": 0.3332,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 7,
+"wall": 0.5868,
+"cpu": 0.8909,
+"mb": 52.6
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 7,
+"wall": 0.5153,
+"cpu": 0.9053,
+"mb": 51.0
+},
+{
+"name": "join: bbsound",
+"run": 7,
+"wall": 0.2235,
+"cpu": 0.4433,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 7,
+"wall": 0.6371,
+"cpu": 0.9175,
+"mb": 54.0
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 7,
+"wall": 0.5927,
+"cpu": 1.0146,
+"mb": 51.9
+},
+{
+"name": "volume: bbsound",
+"run": 8,
+"wall": 0.2342,
+"cpu": 0.8858,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 8,
+"wall": 1.0872,
+"cpu": 1.6475,
+"mb": 56.5
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 8,
+"wall": 0.8957,
+"cpu": 1.6187,
+"mb": 53.0
+},
+{
+"name": "mix: bbsound",
+"run": 8,
+"wall": 0.239,
+"cpu": 0.929,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 8,
+"wall": 2.6258,
+"cpu": 3.504,
+"mb": 69.8
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 8,
+"wall": 2.009,
+"cpu": 2.0081,
+"mb": 70.3
+},
+{
+"name": "fade: bbsound",
+"run": 8,
+"wall": 0.204,
+"cpu": 0.4042,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 8,
+"wall": 0.9535,
+"cpu": 1.5362,
+"mb": 61.5
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 8,
+"wall": 1.1467,
+"cpu": 1.6841,
+"mb": 56.5
+},
+{
+"name": "cut: bbsound",
+"run": 8,
+"wall": 0.2017,
+"cpu": 0.3984,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 8,
+"wall": 0.5093,
+"cpu": 0.7914,
+"mb": 52.5
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 8,
+"wall": 0.5327,
+"cpu": 0.9175,
+"mb": 50.7
+},
+{
+"name": "join: bbsound",
+"run": 8,
+"wall": 0.1972,
+"cpu": 0.3908,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 8,
+"wall": 0.7808,
+"cpu": 1.1489,
+"mb": 53.7
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 8,
+"wall": 0.6591,
+"cpu": 1.0812,
+"mb": 52.2
+},
+{
+"name": "volume: bbsound",
+"run": 9,
+"wall": 0.216,
+"cpu": 0.837,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 9,
+"wall": 1.0201,
+"cpu": 1.5257,
+"mb": 56.0
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 9,
+"wall": 0.8445,
+"cpu": 1.479,
+"mb": 53.1
+},
+{
+"name": "mix: bbsound",
+"run": 9,
+"wall": 0.2273,
+"cpu": 0.8818,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 9,
+"wall": 2.434,
+"cpu": 3.183,
+"mb": 69.4
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 9,
+"wall": 2.0569,
+"cpu": 2.0562,
+"mb": 70.1
+},
+{
+"name": "fade: bbsound",
+"run": 9,
+"wall": 0.2166,
+"cpu": 0.4282,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 9,
+"wall": 0.9021,
+"cpu": 1.3181,
+"mb": 66.0
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 9,
+"wall": 0.8897,
+"cpu": 1.3539,
+"mb": 56.6
+},
+{
+"name": "cut: bbsound",
+"run": 9,
+"wall": 0.1939,
+"cpu": 0.3839,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 9,
+"wall": 0.5179,
+"cpu": 0.7824,
+"mb": 52.7
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 9,
+"wall": 0.4344,
+"cpu": 0.7707,
+"mb": 51.1
+},
+{
+"name": "join: bbsound",
+"run": 9,
+"wall": 0.2036,
+"cpu": 0.4036,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 9,
+"wall": 0.6906,
+"cpu": 0.9624,
+"mb": 55.3
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 9,
+"wall": 0.6292,
+"cpu": 1.0506,
+"mb": 51.8
+},
+{
+"name": "volume: bbsound",
+"run": 10,
+"wall": 0.2363,
+"cpu": 0.923,
+"mb": 12.8
+},
+{
+"name": "volume: ffmpeg",
+"run": 10,
+"wall": 1.0106,
+"cpu": 1.5258,
+"mb": 56.3
+},
+{
+"name": "volume: ffmpeg fixed point",
+"run": 10,
+"wall": 0.832,
+"cpu": 1.4141,
+"mb": 53.4
+},
+{
+"name": "mix: bbsound",
+"run": 10,
+"wall": 0.2162,
+"cpu": 0.8485,
+"mb": 12.8
+},
+{
+"name": "mix: ffmpeg",
+"run": 10,
+"wall": 2.0173,
+"cpu": 2.5076,
+"mb": 69.7
+},
+{
+"name": "mix: ffmpeg held on one processor",
+"run": 10,
+"wall": 2.0096,
+"cpu": 2.0045,
+"mb": 70.9
+},
+{
+"name": "fade: bbsound",
+"run": 10,
+"wall": 0.2394,
+"cpu": 0.4735,
+"mb": 12.8
+},
+{
+"name": "fade: ffmpeg",
+"run": 10,
+"wall": 0.8225,
+"cpu": 1.2282,
+"mb": 60.5
+},
+{
+"name": "fade: ffmpeg 256 KB",
+"run": 10,
+"wall": 0.889,
+"cpu": 1.3255,
+"mb": 56.7
+},
+{
+"name": "cut: bbsound",
+"run": 10,
+"wall": 0.1642,
+"cpu": 0.3242,
+"mb": 12.8
+},
+{
+"name": "cut: ffmpeg copy",
+"run": 10,
+"wall": 0.4611,
+"cpu": 0.7142,
+"mb": 52.5
+},
+{
+"name": "cut: ffmpeg copy 32 KB",
+"run": 10,
+"wall": 0.5678,
+"cpu": 0.9442,
+"mb": 51.2
+},
+{
+"name": "join: bbsound",
+"run": 10,
+"wall": 0.2079,
+"cpu": 0.4125,
+"mb": 12.8
+},
+{
+"name": "join: ffmpeg copy",
+"run": 10,
+"wall": 0.722,
+"cpu": 1.0432,
+"mb": 54.7
+},
+{
+"name": "join: ffmpeg copy 32 KB",
+"run": 10,
+"wall": 0.8309,
+"cpu": 1.3758,
+"mb": 51.4
+}
+]
+}

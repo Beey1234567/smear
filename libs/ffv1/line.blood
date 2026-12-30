@@ -1,0 +1,89 @@
+/// Puts pieces of work that end in any order back into their order.
+namespace ffv1
+
+/// A finished piece: its bytes and the frames in them, and why the work ends behind it, if it does.
+struct Done { index: u64, frames: u64, bytes: Vec<u8>, why: str }
+
+priv struct Waiting {
+    /// The piece that must be written next.
+    next: u64
+    /// Frames that are written.
+    frames: u64
+    pieces: Vec<Done>
+    /// Buffers to use again.
+    spare: Vec<Vec<u8>>
+    /// Someone is writing. Only one worker does so at a time, and it writes all that is due.
+    busy: bool
+    why: str
+}
+
+/// The piece that must be written now. Nothing when it is not there yet, and then the writer rests.
+priv fn Waiting.due(mut w: Waiting, room: std.sync.Semaphore) -> Option<Done> {
+    if !w.why.is_empty() {
+        // After a failure what still comes in is only dropped.
+        room.release(w.pieces.len())
+        w.pieces.clear()
+    }
+    for i in 0..w.pieces.len() { if w.pieces[i].index == w.next { return (try w.pieces.swap_remove(i)).ok() } }
+    w.busy = false
+    .None
+}
+
+/// What the workers share. `room` limits how many pieces are under way or wait.
+struct Line { waiting: std.sync.Mutex<Waiting>, room: std.sync.Semaphore, over: std.sync.Atomic<bool> }
+
+fn Line.new(room: u64) -> Line {
+    Line {
+        waiting: std.sync.Mutex.new(Waiting { next: 0, frames: 0, pieces: [], spare: [], busy: false, why: "" }),
+        room: std.sync.Semaphore.new(room),
+        over: std.sync.Atomic.new(false),
+    }
+}
+
+/// Waits until there is room for one more piece. False when the work is over.
+fn Line.enter(l: Line) -> bool {
+    l.room.acquire(1)
+    if !l.over.load(.Acquire) { return true }
+    l.room.release(1)
+    false
+}
+
+/// A buffer that was used before, or an empty one.
+fn Line.buffer(l: Line) -> Vec<u8> { l.waiting.with { mut w => w.spare.pop() ?? [] } }
+
+/// Gives back the room of a piece that was not begun.
+fn Line.leave(l: Line) { l.room.release(1) }
+
+/// Takes in a finished piece and writes what is due. The first piece with a reason ends the work, and so does a write
+/// that fails, for which `write` gives the reason; nothing behind it is written.
+fn Line.hand_in(l: Line, move d: Done, write: [u8] -> str) {
+    let mine = l.waiting.with { mut w =>
+        w.pieces.push(move d)
+        let free = !w.busy
+        w.busy = true
+        free
+    }
+    while mine {
+        let due = l.waiting.with { mut w => w.due(l.room) }
+        let .Some(p) = due else { break }
+        let why = if p.bytes.is_empty() { "" } else { write(p.bytes) }
+        let frames = if why.is_empty() { p.frames } else { 0 }
+        if why.is_empty() { why = p.why.clone() }
+        if !why.is_empty() { l.over.store(true, .Release) }
+        let bytes = std.mem.replace(mut p.bytes, [])
+        l.waiting.with { mut w =>
+            w.next += 1
+            w.frames += frames
+            w.why = why.clone()
+            w.spare.push(std.mem.replace(mut bytes, []))
+        }
+        l.room.release(1)
+    }
+}
+
+/// Ends the line: how many frames were written, and why the work ended early.
+fn Line.finish(move l: Line) -> (u64, str) {
+    let Line { waiting, .. } = move l
+    let w = std.sync.Mutex.into_inner(move waiting)
+    (w.frames, w.why.clone())
+}

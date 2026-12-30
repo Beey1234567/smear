@@ -1,0 +1,231 @@
+/// Feeds damaged files to the reader, and random pictures to the writers. Every input depends only on its number, so a failure can be
+/// repeated: `fuzz read SEEDS_DIR FIRST COUNT [SECONDS]` and `fuzz write FIRST COUNT [SECONDS]`. A crash ends the program; so does an
+/// input that takes longer than five seconds, and a picture that comes back wrong or differs with the number of threads.
+namespace webp.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Larger pictures than this are refused here, so that many inputs can be tried. The tool takes more; see tools/hostile.py.
+priv const MOST: u64 = 4194304
+
+/// Damages a copy of a file in one to six places, more often near its beginning, where the headers are.
+priv fn damage(s: Vec<u8>, other: Vec<u8>, mut r: Dice) -> Vec<u8> {
+    let b = s.clone()
+    for _ in 0..1 + r.below(6) {
+        if b.len() < 16 { return b }
+        let place = r.below(10)
+        let at = if place < 2 { r.below(std.num.min(b.len(), 64)) } else if place < 7 { r.below(std.num.min(b.len(), 400)) } else { r.below(b.len()) }
+        if at + 8 >= b.len() { continue }
+        let what = r.below(20)
+        if what < 10 {
+            b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+        } else if what < 13 {
+            b[at] = r.next().to_u8()
+        } else if what < 14 {
+            for i in 0..r.below(8) { b[at + i] = r.next().to_u8() }
+        } else if what < 15 {
+            let v: u8 = if r.below(2) == 0 { 0 } else { 255 }
+            for i in 0..std.num.min(1 + r.below(200), b.len() - at) { b[at + i] = v }
+        } else if what < 16 {
+            b.truncate(at)
+        } else if what < 17 {
+            let tail = b.view_of()[std.num.min(at + 1 + r.below(100), b.len())..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+        } else if what < 18 {
+            let part = b.view_of()[at..std.num.min(at + 1 + r.below(300), b.len())].to_vec()
+            let tail = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            b.push_bytes(part)
+            b.push_bytes(tail)
+        } else {
+            // A piece of another file.
+            let n = std.num.min(r.below(300), std.num.min(b.len() - at, other.len()))
+            let from = r.below(other.len() - n + 1)
+            for i in 0..n { b[at + i] = other[from + i] }
+        }
+    }
+    // Most damage is in what the sizes in the file speak of, so the size of the whole is often made right again.
+    let size = b.len()
+    if size >= 12 && r.below(4) != 0 { std.bytes.store_u32_le_slice(mut b, 4, (size - 8).to_u32()) }
+    b
+}
+
+@overflow(wrap)
+priv fn add_up(d: [u8], from: u64) -> u64 {
+    let sum = from
+    let i: u64 = 0
+    while i + 8 <= d.len() {
+        sum = (sum ^ std.bytes.load_u64_le(d, i)) * 0x9E37_79B9_7F4A_7C15
+        sum ^= sum >> 29
+        i += 8
+    }
+    while i < d.len() {
+        sum = (sum ^ d[i].to_u64()) * 0x9E37_79B9_7F4A_7C15
+        i += 1
+    }
+    sum
+}
+
+/// Decodes all pictures of a file, as RGB too. Returns how many there were and a number made of all their bytes.
+priv fn read(d: [u8]) -> (u64, u64) fails { webp.Bad } {
+    let f = webp.File.parse(d)?
+    let sum: u64 = 0
+    let n: u64 = 0
+    for p in f.pieces {
+        if p.w * p.h > MOST { fail webp.Bad { why: "too large for this test" } }
+        let out = std.bytes.Bytes.new()
+        match webp.decode_piece(d, p)? {
+            .Argb { px } => for v in px { out.push_u32_le(v) }
+            .Lossy { planes, alpha } => webp.to_rgb(planes, alpha, p.w, p.h, 0, p.h, mut out)
+        }
+        sum = add_up(out, sum)
+        n += 1
+    }
+    (n, sum)
+}
+
+/// A picture with some order in it: noise, runs, repeats, slopes, by turns.
+priv fn picture(size: u64, mut r: Dice) -> Vec<u8> {
+    let b: Vec<u8> = []
+    while b.len() < size {
+        let n = std.num.min(1 + r.below(3000), size - b.len())
+        match r.below(6) {
+            0 => { for _ in 0..n { b.push(r.next().to_u8()) } }
+            1 => {
+                let v = r.next().to_u8()
+                for _ in 0..n { b.push(v) }
+            }
+            2 => {
+                let back = 1 + r.below(std.num.min(b.len(), 5000))
+                for _ in 0..n { b.push(if b.len() >= back { b[b.len() - back] } else { 0 }) }
+            }
+            3 => {
+                let step = r.below(7)
+                for i in 0..n { b.push(((i * step) & 255).to_u8()) }
+            }
+            4 => { for _ in 0..n { b.push(if r.below(2) == 0 { 0 } else { 255 }) } }
+            _ => {
+                let v = r.next().to_u8()
+                for _ in 0..n { b.push(v ^ r.below(4).to_u8()) }
+            }
+        }
+    }
+    b
+}
+
+/// Writes a random picture and reads it back. Returns what is wrong, if anything.
+priv fn write_one(mut m: webp.Maker, mut r: Dice) -> Option<str> needs { std.tasks.Tasks } {
+    let most: u64 = if r.below(50) == 0 { 1500 } else { 150 }
+    let format: webp.Format = match r.below(3) { 0 => .Rgb, 1 => .Rgba, _ => .Yuv }
+    let lossless = format != .Yuv && r.below(2) == 0
+    let q = webp.Wish { w: 1 + r.below(most), h: 1 + r.below(most), format, lossless, quality: r.below(101), level: if r.below(2) == 0 { .Fast } else { .Small } }
+    let px = picture(q.size(), mut r)
+    let coded = try {
+        let a = m.code(px, q, 1)?
+        let b = m.code(px, q, 3)?
+        if a.data != b.data || a.clear != b.clear { return .Some("three threads write something else") }
+        let out = std.bytes.Bytes.new()
+        webp.still(mut out, a, q.w, q.h)?
+        out
+    } catch { webp.Bad { why } => return .Some("cannot be written: $why") }
+    let d: [u8] = coded.view_of()
+    try {
+        let f = webp.File.parse(d)?
+        if f.w != q.w || f.h != q.h || f.pieces.len() != 1 { return .Some("the file has another size") }
+        match webp.decode_piece(d, f.pieces[0])? {
+            .Argb { px: got } => {
+                for i in 0..q.w * q.h {
+                    let v = got[i]
+                    let k = i * (if format == .Rgba { 4 } else { 3 })
+                    if (v >> 16).to_u8() != px[k] || (v >> 8).to_u8() != px[k + 1] || v.to_u8() != px[k + 2] || (v >> 24).to_u8() != (if format == .Rgba { px[k + 3] } else { 255 }) { return .Some("pixel $i differs") }
+                }
+            }
+            .Lossy { alpha, .. } => {
+                if format == .Rgba { for i in 0..q.w * q.h { if (if alpha.is_empty() { 255 } else { alpha[i] }) != px[i * 4 + 3] { return .Some("alpha $i differs") } } }
+            }
+        }
+    } catch { webp.Bad { why } => return .Some("cannot be read: $why") }
+    .None
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) } }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        let reading = args.len() >= 4 && args[0] == "read"
+        if !reading && (args.len() < 3 || args[0] != "write") {
+            std.sys.Stdio.eprintln("fuzz read SEEDS_DIR FIRST COUNT [SECONDS] | fuzz write FIRST COUNT [SECONDS]")
+            return 2
+        }
+        let k: u64 = if reading { 2 } else { 1 }
+        let first = std.num.parse_u64(args[k])?
+        let count = std.num.parse_u64(args[k + 1])?
+        let limit = if args.len() > k + 2 { std.num.parse_u64(args[k + 2])? } else { 1_000_000 }
+        let seeds: Vec<Vec<u8>> = []
+        let names: Vec<str> = []
+        if reading {
+            names = [e.name.clone() for e in std.sys.Fs.list(args[1])?]
+            names.sort()
+            for name in names { seeds.push(std.sys.Fs.read(std.path.join(args[1], name))?) }
+        }
+        let m = webp.Maker.new()
+        let began = std.perf.now_ns()
+        let (slowest, whole, refused, pictures) = (0u64, 0u64, 0u64, 0u64)
+        let done: u64 = 0
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let start = std.perf.now_ns()
+            if reading {
+                let s = r.below(seeds.len())
+                let data = damage(seeds[s], seeds[r.below(seeds.len())], mut r)
+                if count == 1 { std.sys.Fs.write("fuzz-input", data.clone())? }
+                match try read(data) {
+                    .Ok((n, _)) => {
+                        whole += 1
+                        pictures += n
+                    }
+                    .Err(webp.Bad { why }) => {
+                        refused += 1
+                        if count == 1 { std.sys.Stdio.eprintln("${names[s]}: $why") }
+                    }
+                }
+            } else {
+                if write_one(mut m, mut r) is .Some(why) {
+                    std.sys.Stdio.eprintln("picture $i: $why")
+                    return 3
+                }
+                whole += 1
+                pictures += 1
+            }
+            let took = std.perf.now_ns() - start
+            slowest = std.num.max(slowest, took)
+            if took > 5_000_000_000 {
+                std.sys.Stdio.eprintln("input $i takes ${took / 1_000_000} ms")
+                return 3
+            }
+            done += 1
+            if (std.perf.now_ns() - began) / 1_000_000_000 >= limit { break }
+        }
+        std.sys.Stdio.eprintln("${args[0]}: inputs $first to ${first + done - 1}: $whole whole, $refused refused, $pictures pictures, slowest ${slowest / 1_000_000} ms, ${(std.perf.now_ns() - began) / 1_000_000_000} s")
+        0
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("the test itself failed")
+            1
+        }
+    }
+}

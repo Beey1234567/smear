@@ -1,0 +1,364 @@
+/// From WAV to an Ogg file on all cores.
+///
+/// The sound is cut into parts of 4.8 s. A part looks at some samples before it, finds out what each of its frames needs, shares
+/// its bytes between them, and codes them. Parts do not know each other: the first frame of each gives its energies without a
+/// prediction, and the last one has no pitch filter, so that the next part knows the state of the decoder's filter.
+///
+/// The output is the same for any number of threads, and each thread holds one part in memory.
+namespace opus
+
+/// Frames in a page and in a part. A packet has at most 1276 bytes, that is six lengths, and a page has room for 255.
+const PAGE_FRAMES: u64 = 40
+const PART: u64 = 240
+/// The decoder's sound is this late: the overlap of two frames.
+const DELAY: u64 = 120
+const SERIAL: u32 = 0x6262_6F70
+
+/// The sound of a WAV file: where it starts, and how many samples each channel has there and at 48 kHz.
+@derive(Copy)
+pub struct Plain { f: loud.Format, at: u64, stored: u64, frames: u64 }
+
+/// The way to 48 kHz, with the filter of the package `resample`.
+pub struct Rise { shape: resample.Shape, filter: resample.Filter<f32> }
+
+pub fn Rise.new(rate: u64) -> Rise {
+    let shape = resample.Shape.new(rate, 48000, resample.PLAIN)
+    let filter = resample.new_filter<f32>(shape, resample.PLAIN)
+    Rise { shape, filter }
+}
+
+pub struct Order { wav: Plain, rise: Option<Rise>, rate: u64, count: u64, out_at: u64, knobs: Knobs }
+
+/// What one thread needs.
+pub struct Coder {
+    raw: std.bytes.Bytes
+    /// Samples of a part with those before it, 16-bit scale: as they are and with stronger high tones; then without what the pitch
+    /// filter gives back.
+    x: [Vec<f32>; 2]
+    e: [Vec<f32>; 2]
+    z: [Vec<f32>; 2]
+    /// The lines of all frames of a part, 800 for each channel, each band of length 1.
+    lines: Vec<f32>
+    looks: Vec<Look>
+    pitch: Pitch
+    m: Room
+    press: Press
+    out: std.bytes.Bytes
+    /// For sound at other rates: a stretch of it, the same at 48 kHz, and what the filter needs.
+    slow: Vec<f32>
+    risen: Vec<f32>
+    room: resample.Room<f32>
+    row: Vec<f32>
+    pub fault: Option<str> = .None
+    pub bytes: u64 = 0
+}
+
+/// The most samples that the filter begins before the place it is asked for.
+const MOST_UP: u64 = 2048
+
+pub fn Coder.new(rise: Option<Rise>) -> Coder {
+    let n = PAST + PART * FRAME + 16
+    let most: u64 = 0
+    let taps: u64 = 0
+    if rise is .Some(r) {
+        let (lo, hi) = r.shape.span(0, n + MOST_UP)
+        most = (hi - lo).to_u64() + (4u64 << r.shape.halvings.len())
+        taps = r.shape.taps
+    }
+    let room = if rise is .Some(r) { resample.new_room<f32>(r.shape, most) } else { resample.Room<f32> { sides: [], middles: [], half: [] } }
+    Coder {
+        slow: Vec.filled(most, 0.0), risen: Vec.filled(if most > 0 { n + MOST_UP } else { 0 }, 0.0), room, row: Vec.filled(taps, 0.0),
+        raw: std.bytes.Bytes.new(), x: [Vec.filled(n, 0.0), Vec.filled(n, 0.0)], e: [Vec.filled(n, 0.0), Vec.filled(n, 0.0)], z: [Vec.filled(n, 0.0), Vec.filled(n, 0.0)],
+        lines: Vec.filled(PART * 2 * LINES, 0.0), looks: Vec.filled(PART, Look {}), pitch: Pitch.new(), m: Room.new(), press: Press.new(), out: std.bytes.Bytes.new(),
+    }
+}
+
+/// Frames of a sound of `n` samples: the last one must still give the decoder its last sample.
+pub fn frames_for(n: u64) -> u64 { (n + DELAY + FRAME - 1) / FRAME }
+
+/// The two header pages.
+pub fn head_pages(t: [u32], channels: u64, rate: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let h = std.bytes.Bytes.new()
+    h.push_str("OpusHead")
+    h.push_byte(1)
+    h.push_byte(channels.to_u8())
+    h.push_u16_le(DELAY.to_u16())
+    h.push_u32_le(rate.to_u32())
+    h.push_u16_le(0)
+    h.push_byte(0)
+    push_page(t, mut out, 2, 0, SERIAL, 0, [h.len().to_u32()], h.view_of())
+    h.clear()
+    h.push_str("OpusTags")
+    h.push_u32_le(6)
+    h.push_str("bbopus")
+    h.push_u32_le(0)
+    push_page(t, mut out, 0, 0, SERIAL, 1, [h.len().to_u32()], h.view_of())
+    out
+}
+
+/// Reads `len` samples of all channels from `from` on into `c.raw`.
+priv fn Coder.read(mut c: Coder, wav: Plain, input: std.os.Fd, from: u64, len: u64) -> bool needs { std.sys.Fs } {
+    let step = wav.f.frame()
+    c.raw.clear()
+    try { read_more(input, wav.at + from * step, len * step, mut c.raw)? } catch { std.sys.IoError { .. } => return false }
+    c.raw.len() == len * step
+}
+
+/// Sample `i` of channel `ch` in `c.raw`, 16-bit scale. More than four times full scale is cut off.
+@inline(always)
+priv fn Coder.raw_sample(c: Coder, f: loud.Format, i: u64, ch: u64) -> f32 {
+    std.f32.min(std.f32.max(loud.sample(f.kind, c.raw, i * f.frame() + ch * f.kind.bytes()), -4.0), 4.0) * 32768.0
+}
+
+/// Reads the samples of part `k` and those before it into x[..][0..PAST + n]. What is outside of the sound is silent.
+priv fn Coder.load(mut c: Coder, j: Order, input: std.os.Fd, k: u64, n: u64) -> bool needs { std.sys.Fs } {
+    let first = k * PART * FRAME
+    let skip: u64 = if first >= PAST { 0 } else { PAST - first }
+    let from = first + skip - PAST
+    let end = std.num.min(first + n, j.wav.frames)
+    let have = if end > from { end - from } else { 0 }
+    for ch in 0..j.wav.f.channels {
+        std.slice.fill(mut c.x[ch].items.slice_mut(0, skip), 0.0)
+        std.slice.fill(mut c.x[ch].items.slice_mut(skip + have, PAST + n), 0.0)
+    }
+    if have == 0 { return true }
+    let .Some(r) = j.rise else {
+        if !c.read(j.wav, input, from, have) { return false }
+        for ch in 0..j.wav.f.channels { for i in 0..have { c.x[ch][skip + i] = c.raw_sample(j.wav.f, i, ch) } }
+        return true
+    }
+    // A filter that is stored row by row begins at a multiple of its period, which is 2048 at most then.
+    let early = if r.shape.exact { from % r.shape.up } else { 0 }
+    let (lo, hi) = r.shape.span(from - early, have + early)
+    let a: u64 = if lo > 0 { std.num.min(lo.to_u64(), j.wav.stored) } else { 0 }
+    let b = std.num.min(std.num.max(hi, 0).to_u64(), j.wav.stored)
+    let len = (hi - lo).to_u64()
+    if !c.read(j.wav, input, a, b - a) { return false }
+    let gap = (a.to_i64() - lo).to_u64()
+    for ch in 0..j.wav.f.channels {
+        std.slice.fill(mut c.slow.items.slice_mut(0, len), 0.0)
+        for i in 0..b - a { c.slow[gap + i] = c.raw_sample(j.wav.f, i, ch) }
+        resample.run<f32, resample.F8>(r.shape, r.filter, from - early, mut c.slow.items.slice_mut(0, len), mut c.risen.items.slice_mut(0, have + early), mut c.room, mut c.row)
+        for i in 0..have { c.x[ch][skip + i] = c.risen[early + i] }
+    }
+    true
+}
+
+/// Finds out everything about the `count` frames of a part.
+@overflow(wrap)
+priv fn Coder.look(mut c: Coder, t: Turns, channels: u64, count: u64, k: Knobs) {
+    let n = PAST + count * FRAME
+    for ch in 0..channels {
+        let last: f32 = 0.0
+        for i in 0..n {
+            let v = c.x[ch][i]
+            c.e[ch][i] = v - 0.8500061035 * last
+            last = v
+        }
+        for i in 0..PAST { c.z[ch][i] = c.e[ch][i] }
+    }
+    let before = Comb {}
+    for f in 0..count {
+        let at = PAST + f * FRAME
+        let l = Look {}
+        l.silent = true
+        for ch in 0..channels { for i in at - SHORT..at + FRAME { if c.e[ch][i].abs() > 0.25 { l.silent = false } } }
+        let now = Comb { lag: before.lag }
+        if !l.silent && f + 1 < count && k.pitch > 0.0 {
+            let (lag, g) = c.pitch.find(c.e, channels, at, before)
+            let gain = 0.7 * g * k.pitch
+            let least: f32 = 0.2
+            let d = if lag > before.lag { lag - before.lag } else { before.lag - lag }
+            if 10 * d > lag { least += 0.2 }
+            if before.gain > 0.4 { least -= 0.1 }
+            if before.gain > 0.55 { least -= 0.1 }
+            if gain >= std.f32.max(least, 0.2) {
+                if (gain - before.gain).abs() < 0.1 { gain = before.gain }
+                let q = std.f32.min(std.f32.max(std.f32.floor(0.5 + gain * 10.6666667) - 1.0, 0.0), 7.0)
+                now = Comb { lag, gain: 0.09375 * (q + 1.0), kind: 0 }
+            }
+        }
+        l.comb = now
+        for ch in 0..channels { unfilter(c.e[ch], mut c.z[ch], at, before, now, t.power) }
+        before = now
+        if !l.silent {
+            for ch in 0..channels { l.attack = std.f32.max(l.attack, attack_of(c.z[ch], at - SHORT)) }
+            l.short = l.attack > k.attack
+        }
+        for ch in 0..channels {
+            let to = (2 * f + ch) * LINES
+            forward(t, mut c.m, c.z[ch], at - SHORT, l.short, mut c.lines, to)
+            for b in 0..BANDS {
+                let from = to + (BAND_EDGES[b] << 3)
+                let size = (BAND_EDGES[b + 1] - BAND_EDGES[b]) << 3
+                let a = std.f32.sqrt(0.000000000000000000000000001 + dot(c.lines, from, c.lines, from, size))
+                l.loud[BANDS * ch + b] = a
+                l.energy[BANDS * ch + b] = log2(a) - MEANS[b]
+                let g = 1.0 / a
+                for i in from..from + size { c.lines[i] = c.lines[i] * g }
+            }
+        }
+        c.looks[f] = l
+    }
+}
+
+@inline
+fn log2(x: f32) -> f32 { (std.f64.ln(x.to_f64()) * 1.4426950408889634).to_f32() }
+
+/// Takes from e[at..at + 960] what the decoder's pitch filter will add; the settings change over the first 120 samples.
+@inline(never)
+@overflow(wrap)
+priv fn unfilter(e: [f32], mut z: [f32], at: u64, a: Comb, b: Comb, power: [f32]) {
+    let la = std.num.max(a.lag, 15)
+    let lb = std.num.max(b.lag, 15)
+    let a0 = a.gain * COMB[3 * a.kind]
+    let a1 = a.gain * COMB[3 * a.kind + 1]
+    let a2 = a.gain * COMB[3 * a.kind + 2]
+    let b0 = b.gain * COMB[3 * b.kind]
+    let b1 = b.gain * COMB[3 * b.kind + 1]
+    let b2 = b.gain * COMB[3 * b.kind + 2]
+    if a.gain == 0.0 && b.gain == 0.0 {
+        for i in at..at + FRAME { z[i] = e[i] }
+        return
+    }
+    for i in 0..SHORT {
+        let f = power[i]
+        let p = at + i - la
+        let q = at + i - lb
+        z[at + i] = e[at + i] - (1.0 - f) * (a0 * e[p] + a1 * (e[p - 1] + e[p + 1]) + a2 * (e[p - 2] + e[p + 2]))
+            - f * (b0 * e[q] + b1 * (e[q - 1] + e[q + 1]) + b2 * (e[q - 2] + e[q + 2]))
+    }
+    for i in at + SHORT..at + FRAME {
+        let q = i - lb
+        z[i] = e[i] - b0 * e[q] - b1 * (e[q - 1] + e[q + 1]) - b2 * (e[q - 2] + e[q + 2])
+    }
+}
+
+/// How much a frame needs, 1 being usual: more for attacks, and for tones, which hide less noise.
+@overflow(wrap)
+priv fn wish_of(l: Look, x: [f32], from: u64, channels: u64, k: Knobs) -> f32 {
+    let w = k.base + k.pitch_bonus * l.comb.gain
+    if l.short { return w + k.short_bonus * std.f32.min(l.attack / 100.0 + 0.5, 1.5) }
+    let tone: f32 = 0.0
+    let weight: f32 = 0.0
+    for ch in 0..channels {
+        for b in 0..18u64 {
+            let at = from + LINES * ch + (BAND_EDGES[b] << 3)
+            let n = (BAND_EDGES[b + 1] - BAND_EDGES[b]) << 3
+            let m = std.f32.sqrt(n.to_f32())
+            // From nothing at the quietest sound, a line of 1/22 as noise of one step of 16 bit has it, to 1 at 12 dB above it.
+            let depth = log2(l.loud[BANDS * ch + b] / m) + 4.46
+            // The sum of the sizes of the lines is 0.8 times the root of their number for noise, and small for a few tones.
+            let sum: f32 = 0.0
+            for i in at..at + n { sum += x[i].abs() }
+            tone += m * std.f32.min(std.f32.max(depth * 0.5, 0.0), 1.0) * std.f32.min(std.f32.max(0.78 - sum / m, 0.0) * 2.5, 1.0)
+            weight += m
+        }
+        for b in 18..BANDS { weight += std.f32.sqrt((8 * width(b)).to_f32()) }
+    }
+    // Normalising each band hides very narrow tones when other bands contain only
+    // quantisation noise. Compare the strongest band with the mean in log amplitude.
+    if k.peak_bonus > 0.0 {
+        let contrast: f32 = 0.0
+        for ch in 0..channels {
+            let peak: f32 = 0.0
+            let sum: f32 = 0.0
+            for i in 0..BANDS {
+                let level = std.f32.max(l.energy[BANDS * ch + i] + MEANS[i], 0.0)
+                peak = std.f32.max(peak, level)
+                sum += level
+            }
+            contrast += peak - sum / BANDS.to_f32()
+        }
+        // Between 36 and 60 dB of contrast, ramp up to the full bonus.
+        w += k.peak_bonus * std.f32.min(1.0, std.f32.max(0.0, (contrast / channels.to_f32() - 6.0) * 0.25))
+    }
+    w + k.tone_bonus * tone / weight
+}
+
+/// Decides how many bytes each frame gets.
+@overflow(wrap)
+priv fn Coder.share(mut c: Coder, rate: u64, channels: u64, count: u64, k: Knobs) {
+    let mean = rate.to_f32() / 400.0
+    // What rounding leaves goes on to the next frame.
+    let over: f32 = 0.0
+    for f in 0..count {
+        let l = c.looks[f]
+        if l.silent {
+            l.bytes = 2
+        } else {
+            l.wish = wish_of(l, c.lines, 2 * f * LINES, channels, k)
+            let x = std.f32.min(std.f32.max(mean * l.wish + over, 20.0), 1275.0)
+            l.bytes = x.to_u64()
+            over = std.f32.min(std.f32.max(mean * l.wish + over - l.bytes.to_f32(), -200.0), 200.0)
+        }
+        c.looks[f] = l
+    }
+}
+
+/// Codes part `k` into `c.out` as whole pages.
+priv fn Coder.part(mut c: Coder, j: Order, t: Turns, sums: [u32], input: std.os.Fd, k: u64) needs { std.sys.Fs } fails { Bad } {
+    let first = k * PART
+    let count = std.num.min(PART, j.count - first)
+    let channels = j.wav.f.channels
+    c.out.clear()
+    if !c.load(j, input, k, count * FRAME) { fail Bad { why: "cannot read the input" } }
+    c.look(t, channels, count, j.knobs)
+    c.share(j.rate, channels, count, j.knobs)
+    c.press.start()
+    let body = std.bytes.Bytes.new()
+    let lengths: Vec<u32> = []
+    let toc: u8 = if channels == 2 { 0xFC } else { 0xF8 }
+    for f in 0..count {
+        let l = c.looks[f]
+        for ch in 0..channels {
+            let from = (2 * f + ch) * LINES
+            for i in 0..LINES { c.press.s.x[RIGHT * ch + i] = c.lines[from + i] }
+        }
+        let w = c.press.frame(t, l, l.bytes, channels == 2, f == 0, j.knobs)
+        if w.over { fail Bad { why: "frame ${first + f} does not fit into ${l.bytes} bytes" } }
+        body.push_byte(toc)
+        body.push_bytes(w.bytes())
+        lengths.push((l.bytes + 1).to_u32())
+        c.bytes += l.bytes + 1
+        let done = first + f + 1
+        if lengths.len() == PAGE_FRAMES || f + 1 == count {
+            let last = done == j.count
+            let granule = if last { j.wav.frames + DELAY } else { done * FRAME }
+            push_page(sums, mut c.out, if last { 4 } else { 0 }, granule, SERIAL, (2 + (done - 1) / PAGE_FRAMES).to_u32(), lengths, body)
+            body.clear()
+            lengths.clear()
+        }
+    }
+}
+
+/// Encodes everything; returns the number of bytes in the packets.
+pub fn encode(j: Order, t: Turns, input: std.os.Fd, output: std.os.Fd, mut coders: Vec<Coder>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let sums = checksum_tables()
+    let next = std.sync.Atomic.new(0u64)
+    let parts = (j.count + PART - 1) / PART
+    // Where the next part starts in the file goes from thread to thread in the order of the parts.
+    let places = std.Vec.new_linear<std.sync.Channel<u64>>()
+    for _ in 0..coders.len() + 1 { places.push_linear(std.sync.Channel.unbounded()) }
+    let _ = places[0].send(j.out_at)
+    std.tasks.par_for_chunks_mut(mut coders, 1) { _, c =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= parts { break }
+            if c[0].fault is .None { try { c[0].part(j, t, sums, input, k)? } catch { Bad { why } => { c[0].fault = .Some(why) } } }
+            let at = places[k % places.len()].recv() catch { _ => break }
+            let _ = places[(k + 1) % places.len()].send(at + c[0].out.len())
+            if c[0].fault is .None && !write_all_at(output, at, c[0].out.view_of()) { c[0].fault = .Some("cannot write the output") }
+        }
+    }
+    std.Vec.drain_with(move places) { move c => std.sync.Channel.release(move c) }
+    let sum: u64 = 0
+    let fault: Option<str> = .None
+    for c in coders {
+        if c.fault is .Some(why) { fault = .Some(why.clone()) }
+        sum += c.bytes
+    }
+    if fault is .Some(why) { fail Bad { why: why.clone() } }
+    sum
+}

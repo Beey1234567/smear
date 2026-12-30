@@ -1,0 +1,214 @@
+/// Feeds damaged movies to the whole tool. Every input and what is asked for depend only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT [SECONDS]`. A crash ends the program; so does an input that takes longer than five seconds, that gives other bytes
+/// with three threads than with one, that leaves half a file behind, or whose new file cannot be read or is larger than was allowed.
+namespace convert.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Places in the headers: where boxes begin.
+    heads: Vec<u64>
+    /// Where pieces of media data begin.
+    units: Vec<u64>
+}
+
+/// Finds the boxes, by the letters that are known, and the units of the media data, by the lengths in front of them as far as they lead.
+priv fn find_places(d: [u8], mut heads: Vec<u64>, mut units: Vec<u64>) {
+    let i: u64 = 0
+    while i + 8 < d.len() {
+        let kind = std.bytes.load_u32_be(d, i)
+        if kind == mp4.tag("mdat") {
+            let at = i + 4
+            while at + 5 < d.len() {
+                let n: u64 = std.bytes.load_u32_be(d, at).to_u64()
+                if n == 0 || n > d.len() - at - 4 { break }
+                units.push(at + 4)
+                at += 4 + n
+            }
+            i = std.num.max(at, i + 1)
+            continue
+        }
+        for name in ["moov", "mvhd", "trak", "tkhd", "elst", "mdhd", "hdlr", "stsd", "avc1", "avcC", "colr", "pasp", "mp4a", "esds", "stts", "ctts", "stss", "stsc", "stsz", "stco", "moof", "tfhd", "tfdt", "trun", "trex"] {
+            if kind == mp4.tag(name) { heads.push(i - std.num.min(i, 4)) }
+        }
+        i += 1
+    }
+    if heads.is_empty() { heads.push(0) }
+    if units.is_empty() { units.push(0) }
+}
+
+/// Damages a copy of the seed in one to four places, most often in one.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(1 + r.below(4)) {
+        if b.len() < 32 { return b }
+        let place = r.below(10)
+        let at = if place < 6 { s.heads[r.below(s.heads.len())] + r.below(48) } else if place < 9 { s.units[r.below(s.units.len())] + r.below(16) } else { r.below(b.len()) }
+        if at + 8 >= b.len() { continue }
+        let what = r.below(20)
+        if what < 7 {
+            b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+        } else if what < 10 {
+            b[at] = r.next().to_u8()
+        } else if what < 14 {
+            // Numbers of 32 bits that are likely to hurt.
+            let v: u32 = match r.below(8) { 0 => 0, 1 => 1, 2 => 0xFFFF_FFFF, 3 => 0x7FFF_FFFF, 4 => 0x8000_0000, 5 => 0x0001_0000, 6 => r.next().to_u32(), _ => r.below(100_000).to_u32() }
+            std.bytes.store_u32_be_slice(mut b, at, v)
+        } else if what < 15 {
+            let v: u8 = if r.below(2) == 0 { 0 } else { 255 }
+            for i in 0..std.num.min(1 + r.below(64), b.len() - at) { b[at + i] = v }
+        } else if what < 16 {
+            b.truncate(at)
+        } else if what < 18 {
+            let to = std.num.min(at + 1 + r.below(64), b.len())
+            let tail = b.view_of()[to..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+        } else {
+            let from = r.below(b.len())
+            let n = std.num.min(r.below(200), std.num.min(b.len() - at, b.len() - from))
+            let part = b.view_of()[from..from + n].to_vec()
+            for i in 0..n { b[at + i] = part[i] }
+        }
+    }
+    b
+}
+
+/// What is asked for.
+@derive(Copy)
+priv struct Wanted { width: u64, height: u64, from: u64, to: Option<u64>, silent: bool, sound: Option<u64>, most: Option<u64>, bitrate: Option<u64>, exact: bool, final: bool }
+
+priv fn Wanted.roll(mut r: Dice) -> Wanted {
+    let cut = r.below(4) == 0
+    let from = if cut { r.below(700_000_000) } else { 0 }
+    let kind = r.below(8)
+    Wanted {
+        width: 16 + 2 * r.below(100), height: 16 + 2 * r.below(100), from, to: if cut && r.below(2) == 0 { .Some(from + 1 + r.below(2_000_000_000)) } else { .None },
+        silent: r.below(6) == 0, sound: if r.below(5) == 0 { .Some(64000) } else { .None }, most: if kind == 0 { .Some(5000 + r.below(100_000)) } else { .None },
+        bitrate: if kind == 1 { .Some(20_000 + r.below(500_000)) } else { .None }, exact: r.below(3) == 0, final: r.below(4) == 0,
+    }
+}
+
+/// What came out: the new file, or why there is none, or what must not happen.
+@derive(Eq)
+priv struct Outcome { file: Vec<u8> = [], why: str = "", fault: str = "" }
+
+priv fn attempt(d: Vec<u8>, q: Wanted, threads: u64) -> Outcome needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = Outcome {}
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in", d)?
+        let r = try convert_one(d, q, threads)
+        if r is .Err(convert.Bad { why }) { out.why = why.clone() }
+        if std.sys.Fs.exists("out.part")? { out.fault = "half a file is left" }
+        if r is .Ok(_) {
+            out.file = std.sys.Fs.read("out")?
+            let fd = std.sys.Fs.open("out", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let m: Option<mp4.Movie> = try mp4.Movie.read(fd)
+            if m is .Some(x) { if x.incomplete || x.tracks.is_empty() || mp4.count(x, 0) == 0 { out.fault = "the new file is incomplete" } } else { out.fault = "the new file cannot be read" }
+            if q.most is .Some(n) { if out.file.len() > n { out.fault = "the new file has ${out.file.len()} bytes instead of $n" } }
+        } else if std.sys.Fs.exists("out")? {
+            out.fault = "there is a file although it was refused"
+        }
+    }
+    out
+}
+
+priv fn convert_one(d: [u8], q: Wanted, threads: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { convert.Bad } {
+    let fd = std.sys.Fs.open("in", .Read) catch { e => fail convert.told(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let movie = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail convert.Bad { why }
+        std.sys.IoError { kind, path } => fail convert.told(std.sys.IoError { kind, path })
+    }
+    let x = convert.Input.of(move movie, convert.Window { from: q.from, to: q.to }, q.silent)?
+    if q.sound is .Some(b) { convert.make_smaller(mut x, d, b, threads)? }
+    let j = convert.Job { width: q.width, height: q.height, across: x.picture.across, down: x.picture.down, quality: 40, bitrate: q.bitrate, most: q.most, exact: q.exact, final: q.final, threads }
+    let _ = convert.make(d, x, j, "out")?
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) } }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT [SECONDS]")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let limit = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 1_000_000 }
+        let seeds: Vec<Seed> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let (heads, units): (Vec<u64>, Vec<u64>) = ([], [])
+            find_places(bytes, mut heads, mut units)
+            seeds.push(Seed { name: name.clone(), bytes: move bytes, heads: move heads, units: move units })
+        }
+        let began = std.perf.now_ns()
+        let (slowest, slow_one): (u64, u64) = (0, 0)
+        let (made, refused): (u64, u64) = (0, 0)
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s: view Seed = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            let q = Wanted.roll(mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input.mp4", data)? }
+            let start = std.perf.now_ns()
+            let one = attempt(data, q, 1)?
+            let took = std.perf.now_ns() - start
+            if took > 5_000_000_000 {
+                // The machine itself can stand still for some seconds, so only an input that is slow again counts.
+                let again = std.perf.now_ns()
+                let _ = attempt(data, q, 1)?
+                std.sys.Stdio.eprintln("input $i from ${s.name} took ${took / 1_000_000} ms, and once more ${(std.perf.now_ns() - again) / 1_000_000} ms")
+                took = std.perf.now_ns() - again
+            }
+            if took > slowest {
+                slowest = took
+                slow_one = i
+            }
+            let fault = one.fault.clone()
+            if took > 5_000_000_000 { fault = "it takes ${took / 1_000_000} ms" }
+            if fault == "" && (i % 4 == 0 || count == 1) {
+                let many = attempt(data, q, 3)?
+                if !(many == one) { fault = "one thread: ${one.file.len()} bytes (${one.why}), three: ${many.file.len()} (${many.why})" }
+            }
+            if count == 1 { std.sys.Stdio.eprintln("${s.name}, ${q.width}x${q.height}: ${one.file.len()} bytes ${one.why} in ${took / 1_000_000} ms") }
+            if fault != "" {
+                std.sys.Stdio.eprintln("input $i from ${s.name}: $fault")
+                return 3
+            }
+            if one.why == "" { made += 1 } else { refused += 1 }
+            let over = (std.perf.now_ns() - began) / 1_000_000_000 >= limit
+            if (i + 1) % 1000 == 0 || i + 1 == first + count || over {
+                std.sys.Stdio.write_out("${i + 1 - first} inputs from $first on: new files $made, refused $refused, slowest ${slowest / 1_000_000} ms (input $slow_one)\n")?
+            }
+            if over { return 0 }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

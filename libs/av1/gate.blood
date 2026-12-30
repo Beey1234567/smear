@@ -1,0 +1,31 @@
+/// Who may work. There are more threads than processors, because many of them wait for each other. The first pass of a frame should never wait
+/// for a processor: the next frame needs its probabilities, so that the first passes are one long chain that decides how long everything
+/// takes. So only as many threads work on second passes at once as processors are left.
+namespace av1
+
+pub struct Gate {
+    /// Permits for second passes, and one more that is there while no first pass runs.
+    priv places: std.sync.Semaphore
+    priv last: std.sync.Semaphore
+    /// How many first passes run.
+    priv first: std.sync.Atomic<u64>
+}
+
+pub fn Gate.new(processors: u64) -> Gate {
+    let n = if processors < 2 { 1 } else { processors - 1 }
+    Gate { places: std.sync.Semaphore.new(n), last: std.sync.Semaphore.new(1), first: std.sync.Atomic.new(0u64) }
+}
+
+pub fn Gate.begin_first(g: Gate) { let _ = g.first.fetch_add(1, .Relaxed) }
+
+pub fn Gate.end_first(g: Gate) { let _ = g.first.fetch_sub(1, .Relaxed) }
+
+/// Waits until this thread may work on a second pass. Returns which permit it got, for [[Gate.leave]].
+pub fn Gate.enter(g: Gate) -> bool {
+    if g.places.try_acquire_one() { return false }
+    if g.first.load(.Relaxed) == 0 && g.last.try_acquire_one() { return true }
+    g.places.acquire(1)
+    false
+}
+
+pub fn Gate.leave(g: Gate, last: bool) { if last { g.last.release(1) } else { g.places.release(1) } }

@@ -1,0 +1,16 @@
+# Jobs that go to ffmpeg by the rules, for SMEAR_USE=ours: compare.py --ours.
+-y -i a.mp4 -c:v libx264 -preset ultrafast -qp 24 -c:a copy o.mp4
+-y -i a.mp4 -c:v libx264 -preset ultrafast -qp 24 -an o.mp4
+-y -i wide.mp4 -vf scale=640:360 -c:v libx264 -preset ultrafast -qp 24 -an o.mp4
+-y -i b.mp4 -c:v libx264 -preset ultrafast -qp 28 -c:a copy -movflags +faststart o.mp4
+-y -i vfr.mp4 -c:v libx264 -preset ultrafast -qp 24 o.mp4
+-y -i s16.wav o.mp3
+-y -i s16.wav -b:a 192k o.mp3
+-y -i mono.wav -b:a 128k o.mp3
+-y -i a.flac -b:a 320k o.mp3
+-y -i a.mp4 -vn -b:a 192k o.mp3
+-y -i vbr.mp3 -b:a 128k o.mp3
+-y -i s16.wav -b:a 96k o.opus
+-y -i s24.wav -b:a 128k o.opus
+-y -i s16.wav -b:a 160k o.m4a
+-y -i p.png -q:v 80 o.webp

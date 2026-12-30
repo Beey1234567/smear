@@ -1,0 +1,124 @@
+/// Hostile input for the functions of the package: fuzz SEED SECONDS. A trap or a wrong result ends it with an error.
+///
+/// Every round makes a scaler for random sizes, formats and filters, extreme ones included, scales random samples in one
+/// go and in random bands and pieces, and wants the same bytes; asks with wrong sizes and steps, and wants a refusal; and
+/// reads damaged Y4M headers.
+namespace scale.fuzz
+
+@derive(Copy)
+priv struct Dice { v: u64 }
+
+priv fn Dice.next(mut d: Dice, n: u64) -> u64 {
+    d.v = d.v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.v >> 33) % n
+}
+
+/// A side: mostly small, sometimes at a limit or very large.
+priv fn Dice.side(mut d: Dice) -> u64 {
+    match d.next(16) {
+        0 => 1
+        1 => 1 + d.next(4)
+        2 => [16u64, 31, 32, 33, 63, 64, 65, 128][d.next(8)]
+        3 => 1 + d.next(3000)
+        4 => [65535u64, 65534, 40000, 4096][d.next(4)]
+        _ => 1 + d.next(200)
+    }
+}
+
+priv fn fill(mut d: Dice, n: u64) -> Vec<u8> {
+    let r: Vec<u8> = Vec.with_capacity(n)
+    let kind = d.next(4)
+    for i in 0..n { r.push(if kind == 0 { d.next(256).to_u8() } else if kind == 1 { 255 } else if kind == 2 { (i * 7).to_u8() } else { if d.next(2) == 0 { 0 } else { 255 } }) }
+    move r
+}
+
+priv const HEADERS: [str; 6] = [
+    "YUV4MPEG2 W1920 H1080 F30000:1001 Ip A1:1 C420mpeg2 XYSCSS=420MPEG2", "YUV4MPEG2 W64 H64 F25:1 Ip A0:0 C422p10", "YUV4MPEG2 W3 H5 Cmono XCOLORRANGE=FULL",
+    "FRAME", "FRAME Xhello", "YUV4MPEG2 W65535 H65535 F1:1 I? A1000000:1000000 C444p10",
+]
+
+priv fn header(mut d: Dice) -> u64 {
+    let b = std.bytes.of_str(HEADERS[d.next(6)])
+    for _ in 0..d.next(4) {
+        match d.next(4) {
+            0 => if b.len() > 0 { b[d.next(b.len())] = d.next(256).to_u8() }
+            1 => b.truncate(d.next(b.len() + 1))
+            2 => { for _ in 0..d.next(30) { b.push(48 + d.next(10).to_u8()) } }
+            _ => { for _ in 0..d.next(2000) { b.push([32u8, 65, 58, 10, 87][d.next(5)]) } }
+        }
+    }
+    let _ = scale.frame_line(b) ?? .None
+    try {
+        let a = scale.Header.parse(b)?
+        a.line(1 + d.next(65535), 1 + d.next(65535)).len()
+    } catch { scale.Bad { .. } => 0 }
+}
+
+/// Returns 1 if the picture was scaled, 0 if the sizes were refused.
+priv fn picture(mut d: Dice) -> u64 {
+    let f = scale.FORMATS[d.next(9)]
+    let (a, b) = ((d.side(), d.side()), (d.side(), d.side()))
+    // The work of a round is limited, not the sides.
+    if a.0 * a.1 > 400000 || b.0 * b.1 > 400000 || a.0 * b.1 > 3000000 || b.0 * a.1 > 3000000 { return 0 }
+    let filter = [scale.Filter.Bilinear, .Bicubic, .Lanczos][d.next(3)]
+    let place = [scale.Place.Left, .Centre, .TopLeft][d.next(3)]
+    let s = scale.Scaler.new(f, a, b, filter, place) catch { scale.Bad { .. } => return 0 }
+    if s.desk_bytes() > 268435456 { return 0 }
+    let src = fill(mut d, s.bytes_in())
+    let desk = s.desk()
+    let whole: Vec<u8> = Vec.filled(s.bytes_out(), 1)
+    let done: Result<(), scale.Bad> = try s.picture(src, mut whole, mut desk)
+    assert done is .Ok(_)
+    let again: Vec<u8> = Vec.filled(s.bytes_out(), 2)
+    for i in 0..s.planes() {
+        let (p, q, k) = (s.plane_in(i), s.plane_out(i), s.kind(i))
+        let fresh = d.next(2) == 0
+        desk.works[k].next = 0
+        let y: u64 = 0
+        while y < q.h {
+            let end = std.num.min(y + 1 + d.next(q.h), q.h)
+            let r: Result<(), scale.Bad> = if fresh {
+                try s.plans[k].band(src.view_of()[p.at..p.at + p.row * p.h], p.row, y, end, mut again.slice_mut(q.at + y * q.row, q.at + end * q.row), q.row, mut desk.works[k])
+            } else {
+                let (first, last) = s.plans[k].needs_more(desk.works[k], y, end)
+                try s.plans[k].more(src.view_of()[p.at + first * p.row..p.at + last * p.row], first, p.row, y, end, mut again.slice_mut(q.at + y * q.row, q.at + end * q.row), q.row, mut desk.works[k])
+            }
+            assert r is .Ok(_)
+            y = end
+        }
+    }
+    assert again == whole
+    // Wrong sizes are refused, not used.
+    let p = s.plane_in(0)
+    let q = s.plane_out(0)
+    let short: Result<(), scale.Bad> = try s.picture(src.view_of()[0..src.len() - 1], mut whole, mut desk)
+    assert short is .Err(_)
+    let step = [0u64, p.row - 1, p.row + 1 + d.next(9), 18446744073709551615, 9223372036854775808][d.next(5)]
+    let _ = try s.plans[0].band(src.view_of()[0..p.row * p.h], step, d.next(q.h + 2), d.next(q.h + 2), mut again.slice_mut(0, d.next(again.len() + 1)), q.row, mut desk.works[0])
+    let _ = try s.plans[0].band(src.view_of()[0..d.next(src.len())], p.row, 0, q.h, mut again.slice_mut(0, q.row * q.h), step, mut desk.works[0])
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() != 2 {
+            std.sys.Stdio.eprintln("fuzz SEED SECONDS")
+            return 2
+        }
+        let d = Dice { v: std.num.parse_u64(a[0]) ?? 1 }
+        let end = std.perf.now_ns() + (std.num.parse_u64(a[1]) ?? 1) * 1000000000
+        let (rounds, scaled, headers): (u64, u64, u64) = (0, 0, 0)
+        while std.perf.now_ns() < end {
+            let before = d.v
+            let t = std.perf.now_ns()
+            scaled += picture(mut d)
+            for _ in 0..20 { if header(mut d) > 0 { headers += 1 } }
+            rounds += 1
+            let t = std.perf.now_ns() - t
+            if t > 5000000000 { std.sys.Stdio.eprintln("SLOW: ${t / 1000000} ms for state $before") }
+        }
+        std.sys.Stdio.eprintln("seed ${a[0]}: $rounds rounds, $scaled pictures scaled and compared, ${rounds * 20} headers, $headers of them good")
+        0
+    }
+}

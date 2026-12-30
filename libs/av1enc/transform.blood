@@ -1,0 +1,524 @@
+/// From differences to levels and back (7.13 and the way there), for blocks of 4 to 64 samples on each side.
+///
+/// Coefficients lie by columns: the horizontal frequency times the coded height, plus the vertical one. That is how the transforms leave them, and all scans here
+/// are told so. Of 64 samples only the lowest 32 frequencies exist.
+///
+/// Nothing here checks for overflow. Differences are from -255 to 255. A transform of n numbers makes them at most n / sqrt(2) times as large, and the
+/// shifts are such that coefficients are at most 128 * 255 for every size; the largest intermediate number is that after the second direction. Levels times
+/// their step stay below 2^15 because levels are limited to that ([[Steps.most]]).
+namespace av1enc
+
+/// The kinds of transforms that are used (PlaneTxType).
+pub const DCT: u8 = 0
+pub const ADST_DOWN: u8 = 1
+pub const ADST_ACROSS: u8 = 2
+pub const ADST_BOTH: u8 = 3
+pub const IDENTITY: u8 = 9
+
+/// The length of rows of differences.
+priv const LINE: u64 = 64
+
+/// Room for one block on its way.
+pub struct Desk {
+    /// Differences, in rows of 64, and room behind them because whole vectors are read.
+    pub diff: [i16; 4160] = [0; 4160]
+    priv middle: [i16; 4160] = [0; 4160]
+    pub coef: [i16; 1056] = [0; 1056]
+    pub level: [i16; 1056] = [0; 1056]
+    pub back: [i16; 1056] = [0; 1056]
+    /// Sixteen rows or columns at once, on their way through a transform.
+    priv lanes: [simd<i16, 16>; 64] = [std.simd.i16x16.splat(0); 64]
+    pub order: Vec<Order> = []
+}
+
+/// The order in which the coefficients of a transform size are written.
+pub struct Order {
+    /// For each step: the place of the coefficient (10 bits), its place in the memory of levels, whose columns have 4 numbers more than the block (11 bits), what is
+    /// added to the context of coeff_base (6 bits) and to that of coeff_br (4 bits).
+    pub steps: Vec<u32> = []
+    /// For each place its step, counted from 1.
+    pub place: Vec<i16> = []
+    /// How many columns and rows the first steps reach, for each number of them.
+    pub cols: Vec<u8> = []
+    pub rows: Vec<u8> = []
+}
+
+pub fn Desk.new() -> Desk {
+    let d = Desk {}
+    for t in 0..13u64 { d.order.push(Order.new(t)) }
+    d
+}
+
+/// How many columns and rows of coefficients a transform size has.
+@inline(always)
+pub fn coded(t: u64) -> (u64, u64) { (1u64 << std.num.min(av1.TX_WIDE_LOG[t], 5).to_u64(), 1u64 << std.num.min(av1.TX_HIGH_LOG[t], 5).to_u64()) }
+
+pub fn Order.new(t: u64) -> Order {
+    let (w, h) = coded(t)
+    let n = w * h
+    let o = Order { place: Vec.filled(n + 16, 0) }
+    let from = av1.STEPS_AT[t * 3].to_u64()
+    let (cols, rows) = (0u64, 0u64)
+    o.cols.push(0)
+    o.rows.push(0)
+    for c in 0..n {
+        let e = av1.STEPS[from + c].to_u64()
+        let (x, y) = ((e & 1023) >> 5, e & 31)
+        o.place[x * h + y] = (c + 1).to_i16()
+        o.steps.push(((x * h + y) | (x * (h + 4) + y) << 10 | (e >> 21) << 21).to_u32())
+        cols = std.num.max(cols, x + 1)
+        rows = std.num.max(rows, y + 1)
+        o.cols.push(cols.to_u8())
+        o.rows.push(rows.to_u8())
+    }
+    o
+}
+
+/// All numbers for one quantizer step pair, for blocks whose coefficients are `less` bits smaller than those of small ones (0, 1 for 32 x 32, 2 for 64 x 64).
+///
+/// Each is a table for the first sixteen coefficients, of which the very first has numbers of its own, and for sixteen others. That saves the first ones a loop of their own; and as the
+/// place in the table changes in the loop, the compiler loads the numbers there and finds the short multiplication, which it does not when they are moved in front of the loop.
+pub struct Steps {
+    /// The step, what a coefficient is multiplied with, 65536 divided by two to the power of the shift after that, whether that is 32768 or more (-1), what is added before, the
+    /// largest level.
+    priv step: [i16; 32] = [4; 32]
+    priv times: [i16; 32] = [0; 32]
+    priv after: [i16; 32] = [0; 32]
+    priv still: [i16; 32] = [0; 32]
+    priv round: [i16; 32] = [0; 32]
+    priv most: [i16; 32] = [0; 32]
+    priv less: i16 = 0
+}
+
+/// `part` is the share of a step, in 1/64, that is added before a level is cut off: 32 rounds to the nearest.
+@overflow(wrap)
+pub fn Steps.new(dc: i64, ac: i64, less: i64, part_dc: i64, part: i64) -> Steps {
+    let s = Steps { less: less.to_i16() }
+    for i in 0..32u64 {
+        let step = if i == 0 { dc } else { ac }
+        let k = floor_log(step.to_u64()).to_i64()
+        s.step[i] = step.to_i16()
+        // From 32768 to 65535, and never too large.
+        s.times[i] = std.num.min((65536 << k) / step, 65535).to_u16().to_i16()
+        s.after[i] = (65536i64 >> (k - less)).to_u16().to_i16()
+        s.still[i] = if k - less <= 1 { -1 } else { 0 }
+        s.round[i] = std.num.max(((step * if i == 0 { part_dc } else { part }) >> (6 + less)), 0).to_i16()
+        s.most[i] = std.num.min(((32768i64 << less) - 1) / step, 32767).to_i16()
+    }
+    s
+}
+
+/// What [[Desk.quantise]] tells.
+@derive(Copy)
+pub struct Found {
+    /// How many coefficients in the order of the scan are written.
+    pub eob: u64 = 0
+    /// The square error that is left, in units of coefficients.
+    pub error: i64 = 0
+    /// About how many bits the levels take, in 1/16.
+    pub bits: i64 = 0
+}
+
+/// How often numbers are multiplied by two before the first direction, or halved between both, when less than 0: by the logarithms of width and height.
+@inline(always)
+priv fn shift_of(wl: u64, hl: u64) -> i16 {
+    let n = wl + hl
+    // 4x4 and 4x8: 2; 8x8 and 8x16: 1; 16x16: 0; 16x32: -1; 32x32: -2; 32x64: -3; 64x64: -4.
+    if n <= 5 { 2 } else if n <= 7 { 1 } else { 8 - n.to_i16() }
+}
+
+/// The transform down for sixteen columns.
+@inline(always)
+priv fn ahead(mut t: [simd<i16, 16>; 64], log: u64, turned: bool) {
+    match log {
+        2 => if turned { ahead_adst_4(mut t) } else { ahead_dct_4_4(mut t) },
+        3 => if turned { ahead_adst_8_8(mut t) } else { ahead_dct_8_8(mut t) },
+        4 => if turned { ahead_adst_16_16(mut t) } else { ahead_dct_16_16(mut t) },
+        5 => ahead_dct_32_32(mut t),
+        _ => ahead_dct_64_32(mut t),
+    }
+}
+
+/// a * p + b * q + c * r + d * s, divided by 4096.
+@inline(always)
+@overflow(wrap)
+priv fn four_products(t: [simd<i16, 16>; 4], p: i16, q: i16, r: i16, s: i16) -> simd<i16, 16> {
+    let (k, m) = (pair(p, q), pair(r, s))
+    let (e, f) = (mix(t[0], shorts_of(words_of(t[1]) << words(16))), mix(t[2], shorts_of(words_of(t[3]) << words(16))))
+    let (g, h) = (mix(shorts_of(words_of(t[0]) >> words(16)), t[1]), mix(shorts_of(words_of(t[2]) >> words(16)), t[3]))
+    let u = std.simd.i16x16.madd(e, k) + std.simd.i16x16.madd(f, m) + words(2048)
+    let v = std.simd.i16x16.madd(g, k) + std.simd.i16x16.madd(h, m) + words(2048)
+    mix(shorts_of(u >> words(12)), shorts_of(v << words(4)))
+}
+
+/// The ADST of four numbers, and its inverse.
+@inline(always)
+priv fn ahead_adst_4(mut t: [simd<i16, 16>; 64]) {
+    let v = [t[0], t[1], t[2], t[3]]
+    t[0] = four_products(v, 1321, 2482, 3344, 3803)
+    t[1] = four_products(v, 3344, 3344, 0, -3344)
+    t[2] = four_products(v, 3803, -1321, -3344, 2482)
+    t[3] = four_products(v, 2482, -3803, 3344, -1321)
+}
+
+@inline(always)
+priv fn back_adst_4(mut t: [simd<i16, 16>; 64]) {
+    let v = [t[0], t[1], t[2], t[3]]
+    t[0] = four_products(v, 1321, 3344, 3803, 2482)
+    t[1] = four_products(v, 2482, 3344, -1321, -3803)
+    t[2] = four_products(v, 3344, 0, -3344, 3344)
+    t[3] = four_products(v, 3803, -3344, 2482, -1321)
+}
+
+/// The identity transform and its inverse are the same up to a factor; `ahead` ones are as much too large as the others are.
+@inline(always)
+@overflow(wrap)
+priv fn same(mut t: [simd<i16, 16>; 64], log: u64, n: u64) {
+    match log {
+        2 => { for i in 0..4u64 { t[i] = scale(t[i], 5793) } }
+        3 => { for i in 0..n { t[i] = t[i].sat_add(t[i]) } }
+        4 => { for i in 0..n { t[i] = scale(t[i], 11586) } }
+        _ => { for i in 0..n { t[i] = t[i].sat_add(t[i]).sat_add(t[i]).sat_add(t[i]) } }
+    }
+}
+
+/// Turns 16 x 16 numbers from place `at` on: rows become columns. Those of `out` lie 32 apart.
+@inline(always)
+priv fn turn_out(t: [simd<i16, 16>; 64], at: u64, mut out: [i16; 4160], to: u64, eight: bool) {
+    let a = turn_8([t[at], t[at + 1], t[at + 2], t[at + 3], t[at + 4], t[at + 5], t[at + 6], t[at + 7]])
+    let zero = all(0)
+    let b = if eight { [zero; 8] } else { turn_8([t[at + 8], t[at + 9], t[at + 10], t[at + 11], t[at + 12], t[at + 13], t[at + 14], t[at + 15]]) }
+    for i in 0..8u64 {
+        low_half(a[i], b[i]).store_slice(mut out, to + i * LINE)
+        high_half(a[i], b[i]).store_slice(mut out, to + (i + 8) * LINE)
+    }
+}
+
+/// One pass of the forward cosine transform of eight numbers, for sixteen rows or columns: as in flows.blood, but in registers alone.
+@inline(always)
+@overflow(wrap)
+priv fn cosine_8(t: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (s0, s1, s2, s3) = (t[0] + t[7], t[1] + t[6], t[2] + t[5], t[3] + t[4])
+    let (d0, d1, d2, d3) = (t[0] - t[7], t[1] - t[6], t[2] - t[5], t[3] - t[4])
+    let (e, f) = (turn(d1, d2, 2896, 2896), turn(d1, d2, 2896, -2896))
+    let (a, b, c, g) = (s0 + s3, s1 + s2, s0 - s3, s1 - s2)
+    let (p, q, r, s) = (d0 + e, d0 - e, d3 + f, d3 - f)
+    [
+        turn(a, b, 2896, 2896), turn(r, p, 799, 4017), turn(g, c, 1567, 3784), turn(s, q, -2276, 3406),
+        turn(a, b, 2896, -2896), turn(s, q, 3406, 2276), turn(g, c, -3784, 1567), turn(r, p, -4017, 799),
+    ]
+}
+
+/// The cosine transform of 8 x 8 differences.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.ahead_8(mut d: Desk) {
+    let v = [all(0); 8]
+    for y in 0..8u64 { v[y] = std.simd.i16x16.load_slice(d.diff, y * LINE) << all(1) }
+    let r = cosine_8(turn_8(cosine_8(v)))
+    for x in 0..8u64 { r[x].store_slice(mut d.coef, x * 8) }
+}
+
+/// Turns 16 x 16 numbers.
+@inline(always)
+priv fn turn_16(t: [simd<i16, 16>; 16]) -> [simd<i16, 16>; 16] {
+    let a = turn_8([t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7]])
+    let b = turn_8([t[8], t[9], t[10], t[11], t[12], t[13], t[14], t[15]])
+    [
+        low_half(a[0], b[0]), low_half(a[1], b[1]), low_half(a[2], b[2]), low_half(a[3], b[3]), low_half(a[4], b[4]), low_half(a[5], b[5]), low_half(a[6], b[6]), low_half(a[7], b[7]),
+        high_half(a[0], b[0]), high_half(a[1], b[1]), high_half(a[2], b[2]), high_half(a[3], b[3]), high_half(a[4], b[4]), high_half(a[5], b[5]), high_half(a[6], b[6]), high_half(a[7], b[7]),
+    ]
+}
+
+/// The cosine transform of 16 x 16 differences.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.ahead_16(mut d: Desk) {
+    for y in 0..16u64 { d.lanes[y] = std.simd.i16x16.load_slice(d.diff, y * LINE) }
+    ahead_dct_16_16(mut d.lanes)
+    let v = [all(0); 16]
+    for y in 0..16u64 { v[y] = d.lanes[y] }
+    let r = turn_16(v)
+    for y in 0..16u64 { d.lanes[y] = r[y] }
+    ahead_dct_16_16(mut d.lanes)
+    for x in 0..16u64 { d.lanes[x].store_slice(mut d.coef, x * 16) }
+}
+
+/// The transform of the differences for size `t`: fills `d.coef`.
+@inline(never)
+@overflow(wrap)
+pub fn Desk.ahead(mut d: Desk, t: u64, kind: u8) {
+    if kind == DCT && t == 1 {
+        d.ahead_8()
+        return
+    }
+    if kind == DCT && t == 2 {
+        d.ahead_16()
+        return
+    }
+    let (wl, hl) = (av1.TX_WIDE_LOG[t].to_u64(), av1.TX_HIGH_LOG[t].to_u64())
+    let (w, h) = (1u64 << wl, 1u64 << hl)
+    let (cw, ch) = (std.num.min(w, 32), std.num.min(h, 32))
+    let shift = shift_of(wl, hl)
+    let up = all(std.num.max(shift, 0))
+    let x: u64 = 0
+    while x < w {
+        for y in 0..h { d.lanes[y] = std.simd.i16x16.load_slice(d.diff, y * LINE + x) << up }
+        if kind == IDENTITY { same(mut d.lanes, hl, h) } else { ahead(mut d.lanes, hl, kind & 1 == 1) }
+        if ch < 16 { for y in ch..16 { d.lanes[y] = all(0) } }
+        let y: u64 = 0
+        while y < ch {
+            turn_out(d.lanes, y, mut d.middle, x * LINE + y, ch <= 8)
+            y += 16
+        }
+        x += 16
+    }
+    let uneven = wl != hl
+    let y: u64 = 0
+    while y < ch {
+        let (down, half) = (all(std.num.max(0 - shift, 0)), all(if shift < 0 { 1i16 << (0 - shift - 1) } else { 0 }))
+        for i in 0..w {
+            let a = (std.simd.i16x16.load_slice(d.middle, i * LINE + y) + half) >> down
+            d.lanes[i] = if uneven { scale(a, 2896) } else { a }
+        }
+        if kind == IDENTITY { same(mut d.lanes, wl, w) } else { ahead(mut d.lanes, wl, kind & 2 == 2) }
+        // Rows of fewer than sixteen: what is written too far is overwritten by the next column.
+        for i in 0..cw { d.lanes[i].store_slice(mut d.coef, i * ch + y) }
+        y += 16
+    }
+}
+
+/// What a level costs, in 1/16 bits, for levels up to 15; more is added for larger ones.
+priv const PRICE: [u8; 32] = [
+    0, 50, 67, 75, 80, 88, 95, 101, 106, 111, 115, 119, 122, 125, 128, 132, 0, 50, 67, 75, 80, 88, 95, 101, 106, 111, 115, 119, 122, 125, 128, 132,
+]
+
+/// Levels for the coefficients, and what a decoder makes of them, for size `t`.
+@inline(never)
+@overflow(wrap)
+pub fn Desk.quantise(mut d: Desk, t: u64, s: Steps) -> Found {
+    let (cw, ch) = coded(t)
+    let n = cw * ch
+    let zero = all(0)
+    let (less, rest) = (std.simd.u16x16.splat(s.less.to_u16()), all(16 - s.less))
+    let error = words(0)
+    let last = zero
+    let price = words(0)
+    let order = d.order[t].place.view_of()[0..n]
+    let i: u64 = 0
+    while i < n {
+        let c = std.simd.i16x16.load_slice(d.coef, i)
+        let size = size_of(c)
+        let at = std.num.min(i, 16)
+        // Factors from 32768 on are negative numbers here: 65536 too small, so that the other factor has to be added to the high half once more.
+        let a = size.sat_add(std.simd.i16x16.load_slice(s.round, at))
+        let p = high_signed(a, std.simd.i16x16.load_slice(s.times, at)) + a
+        let q = (high_signed(p, std.simd.i16x16.load_slice(s.after, at)) + (p & std.simd.i16x16.load_slice(s.still, at))).min(std.simd.i16x16.load_slice(s.most, at))
+        let step = std.simd.i16x16.load_slice(s.step, at)
+        let r = q * step
+        if s.less > 0 { r = signed(unsigned(r) >> less) | (high_signed(q, step) << rest) }
+        let e = size - r
+        error = error + std.simd.i16x16.madd(e, e)
+        // -1 where the coefficient is negative.
+        let sign = c >> all(15)
+        ((q ^ sign) - sign).store_slice(mut d.level, i)
+        ((r ^ sign) - sign).store_slice(mut d.back, i)
+        last = last.max(std.simd.i16x16.select(q > zero, std.simd.i16x16.load_slice(order, i), zero))
+        // One byte of each number has the price, the other is 0.
+        let p = std.simd.u8x32.from_array(PRICE).swizzle(bytes_of(q.min(all(15))))
+        price = price + std.simd.i16x16.madd(shorts_of_bytes(p), all(1))
+        i += 16
+    }
+    let v = last.to_array()
+    let eob: i16 = 0
+    for x in v { eob = std.num.max(eob, x) }
+    Found { eob: eob.to_u64(), error: std.simd.i32x8.reduce_add(error).to_u32().to_i64(), bits: std.simd.i32x8.reduce_add(price).to_i64() }
+}
+
+/// Takes away coefficients at the end that cost more than they are worth: small ones behind many zeros. `lambda` is what a bit is worth in square errors.
+@inline(never)
+@overflow(wrap)
+pub fn Desk.trim(mut d: Desk, t: u64, mut f: Found, lambda: i64) {
+    let less = less_of(t).to_i64()
+    // Square errors of coefficients are 64, 16 or 4 times as large as those of samples; prices are in 1/16 bits.
+    let bit = (lambda << (6 - 2 * less)) >> 4
+    let steps = d.order[t].steps.view_of()
+    let eob = f.eob
+    // What is gained by ending before the place that was looked at last, and the best end so far.
+    let (gain, best, end) = (0i64, 0i64, eob)
+    let (error, bits) = (0i64, 0i64)
+    let (error_at, bits_at) = (0i64, 0i64)
+    let k = eob
+    let zeros: i64 = 0
+    while k > 1 && eob - k < 24 {
+        k -= 1
+        let i = (steps[k] & 1023).to_u64()
+        let v = d.level[i].to_i64()
+        if v == 0 {
+            zeros += 1
+            gain += 5 * bit
+            bits += 5
+            continue
+        }
+        let a = abs(v)
+        if a > 2 { break }
+        let (c, e) = (d.coef[i].to_i64(), d.coef[i].to_i64() - d.back[i].to_i64())
+        let price = PRICE[a.to_u64()].to_i64()
+        gain += (price + 4) * bit - (c * c - e * e)
+        error += c * c - e * e
+        bits += price
+        if gain > best {
+            best = gain
+            end = k
+            error_at = error
+            bits_at = bits
+        }
+    }
+    if end == eob { return }
+    // The new last one is the first before that is not 0.
+    for j in end..eob {
+        let i = (steps[j] & 1023).to_u64()
+        d.level[i] = 0
+        d.back[i] = 0
+    }
+    while end > 0 && d.level[(steps[end - 1] & 1023).to_u64()] == 0 { end -= 1 }
+    f.eob = end
+    f.error += error_at
+    f.bits -= std.num.min(bits_at, f.bits)
+}
+
+/// The square error of a whole block in samples when the levels of [[Desk.quantise]] are used; `whole` is that without any. Transforms of 64 samples lose their higher
+/// frequencies, too, which are what is missing between the squares of the coefficients and `whole`.
+@inline(always)
+@overflow(wrap)
+pub fn Desk.error(d: Desk, t: u64, f: Found, whole: i64) -> i64 {
+    let less = less_of(t)
+    let seen = f.error >> (6 - 2 * less).to_i64()
+    if less < 2 { return seen }
+    seen + std.num.max(whole - d.energy(1024), 0)
+}
+
+/// The sum of the squares of `n` coefficients of a block with a side of 64, in samples: their factor is 2.
+@inline(never)
+@overflow(wrap)
+priv fn Desk.energy(d: Desk, n: u64) -> i64 {
+    let sum = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < n {
+        let c = std.simd.i16x16.load_slice(d.coef, i)
+        sum = sum + std.simd.i32x8.to_f32(std.simd.i16x16.madd(c, c))
+        i += 16
+    }
+    (std.simd.f32x8.reduce_add(sum) / 4.0).to_i64()
+}
+
+/// The inverse transform down for sixteen columns, of which the first `used` rows may be other than 0. Returns how many rows it reads.
+@inline(always)
+priv fn back(mut t: [simd<i16, 16>; 64], log: u64, turned: bool, used: u64) {
+    match log {
+        2 => if turned { back_adst_4(mut t) } else { back_dct_4_4(mut t) },
+        3 => if turned { back_adst_8_8(mut t) } else if used <= 4 { back_dct_8_4(mut t) } else { back_dct_8_8(mut t) },
+        4 => if turned {
+            if used <= 8 { back_adst_16_8(mut t) } else { back_adst_16_16(mut t) }
+        } else if used <= 4 { back_dct_16_4(mut t) } else if used <= 8 { back_dct_16_8(mut t) } else { back_dct_16_16(mut t) },
+        5 => if used <= 8 { back_dct_32_8(mut t) } else if used <= 16 { back_dct_32_16(mut t) } else { back_dct_32_32(mut t) },
+        _ => if used <= 8 { back_dct_64_8(mut t) } else if used <= 16 { back_dct_64_16(mut t) } else { back_dct_64_32(mut t) },
+    }
+}
+
+/// How many numbers a transform reads when `n` of them may be other than 0.
+@inline(always)
+priv fn room(n: u64) -> u64 { if n <= 8 { 8 } else if n <= 16 { 16 } else { 32 } }
+
+/// Adds what the first `eob` coefficients in `d.back` mean to the samples at `at` (7.12.3 and 7.13.3).
+@inline(never)
+@overflow(wrap)
+pub fn Desk.add_back(mut d: Desk, t: u64, kind: u8, eob: u64, mut out: Vec<u8>, at: u64, line: u64) {
+    let (wl, hl) = (av1.TX_WIDE_LOG[t].to_u64(), av1.TX_HIGH_LOG[t].to_u64())
+    let (w, h) = (1u64 << wl, 1u64 << hl)
+    let ch = std.num.min(h, 32)
+    if eob == 1 && kind == DCT {
+        add_flat(d.back[0], t, mut out.slice_mut(at, at + (h - 1) * line + w), line, w, h)
+        return
+    }
+    let (cols, rows) = (d.order[t].cols[eob].to_u64(), d.order[t].rows[eob].to_u64())
+    let zero = all(0)
+    let shift = av1.ROW_SHIFT[t].to_i16()
+    let half = all(if shift > 0 { 1i16 << (shift - 1) } else { 0 })
+    let uneven = wl != hl
+    let y: u64 = 0
+    while y < rows {
+        for x in 0..cols {
+            let c = std.simd.i16x16.load_slice(d.back, x * ch + y)
+            d.lanes[x] = if uneven { scale(c, 2896) } else { c }
+        }
+        for x in cols..std.num.max(room(cols), if kind == IDENTITY { w } else { 0 }) { d.lanes[x] = zero }
+        if kind == IDENTITY { same(mut d.lanes, wl, cols) } else { back(mut d.lanes, wl, kind & 2 == 2, cols) }
+        for x in 0..w { d.lanes[x] = d.lanes[x].sat_add(half) >> all(shift) }
+        // Turned, with columns of 64: rows of 64 numbers.
+        let x: u64 = 0
+        while x < w {
+            turn_out(d.lanes, x, mut d.middle, y * LINE + x, w <= 8)
+            x += 16
+        }
+        y += 16
+    }
+    let x: u64 = 0
+    let to = out.slice_mut(at, at + (h - 1) * line + w)
+    while x < w {
+        for i in 0..rows { d.lanes[i] = std.simd.i16x16.load_slice(d.middle, i * LINE + x) }
+        for i in rows..std.num.max(room(rows), if kind == IDENTITY { h } else { 0 }) { d.lanes[i] = zero }
+        if kind == IDENTITY { same(mut d.lanes, hl, rows) } else { back(mut d.lanes, hl, kind & 1 == 1, rows) }
+        if w >= 16 {
+            for i in 0..h {
+                let r = d.lanes[i].sat_add(all(8)) >> all(4)
+                let p = i * line + x
+                pack_16(wide(std.simd.u8x16.load(to, p)) + r).store(mut to, p)
+            }
+        } else {
+            for i in 0..h { add_few(d.lanes[i].sat_add(all(8)) >> all(4), mut to, i * line, w) }
+        }
+        x += 16
+    }
+}
+
+/// Adds the first 8 or 4 numbers to samples.
+@inline(always)
+@overflow(wrap)
+priv fn add_few(r: simd<i16, 16>, mut to: [u8], p: u64, w: u64) {
+    let s: [u8; 16] = [0; 16]
+    if w == 8 {
+        std.bytes.store_u64_le_slice(mut s, 0, std.bytes.load_u64_le(to, p))
+        pack_16(wide(std.simd.u8x16.load(s, 0)) + r).store(mut s, 0)
+        std.bytes.store_u64_le_slice(mut to, p, std.bytes.load_u64_le(s, 0))
+    } else {
+        std.bytes.store_u32_le_slice(mut s, 0, std.bytes.load_u32_le(to, p))
+        pack_16(wide(std.simd.u8x16.load(s, 0)) + r).store(mut s, 0)
+        std.bytes.store_u32_le_slice(mut to, p, std.bytes.load_u32_le(s, 0))
+    }
+}
+
+/// Adds a block that has only its first coefficient: the same number everywhere.
+@inline(never)
+@overflow(wrap)
+priv fn add_flat(c: i16, t: u64, mut to: [u8], line: u64, w: u64, h: u64) {
+    let v = c.to_i32()
+    if w != h { v = (v * 2896 + 2048) >> 12 }
+    v = (v * 2896 + 2048) >> 12
+    let shift = av1.ROW_SHIFT[t].to_i32()
+    if shift > 0 { v = (v + (1i32 << (shift - 1))) >> shift }
+    v = (((v * 2896 + 2048) >> 12) + 8) >> 4
+    let by = all(std.num.clamp(v, -255, 255).to_i16())
+    for y in 0..h {
+        if w < 16 {
+            add_few(by, mut to, y * line, w)
+            continue
+        }
+        let x: u64 = 0
+        while x < w {
+            let p = y * line + x
+            pack_16(wide(std.simd.u8x16.load(to, p)) + by).store(mut to, p)
+            x += 16
+        }
+    }
+}

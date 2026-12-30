@@ -1,0 +1,43 @@
+namespace subs.film
+
+test "languages in both forms" {
+    assert languages("de")? == languages("ger")? && mp4.language(languages("GER")?.0) == "deu" && languages("de")?.1 == ""
+    assert languages("pt-BR")? == (languages("por")?.0, "pt-BR")
+    // No three letters are known for this one here, so the longer form keeps it.
+    assert mp4.language(languages("tlh-Latn")?.0) == "tlh" && languages("qx")? == (0x55C4u64, "qx")
+    assert (try languages("e")) is .Err(_) && (try languages("deutsch!")) is .Err(_)
+}
+
+test "names that programs write by themselves are none" {
+    let box = Vec.filled<u8>(24, 0)
+    let named = box.clone()
+    named.push_bytes("Kommentar\0")
+    assert handler_name(named) == "Kommentar"
+    let pascal = box.clone()
+    pascal.push_bytes(b"\x04Name")
+    assert handler_name(pascal) == "Name"
+    box.push_bytes("SubtitleHandler\0")
+    assert handler_name(box) == ""
+}
+
+test "pictures of DVD in packs of 2048 bytes" {
+    for n in [1u64, 2013, 2014, 2018, 2019, 2020, 5000, 65535] {
+        let data = [(i * 7 % 251).to_u8() for i in 0..n]
+        let out = std.bytes.Bytes.new()
+        put_packs(mut out, data, 90_000)
+        assert out.len() % PACK == 0
+        // Taking the packets apart gives the picture again.
+        let back = std.bytes.Bytes.new()
+        for k in 0..out.len() / PACK {
+            let p = k * PACK
+            assert std.bytes.load_u32_be(out, p) == 0x1BA && std.bytes.load_u32_be(out, p + 14) == 0x1BD
+            let len: u64 = std.bytes.load_u16_be(out, p + 18).to_u64()
+            let skip: u64 = out.byte(p + 22).to_u64()
+            assert out.byte(p + 23 + skip) == 0x20
+            back.push_bytes(out.view_range(p + 24 + skip, p + 20 + len))
+            let rest = PACK - 20 - len
+            assert rest == 0 || (rest >= 6 && std.bytes.load_u32_be(out, p + 20 + len) == 0x1BE)
+        }
+        assert back.view_of()[..] == data[..]
+    }
+}

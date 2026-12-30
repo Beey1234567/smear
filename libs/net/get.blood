@@ -1,0 +1,107 @@
+/// A whole file from a server to the disk.
+namespace net
+
+/// A block that one thread loads and writes.
+priv const GET_BLOCK: u64 = 8_388_608
+
+/// Loads the file at `url` into `out`, at most `limit` bytes, on `helpers` connections if the server sends parts.
+/// The file gets its name when it is complete. Returns its size.
+pub fn get_file(url: str, out: str, limit: u64, helpers: u64) -> u64 needs { std.sys.Fs, Online, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let place = Place.parse(url)?
+    let part = "$out.part"
+    let size: u64 = 0
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        size = if can_part(place)? is .Some(r) { in_blocks(r, fd, limit, helpers)? } else { in_one(place, fd, limit)? }
+    }
+    std.sys.Fs.rename(part, out)?
+    size
+}
+
+/// Opens the file if the server sends parts of it.
+priv fn can_part(p: Place) -> Option<Remote> needs { Online } fails { Bad } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        try {
+            let (h, a, _) = question(p, false, .Some((0, 0)))?
+            settle(move h)
+            if a.status == 200 { return .None }
+            return .Some(Remote.open(p, false)?)
+        } catch {
+            Bad { why } => fail Bad { why }
+            Broken { why } => if tries > Rules.limits().tries { fail Bad { why: "$why; $tries tries" } }
+        }
+        pause(tries, .None)
+    }
+}
+
+priv fn in_blocks(r: Remote, fd: std.os.Fd, limit: u64, helpers: u64) -> u64 needs { std.sys.Fs, Online, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    if r.size > limit { fail Bad { why: "${r.place.shown()} has ${r.size} bytes, more than the limit of $limit" } }
+    let blocks = (r.size + GET_BLOCK - 1) / GET_BLOCK
+    let next = std.sync.Atomic.new(0u64)
+    let faults: Vec<Option<str>> = Vec.filled(std.num.max(helpers, 1), .None)
+    std.tasks.par_for_chunks_mut(mut faults, 1) { _, f =>
+        let b = std.bytes.Bytes.new()
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= blocks { break }
+            b.clear()
+            let at = i * GET_BLOCK
+            try {
+                r.read(at, std.num.min(GET_BLOCK, r.size - at), mut b)?
+                put(fd, at, b)?
+            } catch {
+                Bad { why } => f[0] = .Some(why)
+                std.sys.IoError { kind, path } => f[0] = .Some("$path: ${kind.message()}")
+            }
+            if f[0].is_some() { next.store(blocks, .Relaxed) }
+        }
+    }
+    for f in faults { if f is .Some(why) { fail Bad { why: why.clone() } } }
+    r.size
+}
+
+/// Writes all of `d` at `at`.
+priv fn put(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < d.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, d[done..d.len()])?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        done += n
+    }
+}
+
+/// From start to end in one answer. When it breaks, everything starts again, because the server cannot go on inside.
+priv fn in_one(p: Place, fd: std.os.Fd, limit: u64) -> u64 needs { std.sys.Fs, Online } fails { Bad, std.sys.IoError } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        std.sys.Fs.truncate(fd, 0)?
+        try { return stream(p, fd, limit)? } catch {
+            Bad { why } => fail Bad { why }
+            Broken { why } => if tries > Rules.limits().tries { fail Bad { why: "$why; $tries tries" } }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        pause(tries, .None)
+    }
+}
+
+priv fn stream(p: Place, fd: std.os.Fd, limit: u64) -> u64 needs { std.sys.Fs, Online } fails { Bad, Broken, std.sys.IoError } {
+    let (h, a, place) = question(p, false, .None)?
+    // The connection is not used again: an unknown rest may be on it.
+    defer h.close()
+    if a.status != 200 { refuse(place, a)? }
+    if (a.length ?? 0) > limit { fail Bad { why: "${place.shown()} has ${a.length ?? 0} bytes, more than the limit of $limit" } }
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while h.more(mut b, GULP)? {
+        put(fd, at, b)?
+        at += b.len()
+        b.clear()
+        if at > limit { fail Bad { why: "${place.shown()} has more bytes than the limit of $limit" } }
+    }
+    at
+}

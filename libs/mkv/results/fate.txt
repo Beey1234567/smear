@@ -1,0 +1,694 @@
+right h264-direct-bff.mkv | h264/avc1 11 steps 1:2 src 0.834 ff -0.267..0.567 dts -0.267..0.633 | between 0.834
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 00000000013d2f55013d2f55
+    note track 0 (h264): box elst is 0000000000000001000032d5000007d200010000, ffmpeg 0000000000000001000001b10000043000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    says warning: the file is incomplete; the packets that are there are used
+right h264-dts_5frames.mkv | h264/avc1 5 steps 1:2 src 0.666 ff -0.333..0.333 dts -0.333..0.333 | between 0.666
+    note track 0 (h264): box btrt is None, ffmpeg 0000000000021eea00021eea
+    note track 0 (h264): box elst is 00000000000000010000c3500000000000010000, ffmpeg 0000000000000001000003410000000000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+right h264-H264_might_overflow.mkv | h264/avc1 5 steps 1:1 src 0.708 ff -1003.0..-1002.292 dts -960.708..-957.875 | between 0.708
+    note track 0 (h264): r_frame_rate is 24000/1001, ffmpeg 1000/41
+    note track 0 (h264): box btrt is None, ffmpeg 00000000026b2844026b2844
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800010001000100
+    note track 0 (h264): box elst is 000000000000000100001776000003e900010000, ffmpeg 00000000000000020000043effffffff00010000000000a600000a7000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+refused matroska-test1.mkv |  | between None
+    says bbmkv: track 0 (picture, V_MS/VFW/FOURCC) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: a9b880] Could not find tag for codec msmpeg4v2 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x5902dfa6e100] Could not write header (incorrect codec parameters ?): Invalid ar
+right matroska-test2.mkv | h264/avc1 1128 steps 3:6 src 0.666 ff -0.333..0.333 dts -0.333..0.333; aac/mp4a 2227 steps 1:11 src 0.867 ff -0.334..0.438 dts -0.334..0.438 | between 0.867
+    note track 0 (h264): box btrt is None, ffmpeg 0000000000335c6f00335c6f
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 00000000000000010022ca40000003e800010000, ffmpeg 00000000000000010000b98c000001a100010000
+    note track 1 (aac): box btrt is None, ffmpeg 000000000002ee530002ee53
+    note track 1 (aac): box elst is 00000000000000010022cc000000000000010000, ffmpeg 00000000000000010000b9960000000000010000
+    note track 1 (aac): box esds is 000000000380808022000000048080801440150002e20002ee2e0002ee2e05808080021190068080800102, ffmpeg 000000000380808022000200048080801440150000000002ee530002ee5305808080021190068080800102
+right matroska-test3.mkv | h264/avc1 1128 steps 5:7 src 0.667 ff 0.0..0.667 dts 0.0..0.667; mp3/mp4a 2044 steps 1:1 src 0.0 ff 0.333..0.333 dts 0.333..0.333 | between 0.667
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 000000000031b10e0031b10e
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 00000000000000010023eb50000003e800010000, ffmpeg 00000000000000010000bf91000002a000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    note track 1 (mp3): box btrt is None, ffmpeg 000000000002b5470002b547
+    note track 1 (mp3): box elst is 000000000000000200000190ffffffff000100000023ee000000000000010000, ffmpeg 000000000000000200000008ffffffff000100000000bfa00000000000010000
+    note track 1 (mp3): box esds is 00000000038080801b000000048080800d6b150003be0002b2970002b297068080800102, ffmpeg 00000000038080801b000200048080800d6b150000000002b5470002b547068080800102
+refused matroska-test4.mkv |  | between None
+    says bbmkv: track 0 (picture, V_THEORA) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: ad59da080] Could not find tag for codec theora in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x642ad5a95fc0] Could not write header (incorrect codec parameters ?): Invalid ar
+right matroska-test5.mkv | h264/avc1 1104 steps 1:2 src 0.666 ff -0.333..0.333 dts -0.333..0.333; aac/mp4a 2156 steps 1:5 src 2.333 ff 0.0..1.833 dts 0.0..1.833; aac/mp4a 991 steps 1:13 src 2.188 ff 1.02..2.381 dts 1.02..2.381 | between 2.666
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 000000000050ddf40050ddf4
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 00000000000000010021b100000003e800010000, ffmpeg 00000000000000010000b3af000002a000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    note track 1 (aac): box btrt is None, ffmpeg 000000000002ee7c0002ee7c
+    note track 1 (aac): box elst is 000000000000000200000240ffffffff000100000021b0000000000000010000, ffmpeg 00000000000000020000000cffffffff000100000000b3ab0000000000010000
+    note track 1 (aac): box esds is 000000000380808022000000048080801440150002e50002ee5d0002ee5d05808080021190068080800102, ffmpeg 000000000380808022000200048080801440150000000002ee7c0002ee7c05808080021190068080800102
+    note track 2 (aac): box btrt is None, ffmpeg 0000000000006cea00006cea
+    note track 2 (aac): box elst is 0000000000000002000001b0ffffffff000100000021b51e0000000000010000, ffmpeg 000000000000000200000008ffffffff000100000000b3c60000000000010000
+    note track 2 (aac): box entry is mp4a 000000000000000100000000000000000001001000000000ac440000, ffmpeg mp4a 00000000000000010000000000000000000100100000000056220000
+    note track 2 (aac): box esds is 0000000003808080220000000480808014401500011d00006cd700006cd705808080021388068080800102, ffmpeg 0000000003808080220003000480808014401500000000006cea00006cea05808080021388068080800102
+    says track 2 (subtitles, S_TEXT/UTF8) is not in the new file / track 3 (subtitles, S_TEXT/UTF8) is not in the new file / track 4 (subtitles, S_TEXT/UTF8) is not in the new file / track 5 (subtitles, S_TEXT/UTF8) is not in the new file / track 6 (subtitles, S_TEXT/UTF8) is not in the new file / track 7 (subtitles, S_TEXT/UTF8) is not in the new file / track 9 (subtitles, S_TEXT/UTF8) is not in the new file / track 10 (subtitles, S_TEXT/UTF8) is not in the new file
+refused matroska-test6.mkv |  | between None
+    says bbmkv: track 0 (picture, V_MS/VFW/FOURCC) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: a890c0] Could not find tag for codec msmpeg4v2 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x562c32a5fc80] Could not write header (incorrect codec parameters ?): Invalid ar
+right matroska-test7.mkv | h264/avc1 864 steps 3:4 src 0.667 ff -0.667..0.0 dts -0.667..0.333; aac/mp4a 1691 steps 2:6 src 3.333 ff -0.5..1.833 dts -0.5..1.833 | between 3.333
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 0000000000434a9c00434a9c
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 0000000000000001001b2150000003e800010000, ffmpeg 0000000000000001000090b1000002a000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    note track 1 (aac): box btrt is None, ffmpeg 000000000002daf30002daf3
+    note track 1 (aac): box elst is 000000000000000200000170ffffffff00010000001b20300000000000010000, ffmpeg 000000000000000200000008ffffffff00010000000090ab0000000000010000
+    note track 1 (aac): box esds is 000000000380808022000000048080801440150002da0002ee5d0002ee5d05808080021190068080800102, ffmpeg 000000000380808022000200048080801440150000000002daf30002daf305808080021190068080800102
+    says warning: 537128 bytes in 1 places of the file are damaged and were passed over
+right matroska-test8.mkv | h264/avc1 1128 steps 2:3 src 0.666 ff -0.333..0.333 dts -0.333..0.333; aac/mp4a 2203 steps 2:6 src 3.333 ff -0.5..1.833 dts -0.5..1.833 | between 3.333
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 000000000033c9570033c957
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 00000000000000010022ab00000003e800010000, ffmpeg 00000000000000010000b8e5000002a000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    note track 1 (aac): box btrt is None, ffmpeg 000000000002e8e40002e8e4
+    note track 1 (aac): box elst is 000000000000000200000090ffffffff000100000022abf00000000000010000, ffmpeg 000000000000000200000003ffffffff000100000000b8ea0000000000010000
+    note track 1 (aac): box esds is 000000000380808022000000048080801440150002e60002ee2e0002ee2e05808080021190068080800102, ffmpeg 000000000380808022000200048080801440150000000002e8e40002e8e405808080021190068080800102
+right mkv-1242-small.mkv | aac/mp4a 24 steps 1:4 src 2.0 ff 0.0..1.167 dts 0.0..1.167; h264/avc1 12 steps 1:2 src 0.917 ff -0.5..0.417 dts -0.458..0.417 | between 2.167
+    note track 0 (aac): box btrt is None, ffmpeg 000000000001751b0001751b
+    note track 0 (aac): box elst is 0000000000000001000060000000000000010000, ffmpeg 0000000000000001000002000000000000010000
+    note track 0 (aac): box esds is 000000000380808022000000048080801440150002540001749e0001749e05808080021190068080800102, ffmpeg 000000000380808022000200048080801440150000000001751b0001751b05808080021190068080800102
+    note track 1 (h264): box btrt is None, ffmpeg 000000000014188000141880
+    note track 1 (h264): box colr is None, ffmpeg 6e636c7800010001000100
+    note track 1 (h264): box elst is 0000000000000001000065aa000003e900010000, ffmpeg 00000000000000010000021e000002a000010000
+    note track 1 (h264): box pasp is None, ffmpeg 0000000100000001
+    says warning: the file is incomplete; the packets that are there are used
+right mkv-codec_delay_opus.mkv | opus/Opus 52 steps 1:2 src 1.0 ff -7.5..-6.5 dts -7.5..-6.5 DECODED DIFFERS None (0, 706) [48902, 49608] | between 1.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000fdf60000fdf6
+    note track 0 (opus): box elst is 00000000000000010000bf060000013800010000, ffmpeg 0000000000000001000004110000000000010000
+right mkv-dovi-p7-hvce.mkv | hevc/hev1 1 steps 0:0 src 0.0 ff 0.0..0.0 dts 125.0..125.0 | between 0.0
+    note track 0 (hevc): r_frame_rate is 24000/1001, ffmpeg 1000/41
+    note track 0 (hevc): box btrt is None, ffmpeg 0000000007c1af5d07c1af5d
+    note track 0 (hevc): box elst is 0000000000000001000003e90000000000010000, ffmpeg 000000000000000100000029000007d000010000
+    note track 0 (hevc): box pasp is None, ffmpeg 0000000100000001
+refused mkv-dvdsub-short-palette.mkv |  | between None
+    says bbmkv: there is no packet of picture or sound in the file
+    ffmpeg refuses: [out#0/mp4 @ 0x64e1859b8b40] Output file does not contain any stream / Error opening output file /dev/shm/cmp/theirs.mp4. / Error opening output files: Invalid argument
+right mkv-flac_channel_layouts.mka | flac/fLaC 12 steps 1:3 src 0.019 ff 0.0..0.021 dts 0.0..0.021; flac/fLaC 12 steps 1:3 src 0.019 ff 0.0..0.021 dts 0.0..0.021 | between 0.019
+    note track 0 (flac): box btrt is None, ffmpeg 00000000000009c9000009c9
+    note track 0 (flac): box elst is 00000000000000010000bc000000000000010000, ffmpeg 0000000000000001000003eb0000000000010000
+    note track 1 (flac): box btrt is None, ffmpeg 00000000000009c9000009c9
+    note track 1 (flac): box elst is 00000000000000010000bc000000000000010000, ffmpeg 0000000000000001000003eb0000000000010000
+refused mkv-h264_tta_undecodable.mkv |  | between None
+    says bbmkv: track 0 (picture, V_UNCOMPRESSED) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 553a140] Could not find tag for codec rawvideo in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x595ec552d240] Could not write header (incorrect codec parameters ?): Invalid ar
+right mkv-hdr10_plus_vp9_sample.webm | vp9/vp09 1 steps 0:0 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000028bdb00028bdb0
+    note track 0 (vp9): box elst is 0000000000000001000003e80000000000010000, ffmpeg 0000000000000001000000280000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+right mkv-hdr10tags-both.mkv | hevc/hvc1 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (hevc): codec_tag_string is hvc1, ffmpeg hev1
+    note track 0 (hevc): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (hevc): box btrt is None, ffmpeg 0000000000034be800034be8
+    note track 0 (hevc): box elst is 000000000000000100002710000007d000010000, ffmpeg 0000000000000001000001900000050000010000
+    note track 0 (hevc): box entry is hvc1 00000000000000010000000000000000000000000000000002300140, ffmpeg hev1 00000000000000010000000000000000000000000000000002300140
+    note track 0 (hevc): box pasp is None, ffmpeg 0000000100000001
+    note title Segment title, source None
+    says the attached file "blarg.xpm" is not in the new file / the chapters are not in the new file
+refused mkv-lzo.mka |  | between None
+    says bbmkv: track 0 (sound, A_PCM/INT/LIT) cannot be stored in an MP4 file: its codec is not one that can be stored
+right mkv-multiple_editions.mkv | h264/avc1 5 steps 1:1 src 0.0 ff 0.0..0.0 dts 1000.0..1000.0 | between 0.0
+    note track 0 (h264): box btrt is None, ffmpeg 000000000000a3c30000a3c3
+    note track 0 (h264): box elst is 00000000000000010000c3500000271000010000, ffmpeg 00000000000000010000138800007d0000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    says the chapters are not in the new file
+right mkv-opus-rate44100.mka | opus/Opus 3 steps 1:1 src 0.004 ff -6.5..-6.5 dts -6.5..-6.5 DECODED DIFFERS None (0, 552) [2016, 2568] | between 0.004
+    note track 0 (opus): box btrt is None, ffmpeg 00000000000004b0000004b0
+    note track 0 (opus): box elst is 0000000000000001000007e00000013800010000, ffmpeg 00000000000000010000003c0000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fffc, ffmpeg None
+refused mkv-prores_bz2.mkv |  | between None
+    says bbmkv: track 0 (picture, V_PRORES) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 5aa383940] Could not find tag for codec prores in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x5a35aa37fac0] Could not write header (incorrect codec parameters ?): Invalid ar
+refused mkv-prores_zlib.mkv |  | between None
+    says bbmkv: track 0 (picture, V_PRORES) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 618a0f100] Could not find tag for codec prores in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x5b5618a0e5c0] Could not write header (incorrect codec parameters ?): Invalid ar
+right mkv-spherical.mkv | h264/avc1 120 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (h264): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}, {"bound_bottom": 72, "bound_left": 148, "bound_right": 147, "bound_top": 73, "pitch": 30, "projection": "tiled equirectangular", "roll": 15, "side_data_type": "Spherical Mapping", "yaw": 45}]
+    note track 0 (h264): box btrt is None, ffmpeg 000000000002064300020643
+    note track 0 (h264): box elst is 00000000000000010001d4c0000007d000010000, ffmpeg 0000000000000001000012c00000050000010000
+    note track 0 (h264): box st3d is None, ffmpeg 0000000000
+    note track 0 (h264): box sv3d is None, ffmpeg 0000001a73766864000000004c61766636302e31362e313030000000003c70726f6a000000187072686400000000002d0000001e0000000f00000000001c65717569000000000f2b9d650f2b9d651111111111111111
+    says track 0 is a picture for a sphere, which the new file does not say
+right mkv-test7_cut.mkv | h264/avc1 72 steps 2:3 src 0.667 ff -0.667..0.0 dts -0.667..0.333; aac/mp4a 143 steps 2:6 src 3.0 ff -0.5..1.5 dts -0.5..1.5 | between 3.0
+    note track 0 (h264): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (h264): box btrt is None, ffmpeg 00000000002ba12e002ba12e
+    note track 0 (h264): box colr is None, ffmpeg 6e636c7800060001000600
+    note track 0 (h264): box elst is 00000000000000010002ee00000003e800010000, ffmpeg 000000000000000100000fa0000002a000010000
+    note track 0 (h264): box pasp is None, ffmpeg 0000000100000001
+    note track 1 (aac): box btrt is None, ffmpeg 00000000000239df000239df
+    note track 1 (aac): box elst is 000000000000000200000170ffffffff000100000002f0300000000000010000, ffmpeg 000000000000000200000008ffffffff0001000000000fab0000000000010000
+    note track 1 (aac): box esds is 000000000380808022000000048080801440150002c90002ed150002ed1505808080021190068080800102, ffmpeg 00000000038080802200020004808080144015000000000239df000239df05808080021190068080800102
+    says warning: 537128 bytes in 1 places of the file are damaged and were passed over / warning: the file is incomplete; the packets that are there are used
+refused mkv-tts10.mkv |  | between None
+    says bbmkv: there is no packet of picture or sound in the file
+    ffmpeg refuses: [out#0/mp4 @ 0x561663d71340] Output file does not contain any stream / Error opening output file /dev/shm/cmp/theirs.mp4. / Error opening output files: Invalid argument
+refused mkv-wavpack_missing_codecprivate.mka |  | between None
+    says bbmkv: track 0 (sound, A_WAVPACK4) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 18445b40] Could not find tag for codec wavpack in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x60ce184414c0] Could not write header (incorrect codec parameters ?): Invalid ar
+refused mkv-xiph_lacing.mka |  | between None
+    says bbmkv: track 0 (sound, A_VORBIS) cannot be stored in an MP4 file: its codec is not one that can be stored
+right opus-silk-lbrr.mka | opus/Opus 50 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000bd100000bd10
+    note track 0 (opus): box elst is 00000000000000010000bb800000000000010000, ffmpeg 0000000000000001000003e80000000000010000
+right opus-silk-lbrr-mono.mka | opus/Opus 46 steps 1:2 src 1.0 ff -7.5..-6.5 dts -7.5..-6.5 DECODED DIFFERS None None [43278, 43848] | between 1.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000456300004563
+    note track 0 (opus): box elst is 00000000000000010000a90e0000013800010000, ffmpeg 0000000000000001000003990000000000010000
+right opus-testvector01.mka | opus/Opus 2147 steps 14:17 src 0.5 ff -0.5..0.0 dts -0.5..0.0 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 000000000002bb240002bb24
+    note track 0 (opus): box elst is 0000000000000001001597800000000000010000, ffmpeg 0000000000000001000073280000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001ffe0, ffmpeg 01000000726f6c6c00000002000004d1fffffffefffffffefffffffefffdfffefffffffefffffffefffffffefffdfffefffdfffefffdfffefffffffefffffffefffdfffffffefffffffefffdfffefffffffefffdfffcfffdfffefffffffefffdfffffffefffffffefffffffefffffffefffdfffefffdfffffffefffffffefffdfffefffdfffcfffdfffefffffffefffffffefffdfffcfffefffdfffcfffffffefffffffefffdfffffffefffffffefffdfffcfffffffefffffffefffdfffffffefffdfffcfffdfffefffdfffffffefffdfffffffefffdfffefffdfffcfffdfffcfffdfffcfffbfffafffbfffafffbfffcfffefffdfffcfffdfffcfffdfffcfffdfffcfffbfffdfffcfffdfffcfffdfffcfffdfffcfffdfffefffdfffcfffdfffcfffdfffefffdfffcfffbfffcfffbfffcfffdfffcfffdfffcfffdfffefffdfffcfffdfffcfffbfffafffbfffdfffefffdfffcfffbfffafffdfffcfffbfffafffbfffdfffcfffbfffcfffdfffcfffbfffafffbfffdfffcfffbfffcfffefffdfffcfffdfffefffdfffcfffbfffafffbfffcfffdfffcfffbfffcfffbfffcfffdfffcfffbfffcfffbfffcfffbfffdfffcfffdfffcfffdfffefffdfffefffdfffefffdfffcfffefffdfffcfffdfffefffdfffcfffbfffdfffefffdfffcfffbfffcfffdfffcfffbfffdfffcfffdfffcfffdfffcfffdfffefffdfffcfffdfffefffdfffefffdfffcfffbfffafffbfffcfffefffdfffcfffbfffafff9fffcfffdfffefffdfffefffdfffcfffbfffcfffbfffcfffdfffefffdfffcfffefffdfffcfffbfffafffbfffcfffbfffafffbfffafffbfffafffbfffafff9fff8fff9fffbfffcfffbfffafff9fffafff9fffafff9fff8fff7fff8fffafff9fffafff9fffafffbfffcfffbfffafff9fff8fff7fff6fff8fff7fffafffcfffbfffafff9fff8fffafff9fff8fff9fff8fff9fffafff9fffbfffafffbfffafff9fffafff9fffafff9fff8fffafffbfffafff9fffafffbfffcfffbfffafffbfffafff9fffafffcfffbfffafffbfffafff9fffafff9fff8fff9fff8fff7fff9fffbfffafff9fffafffbfffafff9fff8fff9fff8fff9fffbfffafff9fff8fff9fff8fffafffcfffbfffafff9fffafffbfffafffbfffafff9fffbfffafffbfffafff9fffbfffafff9fffafffbfffcfffbfffafff9fff8fff7fff8fff7fff6fff8fff9fffafffbfffafff9fff8fff9fff8fff9fff8fff7fff6fff5fff7fff8fff9fffafffbfffcfffbfffafff9fffafffbfffafff9fffafff9fffafffbfffafffbfffafff9fffafffbfffcfffbfffafff9fff8fff7fff9fffafffbfffafffbfffafffbfffcfffbfffafff9fffbfffafff9fff8fff9fff8fff9fffafffcfffbfffafff9fffafffbfffafff9fff8fff7fff6fff5fff8fff9fffafff9fffafff9fff8fff7fff9fff8fff9fffbfffafffbfffafff9fff8fff9fff8fffbfffafff9fff8fff9fff8fffafffbfffafff9fffafff9fff8fffafffcfffbfffcfffbfffafff9fffafffbfffafffbfffafff9fff8fff7fff8fff7fff8fff9fff8fff9fffafffbfffafff9fff8fff7fff9fffafff9fff8fff7fff6fff8fff9fffbfffcfffbfffafffbfffcfffbfffcfffbfffafff9fff8fff9fff8fffafffbfffafff9fff8fff7fff6fff7fff6fff5fff6fff5fff4fff3fff4fff3fff6fff5fff6fff7fff6fff5fff4fff5fff6fff5fff4fff7fff6fff5fff4fff5fff4fff3fff2fff1fff2fff4fff5fff6fff5fff4fff3fff2fff1fff2fff3fff2fff1fff0ffefffeeffedffeeffefffeeffeffff0fff1fff5fff6fff7fff6fff5fff4fff5fff6fff5fff4fff3fff2fff3fff2fff1fff0fff3fff2fff1fff2fff1fff2fff1fff2fff1fff0ffefffeeffeffff0ffeffff2fff1fff3fff5fff4fff5fff4fff3fff2fff1fff3fff4fff3fff4fff3fff4fff5fff4fff3fff4fff5fff4fff3fff2fff4fff6fff5fff4fff5fff4fff5fff4fff6fff5fff4fff3fff2fff3fff2fff1fff0ffefffeeffeffff0fff1fff0fff1fff4fff5fff6fff5fff6fff5fff6fff5fff4fff5fff4fff3fff2fff3fff2fff3fff5fff4fff3fff4fff3fff2fff3fff2fff1fff0fff1fff0ffeffff0fff1fff2fff1fff3fff5fff4fff5fff4fff3fff4fff3fff4fff3fff5fff4fff3fff4fff3fff2fff1fff2fff1fff0fff2fff1fff0ffeffff2fff4fff3fff2fff3fff2fff3fff2fff3fff4fff3fff2fff3fff2fff1fff0fff1fff0fff2fff5fff6fff5fff7fff6fff7fff6fff5fff6fff7fff6fff7fff8fff7fff6fff5fff4fff3fff2fff1fff0ffeffff0ffeffff0fff1fff0fff1fff4fff6fff5fff4fff3fff2fff3fff4fff3fff5fff6fff5fff4fff5fff4fff6fff5fff4fff5fff4fff5fff4fff3fff4fff3fff2fff1fff2fff1fff2fff1fff0ffeffff0ffeffff1fff2fff3fff2fff1fff0fff3fff2fff3fff4fff5fff4fff3fff4fff5fff4fff3fff2fff4fff3fff5fff4fff3fff2fff4fff3fff4fff3fff2fff1fff2fff1fff0ffeffff1fff0fff1fff0ffefffeeffeffff0fff1fff0fff2fff5fff7fff6fff5fff4fff6fff5fff6fff5fff4fff3fff4fff3fff2fff1fff0fff1fff0ffeffff1fff2fff1fff4fff5fff4fff5fff6fff5fff4fff3fff2fff1fff2fff3fff4fff3fff2fff3fff2fff3fff2fff1fff0ffefffeefff0fff1fff2fff3fff2fff1fff2fff1fff0fff2fff1fff2fff3fff4fff3fff2fff5fff4fff6fff5fff6fff5fff6fff5fff4fff3fff4fff3fff2fff1fff2fff3fff5fff6fff5fff4fff3fff4fff5fff4fff3fff5fff4fff3fff2fff3fff2fff1fff2fff1fff3fff4fff5fff4fff3fff4fff5fff6fff5fff4fff3fff2fff3fff2fff3fff2fff3fff4fff3fff5fff4fff6fff5fff4fff5fff4fff3fff2fff4fff3fff4fff5fff6fff5fff4fff3fff4fff3fff2fff1fff2fff1fff0ffefffeeffeffff1fff2fff3fff4fff3fff4fff3fff4fff5fff4fff5fff4fff5fff7fff8fff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffeffff0ffeffff0fff1fff3fff4fff3fff4fff5fff4fff5fff4fff3fff4fff3fff4fff5fff4fff3fff2fff1fff0fff2fff1fff2fff1fff0fff2fff1fff3fff2fff1fff2fff1fff3fff2fff3fff4fff3fff2fff3fff2fff1fff0fff1fff0fff1fff0fff2fff3fff2fff3fff2fff1fff2fff1fff3fff4fff3fff2fff4fff5fff6fff5fff4fff5fff4fff3fff2fff3fff2fff3fff4fff3fff2fff4fff3fff2fff1fff2fff1fff0fff2fff1fff2fff3fff2fff3fff2fff1fff0fff1fff0ffefffeefff2fff3fff2fff1fff0ffeffff1fff2fff1fff2fff3fff4fff5fff4fff5fff4fff5fff4fff3fff4fff3fff2fff1fff0fff1fff2fff1fff2fff3fff6fff5fff6fff7fff6fff5fff4fff3fff2fff1fff0fff1fff2fff4fff3fff5fff6fff5fff4fff5fff4fff5fff4fff3fff2fff3fff2fff1fff2fff4fff5fff4fff3fff5fff4fff3fff2fff1fff2fff1fff0fff1fff0fff2fff3fff5fff6fff7
+right opus-testvector02.mka | opus/Opus 1185 steps 4:4 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000564300005643
+    note track 0 (opus): box elst is 0000000000000001001255200000000000010000, ffmpeg 0000000000000001000061c60000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fff8, ffmpeg 01000000726f6c6c000000020000000ffffefffdfffcfffbfffafff9fff8fffdfffefffdfffcfffbfffafff9fff8
+right opus-testvector03.mka | opus/Opus 998 steps 4:4 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 00000000000062c6000062c6
+    note track 0 (opus): box elst is 0000000000000001000f7f800000000000010000, ffmpeg 0000000000000001000052a80000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fff8, ffmpeg 01000000726f6c6c000000020000000ffffefffdfffcfffbfffafff9fff8fffdfffefffdfffcfffbfffafff9fff8
+right opus-testvector04.mka | opus/Opus 1265 steps 4:4 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 00000000000056cc000056cc
+    note track 0 (opus): box elst is 0000000000000001001381200000000000010000, ffmpeg 0000000000000001000068060000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fff8, ffmpeg 01000000726f6c6c000000020000000ffffefffdfffcfffbfffafff9fff8fffdfffefffdfffcfffbfffafff9fff8
+right opus-testvector05.mka | opus/Opus 2037 steps 2:2 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000a0f90000a0f9
+    note track 0 (opus): box elst is 00000000000000010013e6600000000000010000, ffmpeg 000000000000000100006a220000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fff8, ffmpeg 01000000726f6c6c000000020000000dfffcfffbfffafff9fff8fff9fffafffbfffcfffbfffafff9fff8
+right opus-testvector06.mka | opus/Opus 1876 steps 2:2 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000a5930000a593
+    note track 0 (opus): box elst is 0000000000000001001253400000000000010000, ffmpeg 0000000000000001000061bc0000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fff8, ffmpeg 01000000726f6c6c000000020000000dfffcfffbfffafff9fff8fff9fffafffbfffcfffbfffafff9fff8
+right opus-testvector07.mka | opus/Opus 4186 steps 4:5 src 0.5 ff -0.5..0.0 dts -0.5..0.0 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000f5000000f500
+    note track 0 (opus): box elst is 000000000000000100108e700000000000010000, ffmpeg 00000000000000010000584d0000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001ffe0, ffmpeg 01000000726f6c6c000000020000003dfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0ffe7ffeefff5fffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0
+right opus-testvector08.mka | opus/Opus 1247 steps 6:7 src 0.5 ff -0.5..0.0 dts -0.5..0.0 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 00000000000094ef000094ef
+    note track 0 (opus): box elst is 00000000000000010013fdd00000000000010000, ffmpeg 000000000000000100006a9f0000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001ffe0, ffmpeg 01000000726f6c6c0000000200000137fffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff1fff2fff3fff4fff5fff6fff7fff8fff9fffafffbfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff7fffefffdfffcfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff7fffefffdfffcfffbfffafff9fff8fffefffdfffcfffefffdfffcfffefffdfffcfffbfffafff9fff8fff7fff6fff5fffbfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0fff7fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff7fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe4ffe5ffe6ffe7ffe8ffe9ffeaffebffecffedffeeffeffff0fff3fff6fff9fffcfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff3fff6fff9fffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe3ffe6ffe9ffecffeffff2fff5fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffecffeffff2fff5fff8fff7fff6fff5fff4fff3fff8fffefffdfffcfffbfffafff9fff8fff7fff6fff9fffcfffbfffafff9fff8fff7fff6fff8fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff7fffefffdfffcfffbfffafff9fff8fffbfffefffdfffcfffbfffafff9fff8fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0
+right opus-testvector09.mka | opus/Opus 1337 steps 6:7 src 0.5 ff -0.5..0.0 dts -0.5..0.0 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 0000000000037cc600037cc6
+    note track 0 (opus): box elst is 0000000000000001001432500000000000010000, ffmpeg 000000000000000100006bb70000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001ffe0, ffmpeg 01000000726f6c6c0000000200000171fffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffeffff2fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0ffeffffefffdfffcfffbfffafff9fff8fffdfffefffdfffcfffbfffafff9fff8fffbfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff5fffcfffdfffefffdfffcfffbfffafff9fffafffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff7fffefffdfffcfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffeffff0fff1fff2fff1fff0fffbfffefffdfffcfffdfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0ffe1ffe2ffe3ffe4ffe5ffe6ffe7ffe8ffe9ffeaffebffecffedffeeffeffff0fff7fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe4ffe5ffe6ffe7ffe8ffe9ffeaffebffecffedffeeffeffff0fff3fff6fff9fffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe1ffe0fff7fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff7fffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff5fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe3ffe4ffe5ffe6ffe7ffe8ffe9ffeaffebffecffedffeeffeffffbfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0fff1fff2fff3fff2fff1fff0ffefffeeffedffecffebffeaffe9ffe8ffe7ffe6ffe5ffe4ffe3ffe2ffe3ffe4ffe5ffe6ffe7ffe8ffeffff6fff9fffcfffbfffafff9fff8fff7fff8fffbfffe
+right opus-testvector10.mka | opus/Opus 1912 steps 14:17 src 0.5 ff -0.5..0.0 dts -0.5..0.0 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 000000000002c7b30002c7b3
+    note track 0 (opus): box elst is 0000000000000001001771e00000000000010000, ffmpeg 000000000000000100007d0a0000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001ffe0, ffmpeg 01000000726f6c6c00000002000003e0fff9fff8fff7fff6fff7fffafffdfffcfffbfffafff9fff8fff7fff6fffafffdfffcfffbfffafffffffefffffffefffdfffffffefffdfffffffefffdfffcfffdfffefffffffefffdfffffffefffdfffffffefffffffefffdfffcfffbfffcfffdfffefffdfffcfffdfffcfffdfffefffdfffcfffdfffefffdfffcfffbfffcfffefffdfffcfffdfffefffdfffefffffffefffdfffefffffffefffdfffffffefffdfffcfffbfffafff9fff8fff9fffafffbfffafff9fffafff9fff8fff7fff8fff7fff6fff8fffafffbfffafffbfffafffbfffcfffbfffafff9fffbfffcfffbfffafff9fff8fff7fff6fff7fff8fff9fff8fffafff9fffbfffafff9fffbfffefffdfffffffefffffffefffdfffffffefffdfffcfffdfffffffefffffffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffedffeefff0ffefffeeffeffff1fff3fff4fff3fff5fff4fff5fff4fff3fff2fff1fff2fff1fff2fff3fff6fff5fff6fff7fff6fff7fff6fff5fff4fff3fff2fff1fff0ffefffeeffeffff0fff1fff3fff4fff3fff2fff3fff4fff5fff4fff3fff5fff4fff3fff2fff1fff2fff1fff0ffeffff1fff2fff1fff2fff1fff2fff1fff0fff2fff1fff2fff1fff0ffeffff0fff2fff1fff0ffefffeefff0fff1fff0ffeffff1fff4fff3fff7fff8fffbfffefffdfffcfffbfffcfffdfffcfffdfffcfffbfffdfffcfffbfffcfffbfffdfffcfffdfffcfffbfffafffbfffafffbfffafff9fff8fff9fff8fff9fffafff9fffbfffafffbfffcfffbfffcfffbfffafff9fff8fff7fff8fff9fffbfffafffbfffafff9fffbfffafff9fffafff9fffafff9fffbfffafffbfffafffbfffdfffefffdfffcfffbfffcfffefffdfffefffdfffcfffbfffafff9fffbfffafffbfffcfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff6fff5fff6fff7fff6fff5fff4fff3fff5fff4fff3fff4fff3fff2fff1fff2fff3fff4fff3fff4fff6fff8fff7fff6fff5fff4fff3fff5fff6fff7fff6fff5fff6fff5fff6fff7fff6fff5fff4fff5fff4fff3fff4fff3fff2fff3fff4fff6fff5fff6fff5fff4fff3fff2fff3fff2fff1fff2fff1fff2fff1fff2fff1fff3fff2fff4fff3fff4fff5fff4fff5fff4fff3fff2fff4fff5fff6fff7fff8fff9fff8fff9fffafff9fff8fff9fffafff9fffafff9fffafff9fffbfffafffbfffafff9fffbfffafff9fffafff9fff8fff9fffafff9fffbfffafff9fffbfffcfffbfffafffbfffafff9fff8fff7fff9fff8fff7fff8fff7fff6fff5fff4fff5fff4fff6fff7fff8fff7fff6fff5fff4fff3fff2fff3fff2fff1fff0fff1fff2fff3fff4fff5fff7fff6fff7fff6fff5fff4fff5fff4fff3fff2fff1fff0ffeffff2fff3fff2fff3fff4fff3fff2fff3fff4fff8fff7fff6fff5fff4fff3fff2fff3fff5fff4fff3fff4fff5fff4fff3fff5fff4fff3fff2fff4fff5fff4fff5fff4fff3fff2fff4fff5fff4fff5fff7fff6fff7fff9fffafffdfffcfffdfffcfffdfffcfffdfffefffdfffefffdfffefffdfffcfffdfffefffdfffcfffdfffefffdfffcfffbfffcfffefffdfffcfffdfffcfffdfffcfffdfffcfffbfffefffdfffcfffdfffefffdfffcfffdfffcfffdfffcfffbfffdfffcfffbfffcfffdfffefffdfffcfffbfffdfffcfffbfffcfffdfffcfffefffdfffefffdfffefffdfffcfffefffdfffcfffefffdfffcfffdfffcfffbfffcfffbfffafffbfffdfffcfffbfffafffcfffdfffcfffdfffcfffdfffcfffbfffcfffdfffcfffbfffdfffefffdfffcfffefffdfffcfffbfffcfffdfffefffdfffefffdfffcfffbfffafffbfffcfffbfffafff9fffafff9fff8fff7fffafffcfffbfffcfffbfffafff9fffbfffafff9fff8fff9fffbfffafff9fff8fff7fff6fff5fff4fff5fff7fff9fffafffbfffafff9fff8fff7fffafffcfffdfffefffdfffefffdfffefffdfffefffdfffcfffbfffafff9fffafffcfffbfffafffbfffcfffbfffafff9fffafff9fff8fffafffcfffbfffafffbfffafff9fff8fff7fff8fff9fffafffcfffbfffdfffcfffdfffefffdfffcfffbfffdfffefffdfffefffdfffcfffdfffcfffdfffcfffbfffafff9fff8fff7fff6fff5fff6fff7fff6fff5fff4fff3fff4fff3fff5fff4fff3fff2fff1fff0fff1fff2fff4fff3fff4fff3fff4fff3fff2fff3fff4fff6fff5fff6fff7fff6fff7fff6fff5fff4fff5fff6fff5fff6fff5fff4fff3fff2fff1fff0ffeffff1fff3fff2fff1fff0ffeffff0ffefffeeffeffff0ffefffeeffedffefffeeffeffff1fff0fff1fff2fff1fff3fff5fff4fff6fff5fff4fff3fff2fff3fff2fff3fff5fff4fff7fff8fffdfffefffdfffefffdfffefffdfffcfffbfffafff9fff8fff7fff6fff5fff4fff5fff4fff3fff2fff1fff2fff3fff4fff3fff2fff4fff3fff2fff1fff0fff3fff4fff5fff6fff5fff4fff3fff2fff1fff2fff1fff0fff1fff2fff1fff2fff1fff0fff1fff2fff1fff2fff1fff3fff2fff5fff6fff5fff6fff5fff6fff5fff4fff3fff4fff5fff4fff5fff4fff3fff4fff3fff2fff1fff0ffeffff1fff0fff1fff0fff2fff3fff2fff4fff3fff5fff4fff5fff4fff5fff6fff5fff4fff5fff4fff3fff2fff7fff8fffdfffcfffdfffcfffbfffdfffcfffbfffefffdfffcfffdfffcfffefffdfffcfffbfffcfffefffdfffcfffbfffafffbfffefffdfffefffdfffefffdfffefffdfffcfffbfffafff9fffbfffcfffefffdfffefffdfffefffdfffcfffdfffefffdfffcfffdfffefffdfffcfffd
+right opus-testvector11.mka | opus/Opus 553 steps 6:6 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000001738000017380
+    note track 0 (opus): box elst is 00000000000000010015fcc00000000000010000, ffmpeg 0000000000000001000075440000000000010000
+    note track 0 (opus): box sgpd is 01000000726f6c6c0000000200000001fffc, ffmpeg 01000000726f6c6c0000000200000182fffffffefffffffefffdfffffffefffffffefffdfffffffefffdfffffffefffffffefffdfffffffefffdfffcfffdfffefffffffefffdfffffffefffdfffffffefffffffefffffffefffdfffefffffffefffdfffffffefffffffefffffffefffffffefffffffefffdfffcfffffffefffdfffcfffdfffefffdfffffffefffffffefffffffefffffffefffffffefffdfffefffffffefffffffefffdfffffffefffdfffffffefffdfffffffefffffffefffffffefffdfffffffefffffffefffffffefffdfffcfffefffdfffcfffefffffffefffdfffefffdfffffffefffffffefffdfffefffdfffffffefffffffefffffffefffdfffcfffefffffffefffdfffefffdfffffffefffdfffcfffdfffcfffdfffefffdfffffffefffdfffefffffffefffffffefffffffefffffffefffffffefffdfffffffefffffffefffdfffffffefffffffefffffffefffffffefffffffefffdfffffffefffdfffcfffdfffefffdfffefffdfffffffefffdfffffffefffffffefffdfffefffffffefffffffefffdfffffffefffffffefffdfffcfffdfffefffdfffcfffffffefffffffefffffffefffdfffefffffffefffffffefffdfffcfffdfffefffffffefffdfffefffdfffcfffdfffefffffffefffffffefffffffefffdfffcfffffffefffffffefffdfffffffefffffffefffdfffefffffffefffdfffffffefffdfffefffffffefffdfffffffefffdfffcfffefffdfffefffdfffffffefffffffefffffffefffffffefffffffefffffffefffffffefffdfffcfffffffefffffffefffffffefffdfffcfffffffefffffffefffffffefffffffefffffffefffffffefffffffefffffffefffffffefffffffefffdfffcfffffffefffdfffefffffffefffffffefffdfffefffdfffffffefffffffefffdfffefffffffefffffffefffffffefffffffefffffffefffdfffffffefffffffefffffffefffdfffcfffffffefffffffefffdfffefffdfffffffefffffffefffffffefffffffefffffffefffdfffffffefffffffefffdfffefffffffefffffffefffffffefffdfffffffefffffffefffdfffefffffffefffffffefffd
+right opus-testvector12.mka | opus/Opus 1332 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (opus): box btrt is None, ffmpeg 000000000000360300003603
+    note track 0 (opus): box elst is 0000000000000001001383000000000000010000, ffmpeg 0000000000000001000068100000000000010000
+right opus-tron.6ch.tinypkts.mka | opus/Opus 1530 steps 1:2 src 0.5 ff 0.0..0.5 dts 0.0..0.5 | between 0.5
+    note track 0 (opus): box btrt is None, ffmpeg 00000000000507d6000507d6
+    note track 0 (opus): box elst is 00000000000000010002cd300000000000010000, ffmpeg 000000000000000100000ef00000000000010000
+refused vp8-dash_audio1.webm |  | between None
+    says bbmkv: track 0 (sound, A_VORBIS) cannot be stored in an MP4 file: its codec is not one that can be stored
+refused vp8-dash_audio2.webm |  | between None
+    says bbmkv: track 0 (sound, A_VORBIS) cannot be stored in an MP4 file: its codec is not one that can be stored
+refused vp8-dash_audio3.webm |  | between None
+    says bbmkv: track 0 (sound, A_VORBIS) cannot be stored in an MP4 file: its codec is not one that can be stored
+refused vp8-dash_video1.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 5f3155e68b80] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x5f3155e69e80] Could not write header (incorrect codec parameters ?): Invalid ar
+refused vp8-dash_video2.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 644b368e4b80] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x644b368e5e80] Could not write header (incorrect codec parameters ?): Invalid ar
+refused vp8-dash_video3.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 645d2a57fb80] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x645d2a580e80] Could not write header (incorrect codec parameters ?): Invalid ar
+refused vp8-dash_video4.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 622eca168b80] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x622eca169e80] Could not write header (incorrect codec parameters ?): Invalid ar
+refused vp8-frame_size_change.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 5fbf051cbc00] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x5fbf051cce80] Could not write header (incorrect codec parameters ?): Invalid ar
+refused vp8-RRSF49-short.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP8) cannot be stored in an MP4 file: its codec is not one that can be stored
+    ffmpeg refuses: 61f6e25db7c0] Could not find tag for codec vp8 in stream #0, codec not currently supported in container / [out#0/mp4 @ 0x61f6e25dbb80] Could not write header (incorrect codec parameters ?): Invalid ar
+right vp9-test-vectors-vp90-2-00-quantizer-00.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000001115ef401115ef4
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 010000000028820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-00-quantizer-10.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000053834200538342
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 01000000001e820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-00-quantizer-20.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000035c8f00035c8f0
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 010000000015820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-00-quantizer-30.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000002306db002306db
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 010000000015820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-00-quantizer-40.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000013c3a80013c3a8
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-00-quantizer-50.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000ad8fd000ad8fd
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-00-quantizer-60.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000469bc000469bc
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-1.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006cf260006cf26
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-2.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006d26f0006d26f
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-3.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006d7b00006d7b0
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-4.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006da690006da69
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-5.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006dc310006dc31
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-6.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006e1d30006e1d3
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-01-sharpness-7.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000006dd390006dd39
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-08x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000000897b0000897b
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-10x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000007d0000007d00
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-16x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000006f4c00006f4c
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-18x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000058f6000058f6
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-32x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000009eb000009eb0
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-34x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000000684200006842
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-64x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000087fa000087fa
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-02-size-66x10.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000071ed000071ed
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-deltaq.webm | vp9/vp09 2 steps 1:1 src 0.033 ff -0.033..0.0 dts -0.033..0.0 | between 0.033
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 91/3, ffmpeg 1000/33
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000032e7b90032e7b9
+    note track 0 (vp9): box elst is 0000000000000001000017700000000000010000, ffmpeg 0000000000000001000000420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 010000000015820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-03-size-196x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000462d7000462d7
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-196x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000046a5900046a59
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-198x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000044cc900044cc9
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-198x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000044e6200044e62
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-200x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000042de900042de9
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-200x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000004365c0004365c
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-202x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000004db260004db26
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-202x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000004d5b40004d5b4
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-208x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000045bb500045bb5
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-208x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000047ece00047ece
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-210x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000045d6600045d66
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-210x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000047e5600047e56
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-224x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000046c6900046c69
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-224x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000004747b0004747b
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-226x200.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000457c4000457c4
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-03-size-226x210.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000467a0000467a0
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-06-bilinear.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000005aff10005aff1
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014e0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-09-lf_deltas.webm | vp9/vp09 30 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000b3428000b3428
+    note track 0 (vp9): box elst is 0000000000000001000075300000000000010000, ffmpeg 0000000000000001000003e80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-10-show-existing-frame2.webm | vp9/vp09 16 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000239ab000239ab
+    note track 0 (vp9): box elst is 000000000000000100003e800000000000010000, ffmpeg 0000000000000001000002160000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+right vp9-test-vectors-vp90-2-10-show-existing-frame.webm | vp9/vp09 13 steps 5:5 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000027d3880027d388
+    note track 0 (vp9): box elst is 00000000000000010000161c0000000000010000, ffmpeg 0000000000000001000002150000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+    note track 0 (vp9): box vpcC is 010000000015820202020000, ffmpeg 010000000014820202020000
+right vp9-test-vectors-vp90-2-15-segkey_adpq.webm | vp9/vp09 150 steps 1:2 src 0.967 ff 0.0..0.967 dts 0.0..0.967 | between 0.967
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000009c05a0009c05a
+    note track 0 (vp9): box elst is 000000000000000100024a860000000000010000, ffmpeg 00000000000000010000138c0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+refused vp9-test-vectors-vp90-2-16-intra-only.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP9) cannot be stored in an MP4 file: it has no keyframe, which would describe it
+right vp9-test-vectors-vp90-2-2pass-akiyo.webm | vp9/vp09 50 steps 1:2 src 0.967 ff 0.0..0.967 dts 0.0..0.967 | between 0.967
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000001bf740001bf74
+    note track 0 (vp9): box elst is 00000000000000010000c3820000000000010000, ffmpeg 0000000000000001000006830000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-parallelmode-akiyo.webm | vp9/vp09 25 steps 1:2 src 1.334 ff -0.667..0.667 dts -0.667..0.667 | between 1.334
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000000f38c0000f38c
+    note track 0 (vp9): box elst is 0000000000000001000061a80000000000010000, ffmpeg 0000000000000001000003420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-segmentation-akiyo.webm | vp9/vp09 50 steps 1:2 src 0.967 ff 0.0..0.967 dts 0.0..0.967 | between 0.967
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000000d04a0000d04a
+    note track 0 (vp9): box elst is 00000000000000010000c3820000000000010000, ffmpeg 0000000000000001000006830000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-segmentation-aq-akiyo.webm | vp9/vp09 25 steps 1:2 src 1.334 ff -0.667..0.667 dts -0.667..0.667 | between 1.334
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000167cb000167cb
+    note track 0 (vp9): box elst is 0000000000000001000061a80000000000010000, ffmpeg 0000000000000001000003420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-segmentation-sf-akiyo.webm | vp9/vp09 25 steps 1:2 src 1.334 ff -0.667..0.667 dts -0.667..0.667 | between 1.334
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): side data null, ffmpeg [{"inverted": 0, "side_data_type": "Stereo 3D", "type": "2D"}]
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000014d3500014d35
+    note track 0 (vp9): box elst is 0000000000000001000061a80000000000010000, ffmpeg 0000000000000001000003420000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box st3d is None, ffmpeg 0000000000
+right vp9-test-vectors-vp90-2-tiling-pedestrian.webm | vp9/vp09 2 steps 1:None src 0.0 ff None..None dts None..None | between 0.0
+    note track 0 (vp9): no such track in ffmpeg's file
+right vp9-test-vectors-vp90-2-trac3849.webm | vp9/vp09 10 steps 1:2 src 0.667 ff 0.0..0.667 dts 0.0..0.667 | between 0.667
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): r_frame_rate is 30/1, ffmpeg 30000/1001
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000532e4000532e4
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 00000000000000010000014d0000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+right vp9-test-vectors-vp90-2-trac4359.webm | vp9/vp09 5 steps 3:None src 0.1 ff None..None dts None..None | between 0.1
+    note track 0 (vp9): no such track in ffmpeg's file
+right vp9-test-vectors-vp91-2-04-yuv422.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000082b4000082b40
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000010b840202020000, ffmpeg 01000000010a840202020000
+refused vp9-test-vectors-vp91-2-04-yuv440.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP9) cannot be stored in an MP4 file: it is 4:4:0, for which there is no published form in MP4
+right vp9-test-vectors-vp91-2-04-yuv444.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000004ce3c0004ce3c
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000001900000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+right vp9-test-vectors-vp92-2-20-10bit-yuv420.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000785c8000785c8
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000020ba20202020000, ffmpeg 01000000020aa20202020000
+right vp9-test-vectors-vp92-2-20-12bit-yuv420.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000784b0000784b0
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000020bc20202020000, ffmpeg 01000000020ac20202020000
+right vp9-test-vectors-vp93-2-20-10bit-yuv422.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000008397800083978
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000030ba40202020000, ffmpeg 01000000030aa40202020000
+refused vp9-test-vectors-vp93-2-20-10bit-yuv440.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP9) cannot be stored in an MP4 file: it is 4:4:0, for which there is no published form in MP4
+right vp9-test-vectors-vp93-2-20-10bit-yuv444.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 00000000000961b8000961b8
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000030ba60202020000, ffmpeg 01000000030aa60202020000
+right vp9-test-vectors-vp93-2-20-12bit-yuv422.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 000000000008250000082500
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000030bc40202020000, ffmpeg 01000000030ac40202020000
+refused vp9-test-vectors-vp93-2-20-12bit-yuv440.webm |  | between None
+    says bbmkv: track 0 (picture, V_VP9) cannot be stored in an MP4 file: it is 4:4:0, for which there is no published form in MP4
+right vp9-test-vectors-vp93-2-20-12bit-yuv444.webm | vp9/vp09 10 steps 1:1 src 0.0 ff 0.0..0.0 dts 0.0..0.0 | between 0.0
+    note track 0 (vp9): sample_aspect_ratio is None, ffmpeg 1:1
+    note track 0 (vp9): box btrt is None, ffmpeg 0000000000093e4000093e40
+    note track 0 (vp9): box elst is 0000000000000001000027100000000000010000, ffmpeg 0000000000000001000000c80000000000010000
+    note track 0 (vp9): box pasp is None, ffmpeg 0000000100000001
+    note track 0 (vp9): box vpcC is 01000000030bc60202020000, ffmpeg 01000000030ac60202020000
+{'right': 93, 'refused': 24}

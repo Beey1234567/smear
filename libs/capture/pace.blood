@@ -1,0 +1,66 @@
+/// Which pictures are recorded, and for which time. The file has a grid of times, one for each frame at the rate that was asked for; a time
+/// may stay empty, and then the picture before it lasts longer. Pictures do not come on this grid. If each went to the nearest time,
+/// a source with exactly the same rate could still have two pictures at one time and none at the next, whenever its changes fall
+/// between two times and are a little uneven. So a picture may take the time after the last one as long as that is less than one
+/// frame ahead. A steady source then loses nothing, however it lies on the grid, and no picture is shown a whole frame too early or late.
+namespace capture
+
+pub struct Pace {
+    /// Frames in `per` seconds, as [[simple_rate]] gives them.
+    pub rate: u64
+    pub per: u64
+    /// The time in ns that belongs to frame 0.
+    pub start: u64
+    /// The number of the next frame that is still free.
+    pub next: u64 = 0
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// A rate as a fraction of two numbers below 2^16, so that nothing here can leave 64 bits: the last fraction of the continued fraction that is small
+/// enough. Cameras name rates such as 10000000/333333, which becomes 30/1. The file and the clock both use the result, so they agree. Both
+/// numbers must be below 2^32.
+pub fn simple_rate(rate: u64, per: u64) -> (u64, u64) {
+    let (a, b) = (rate, per)
+    let (x, y): (u64, u64) = (1, 0)
+    let (before_x, before_y): (u64, u64) = (0, 1)
+    while b != 0 {
+        let q = a / b
+        let (nx, ny) = (q * x + before_x, q * y + before_y)
+        if nx > 65535 || ny > 65535 { break }
+        before_x = x
+        before_y = y
+        x = nx
+        y = ny
+        let c = a % b
+        a = b
+        b = c
+    }
+    (std.num.max(x, 1), std.num.max(y, 1))
+}
+
+/// The frame that is shown at `now`. It is the exact inverse of [[Pace.time_of]]: frame n begins at that ns and not one earlier. Times are below
+/// 2^63 ns, which is 292 years. In 64 bits everything fits, because the rest is below 10^9 times `per`, that is 2^46, and `rate` below 2^16.
+pub fn Pace.frame_at(p: Pace, now: u64) -> u64 {
+    let t = now.saturating_sub(p.start)
+    t / (SECOND * p.per) * p.rate + t % (SECOND * p.per) * p.rate / (SECOND * p.per)
+}
+
+/// When frame `n` begins: the first ns at which [[Pace.frame_at]] gives it, so it is rounded up.
+pub fn Pace.time_of(p: Pace, n: u64) -> u64 { p.start + n / p.rate * p.per * SECOND + (n % p.rate * p.per * SECOND + p.rate - 1) / p.rate }
+
+/// The number for a picture seen at `now`, or nothing if one more would run ahead of time. That is no fault: the picture has to wait until
+/// [[Pace.open]], or is left out.
+pub fn Pace.take(mut p: Pace, now: u64) -> Option<u64> {
+    let f = p.frame_at(now)
+    if p.next > f + 1 { return .None }
+    let n = std.num.max(p.next, f)
+    p.next = n + 1
+    .Some(n)
+}
+
+/// The first ns, from the start of the recording on, at which [[Pace.take]] gives a number.
+pub fn Pace.open(p: Pace) -> u64 { if p.next == 0 { p.start } else { p.time_of(p.next - 1) } }
+
+/// How many times on the grid had no picture of their own before frame `n`, if `had` pictures were taken.
+pub fn missed(n: u64, had: u64) -> u64 { n.saturating_sub(had) }

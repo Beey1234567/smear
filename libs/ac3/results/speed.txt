@@ -1,0 +1,20 @@
+== an hour of film sound (Tears of Steel, 5.1, 448 kbit/s AC-3)
+10 rounds counted of 12
+bbac3                                1.345 s (1.264 to 1.577)  cpu   5.18     6.4 MB    1.00 times the first
+ffmpeg 6.1.1                         7.257 s (6.504 to 7.899)  cpu   9.09    51.4 MB    5.39 times the first
+ffmpeg 9.0.2                         4.599 s (4.484 to 4.839)  cpu   9.28    34.1 MB    3.42 times the first
+== an hour of generated 5.1, 448 kbit/s E-AC-3
+10 rounds counted of 15
+bbac3                                1.309 s (1.155 to 1.724)  cpu   5.09     6.5 MB    1.00 times the first
+ffmpeg 6.1.1                         7.725 s (7.006 to 8.448)  cpu   9.38    51.5 MB    5.90 times the first
+ffmpeg 9.0.2                         5.180 s (4.940 to 5.343)  cpu   9.53    34.1 MB    3.96 times the first
+== threads
+5 rounds counted of 13
+4                                    1.253 s (1.228 to 1.470)  cpu   4.82     6.4 MB    1.00 times the first
+2                                    2.431 s (2.239 to 2.452)  cpu   4.82     5.4 MB    1.94 times the first
+1                                    4.236 s (4.069 to 4.910)  cpu   4.23     5.1 MB    3.38 times the first
+== an hour of film sound mixed to stereo
+5 rounds counted of 6
+bbac3                                0.947 s (0.884 to 1.026)  cpu   3.59     6.2 MB    1.00 times the first
+ffmpeg 6.1.1                         5.712 s (5.543 to 5.851)  cpu   6.82    51.7 MB    6.03 times the first
+finished

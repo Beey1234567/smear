@@ -1,0 +1,347 @@
+/// What is known about a file, and how it becomes the parts and entries of the output. The order is that of ffprobe 6.1.
+namespace probe
+
+@derive(Copy, Eq)
+pub enum Kind { Video, Audio, Text, Data }
+
+/// One stream. What is `.None` is written as N/A. An entry in `doubts` is one that this program cannot tell for certain: when it is wanted, ffprobe does the job.
+pub struct Stream {
+    pub kind: Kind = .Video
+    pub codec: str = ""
+    pub profile: str = "unknown"
+    /// Its four letters in the file, or zeros.
+    pub tag: [u8; 4] = [0; 4]
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub looks: Looks = Looks {}
+    /// The bytes that tell the length of a unit, for H.264.
+    pub counted: u64 = 0
+    pub unit: u64 = 0
+    pub rate: u64 = 0
+    pub channels: u64 = 0
+    pub layout: str = ""
+    pub samples: str = ""
+    pub bits: u64 = 0
+    pub padding: u64 = 0
+    pub id: Option<u64> = .None
+    pub usual: Rate = Rate { n: 0, per: 0 }
+    pub mean: Rate = Rate { n: 0, per: 0 }
+    pub units: Rate = Rate { n: 1, per: 1 }
+    pub start: Option<i64> = .None
+    pub long: Option<u64> = .None
+    pub speed: Option<u64> = .None
+    pub raw_bits: u64 = 0
+    pub frames: u64 = 0
+    pub settings: u64 = 0
+    pub main: bool = false
+    pub tags: Vec<(str, str)> = []
+    pub sides: Vec<(str, Vec<Field>)> = []
+    pub doubts: Vec<(str, str)> = []
+    /// How many packets were counted.
+    pub counted_packets: u64 = 0
+    /// It is told that every picture is a whole one, not two fields.
+    pub whole: bool = false
+    pub forced: bool = false
+    /// A picture that belongs to the whole file.
+    pub cover: bool = false
+    /// The only entries that are certain, when there are such.
+    pub known: Vec<str> = []
+    /// Why nothing about this stream is certain but that it is there.
+    pub closed: str = ""
+    /// The list of its packets is not certain, for this reason.
+    pub vague: str = ""
+    /// The pictures come at uneven times.
+    pub uneven: bool = false
+    /// Only the file tells the shape of a pixel, not the stream.
+    pub outer: bool = false
+    /// Lines about side data in the text on standard error.
+    pub remarks: str = ""
+}
+
+pub struct Chapter { pub id: i64, pub units: Rate, pub start: i64, pub end: i64, pub tags: Vec<(str, str)> }
+
+pub struct Packet {
+    pub stream: u64
+    pub pts: Option<i64>
+    pub dts: Option<i64>
+    pub duration: u64
+    pub size: u64
+    pub pos: u64
+    pub key: bool
+    pub hidden: bool = false
+    /// Samples to drop from its front, when that stands beside it.
+    pub skip: Option<u64> = .None
+}
+
+pub struct Report {
+    pub name: str
+    pub format: str
+    pub format_long: str
+    /// Millionths of a second.
+    pub start: Option<i64> = .None
+    pub long: Option<u64> = .None
+    pub size: u64
+    pub speed: Option<u64> = .None
+    pub tags: Vec<(str, str)> = []
+    pub streams: Vec<Stream> = []
+    pub chapters: Vec<Chapter> = []
+    pub score: u64 = 100
+    /// Nothing about the whole file is certain.
+    pub bare: bool = false
+    /// A cover moves the start of the whole by a rounding.
+    pub vague_start: bool = false
+    /// Why the chapters cannot be told, if there are such.
+    pub odd_chapters: str = ""
+    /// Of all streams, in the order in which ffprobe reads them.
+    pub packets: Vec<Packet> = []
+}
+
+/// The long names of the codecs, as `ffprobe -codecs` lists them.
+priv fn long_name(codec: str) -> str fails { Hand } {
+    match codec {
+        "h264" => "H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10", "hevc" => "H.265 / HEVC (High Efficiency Video Coding)", "av1" => "Alliance for Open Media AV1", "vp9" => "Google VP9",
+        "aac" => "AAC (Advanced Audio Coding)", "mp3" => "MP3 (MPEG audio layer 3)", "ac3" => "ATSC A/52A (AC-3)", "opus" => "Opus (Opus Interactive Audio Codec)", "flac" => "FLAC (Free Lossless Audio Codec)",
+        "vorbis" => "Vorbis",
+        "mjpeg" => "Motion JPEG", "png" => "PNG (Portable Network Graphics) image", "mov_text" => "MOV text", "subrip" => "SubRip subtitle", "ass" => "ASS (Advanced SSA) subtitle", "webvtt" => "WebVTT subtitle", "bin_data" => "binary data",
+        "pcm_s16le" => "PCM signed 16-bit little-endian", "pcm_u8" => "PCM unsigned 8-bit", "pcm_s24le" => "PCM signed 24-bit little-endian", "pcm_f32le" => "PCM 32-bit floating point little-endian",
+        _ => fail hand("the codec $codec"),
+    }
+}
+
+priv fn text(key: str, value: str) -> Field { Field { key: key.clone(), value: value.clone() } }
+priv fn number(key: str, value: i64) -> Field { Field { key: key.clone(), value: "$value", number: true } }
+priv fn count(key: str, value: u64) -> Field { Field { key: key.clone(), value: "$value", number: true } }
+/// A word that JSON leaves out when nothing is known.
+priv fn word(key: str, value: str, known: bool) -> Field { Field { key: key.clone(), value: value.clone(), idle: !known } }
+priv fn nothing(key: str) -> Field { Field { key: key.clone(), value: "N/A", idle: true } }
+priv fn maybe(key: str, value: Option<i64>) -> Field { if value is .Some(x) { number(key, x) } else { nothing(key) } }
+/// A number that JSON has in quotes.
+priv fn some(key: str, value: u64) -> Field { if value > 0 { text(key, "$value") } else { nothing(key) } }
+
+priv fn Look.moment(k: Look, key: str, value: Option<i64>, u: Rate) -> Field { if value is .Some(x) { text(key, k.time(seconds(x, u.n, u.per))) } else { nothing(key) } }
+
+priv const MARKS: [str; 18] = [
+    "default", "dub", "original", "comment", "lyrics", "karaoke", "forced", "hearing_impaired", "visual_impaired", "clean_effects", "attached_pic", "timed_thumbnails", "non_diegetic", "captions",
+    "descriptions", "metadata", "dependent", "still_image",
+]
+
+/// Where the samples of colour lie (H.264, figure E-1).
+priv const PLACES: [str; 6] = ["left", "center", "topleft", "top", "bottomleft", "bottom"]
+
+/// The shape of the whole picture.
+fn shape_of(s: Stream) -> Rate {
+    let (x, y) = (s.width * s.looks.across, s.height * s.looks.down)
+    let g = std.num.max(mp4.gcd(x, y), 1)
+    Rate { n: x / g, per: y / g }
+}
+
+/// The word for how the pictures are ordered on the lines, and for the place of colour.
+priv fn place_word(k: Looks) -> str { if k.place is .Some(p) { if p < 6 { PLACES[p].clone() } else { "unspecified" } } else { "unspecified" } }
+
+/// All entries of a stream in their order.
+fn Stream.fields(s: Stream, index: u64, k: Look) -> Vec<Field> fails { Hand } {
+    let f: Vec<Field> = []
+    f.push(count("index", index))
+    f.push(text("codec_name", s.codec))
+    f.push(text("codec_long_name", long_name(s.codec)?))
+    f.push(word("profile", s.profile, s.profile != "unknown"))
+    f.push(text("codec_type", match s.kind { .Video => "video", .Audio => "audio", .Text => "subtitle", .Data => "data" }))
+    f.push(text("codec_tag_string", short_name(s.tag)))
+    f.push(text("codec_tag", "0x${hex(std.bytes.load_u32_le(s.tag, 0).to_u64(), 4, false)}"))
+    if s.kind == .Video {
+        let l = s.looks
+        f.push(count("width", s.width))
+        f.push(count("height", s.height))
+        let (a, b) = l.coded ?? (s.width, s.height)
+        f.push(count("coded_width", a))
+        f.push(count("coded_height", b))
+        f.push(count("closed_captions", 0))
+        f.push(count("film_grain", 0))
+        f.push(count("has_b_frames", l.waiting ?? 0))
+        if l.across > 0 && l.down > 0 {
+            let d = shape_of(s)
+            f.push(text("sample_aspect_ratio", "${l.across}:${l.down}"))
+            f.push(text("display_aspect_ratio", "${d.n}:${d.per}"))
+        } else {
+            f.push(nothing("sample_aspect_ratio"))
+            f.push(nothing("display_aspect_ratio"))
+        }
+        f.push(text("pix_fmt", l.samples))
+        f.push(number("level", l.level))
+        f.push(if l.full is .Some(x) { text("color_range", if x { "pc" } else { "tv" }) } else { word("color_range", "unknown", false) })
+        for (key, kind, code) in [("color_space", 0u64, l.matrix), ("color_transfer", 2, l.transfer), ("color_primaries", 1, l.primaries)] { f.push(word(key, colour_name(kind, code)?, code != 2)) }
+        f.push(word("chroma_location", place_word(l), l.place is .Some(_)))
+        f.push(word("field_order", if s.whole { "progressive" } else { "unknown" }, s.whole))
+        f.push(count("refs", 1))
+        if s.codec == "h264" && s.counted > 0 {
+            f.push(text("is_avc", "true"))
+            f.push(text("nal_length_size", "${s.counted}"))
+        }
+    } else if s.kind == .Audio {
+        f.push(word("sample_fmt", s.samples, true))
+        f.push(text("sample_rate", k.whole(s.rate, "Hz")))
+        f.push(count("channels", s.channels))
+        f.push(word("channel_layout", s.layout, s.layout != "unknown"))
+        f.push(count("bits_per_sample", s.bits))
+        f.push(count("initial_padding", s.padding))
+    } else if s.kind == .Text {
+        f.push(nothing("width"))
+        f.push(nothing("height"))
+    }
+    f.push(if s.id is .Some(x) { text("id", "0x${hex(x, 1, false)}") } else { nothing("id") })
+    f.push(text("r_frame_rate", "${s.usual.n}/${s.usual.per}"))
+    f.push(text("avg_frame_rate", "${s.mean.n}/${s.mean.per}"))
+    f.push(text("time_base", "${s.units.n}/${s.units.per}"))
+    f.push(maybe("start_pts", s.start))
+    f.push(k.moment("start_time", s.start, s.units))
+    let long: Option<i64> = if s.long is .Some(x) { .Some(x.to_i64()) } else { .None }
+    f.push(maybe("duration_ts", long))
+    f.push(k.moment("duration", long, s.units))
+    f.push(if s.speed is .Some(x) { text("bit_rate", k.whole(x, "bit/s")) } else { nothing("bit_rate") })
+    f.push(nothing("max_bit_rate"))
+    f.push(some("bits_per_raw_sample", s.raw_bits))
+    f.push(some("nb_frames", s.frames))
+    f.push(nothing("nb_read_frames"))
+    f.push(some("nb_read_packets", s.counted_packets))
+    if s.settings > 0 { f.push(count("extradata_size", s.settings)) }
+    f
+}
+
+priv fn Report.entries(r: Report, k: Look) -> Vec<Field> {
+    let f: Vec<Field> = []
+    f.push(text("filename", r.name))
+    f.push(count("nb_streams", r.streams.len()))
+    f.push(count("nb_programs", 0))
+    f.push(text("format_name", r.format))
+    f.push(text("format_long_name", r.format_long))
+    let u = Rate { n: 1, per: 1_000_000 }
+    f.push(k.moment("start_time", r.start, u))
+    f.push(k.moment("duration", if r.long is .Some(x) { .Some(x.to_i64()) } else { .None }, u))
+    f.push(text("size", k.whole(r.size, "byte")))
+    f.push(if r.speed is .Some(x) { text("bit_rate", k.whole(x, "bit/s")) } else { nothing("bit_rate") })
+    f.push(count("probe_score", r.score))
+    f
+}
+
+priv fn Writer.some(mut w: Writer, fields: Vec<Field>, want: Want) { for f in fields { if want.has(f.key) { w.put(f) } } }
+
+priv fn Writer.tags(mut w: Writer, p: Part, tags: Vec<(str, str)>, want: Want) {
+    if !want.on || tags.is_empty() { return }
+    w.open(p)
+    for (key, value) in tags { if want.has(key) { w.put(text(key, value)) } }
+    w.close()
+}
+
+/// Looks for entries that are wanted and not certain. Nothing has been written yet.
+pub fn Report.check(r: Report, w: Wants, picked: Vec<u64>, counted: bool, k: Look) fails { Hand } {
+    // The order of packets depends on all streams, unless only one is wanted.
+    if counted || w.packets() { for i in 0..r.streams.len() { if r.streams[i].vague != "" && (picked.len() != 1 || picked[0] == i) { fail hand(r.streams[i].vague) } } }
+    if r.bare && (w.formats() || w.chapters()) { fail hand("of pictures only the size is told here") }
+    if w.format.on && w.format.has("start_time") && r.vague_start { fail hand("the input has a cover, which begins at another time") }
+    if w.chapters() && r.odd_chapters != "" { fail hand(r.odd_chapters) }
+    if w.packet.on && (w.packet.has("duration") || w.packet.has("duration_time")) { for i in picked { if r.streams[i].uneven { fail hand("the pictures come at uneven times") } } }
+    if w.streams() {
+        for i in picked {
+            if r.streams[i].closed != "" { fail hand(r.streams[i].closed) }
+            if !r.streams[i].known.is_empty() {
+                if w.stream.all || w.disposition.on || w.stream_tags.on || w.stream_side.on { fail hand("of pictures only the size is told here") }
+                for x in w.stream.names { if !r.streams[i].known.contains(x) { fail hand("of pictures only the size is told here") } }
+            }
+            for (key, why) in r.streams[i].doubts { if w.stream.on && w.stream.has(key) { fail hand(why) } }
+            let _ = r.streams[i].fields(i, k)?
+        }
+    }
+}
+
+/// Where the text goes: what is ready is passed on now and then, so that long lists do not fill the memory. A number other than zero is that of the error.
+pub fn Report.write(r: Report, mut w: Writer, wants: Wants, picked: Vec<u64>, k: Look, flush: (mut std.bytes.Bytes) -> bool from { flush }) -> bool {
+    w.begin()
+    if wants.packets() {
+        w.open(.Packets)
+        for p in r.packets {
+            if !picked.contains(p.stream) { continue }
+            r.write_packet(mut w, p, wants, k)
+            if w.out.len() > 1_000_000 { if !flush(mut w.out) { return false } }
+        }
+        w.close()
+    }
+    if wants.programs {
+        w.open(.Programs)
+        w.close()
+    }
+    if wants.streams() {
+        w.open(.Streams)
+        for i in picked {
+            let s = r.streams[i]
+            w.open(.Stream)
+            w.some(s.fields(i, k) ?? [], wants.stream)
+            if wants.disposition.on {
+                w.open(.Disposition)
+                for j in 0..MARKS.len() { if wants.disposition.has(MARKS[j]) { w.put(count(MARKS[j], if (j == 0 && s.main) || (j == 6 && s.forced) { 1 } else { 0 })) } }
+                w.close()
+            }
+            w.tags(.StreamTags, s.tags, wants.stream_tags)
+            // Side data opens its part even when nothing of it is wanted.
+            if !s.sides.is_empty() {
+                w.open(.StreamSides)
+                for (kind, fields) in s.sides {
+                    w.open(.StreamSide, kind)
+                    if wants.stream_side.on { w.some(fields, wants.stream_side) }
+                    w.close()
+                }
+                w.close()
+            }
+            w.close()
+        }
+        w.close()
+    }
+    if wants.chapters() {
+        w.open(.Chapters)
+        for c in r.chapters {
+            w.open(.Chapter)
+            w.some([
+                number("id", c.id), text("time_base", "${c.units.n}/${c.units.per}"), number("start", c.start), k.moment("start_time", .Some(c.start), c.units), number("end", c.end),
+                k.moment("end_time", .Some(c.end), c.units),
+            ], wants.chapter)
+            w.tags(.ChapterTags, c.tags, wants.chapter_tags)
+            w.close()
+        }
+        w.close()
+    }
+    if wants.formats() {
+        w.open(.Format)
+        w.some(r.entries(k), wants.format)
+        w.tags(.FormatTags, r.tags, wants.format_tags)
+        w.close()
+    }
+    w.end()
+    flush(mut w.out)
+}
+
+priv fn Report.write_packet(r: Report, mut w: Writer, p: Packet, wants: Wants, k: Look) {
+    let s = r.streams[p.stream]
+    w.open(.Packet)
+    let q = wants.packet
+    if q.on {
+        if q.has("codec_type") { w.put(text("codec_type", match s.kind { .Video => "video", .Audio => "audio", .Text => "subtitle", .Data => "data" })) }
+        if q.has("stream_index") { w.put(count("stream_index", p.stream)) }
+        if q.has("pts") { w.put(maybe("pts", p.pts)) }
+        if q.has("pts_time") { w.put(k.moment("pts_time", p.pts, s.units)) }
+        if q.has("dts") { w.put(maybe("dts", p.dts)) }
+        if q.has("dts_time") { w.put(k.moment("dts_time", p.dts, s.units)) }
+        let long: Option<i64> = if p.duration > 0 { .Some(p.duration.to_i64()) } else { .None }
+        if q.has("duration") { w.put(maybe("duration", long)) }
+        if q.has("duration_time") { w.put(k.moment("duration_time", long, s.units)) }
+        if q.has("size") { w.put(text("size", k.whole(p.size, "byte"))) }
+        if q.has("pos") { w.put(text("pos", "${p.pos}")) }
+        if q.has("flags") { w.put(text("flags", if p.key { if p.hidden { "KD_" } else { "K__" } } else if p.hidden { "_D_" } else { "___" })) }
+    }
+    if p.skip is .Some(n) {
+        w.open(.PacketSides)
+        w.open(.PacketSide, "Skip Samples")
+        if wants.packet_side.on { w.some([text("side_data_type", "Skip Samples"), count("skip_samples", n), count("discard_padding", 0), count("skip_reason", 0), count("discard_reason", 0)], wants.packet_side) }
+        w.close()
+        w.close()
+    }
+    w.close()
+}

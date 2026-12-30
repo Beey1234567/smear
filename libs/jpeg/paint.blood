@@ -1,0 +1,105 @@
+/// From the planes of a picture to rows of pixels: smaller colour planes are enlarged, luma and colour differences become RGB (T.871,
+/// section 7). Everything here works on bytes, so nothing can leave 16 bits, and there are no overflow checks. The loops have
+/// no helpers, for the reason given in `quick.blood`.
+namespace jpeg.paint
+
+/// Enlarges a row of a component of `n` samples. Samples of smaller planes lie in the middle of those that they stand for (T.871, section 9), so
+/// each new one is a mean of its neighbours, three parts of the nearest and one of the next, in each direction. `near` and `far` are the rows
+/// above and below; without `down` only `near` counts. With `across` the result is twice as long. `t` and `out` need 48 places more than that,
+/// and the rows 16.
+@inline(never)
+@overflow(wrap)
+pub fn enlarge(near: [u8], far: [u8], n: u64, down: bool, across: bool, mut t: [i16], mut out: [u8]) {
+    let two = std.simd.i16x16.splat(2)
+    let i: u64 = 0
+    // Four times the samples of the new row, from place 1 on.
+    while i < n {
+        let a = std.simd.i16x16.widen_u8(std.simd.u8x16.load(near, i))
+        let v = if down { a + a + a + std.simd.i16x16.widen_u8(std.simd.u8x16.load(far, i)) } else { a << two }
+        v.store_slice(mut t, i + 1)
+        i += 16
+    }
+    t[0] = t[1]
+    t[n + 1] = t[n]
+    let (least, most) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(255))
+    i = 0
+    while i < n {
+        let v = std.simd.i16x16.load_slice(t, i + 1)
+        if !across {
+            let r = ((v + two) >> two).max(least).min(most).to_array()
+            let b: [u8; 16] = [0; 16]
+            for k in 0..16u64 { b[k] = r[k].to_u8() }
+            std.simd.u8x16.from_array(b).store(mut out, i)
+            i += 16
+            continue
+        }
+        // Halves are rounded up on the left and down on the right, so that the mean stays.
+        let three = v + v + v
+        let left = (three + std.simd.i16x16.load_slice(t, i) + std.simd.i16x16.splat(8)) >> std.simd.i16x16.splat(4)
+        let right = (three + std.simd.i16x16.load_slice(t, i + 2) + std.simd.i16x16.splat(7)) >> std.simd.i16x16.splat(4)
+        let both: [u8; 32] = [0; 32]
+        // Bytes by turns: the right one is the upper byte of a number.
+        (left | (right << std.simd.i16x16.splat(8))).store(mut both, 0)
+        std.simd.u8x32.load(both, 0).store(mut out, 2 * i)
+        i += 16
+    }
+}
+
+/// Where the bytes of three vectors of sixteen go among 48 bytes of pixels: for each colour and each of the three results.
+priv const PLACES: [u8; 144] = places()
+
+priv fn places() -> [u8; 144] {
+    let t: [u8; 144] = [128; 144]
+    for i in 0..16u64 { for colour in 0..3u64 { t[(colour * 3 + (i * 3 + colour) / 16) * 16 + (i * 3 + colour) % 16] = i.to_u8() } }
+    t
+}
+
+/// Writes `n` pixels. With `convert` the rows are luma and colour differences, otherwise red, green and blue. The rows and `out` go on for 32
+/// pixels more.
+@inline(never)
+@overflow(wrap)
+pub fn pixels(y: [u8], cb: [u8], cr: [u8], n: u64, convert: bool, mut out: [u8]) {
+    let middle = std.simd.i16x16.splat(128)
+    let four = std.simd.i16x16.splat(4)
+    let half = std.simd.i16x16.splat(8)
+    let (least, most) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(255))
+    let i: u64 = 0
+    while i < n {
+        let colours = [std.simd.u8x16.load(y, i), std.simd.u8x16.load(cb, i), std.simd.u8x16.load(cr, i)]
+        if convert {
+            // Factors times 2^14, differences times 2^6: the upper halves of the products are 2^4 times what is added to luma.
+            let light = (std.simd.i16x16.widen_u8(colours[0]) << four) + half
+            let six = std.simd.i16x16.splat(6)
+            let b = (std.simd.i16x16.widen_u8(colours[1]) - middle) << six
+            let r = (std.simd.i16x16.widen_u8(colours[2]) - middle) << six
+            let red = light + mul_high(r, std.simd.i16x16.splat(22970))
+            let green = light - mul_high(b, std.simd.i16x16.splat(5638)) - mul_high(r, std.simd.i16x16.splat(11700))
+            let blue = light + mul_high(b, std.simd.i16x16.splat(29032))
+            let sums = [red, green, blue]
+            for c in 0..3u64 {
+                let v = (sums[c] >> four).max(least).min(most).to_array()
+                colours[c] = std.simd.u8x16.from_array([
+                    v[0].to_u8(), v[1].to_u8(), v[2].to_u8(), v[3].to_u8(), v[4].to_u8(), v[5].to_u8(), v[6].to_u8(), v[7].to_u8(),
+                    v[8].to_u8(), v[9].to_u8(), v[10].to_u8(), v[11].to_u8(), v[12].to_u8(), v[13].to_u8(), v[14].to_u8(), v[15].to_u8(),
+                ])
+            }
+        }
+        for part in 0..3u64 {
+            let v = colours[0].swizzle(std.simd.u8x16.load(PLACES, part * 16)) | colours[1].swizzle(std.simd.u8x16.load(PLACES, 48 + part * 16))
+                | colours[2].swizzle(std.simd.u8x16.load(PLACES, 96 + part * 16))
+            v.store(mut out, 3 * i + part * 16)
+        }
+        i += 16
+    }
+}
+
+/// The upper 16 bits of the products.
+@inline(always)
+@overflow(wrap)
+priv fn mul_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16u64 { r[i] = ((x[i].to_i32() * y[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}

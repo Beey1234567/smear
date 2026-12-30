@@ -1,0 +1,138 @@
+/// From coefficients back to samples, two blocks at a time, with 32-bit products. It is the definition in T.81, A.3.3, split into even and odd
+/// frequencies. Two blocks lie side by side in a vector of sixteen numbers. This runs without overflow checks: coefficients of
+/// real pictures cannot overflow, those of damaged files give wrong samples and nothing worse, because no index depends on them.
+/// Like in `quick.blood` the loop is one function without helpers.
+namespace jpeg.inverse
+
+/// The square root of two times the cosine of k * pi / 16, times 2^14, with C[4] for one.
+priv const C: [i16; 8] = [0, 22725, 21407, 19266, 16384, 12873, 8867, 4520]
+
+/// Pairs of factors: for the even part 0 and 4, 2 and 6; for the odd part 1 and 3, and 5 and 7, for each of the four sums.
+priv const EVEN: [[i16; 2]; 4] = [[C[4], C[4]], [C[4], -C[4]], [C[2], C[6]], [C[6], -C[2]]]
+priv const ODD: [[i16; 2]; 8] = [[C[1], C[3]], [C[5], C[7]], [C[3], -C[7]], [-C[1], -C[5]], [C[5], -C[1]], [C[7], C[3]], [C[7], -C[5]], [C[3], -C[1]]]
+
+/// Where the bytes of two vectors go when their 16-bit numbers are woven: 128 for places of the other vector.
+priv const FIRST_LOW: [u8; 32] = woven(0, 0)
+priv const SECOND_LOW: [u8; 32] = woven(1, 0)
+priv const FIRST_HIGH: [u8; 32] = woven(0, 8)
+priv const SECOND_HIGH: [u8; 32] = woven(1, 8)
+
+priv fn woven(which: u64, from: u64) -> [u8; 32] {
+    let t: [u8; 32] = [128; 32]
+    for i in 0..32u64 { if i / 2 % 2 == which { t[i] = (from + i % 16 / 4 * 2 + i % 2).to_u8() } }
+    t
+}
+
+/// Blocks whose last coefficient is at this place of the zigzag order or before have all of them in the first four rows and columns.
+pub const SMALL: u64 = 9
+
+/// The first half of a vector.
+priv const FIRST: [i16; 16] = [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The samples of two blocks. Coefficient (v, u) of the first block is at u * 16 + v of `c`, that of the second one eight places further; their
+/// steps are at the same places of `one_steps` and `two_steps`. The rows of the blocks go to `out` from `one` and `two` on, with these strides.
+@inline(never)
+pub fn pair(c: [i16; 256], one_steps: [i16; 128], two_steps: [i16; 128], mut out: [u8], one: u64, one_stride: u64, two: u64, two_stride: u64) {
+    turn_back(c, one_steps, two_steps, mut out, one, one_stride, two, two_stride, false)
+}
+
+/// The same if no coefficient is behind place [[SMALL]]: less than half of the work.
+@inline(never)
+pub fn small_pair(c: [i16; 256], one_steps: [i16; 128], two_steps: [i16; 128], mut out: [u8], one: u64, one_stride: u64, two: u64, two_stride: u64) {
+    turn_back(c, one_steps, two_steps, mut out, one, one_stride, two, two_stride, true)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn turn_back(c: [i16; 256], one_steps: [i16; 128], two_steps: [i16; 128], mut out: [u8], one: u64, one_stride: u64, two: u64, two_stride: u64, small: bool) {
+    let zero = std.simd.i16x16.splat(0)
+    let x = [zero, zero, zero, zero, zero, zero, zero, zero]
+    for i in 0..(if small { 4u64 } else { 8u64 }) {
+        let steps = std.simd.i16x16.select(std.simd.i16x16.from_array(FIRST) > zero, std.simd.i16x16.load_slice(one_steps, i * 16), std.simd.i16x16.load_slice(two_steps, i * 16))
+        x[i] = std.simd.i16x16.load_slice(c, i * 16) * steps
+    }
+    for pass in 0..2u64 {
+        // The first pass keeps four binary digits more than the samples have: 14 - 10. The second takes off the 14 digits of the factors, those four,
+        // and the 8 that both passes multiply with; it also adds the 128 that the standard took off.
+        let bits: i32 = if pass == 0 { 10 } else { 21 }
+        let shift = std.simd.i32x8.splat(bits)
+        let round = std.simd.i32x8.splat(if pass == 0 { 1i32 << 9 } else { (1i32 << 20) + (128i32 << 21) })
+        let z = std.simd.i32x8.splat(0)
+        // Rows 0 and 4, 2 and 6, 1 and 3, 5 and 7 by turns, in the lower and in the upper half of each block.
+        let woven = [zero, zero, zero, zero, zero, zero, zero, zero]
+        // In a small block rows 4 to 7 are empty.
+        for i in 0..(if small { 3u64 } else { 4u64 }) {
+            let (a, b) = match i { 0 => (x[0], x[4]), 1 => (x[2], x[6]), 2 => (x[1], x[3]), _ => (x[5], x[7]) }
+            let t: [u8; 64] = [0; 64]
+            a.store(mut t, 0)
+            b.store(mut t, 32)
+            let (p, q) = (std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32))
+            (p.swizzle(std.simd.u8x32.from_array(FIRST_LOW)) | q.swizzle(std.simd.u8x32.from_array(SECOND_LOW))).store(mut t, 0)
+            (p.swizzle(std.simd.u8x32.from_array(FIRST_HIGH)) | q.swizzle(std.simd.u8x32.from_array(SECOND_HIGH))).store(mut t, 32)
+            woven[2 * i] = std.simd.i16x16.load(t, 0)
+            woven[2 * i + 1] = std.simd.i16x16.load(t, 32)
+        }
+        let result = [[z, z, z, z, z, z, z, z], [z, z, z, z, z, z, z, z]]
+        for half in 0..2u64 {
+            // So are columns 4 to 7 in the first pass.
+            if small && pass == 0 && half == 1 { break }
+            let f = [z, z, z, z]
+            for i in 0..4u64 {
+                if small && i == 1 {
+                    f[1] = f[0]
+                    continue
+                }
+                let (a, b) = (EVEN[i][0], EVEN[i][1])
+                f[i] = woven[half + (if i < 2 { 0u64 } else { 2u64 })].madd(std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]))
+            }
+            let even = [f[0] + f[2] + round, f[1] + f[3] + round, f[1] - f[3] + round, f[0] - f[2] + round]
+            for i in 0..4u64 {
+                let (a, b) = (ODD[2 * i][0], ODD[2 * i][1])
+                let (g, h) = (ODD[2 * i + 1][0], ODD[2 * i + 1][1])
+                let odd = woven[half + 4].madd(std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]))
+                if !small { odd = odd + woven[half + 6].madd(std.simd.i16x16.from_array([g, h, g, h, g, h, g, h, g, h, g, h, g, h, g, h])) }
+                result[half][i] = (even[i] + odd) >> shift
+                result[half][7 - i] = (even[i] - odd) >> shift
+            }
+        }
+        let (lo, hi) = (std.simd.i32x8.splat(-32768), std.simd.i32x8.splat(32767))
+        for i in 0..8u64 {
+            let p = result[0][i].max(lo).min(hi).to_array()
+            let q = result[1][i].max(lo).min(hi).to_array()
+            x[i] = std.simd.i16x16.from_array([
+                p[0].to_i16(), p[1].to_i16(), p[2].to_i16(), p[3].to_i16(), q[0].to_i16(), q[1].to_i16(), q[2].to_i16(), q[3].to_i16(),
+                p[4].to_i16(), p[5].to_i16(), p[6].to_i16(), p[7].to_i16(), q[4].to_i16(), q[5].to_i16(), q[6].to_i16(), q[7].to_i16(),
+            ])
+        }
+        if pass == 1 { break }
+        for _ in 0..3u64 {
+            let y = x
+            for i in 0..4u64 {
+                let t: [u8; 64] = [0; 64]
+                x[i].store(mut t, 0)
+                x[i + 4].store(mut t, 32)
+                let (p, q) = (std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32))
+                (p.swizzle(std.simd.u8x32.from_array(FIRST_LOW)) | q.swizzle(std.simd.u8x32.from_array(SECOND_LOW))).store(mut t, 0)
+                (p.swizzle(std.simd.u8x32.from_array(FIRST_HIGH)) | q.swizzle(std.simd.u8x32.from_array(SECOND_HIGH))).store(mut t, 32)
+                y[2 * i] = std.simd.i16x16.load(t, 0)
+                y[2 * i + 1] = std.simd.i16x16.load(t, 32)
+            }
+            x = y
+        }
+    }
+    let (least, most) = (std.simd.i16x16.splat(0), std.simd.i16x16.splat(255))
+    for i in 0..4u64 {
+        let p = x[2 * i].max(least).min(most).to_array()
+        let q = x[2 * i + 1].max(least).min(most).to_array()
+        let b: [u8; 32] = std.simd.u8x32.from_array([
+            p[0].to_u8(), p[1].to_u8(), p[2].to_u8(), p[3].to_u8(), p[4].to_u8(), p[5].to_u8(), p[6].to_u8(), p[7].to_u8(),
+            q[0].to_u8(), q[1].to_u8(), q[2].to_u8(), q[3].to_u8(), q[4].to_u8(), q[5].to_u8(), q[6].to_u8(), q[7].to_u8(),
+            p[8].to_u8(), p[9].to_u8(), p[10].to_u8(), p[11].to_u8(), p[12].to_u8(), p[13].to_u8(), p[14].to_u8(), p[15].to_u8(),
+            q[8].to_u8(), q[9].to_u8(), q[10].to_u8(), q[11].to_u8(), q[12].to_u8(), q[13].to_u8(), q[14].to_u8(), q[15].to_u8(),
+        ]).to_array()
+        std.bytes.store_u64_le_slice(mut out, one + 2 * i * one_stride, std.bytes.load_u64_le(b, 0))
+        std.bytes.store_u64_le_slice(mut out, one + (2 * i + 1) * one_stride, std.bytes.load_u64_le(b, 8))
+        std.bytes.store_u64_le_slice(mut out, two + 2 * i * two_stride, std.bytes.load_u64_le(b, 16))
+        std.bytes.store_u64_le_slice(mut out, two + (2 * i + 1) * two_stride, std.bytes.load_u64_le(b, 24))
+    }
+}

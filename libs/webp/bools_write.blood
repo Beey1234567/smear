@@ -1,0 +1,73 @@
+/// The arithmetic coder of VP8, writing side (RFC 6386, section 7).
+namespace webp
+
+/// `low` holds 8 + `bits` bits that are not written yet, and one more above them for a carry.
+@derive(Copy)
+pub struct BoolWriter { low: u64 = 0, range: u64 = 255, bits: u64 = 0, at: u64 }
+
+/// Writes a bool that is 0 with a probability of `prob` / 256. Eight bytes from `at` on must be free.
+@inline(always)
+@overflow(wrap)
+pub fn BoolWriter.put(mut w: BoolWriter, mut out: [u8], bit: u64, prob: u64) {
+    let split = 1 + (((w.range - 1) * prob) >> 8)
+    let m: u64 = 0 - bit
+    w.low += split & m
+    let range = split ^ ((split ^ (w.range - split)) & m)
+    let shift = (std.u32.leading_zeros(range.to_u32()) - 24).to_u64()
+    w.range = range << shift
+    w.low <<= shift
+    w.bits += shift
+    // At most 47 + 7 + 8 + 1 bits are in use.
+    if w.bits >= 48 {
+        let t = w
+        t.flush(mut out)
+        w = t
+    }
+}
+
+/// Writes 48 bits.
+@overflow(wrap)
+priv fn BoolWriter.flush(mut w: BoolWriter, mut out: [u8]) {
+    let keep = w.bits - 40
+    let v = w.low >> keep
+    if v >> 48 != 0 { carry(mut out, w.at) }
+    std.bytes.store_u64_le_slice(mut out, w.at, (v << 16).swap_bytes())
+    w.at += 6
+    w.low &= (1 << keep) - 1
+    w.bits -= 48
+}
+
+/// Adds one to what is written. It never runs out of the front, because all of it stands for a number below 1.
+@overflow(wrap)
+priv fn carry(mut out: [u8], at: u64) {
+    let i = at - 1
+    while out[i] == 255 {
+        out[i] = 0
+        i -= 1
+    }
+    out[i] += 1
+}
+
+/// Writes `n` bits of even chances, the highest first.
+@overflow(wrap)
+pub fn BoolWriter.literal(mut w: BoolWriter, mut out: [u8], v: u64, n: u64) { for i in 0..n { w.put(mut out, (v >> (n - 1 - i)) & 1, 128) } }
+
+/// Writes a flag, and behind it a size of `n` bits with a sign if it is not 0.
+pub fn BoolWriter.maybe(mut w: BoolWriter, mut out: [u8], v: i64, n: u64) {
+    w.literal(mut out, if v != 0 { 1 } else { 0 }, 1)
+    if v != 0 {
+        w.literal(mut out, v.abs().to_u64(), n)
+        w.literal(mut out, if v < 0 { 1 } else { 0 }, 1)
+    }
+}
+
+/// Writes what is left; afterwards `at` is the end.
+@overflow(wrap)
+pub fn BoolWriter.finish(mut w: BoolWriter, mut out: [u8]) {
+    let n = 8 + w.bits
+    let bytes = (n + 7) / 8
+    let v = w.low << (bytes * 8 - n)
+    if v >> (bytes * 8) != 0 { carry(mut out, w.at) }
+    for i in 0..bytes { out[w.at + i] = (v >> (8 * (bytes - 1 - i))).to_u8() }
+    w.at += bytes
+}

@@ -1,0 +1,20 @@
+cut 220 s, to btrfs, cached 1
+    new                            0.0248 s (0.0141 to 0.0371)  processor 0.018 s    18.7 MB   1.00 x
+    old                            2.3910 s (2.0354 to 3.7277)  processor 2.340 s    18.7 MB  96.61 x
+    ffmpeg                         2.8731 s (1.9677 to 3.4042)  processor 2.727 s    63.2 MB  116.08 x
+    cp, shared blocks              0.0303 s (0.0170 to 0.0379)  processor 0.012 s    18.7 MB   1.23 x
+join ten files, to btrfs, cached 0.8675
+    new                            0.0157 s (0.0059 to 0.0295)  processor 0.011 s    18.7 MB   1.00 x
+    old                            3.4981 s (2.4883 to 4.3094)  processor 3.163 s    18.7 MB  223.52 x
+    ffmpeg                         3.5707 s (2.1014 to 4.5913)  processor 3.974 s    64.1 MB  228.16 x
+    cp, shared blocks              0.0185 s (0.0068 to 0.0533)  processor 0.012 s    18.7 MB   1.18 x
+pack, to btrfs, cached 1
+    new                            0.0218 s (0.0114 to 0.0419)  processor 0.014 s    18.7 MB   1.00 x
+    old                            2.5106 s (2.0829 to 3.8119)  processor 2.378 s    18.7 MB  115.17 x
+    ffmpeg, room reserved          3.0919 s (2.3996 to 3.9644)  processor 3.562 s    65.3 MB  141.83 x
+    cp, shared blocks              0.0227 s (0.0151 to 0.0331)  processor 0.013 s    18.7 MB   1.04 x
+pack fragments, to btrfs, cached 0.9338
+    new                            0.0129 s (0.0081 to 0.0205)  processor 0.009 s    18.7 MB   1.00 x
+    old                            2.8594 s (2.1937 to 3.7004)  processor 2.660 s    18.7 MB  222.53 x
+    ffmpeg, room reserved          4.4431 s (2.4450 to 5.6109)  processor 4.214 s    81.8 MB  345.77 x
+    cp, shared blocks              0.0200 s (0.0118 to 0.0373)  processor 0.012 s    18.7 MB   1.56 x

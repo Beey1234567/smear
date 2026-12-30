@@ -1,0 +1,412 @@
+/// Samples between samples: the filters of the format with eight taps, for blocks of any width of the format. The results are those of libs/vp9/inter.blood.
+///
+/// Two neighbouring taps are applied at once by the byte multiplication of the processor, vpmaddubsw. Blood has no function for it, but the compiler finds
+/// it for the loop in [[pairs_32]].
+///
+/// **Why nothing goes wrong with 16 bits.** Two taps times 255 are at most 127 * 255 = 32,385 in size. The outer four taps together are at most 25 * 255 in size. The
+/// sum of all eight can pass 32,767, but then it is a sample of 255 in any case: sums stop at the limit, and the largest part is added last.
+namespace vp9enc
+
+/// Products of 32 samples with 32 taps, added in pairs.
+@inline(always)
+@overflow(wrap)
+priv fn pairs_32(s: simd<u8, 32>, t: simd<i8, 32>) -> simd<i16, 16> {
+    let (v, w) = (s.to_array(), t.to_array())
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 {
+        let x = v[2 * i].to_i32() * w[2 * i].to_i32() + v[2 * i + 1].to_i32() * w[2 * i + 1].to_i32()
+        r[i] = (if x > 32767 { 32767 } else if x < -32768 { -32768 } else { x }).to_i16()
+    }
+    std.simd.i16x16.from_array(r)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn pairs_16(s: simd<u8, 16>, t: simd<i8, 16>) -> simd<i16, 8> {
+    let (v, w) = (s.to_array(), t.to_array())
+    let r: [i16; 8] = [0; 8]
+    for i in 0..8 {
+        let x = v[2 * i].to_i32() * w[2 * i].to_i32() + v[2 * i + 1].to_i32() * w[2 * i + 1].to_i32()
+        r[i] = (if x > 32767 { 32767 } else if x < -32768 { -32768 } else { x }).to_i16()
+    }
+    std.simd.i16x8.from_array(r)
+}
+
+/// The sum of four pairs of taps, from the outer to the inner ones, as samples that may be below 0 but not above 255.
+@inline(always)
+@overflow(wrap)
+priv fn total_32(a: simd<i16, 16>, b: simd<i16, 16>, c: simd<i16, 16>, d: simd<i16, 16>) -> simd<i16, 16> {
+    (a + d).sat_add(b.min(c)).sat_add(b.max(c)).sat_add(all(64)) >> all(7)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn total_16(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8>) -> simd<i16, 8> {
+    (a + d).sat_add(b.min(c)).sat_add(b.max(c)).sat_add(std.simd.i16x8.splat(64)) >> std.simd.i16x8.splat(7)
+}
+
+@inline(always)
+priv fn bytes_32(v: simd<i16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+priv fn bytes_16(v: simd<i16, 8>) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Even and odd samples side by side.
+@inline(always)
+@overflow(wrap)
+priv fn joined_32(even: simd<i16, 16>, odd: simd<i16, 16>) -> simd<u8, 32> { bytes_32(even.max(all(0)) | (odd.max(all(0)) << all(8))) }
+
+@inline(always)
+@overflow(wrap)
+priv fn joined_16(even: simd<i16, 8>, odd: simd<i16, 8>) -> simd<u8, 16> {
+    let z = std.simd.i16x8.splat(0)
+    bytes_16(even.max(z) | (odd.max(z) << std.simd.i16x8.splat(8)))
+}
+
+/// The four pairs of taps of a filter at one of sixteen positions, each sixteen times, and eight copies of that. Every product takes its taps
+/// from another copy, and the copies change from row to row: if two products had the same taps, if the taps stayed the same in a loop, or if the compiler saw how they are
+/// made, it would prepare them in a way in which it does not find vpmaddubsw any more.
+@inline(always)
+priv fn taps_for(taps: u64, f: u64) -> [u8; 1024] {
+    let at = ((taps & 3) * 16 + (f & 15)) * 8
+    let t: [u8; 1024] = [0; 1024]
+    for k in 0..4 {
+        let both = std.simd.i16x16.splat((vp9.TAPS[at + 2 * k] & 255) | (vp9.TAPS[at + 2 * k + 1] << 8))
+        for c in 0..8 { both.store(mut t, c * 128 + k * 32) }
+    }
+    t
+}
+
+/// 32 results from four pairs of vectors: the samples for the even or lower ones, and their taps from place `o` on.
+@inline(always)
+@overflow(wrap)
+priv fn four_32(a: simd<u8, 32>, b: simd<u8, 32>, c: simd<u8, 32>, d: simd<u8, 32>, t: [u8], o: u64) -> simd<i16, 16> {
+    total_32(pairs_32(a, std.simd.i8x32.load(t, o)), pairs_32(b, std.simd.i8x32.load(t, o + 32)), pairs_32(c, std.simd.i8x32.load(t, o + 64)), pairs_32(d, std.simd.i8x32.load(t, o + 96)))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four_16(a: simd<u8, 16>, b: simd<u8, 16>, c: simd<u8, 16>, d: simd<u8, 16>, t: [u8], o: u64) -> simd<i16, 8> {
+    total_16(pairs_16(a, std.simd.i8x16.load(t, o)), pairs_16(b, std.simd.i8x16.load(t, o + 32)), pairs_16(c, std.simd.i8x16.load(t, o + 64)), pairs_16(d, std.simd.i8x16.load(t, o + 96)))
+}
+
+/// The mean, rounded up, of sixteen samples each.
+@inline(always)
+@overflow(wrap)
+priv fn mean_16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// Writes the first `w` of sixteen samples, 4, 8 or 16.
+@inline(always)
+@overflow(wrap)
+priv fn put_few(mut d: [u8], to: u64, w: u64, v: simd<u8, 16>) {
+    if w == 16 {
+        v.store(mut d, to)
+        return
+    }
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    if w == 8 { std.bytes.store_u64_le_slice(mut d, to, std.bytes.load_u64_le(t, 0)) } else { std.bytes.store_u32_le_slice(mut d, to, std.bytes.load_u32_le(t, 0)) }
+}
+
+/// Reads the first `w` of sixteen samples.
+@inline(always)
+@overflow(wrap)
+priv fn take_few(d: [u8], at: u64, w: u64) -> simd<u8, 16> {
+    if w == 16 { return std.simd.u8x16.load(d, at) }
+    let t: [u8; 16] = [0; 16]
+    if w == 8 { std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(d, at)) } else { std.bytes.store_u32_le_slice(mut t, 0, std.bytes.load_u32_le(d, at)) }
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Filters rows: `at` is the first tap of the first sample.
+@inline(always)
+@overflow(wrap)
+priv fn filter_rows(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    if w >= 32 {
+        for y in 0..n {
+            let row = s[at + y * line..at + y * line + w + 8]
+            let x: u64 = 0
+            while x < w {
+                let p = x
+                let o = ((y ^ (x >> 5)) & 3) * 256
+                // The pairs that begin at even samples give the even results, the others the odd ones.
+                let even = four_32(std.simd.u8x32.load(row, p), std.simd.u8x32.load(row, p + 2), std.simd.u8x32.load(row, p + 4), std.simd.u8x32.load(row, p + 6), t, o)
+                let odd = four_32(std.simd.u8x32.load(row, p + 1), std.simd.u8x32.load(row, p + 3), std.simd.u8x32.load(row, p + 5), std.simd.u8x32.load(row, p + 7), t, o + 128)
+                let v = joined_32(even, odd)
+                let out = to + y * stride + x
+                (if mix { h264enc.mean(v, std.simd.u8x32.load(d, out)) } else { v }).store(mut d, out)
+                x += 32
+            }
+        }
+        return
+    }
+    for y in 0..n {
+        let row = s[at + y * line..at + y * line + 24]
+        let o = (y & 3) * 256
+        let even = four_16(std.simd.u8x16.load(row, 0), std.simd.u8x16.load(row, 2), std.simd.u8x16.load(row, 4), std.simd.u8x16.load(row, 6), t, o)
+        let odd = four_16(std.simd.u8x16.load(row, 1), std.simd.u8x16.load(row, 3), std.simd.u8x16.load(row, 5), std.simd.u8x16.load(row, 7), t, o + 128)
+        let v = joined_16(even, odd)
+        let out = to + y * stride
+        put_few(mut d, out, w, if mix { mean_16(v, take_few(d, out, w)) } else { v })
+    }
+}
+
+/// Bytes of two rows in turn: the even ones of both, and the odd ones.
+@inline(always)
+@overflow(wrap)
+priv fn woven_32(a: simd<u8, 32>, b: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let (p, q) = (a.to_array(), b.to_array())
+    let (low, high): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for i in 0..8 {
+        low[2 * i] = p[i]
+        low[2 * i + 1] = q[i]
+        low[2 * i + 16] = p[i + 16]
+        low[2 * i + 17] = q[i + 16]
+        high[2 * i] = p[i + 8]
+        high[2 * i + 1] = q[i + 8]
+        high[2 * i + 16] = p[i + 24]
+        high[2 * i + 17] = q[i + 24]
+    }
+    (std.simd.u8x32.from_array(low), std.simd.u8x32.from_array(high))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn woven_16(a: simd<u8, 16>, b: simd<u8, 16>) -> (simd<u8, 16>, simd<u8, 16>) {
+    let (p, q) = (a.to_array(), b.to_array())
+    let (low, high): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    for i in 0..8 {
+        low[2 * i] = p[i]
+        low[2 * i + 1] = q[i]
+        high[2 * i] = p[i + 8]
+        high[2 * i + 1] = q[i + 8]
+    }
+    (std.simd.u8x16.from_array(low), std.simd.u8x16.from_array(high))
+}
+
+/// Two vectors as bytes from 0 to 255, their halves in turn, as [[woven_32]] took them apart: vpackuswb.
+@inline(always)
+@overflow(wrap)
+priv fn packed_32(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<u8, 32> {
+    let (a, b) = (p.max(all(0)).min(all(255)).to_array(), q.max(all(0)).min(all(255)).to_array())
+    let r: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        r[i] = a[i].to_u8()
+        r[i + 8] = b[i].to_u8()
+        r[i + 16] = a[i + 8].to_u8()
+        r[i + 24] = b[i + 8].to_u8()
+    }
+    std.simd.u8x32.from_array(r)
+}
+
+/// Filters columns; `at` is the row of the first tap, and `n` is even; three rows more than needed are read. Two rows are woven once and used for four rows of results.
+@inline(always)
+@overflow(wrap)
+priv fn filter_columns(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    if w >= 32 {
+        let x: u64 = 0
+        while x < w {
+            let p = at + x
+            let (r0, r1, r2, r3) = (std.simd.u8x32.load(s, p), std.simd.u8x32.load(s, p + line), std.simd.u8x32.load(s, p + 2 * line), std.simd.u8x32.load(s, p + 3 * line))
+            let (r4, r5, r6) = (std.simd.u8x32.load(s, p + 4 * line), std.simd.u8x32.load(s, p + 5 * line), std.simd.u8x32.load(s, p + 6 * line))
+            // Pairs of rows that begin at the even rows, and those that begin at the odd ones.
+            let (a0, b0) = woven_32(r0, r1)
+            let (a1, b1) = woven_32(r2, r3)
+            let (a2, b2) = woven_32(r4, r5)
+            let (e0, f0) = woven_32(r1, r2)
+            let (e1, f1) = woven_32(r3, r4)
+            let (e2, f2) = woven_32(r5, r6)
+            let (r7, r8) = (std.simd.u8x32.load(s, p + 7 * line), std.simd.u8x32.load(s, p + 8 * line))
+            let (a3, b3) = woven_32(r6, r7)
+            let (e3, f3) = woven_32(r7, r8)
+            let last = r8
+            let y: u64 = 0
+            while y < n {
+                let o = ((y >> 1) & 1) * 512
+                let out = to + y * stride + x
+                let v = packed_32(four_32(a0, a1, a2, a3, t, o), four_32(b0, b1, b2, b3, t, o + 128))
+                (if mix { h264enc.mean(v, std.simd.u8x32.load(d, out)) } else { v }).store(mut d, out)
+                let v = packed_32(four_32(e0, e1, e2, e3, t, o + 256), four_32(f0, f1, f2, f3, t, o + 384))
+                (if mix { h264enc.mean(v, std.simd.u8x32.load(d, out + stride)) } else { v }).store(mut d, out + stride)
+                // The next rows are woven for the next round: in the same round the compiler would see through it.
+                let (r7, r8) = (std.simd.u8x32.load(s, p + (y + 9) * line), std.simd.u8x32.load(s, p + (y + 10) * line))
+                a0 = a1
+                a1 = a2
+                a2 = a3
+                b0 = b1
+                b1 = b2
+                b2 = b3
+                e0 = e1
+                e1 = e2
+                e2 = e3
+                f0 = f1
+                f1 = f2
+                f2 = f3
+                let w_a3 = woven_32(last, r7)
+                a3 = w_a3.0
+                b3 = w_a3.1
+                let w_e3 = woven_32(r7, r8)
+                e3 = w_e3.0
+                f3 = w_e3.1
+                last = r8
+                y += 2
+            }
+            x += 32
+        }
+        return
+    }
+    let p = at
+    let (r0, r1, r2, r3) = (std.simd.u8x16.load(s, p), std.simd.u8x16.load(s, p + line), std.simd.u8x16.load(s, p + 2 * line), std.simd.u8x16.load(s, p + 3 * line))
+    let (r4, r5, r6) = (std.simd.u8x16.load(s, p + 4 * line), std.simd.u8x16.load(s, p + 5 * line), std.simd.u8x16.load(s, p + 6 * line))
+    // Both halves of sixteen samples in one vector.
+    let (a0, a1, a2) = (both_16(r0, r1), both_16(r2, r3), both_16(r4, r5))
+    let (e0, e1, e2) = (both_16(r1, r2), both_16(r3, r4), both_16(r5, r6))
+    let (r7, r8) = (std.simd.u8x16.load(s, p + 7 * line), std.simd.u8x16.load(s, p + 8 * line))
+    let (a3, e3) = (both_16(r6, r7), both_16(r7, r8))
+    let last = r8
+    let y: u64 = 0
+    while y < n {
+        let o = ((y >> 1) & 1) * 512
+        let out = to + y * stride
+        let v = packed_one(four_32(a0, a1, a2, a3, t, o))
+        put_few(mut d, out, w, if mix { mean_16(v, take_few(d, out, w)) } else { v })
+        let v = packed_one(four_32(e0, e1, e2, e3, t, o + 128))
+        put_few(mut d, out + stride, w, if mix { mean_16(v, take_few(d, out + stride, w)) } else { v })
+        let (r7, r8) = (std.simd.u8x16.load(s, p + (y + 9) * line), std.simd.u8x16.load(s, p + (y + 10) * line))
+        a0 = a1
+        a1 = a2
+        a2 = a3
+        e0 = e1
+        e1 = e2
+        e2 = e3
+        a3 = both_16(last, r7)
+        e3 = both_16(r7, r8)
+        last = r8
+        y += 2
+    }
+}
+
+/// Sixteen bytes of two rows in turn.
+@inline(always)
+@overflow(wrap)
+priv fn both_16(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 32> {
+    let (low, high) = woven_16(a, b)
+    h264enc.both(low, high)
+}
+
+/// Sixteen numbers as bytes from 0 to 255.
+@inline(always)
+priv fn packed_one(p: simd<i16, 16>) -> simd<u8, 16> {
+    let a = p.max(all(0)).min(all(255)).to_array()
+    let r: [u8; 16] = [0; 16]
+    for i in 0..16 { r[i] = a[i].to_u8() }
+    std.simd.u8x16.from_array(r)
+}
+
+@inline(never)
+priv fn rows(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64) {
+    if w == 64 { filter_rows(s, at, line, t, mut d, to, stride, 64, n, false) } else if w == 32 { filter_rows(s, at, line, t, mut d, to, stride, 32, n, false) } else { filter_rows(s, at, line, t, mut d, to, stride, w & 31, n, false) }
+}
+
+@inline(never)
+priv fn rows_mixed(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64) {
+    if w == 64 { filter_rows(s, at, line, t, mut d, to, stride, 64, n, true) } else if w == 32 { filter_rows(s, at, line, t, mut d, to, stride, 32, n, true) } else { filter_rows(s, at, line, t, mut d, to, stride, w & 31, n, true) }
+}
+
+@inline(never)
+priv fn columns(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64) {
+    if w == 64 { filter_columns(s, at, line, t, mut d, to, stride, 64, n, false) } else if w == 32 { filter_columns(s, at, line, t, mut d, to, stride, 32, n, false) } else { filter_columns(s, at, line, t, mut d, to, stride, w & 31, n, false) }
+}
+
+@inline(never)
+priv fn columns_mixed(s: [u8], at: u64, line: u64, t: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64) {
+    if w == 64 { filter_columns(s, at, line, t, mut d, to, stride, 64, n, true) } else if w == 32 { filter_columns(s, at, line, t, mut d, to, stride, 32, n, true) } else { filter_columns(s, at, line, t, mut d, to, stride, w & 31, n, true) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn copy_rows(s: [u8], at: u64, line: u64, mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    for y in 0..n {
+        let (from, out) = (at + y * line, to + y * stride)
+        if w >= 32 {
+            let x: u64 = 0
+            while x < w {
+                let v = std.simd.u8x32.load(s, from + x)
+                (if mix { h264enc.mean(v, std.simd.u8x32.load(d, out + x)) } else { v }).store(mut d, out + x)
+                x += 32
+            }
+        } else {
+            let v = std.simd.u8x16.load(s, from)
+            put_few(mut d, out, w, if mix { mean_16(v, take_few(d, out, w)) } else { v })
+        }
+    }
+}
+
+/// `w` x `n` samples from the place `at` in `s`, moved by `fx` and `fy` sixteenths, or with `mix` their mean with what is there. `half` is memory for the step
+/// between, [[HALF_ROOM]] samples.
+@inline
+@overflow(wrap)
+pub fn interpolate(s: [u8], at: u64, line: u64, taps: u64, fx: u64, fy: u64, mut half: [u8], mut d: [u8], to: u64, stride: u64, w: u64, n: u64, mix: bool) {
+    if fx | fy == 0 {
+        copy_rows(s, at, line, mut d, to, stride, w, n, mix)
+        return
+    }
+    // The functions below must not see where the taps come from, see [[taps_for]]; so they are never put in place here.
+    let (tx, ty) = (taps_for(taps, fx), taps_for(taps, fy))
+    if fy == 0 {
+        if mix { rows_mixed(s, at - 3, line, tx, mut d, to, stride, w, n) } else { rows(s, at - 3, line, tx, mut d, to, stride, w, n) }
+    } else if fx == 0 {
+        if mix { columns_mixed(s, at - 3 * line, line, ty, mut d, to, stride, w, n) } else { columns(s, at - 3 * line, line, ty, mut d, to, stride, w, n) }
+    } else {
+        rows(s, at - 3 * line - 3, line, tx, mut half, 0, vp9.ROOM_LINE, w, n + 7)
+        if mix { columns_mixed(half, 0, vp9.ROOM_LINE, ty, mut d, to, stride, w, n) } else { columns(half, 0, vp9.ROOM_LINE, ty, mut d, to, stride, w, n) }
+    }
+}
+
+/// The memory for the step between: 64 rows, 7 for the taps, and 3 that are read without need.
+pub const HALF_ROOM: u64 = vp9.ROOM_LINE * 75 + 64
+
+/// The samples halfway between two, with the usual filter, for `w` places of a row; `step` is the distance of taps.
+@inline(never)
+@overflow(wrap)
+pub fn filter_row(s: [u8], at: u64, step: u64, mut d: [u8], w: u64) {
+    // The taps are -1, 6, -19, 78, 78, -19, 6, -1: the same from both ends, so the samples are added in pairs first.
+    let x: u64 = 0
+    while x < w {
+        let v: [simd<u8, 32>; 8] = [std.simd.u8x32.splat(0); 8]
+        for k in 0..8 { v[k] = std.simd.u8x32.load(s, at + x + k * step) }
+        let (even, odd) = (half_sum(v, 0), half_sum(v, 1))
+        joined_32(even, odd).store(mut d, x)
+        x += 32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn half_sum(v: [simd<u8, 32>; 8], k: i16) -> simd<i16, 16> {
+    let a = places(v[0], k) + places(v[7], k)
+    let b = places(v[1], k) + places(v[6], k)
+    let c = places(v[2], k) + places(v[5], k)
+    let d = places(v[3], k) + places(v[4], k)
+    // The products with 78 pass 16 bits: 78 * 510 = 39,780. All is halved: (39 d - 9.5 c + 3 b - 0.5 a + 32) / 64, with 32 more than needed never passing 20,000.
+    let sum = d * all(39) + b * all(3) - ((c * all(19) + a) >> all(1))
+    ((sum + all(32)) >> all(6)).min(all(255))
+}
+
+/// The even samples as numbers, or the odd ones.
+@inline(always)
+@overflow(wrap)
+priv fn places(v: simd<u8, 32>, k: i16) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let x = std.simd.i16x16.load(t, 0)
+    if k == 0 { x & all(255) } else { (x >> all(8)) & all(255) }
+}

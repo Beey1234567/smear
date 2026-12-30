@@ -1,0 +1,142 @@
+namespace convert
+
+/// Noise and lines, with some rows and columns at both ends of the range.
+priv fn grain(n: u64, seed: u64) -> Vec<u8> {
+    let x = seed * 2_654_435_761 + 1
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n {
+        x ^= (x << 13) & 0xFFFF_FFFF
+        x ^= x >> 17
+        x ^= (x << 5) & 0xFFFF_FFFF
+        out.push(if x % 7 == 0 { 0 } else if x % 7 == 1 { 255 } else { (x >> 8).to_u8() })
+    }
+    out
+}
+
+/// A resized plane from the formula, across and then down, rounded and limited once at the end: what [[Resizer.make]] has to give, but for the
+/// rounding of the weights.
+priv fn formula(d: Vec<u8>, from: (u64, u64), to: (u64, u64), group: u64, across: (f64, f64), down: (f64, f64)) -> Vec<u8> {
+    let one: Vec<f64> = []
+    for y in 0..from.1 { for x in 0..to.0 { for g in 0..group { one.push(point(from.0, to.0, x, across, { i => d[(y * from.0 + i) * group + g].to_f64() })) } } }
+    let out: Vec<u8> = []
+    for y in 0..to.1 { for x in 0..to.0 * group { out.push(std.f64.clamp(point(from.1, to.1, y, down, { i => one[i * to.0 * group + x] }).round(), 0.0, 255.0).to_u8()) } }
+    out
+}
+
+priv fn point(from: u64, to: u64, x: u64, shift: (f64, f64), sample: u64 -> f64) -> f64 {
+    let step = from.to_f64() / to.to_f64()
+    let wide = std.num.max(step, 1.0)
+    let middle = (x.to_f64() + shift.1) * step - shift.0
+    let sum = 0.0
+    let all = 0.0
+    let low = std.f64.floor(middle - 2.0 * wide).to_i64()
+    for i in low..low + (4.0 * wide).to_i64() + 3 {
+        let t = std.f64.abs(i.to_f64() - middle) / wide
+        let w = if t < 1.0 { 1.5 * t * t * t - 2.5 * t * t + 1.0 } else if t < 2.0 { -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0 } else { 0.0 }
+        sum += w * sample(std.num.clamp(i, 0, from.to_i64() - 1).to_u64())
+        all += w
+    }
+    sum / all
+}
+
+test "resizing follows the formula, whatever the sizes and the parts" {
+    let sizes: [((u64, u64), (u64, u64)); 9] = [
+        ((96, 54), (64, 36)), ((128, 66), (64, 32)), ((130, 98), (34, 26)), ((64, 40), (66, 90)), ((200, 60), (18, 16)), ((50, 38), (50, 20)), ((34, 34), (32, 34)),
+        ((600, 520), (20, 18)), ((98, 50), (46, 24)),
+    ]
+    for (from, to) in sizes {
+        let luma = grain(from.0 * from.1, 7)
+        let tint = grain(from.0 * from.1 / 2, 9)
+        for place in [Siting {}, Siting { right: 0.5, below: 0.5 }, Siting { right: 0.0, below: 0.0 }] {
+            let z = Resizer.new(from, to, place)
+            let t = Table {}
+            for k in 0..2 {
+                let d = if k == 0 { luma } else { tint }
+                let rows = if k == 0 { to.1 } else { to.1 / 2 }
+                let high = if k == 0 { from.1 } else { from.1 / 2 }
+                let out: Vec<u8> = Vec.filled(to.0 * rows, 1)
+                // In parts of eight rows, as the encoder asks for them.
+                let y: u64 = 0
+                while y < rows {
+                    let end = std.num.min(y + 8, rows)
+                    for i in y..end {
+                        let (a, b) = z.wants(mut t, k == 1, i, end)
+                        for r in a..b { z.take(mut t, k == 1, with_margin(d, std.num.clamp(r, 0, high.to_i64() - 1).to_u64() * from.0, from.0, k + 1)) }
+                        z.make(t, k == 1, i, mut out[i * to.0..(i + 1) * to.0])
+                    }
+                    y = end
+                }
+                let want = if k == 0 {
+                    formula(d, from, to, 1, (0.5, 0.5), (0.5, 0.5))
+                } else {
+                    formula(d, (from.0 / 2, high), (to.0 / 2, rows), 2, ((place.right + 0.5) / 2.0, 0.25), ((place.below + 0.5) / 2.0, 0.5))
+                }
+                let few = z.down[k].taps <= FEW && z.across[k].taps <= FEW
+                let sum = 0.0
+                for i in 0..out.len() {
+                    let far = out[i].to_i64() - want[i].to_i64()
+                    // Samples at both ends of the range beside each other are the worst case for rounded weights.
+                    if few { assert far >= -9 && far <= 9 } else if z.down[k].taps > FEW && z.across[k].taps > FEW { assert far >= -2 && far <= 2 }
+                    sum += (far * far).to_f64()
+                }
+                assert sum / out.len().to_f64() < 2.5
+                assert out == by_hand(z, k, d)
+            }
+        }
+    }
+}
+
+/// A row of `n` bytes from place `at` on, with its outermost samples repeated, those of Cb and Cr each for themselves.
+priv fn with_margin(d: Vec<u8>, at: u64, n: u64, group: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in 0..MARGIN { out.push(d[at + x % group]) }
+    for x in 0..n { out.push(d[at + x]) }
+    for x in 0..MARGIN { out.push(d[at + n - group + x % group]) }
+    out
+}
+
+/// What [[Resizer.make]] has to give to the last bit: its own weights, one sample at a time.
+priv fn by_hand(z: Resizer, k: u64, d: Vec<u8>) -> Vec<u8> {
+    let group = k + 1
+    let a: view Axis = z.across[k]
+    let v: view Axis = z.down[k]
+    let small = if a.taps <= FEW { small_weights(a) } else { Vec<i8>.new() }
+    let one: Vec<i64> = []
+    for y in 0..v.from {
+        for x in 0..a.to {
+            for g in 0..group {
+                let sum: i64 = 0
+                for i in 0..a.taps {
+                    let s = d[(y * a.from + std.num.clamp(a.first[x] + i.to_i64(), 0, a.from.to_i64() - 1).to_u64()) * group + g].to_i64()
+                    sum += s * (if a.taps <= FEW { small[x * a.taps + i].to_i64() } else { a.weights[x * a.taps + i].to_i64() })
+                }
+                one.push(if a.taps <= FEW { sum } else { (sum + 128) >> 8 })
+            }
+        }
+    }
+    let out: Vec<u8> = []
+    for y in 0..v.to {
+        for x in 0..a.to * group {
+            let sum: i64 = if v.taps <= FEW { (16 + v.taps / 2).to_i64() } else { 1 << 19 }
+            for i in 0..v.taps {
+                let s = one[std.num.clamp(v.first[y] + i.to_i64(), 0, v.from.to_i64() - 1).to_u64() * a.to * group + x]
+                let w = v.weights[y * v.taps + i].to_i64()
+                sum += if v.taps <= FEW { (s * std.num.min(2 * w, 32767)) >> 16 } else { s * w }
+            }
+            out.push(std.num.clamp(if v.taps <= FEW { sum >> 5 } else { sum >> 20 }, 0, 255).to_u8())
+        }
+    }
+    out
+}
+
+test "a flat picture stays flat" {
+    for v in [0u8, 1, 127, 254, 255] {
+        let z = Resizer.new((1920, 1080), (1282, 722), Siting {})
+        let t = Table {}
+        let out: Vec<u8> = Vec.filled(1282, 77)
+        let (a, b) = z.wants(mut t, false, 0, 1)
+        for _ in a..b { z.take(mut t, false, Vec.filled(1920 + 2 * MARGIN, v)) }
+        z.make(t, false, 0, mut out)
+        for x in out { assert x == v }
+    }
+}

@@ -1,0 +1,609 @@
+/// Copying packets from MP4 and MOV files into a new one: the same packets with the same times that `ffmpeg -c copy` writes.
+///
+/// The rules were found by trying ffmpeg 6.1.1 on made files (docs/dropin.md, "What a copy keeps"):
+///
+/// * Without a start every packet comes along, also those that an edit list hides.
+/// * -ss in front of the input starts at the last key picture that is not later on the clock of the decoder. That clock begins at the first packet, in the order of
+///   decoding, whose presentation time is not before the start of the edit list. Sound starts with the last packet whose time is not later than the decode time of that picture.
+/// * -ss behind the input drops every packet with a decode time before the start, and pictures up to the next key picture.
+/// * -t and -to end a stream in front of the first packet with a decode time at or behind the end.
+/// * Pictures count from the first one that the edit list shows, not from where the edit list begins ([[count_from_pictures]]).
+/// * What lies before the start of the new file is hidden by an edit list, and a stream that begins later gets a pause in whole milliseconds, rounded down.
+namespace dropin
+
+/// A track that is copied, with the times that ffmpeg gives its packets.
+struct Lane {
+    stream: Stream
+    kind: Kind
+    packets: Vec<mp4.Packet>
+    /// How many packets of the track lie in front of them.
+    numbers: u64
+    /// What makes a time of the track one of the presentation: this is added.
+    shift: i64
+    /// How much earlier than in the file decode times are, for composition offsets below zero.
+    lead: i64
+    scale: u64
+    /// When the first thing is shown.
+    begin: i64
+    /// The decode time in the file at which the clock of the decoder begins.
+    clock: i64
+    /// How much later than it is heard ffmpeg looks for sound: what of a packet is left where the edit list begins.
+    rest: i64
+    /// Whether there are packets behind the end of the edit list.
+    more: bool
+}
+
+/// The part of the input that is wanted, in millionths of a second.
+@derive(Copy)
+pub struct Span {
+    /// -ss in front of the input, and behind it.
+    pub seek: Option<u64> = .None
+    pub skip: Option<u64> = .None
+    /// How long, counted from the start.
+    pub long: Option<u64> = .None
+    /// The end was given behind the input, so it counts for what comes out of the filters.
+    pub late: bool = false
+}
+
+/// Takes -ss, -t and -to of an input and the output.
+pub fn Span.take(mut from: Part, mut out: Part) -> Span fails { Hand } {
+    let s = Span {}
+    let (a, t, to) = (from.take("ss", ""), from.take("t", ""), from.take("to", ""))
+    if a is .Some(x) { s.seek = .Some(micros_of(x)?) }
+    if t is .Some(_) && to is .Some(_) { fail hand("-t and -to are given together") }
+    if t is .Some(x) { s.long = .Some(micros_of(x)?) }
+    if to is .Some(x) { s.long = .Some(length_of(micros_of(x)?, s.seek ?? 0)?) }
+    let (b, t2, to2) = (out.take("ss", ""), out.take("t", ""), out.take("to", ""))
+    if (t2 is .Some(_) || to2 is .Some(_)) && s.long is .Some(_) { fail hand("an end is given for the input and for the output") }
+    s.late = t2 is .Some(_) || to2 is .Some(_)
+    if t2 is .Some(_) && to2 is .Some(_) { fail hand("-t and -to are given together") }
+    if b is .Some(x) { s.skip = .Some(micros_of(x)?) }
+    if b is .Some(_) && s.long is .Some(_) { fail hand("-t in front of the input and -ss behind it") }
+    if t2 is .Some(x) { s.long = .Some(micros_of(x)?) }
+    if to2 is .Some(x) { s.long = .Some(length_of(micros_of(x)?, s.skip ?? 0)?) }
+    if s.long == .Some(0) { fail hand("the output would have no length") }
+    s
+}
+
+priv fn length_of(to: u64, from: u64) -> u64 fails { Hand } {
+    if to <= from { fail hand("the end lies before the start") }
+    to - from
+}
+
+/// Units of a track in `us`, rounded to the nearest.
+fn ticks(us: i64, scale: u64) -> i64 fails { Hand } {
+    let x = us.to_f64() * scale.to_f64() / 1e6
+    if std.f64.abs(x) > 1e15 { fail hand("a time is too large") }
+    // Exact below that: both factors are whole and the product of a time below 10^15 and a scale is taken in 128 bits by mp4.
+    mp4.scale_signed(us, scale, 1_000_000) catch { _ => fail hand("a time is too large") }
+}
+
+/// Opens an MP4 or MOV file. Its times are those that ffmpeg reads in it.
+pub fn open_movie(path: str) -> (mp4.Movie, mp4.Input) needs { std.sys.Fs } fails { Hand } {
+    let (m, input) = open_as_written(path)?
+    count_from_pictures(mut m) catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        _ => ?
+    }
+    (move m, move input)
+}
+
+/// The same with the times that the file tells.
+fn open_as_written(path: str) -> (mp4.Movie, mp4.Input) needs { std.sys.Fs } fails { Hand } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail hand("$path cannot be read") }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let input = mp4.Input.of(path, fd)?
+        let m = mp4.Movie.read(fd)?
+        (move m, move input)
+    } catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+    }
+}
+
+/// Changes the edit lists of pictures into what ffmpeg makes of them.
+///
+/// A film that was cut between two pictures says so: its edit list begins a part of a picture before the first one that is shown, and by ISO/IEC 14496-12, 8.6.6 that one comes
+/// late by the rest. ffmpeg shows it at the beginning of the edit and everything behind it as much earlier, up to one picture, while sound stays where it is; the end of the edit
+/// stays at the same picture. Measured with a flash and a beep the times of the standard are the right ones (docs/dropin.md, "Films that were cut before"), but every
+/// time that ffmpeg tells and writes is of the other kind, and -ss, -t and -to count in it.
+priv fn count_from_pictures(mut m: mp4.Movie) fails { mp4.Bad, Hand } {
+    for t in m.tracks { if !t.edits.is_empty() && t.edits[t.edits.len() - 1].start < 0 { fail hand("a track of the input is put together from several parts") } }
+    for i in 0..m.tracks.len() {
+        if kind_of(m.tracks[i]) != .Video || mp4.count(m, i) == 0 { continue }
+        let gap = gap_of(m, i)?
+        if gap == 0 { continue }
+        // The lengths of edits count in the time of the movie, often in whole milliseconds. In finer units the end does not move.
+        let (scale, old) = (m.tracks[i].timescale, m.timescale)
+        if old == 0 || scale > FINEST / old { fail hand("the times of the input are very fine") }
+        m.timescale = old * scale
+        for t in mut m.tracks { for e in mut t.edits { e.length = mp4.scale(e.length, scale, 1)? } }
+        let less = mp4.scale(gap.to_u64(), old, 1)?
+        for e in mut m.tracks[i].edits {
+            if e.start < 0 { continue }
+            e.start += gap
+            if e.length <= less { fail hand("a track of the input shows nothing") }
+            e.length -= less
+            break
+        }
+        // The list as a whole stays as long as it was.
+        m.tracks[i].edits.push(mp4.Edit { length: less, start: -1, rate: 0x10000 })
+    }
+}
+
+/// A time scale for edits is not finer than this, so that a day stays far below the limits of `mp4`.
+priv const FINEST: u64 = 10_000_000_000
+
+/// How long after the beginning of the edit list the first picture comes that it shows, in units of the track.
+fn gap_of(m: mp4.Movie, track: u64) -> i64 fails { mp4.Bad } {
+    for e in m.tracks[track].edits {
+        if e.start < 0 { continue }
+        let (first, behind) = (std.i64.MAX, 0u64)
+        let walk = mp4.Samples.new(track)
+        while behind < BEGINNING && walk.next(m)? is .Some(p) {
+            if p.pts >= e.start { first = std.num.min(first, p.pts) }
+            if first == e.start { break }
+            if first != std.i64.MAX { behind += 1 }
+        }
+        return if first == std.i64.MAX { 0 } else { first - e.start }
+    }
+    0
+}
+
+/// Whether the user data of a movie are of the kinds that come out the same: titles in the usual list, and the place where it was filmed. Those of a QuickTime file are written
+/// anew for another kind of file.
+fn check_user_data(mut m: mp4.Movie, format: str) fails { Hand } {
+    let old = tags_of_movie(m)
+    if old.quicktime {
+        if old.odd != "" { fail hand("the input has ${old.odd}") }
+        if format != "mov" {
+            let user = old.for_movie()
+            m.user = mp4.Span { at: m.head.len(), len: user.len() }
+            m.head.push_bytes(user)
+        }
+        return
+    }
+    let d = m.head.view_of()
+    try {
+        let at = m.moov.at
+        while mp4.next_atom(d, mut at, m.moov.at + m.moov.len)? is .Some(x) { if x.kind == mp4.tag("meta") { fail hand("the input has metadata of another kind") } }
+        at = m.user.at
+        while mp4.next_atom(d, mut at, m.user.at + m.user.len)? is .Some(x) {
+            let place = std.bytes.eq(d[x.body.at - 4..x.body.at], b"\xA9xyz")
+            if x.kind != mp4.tag("meta") && !place { fail hand("the input has metadata of another kind") }
+        }
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        _ => ?
+    }
+    let t = tags_of_movie(m)
+    if t.odd != "" && m.user.len > 0 { fail hand("the input has ${t.odd}") }
+}
+
+/// The sample entries that may be copied.
+priv const KNOWN: [str; 10] = ["tx3g", "avc1", "hvc1", "hev1", "av01", "vp09", "mp4a", "Opus", "ac-3", "fLaC"]
+
+fn kind_of(t: mp4.Track) -> Kind { if t.handler == mp4.VIDEO { .Video } else if t.handler == mp4.AUDIO { .Audio } else if mp4.is_subtitle(t.handler) && t.format == mp4.tag("tx3g") { .Text } else { .Other } }
+
+/// Refuses what ffmpeg does not write into this kind of file: some codecs go into MP4 only.
+fn check_format(names: Vec<str>, format: str) fails { Hand } {
+    if format == "mp4" { return }
+    for n in names { if n == "Opus" || n == "fLaC" || n == "vp09" || n == "av01" { fail hand("$n in a file of the kind $format") } }
+}
+
+/// What speaks against using the tracks `used` of a movie here. With `whole` the output could also hold chapters, a time code and a cover.
+fn check_movie(m: mp4.Movie, used: Vec<u64>, whole: bool, merging_fragments: bool = false) fails { Hand } {
+    if !merging_fragments && (m.has_moofs || m.fragmented) { fail hand("the input is written in fragments") }
+    if m.incomplete || m.has_items { fail hand("the input is cut off or holds more than a film") }
+    for t in m.tracks {
+        if !whole { break }
+        if t.handler == mp4.tag("tmcd") { fail hand("the input has a time code") }
+        if t.references.len > 0 { fail hand("tracks of the input belong together, as with chapters") }
+    }
+    let d = m.head.view_of()
+    let user = d[m.user.at..m.user.at + m.user.len]
+    for x in ["chpl", "covr"] { if whole && std.bytes.find(user, 0, user.len(), x) < user.len() { fail hand("the input has chapters or a cover") } }
+    for i in used {
+        let t = m.tracks[i]
+        let name = mp4.tag_text(t.format)
+        let known = false
+        for k in KNOWN { if k == name { known = true } }
+        if !known { fail hand("the input has a track of the kind $name") }
+        if t.outside || t.missing > 0 || t.frames != 1 || t.timescale == 0 { fail hand("a track of the input is incomplete or of an old form") }
+        let n = 0u64
+        for e in t.edits {
+            if e.rate != 0x10000 { fail hand("a track of the input is played at another speed") }
+            if e.start >= 0 { n += 1 }
+        }
+        // One pause in front, one part, and what [[count_from_pictures]] puts behind it.
+        if n > 1 || t.edits.len() > 3 || (t.edits.len() > 1 && t.edits[1].start < 0 && t.edits[0].start < 0) { fail hand("a track of the input is put together from several parts") }
+    }
+}
+
+fn lane_of(m: mp4.Movie, s: Stream) -> Lane fails { Hand } {
+    try {
+        let t = m.tracks[s.number]
+        if mp4.count(m, s.number) == 0 { fail hand("a track of the input is empty") }
+        if mp4.count(m, s.number) > mp4.MOST { fail hand("a track of the input has very many packets") }
+        let entries = mp4.sample_entries(m, s.number)?
+        if entries.len() != 1 { fail hand("a track of the input changes its settings") }
+        let p = mp4.plan(m, s.number)?
+        if p.parts.is_empty() { fail hand("a track of the input shows nothing") }
+        let x = p.parts[0]
+        let packets: Vec<mp4.Packet> = []
+        let walk = mp4.Samples.new(s.number)
+        let first = std.i64.MAX
+        let clock: Option<i64> = .None
+        let more = false
+        // The key picture before the place where the edit list began in the file.
+        let gap: i64 = 0
+        if t.edits.len() > 1 && t.edits[t.edits.len() - 1].start < 0 { gap = mp4.time(mp4.scale(t.edits[t.edits.len() - 1].length, t.timescale, m.timescale)?)? }
+        let before: u64 = 0
+        while walk.next(m)? is .Some(k) {
+            first = std.num.min(first, k.pts)
+            if clock is .None && k.pts >= x.from { clock = .Some(k.dts) }
+            if k.pts >= x.to { more = true }
+            if k.key && k.pts <= x.from - gap { before = packets.len() }
+            packets.push(k)
+        }
+        if packets.is_empty() { fail hand("a track of the input is empty") }
+        let packets_begin = packets[0].dts
+        let packets_end = packets[packets.len() - 1].dts + packets[packets.len() - 1].duration.to_i64()
+        // ffmpeg reads on from the key picture before the part that is shown, and sound from one second before it.
+        let skip: u64 = if kind_of(t) == .Video { before } else { 0 }
+        if kind_of(t) == .Audio { for i in 0..packets.len() { if packets[i].pts <= x.from - t.timescale.to_i64() { skip = i } } }
+        if x.last <= skip { fail hand("a track of the input shows nothing") }
+        // The last sample of a text is often empty and without a length, at the very end; ffmpeg takes it along.
+        if kind_of(t) == .Text { while x.last < packets.len() && packets[x.last].pts <= x.to && packets[x.last].duration == 0 { x.last += 1 } }
+        packets = packets.slice(skip, std.num.min(x.last, packets.len()))
+        // Where decoding and showing have one order, the last packet lasts to the end of the whole edit list, of the track or of its packets, whichever comes first.
+        if t.shifts.count == 0 && !t.edits.is_empty() && kind_of(t) != .Text {
+            let sum: u64 = 0
+            for e in t.edits { sum = sum.saturating_add(e.length) }
+            let end = std.num.min(std.num.min(mp4.time(mp4.scale(sum, t.timescale, m.timescale)?)?, mp4.time(t.duration)?), packets_end)
+            let last = packets.len() - 1
+            // An end in front of it is of no use, so it lasts as long as the others.
+            if end > packets[last].pts + x.shift { packets[last].duration = (end - packets[last].pts - x.shift).to_u64() } else if last > 0 { packets[last].duration = packets[last - 1].duration }
+        }
+        // On that clock pictures count from the first one that is shown, sound from the packet behind the one in which the edit list begins, but at the time at which that packet is heard.
+        let rest = if kind_of(t) == .Audio && !t.edits.is_empty() { (clock ?? x.from) - x.from } else { 0 }
+        // A pause in front runs on that clock too.
+        let pause: i64 = if t.edits.is_empty() { 0 } else { x.from + x.shift }
+        Lane { rest, numbers: skip, stream: s, kind: kind_of(t), packets: move packets, shift: x.shift, lead: p.lead, scale: t.timescale, begin: std.num.max(first, x.from) + x.shift, clock: (clock ?? packets_begin) - pause, more }
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        _ => ?
+    }
+}
+
+/// Whether more lies in front of what is shown than a decoder of sound needs for its start.
+fn Lane.hides_much(l: Lane) -> bool { (l.packets[0].pts + l.shift).abs() > l.scale.to_i64() / 10 }
+
+/// Whether the distances between packets differ by more than a thousandth of a second.
+fn Lane.is_uneven(l: Lane) -> bool {
+    let (low, high) = (std.i64.MAX, std.i64.MIN)
+    for i in 1..l.packets.len() {
+        let d = l.packets[i].dts - l.packets[i - 1].dts
+        low = std.num.min(low, d)
+        high = std.num.max(high, d)
+    }
+    l.packets.len() > 1 && (high - low) * 1000 > l.scale.to_i64()
+}
+
+/// So many packets of a track are looked at to find its first moment. Pictures are not decoded further ahead of their time than this.
+priv const BEGINNING: u64 = 600
+
+/// When the file begins, as ffprobe's start_time tells it: ffmpeg counts from there. Only the start of each track is read, because this is asked before it is
+/// decided who does the job, and a long film has hundreds of thousands of packets.
+fn start_of(m: mp4.Movie) -> f64 fails { Hand } {
+    let first = 1e18
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if mp4.count(m, i) == 0 || kind_of(t) == .Other || kind_of(t) == .Text || t.timescale == 0 { continue }
+        try {
+            // Pauses in front, and where the first part begins.
+            let (pause, from, some): (u64, i64, bool) = (0, 0, false)
+            for e in t.edits {
+                if e.start >= 0 {
+                    from = e.start
+                    some = true
+                    break
+                }
+                pause = pause.saturating_add(e.length)
+            }
+            let shift = mp4.time(mp4.scale(pause, t.timescale, std.num.max(m.timescale, 1))?)? - from
+            let low = std.i64.MAX
+            let walk = mp4.Samples.new(i)
+            for _ in 0..BEGINNING { if walk.next(m)? is .Some(p) { low = std.num.min(low, p.pts) } else { break } }
+            let begin = (if some { std.num.max(low, from) } else { low }) + shift
+            first = std.num.min(first, begin.to_f64() / t.timescale.to_f64())
+        } catch { mp4.Bad { why } => fail hand(why) }
+    }
+    first
+}
+
+/// The numbers of the packets that come along, from the first up to but not with the last, and the moment that becomes zero, in units of the track.
+priv fn cut_lane(l: Lane, s: Span, key: Option<f64>) -> (u64, u64, i64) fails { Hand } {
+    let zero = ticks((s.seek ?? 0).to_i64() + (s.skip ?? 0).to_i64(), l.scale)?
+    let from: u64 = 0
+    let n = l.packets.len()
+    if s.seek is .Some(at) {
+        if key is .Some(edge) {
+            for i in 0..n { if (l.packets[i].pts + l.shift + l.rest).to_f64() / l.scale.to_f64() <= edge + 1e-9 { from = i } }
+        } else {
+            let want = ticks(at.to_i64(), l.scale)?
+            for i in 0..n { if l.packets[i].key && l.packets[i].dts - l.clock + 2 * l.rest <= want { from = i } }
+        }
+    } else if s.skip is .Some(at) {
+        let want = at.to_f64() / 1e6
+        while from < n && ((l.packets[from].dts + l.shift - l.lead).to_f64() / l.scale.to_f64() < want - 1e-9 || !l.packets[from].key) { from += 1 }
+    }
+    let end = n
+    if s.long is .Some(us) {
+        // Counted from the start, which is a whole number of units, against the length as it was asked for. Lengths are below 2^50 and scales below 2^32, so this is done in
+        // floating point with a margin far below a unit.
+        let long = us.to_f64() * l.scale.to_f64() / 1e6
+        end = from
+        // -ss in front of the input moves all times by whole units first; behind it the time in the input itself counts.
+        if s.skip is .Some(at) {
+            long = (us + at).to_f64() * l.scale.to_f64() / 1e6
+            while end < n && (l.packets[end].dts + l.shift - l.lead).to_f64() < long - 1e-4 { end += 1 }
+        } else { while end < n && (l.packets[end].dts + l.shift - l.lead - zero).to_f64() < long - 1e-4 { end += 1 } }
+    }
+    if from >= end { fail hand("a stream would be empty") }
+    if l.kind == .Video && l.more { fail hand("the pictures of the input go on behind the end of its edit list") }
+    // How long ffmpeg shows the last picture of a part follows from its idea of the usual distance.
+    if l.kind == .Video && (from > 0 || end < n) {
+        if l.is_uneven() { fail hand("a part is cut out of pictures at uneven times") }
+    }
+    (from, end, zero)
+}
+
+/// The decode time of the key picture at which -ss in front of the input starts, in seconds. The first picture track of the file decides, whether it is copied or not.
+priv fn key_of(m: mp4.Movie, s: Span) -> Option<f64> fails { Hand } {
+    let .Some(at) = s.seek else { return .None }
+    for i in 0..m.tracks.len() {
+        if kind_of(m.tracks[i]) != .Video || mp4.count(m, i) == 0 { continue }
+        let l = lane_of(m, Stream { input: 0, number: i })?
+        let (from, _, _) = cut_lane(l, Span { seek: .Some(at) }, .None)?
+        return .Some((l.packets[from].dts + l.shift - l.lead).to_f64() / l.scale.to_f64())
+    }
+    .None
+}
+
+/// Turns the packets of a lane into a track of the new file. Edits count in milliseconds, as those of ffmpeg do.
+priv fn take_of(move l: Lane, track: u64, from: u64, end: u64, zero: i64) -> (mp4.Take, u64, i64) fails { Hand } {
+    let packets: Vec<mp4.Packet> = l.packets.slice(from, end)
+    let (low, high) = (std.i64.MAX, std.i64.MIN)
+    let size: u64 = 0
+    for p in packets {
+        low = std.num.min(low, p.pts)
+        high = std.num.max(high, p.pts + p.duration.to_i64())
+        size += p.size
+    }
+    // In open groups pictures behind the first key picture are shown before it. They lean on what is not there, and ffmpeg lets the stream begin with the key picture.
+    if l.kind == .Video { low = packets[0].pts }
+    // Everything counts from `zero`; what is shown begins there or later.
+    let (first, last) = (low + l.shift - zero, high + l.shift - zero)
+    if last <= 0 { fail hand("nothing of a stream would be seen or heard") }
+    let edits: Vec<mp4.Edit> = []
+    let shown = std.num.max(first, 0)
+    try {
+        let pause = mp4.scale(shown.to_u64() * 1000 / l.scale, 1, 1)?
+        if pause > 0 { edits.push(mp4.Edit { length: pause, start: -1, rate: 0x10000 }) }
+        // Where the shown part begins, counted from the decode time of the first packet.
+        let start = shown + zero - l.shift - packets[0].dts
+        let bump: i64 = if start < 0 { - start } else { 0 }
+        let length = std.num.max(mp4.scale((last - shown).to_u64(), 1000, l.scale)?, 1)
+        edits.push(mp4.Edit { length, start: start + bump, rate: 0x10000 })
+        // The time that is told at the end is that of decoding the last packet.
+        let at = packets[packets.len() - 1].dts + l.shift - zero
+        (mp4.Take { track, packets: move packets, bump, edits: move edits }, size, at * 1_000_000 / l.scale.to_i64())
+    } catch { mp4.Bad { why } => fail hand(why) }
+}
+
+/// Appends the headers of `b` to those of `a`, so that both files can give tracks to a new one. Only what [[mp4.write_file]] looks at is moved: the packets were read before.
+priv fn merge(mut a: mp4.Movie, b: mp4.Movie) {
+    let by = a.head.len()
+    a.head.push_bytes(b.head.view_of())
+    for t in b.tracks {
+        // Numbers of tracks have to differ.
+        let id: u64 = 1
+        for x in a.tracks { id = std.num.max(id, x.id + 1) }
+        let n = mp4.Track { id, handler: t.handler, timescale: t.timescale, language: t.language, codec: t.codec.clone(), format: t.format, width: t.width, height: t.height, sample_rate: t.sample_rate, channels: t.channels }
+        n.track_header = mp4.Span { at: t.track_header.at + by, len: t.track_header.len }
+        n.media_header = mp4.Span { at: t.media_header.at + by, len: t.media_header.len }
+        n.handler_box = mp4.Span { at: t.handler_box.at + by, len: t.handler_box.len }
+        n.information = mp4.Span { at: t.information.at + by, len: t.information.len }
+        n.entries = mp4.Span { at: t.entries.at + by, len: t.entries.len }
+        a.tracks.push(move n)
+    }
+}
+
+/// Copies streams out of several MP4 and MOV files that play at the same time, such as a film and its new sound. Files with subtitles may be among them, and one Matroska file alone:
+/// with `texts` all subtitles become tracks of `mov_text`.
+pub fn copy_movies(mut c: Command, format: str, place: str, p: Pulse, texts: bool) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+    let (movies, inputs): (Vec<mp4.Movie>, Vec<mp4.Input>) = ([], [])
+    if c.inputs.len() > 8 { fail hand("there are more than 8 inputs") }
+    let scripts: Vec<Option<Titles>> = []
+    let kinds: Vec<Vec<Kind>> = []
+    for x in c.inputs {
+        if texts && is_script(x.name) {
+            // Nothing comes from this file but text, so an empty movie stands in its place.
+            scripts.push(.Some(read_script(x.name)?))
+            kinds.push([.Text])
+            movies.push(mp4.Movie { size: 0, brand: 0, timescale: 1000, head: std.bytes.Bytes.new() })
+            inputs.push(mp4.Input.held([]))
+            continue
+        }
+        let (m, input) = open_movie(x.name)?
+        kinds.push([kind_of(t) for t in m.tracks])
+        scripts.push(.None)
+        movies.push(move m)
+        inputs.push(move input)
+    }
+    if scripts[0] is .Some(_) { fail hand("subtitles stand in front of the film") }
+    if texts && format != "mp4" { fail hand("subtitles in a file of the kind $format") }
+    let picks = choose_with(mut c.outputs[0], kinds, texts)?
+    let words: Vec<u64> = [i for i in 0..picks.len() if kinds[picks[i].input][picks[i].number] == .Text]
+    let named = if texts { languages_of(mut c.outputs[0], words.len())? } else { [] }
+    let double = if texts { double_codec(c.outputs[0], words) } else { "" }
+    // yt-dlp uses -ignore_unknown to fix up an M4A download. Only consume it
+    // after checking there is a single known stream and hence nothing to ignore.
+    if movies.len() == 1 && movies[0].has_moofs && movies[0].tracks.len() == 1 && movies[0].tracks[0].codec == "aac" {
+        let _ = c.whole.is_on("ignore_unknown")
+    }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for copying from several inputs here") }
+    if format == "ipod" { for p in picks { if kinds[p.input][p.number] == .Video { fail hand("an M4A file with pictures") } } }
+    let pages: Vec<Page> = []
+    let fragments = false
+    for m in movies { if m.has_moofs || m.fragmented { fragments = true } }
+    if fragments && texts { fail hand("subtitles beside a file in fragments") }
+    let timescale = if fragments { merge_scale(movies, picks, format)? } else { 1000 }
+    check_format([mp4.tag_text(movies[x.input].tracks[x.number].format) for x in picks if scripts[x.input] is .None], format)?
+    let told = Told { format: format.clone() }
+    // Where the tracks of each file begin in the list of all.
+    let first: Vec<u64> = []
+    let n: u64 = 0
+    for i in 0..movies.len() {
+        first.push(n)
+        if scripts[i] is .Some(x) {
+            if p.m.info { pages.push((x.page ?? fail hand("no page")).clone()) }
+            continue
+        }
+        n += movies[i].tracks.len()
+        check_movie(movies[i], [p.number for p in picks if p.input == i], true, fragments)?
+        if fragments { continue }
+        if p.m.info { pages.push(page_of_movie(c.inputs[i].name, movies[i], inputs[i].size)?) }
+        if start_of(movies[i])? != 0.0 { fail hand("${c.inputs[i].name} does not begin at zero") }
+        let old = movies[i].brand == mp4.QUICKTIME || movies[i].brand == 0
+        if old && format != "mov" { for p in picks { if p.input == i { plain_name(mut movies[i], p.number) } } }
+    }
+    // Streams that are copied, by their place in the output, and titles that become tracks behind the others.
+    let copied: Vec<Option<mp4.Take>> = []
+    let written: Vec<Track> = []
+    for pick in picks {
+        let i = pick.input
+        if texts && kinds[i][pick.number] == .Text {
+            let t = if scripts[i] is .Some(t) { t.clone() } else { read_track(c.inputs[i].name, .Some(pick.number), true, false)? }
+            // Out of such a track ffmpeg makes marks that reach to the end of the title.
+            if t.codec == .Mov { for y in t.all { for b in y.bits { if b is .On { .. } { fail hand("titles with marks go from one track of MP4 to another") } } } }
+            let own = if scripts[i] is .Some(_) { "" } else { mp4.language(movies[i].tracks[pick.number].language) }
+            let chosen = named[written.len()].clone()
+            let language: str = if chosen is .Some(x) { x.clone() } else { own }
+            told.until = .Some(std.num.max(told.until ?? 0, t.all[t.all.len() - 1].from.to_u64() * 1000))
+            written.push(Track { all: t.all.clone(), language: packed(language)?, codec: t.codec })
+            copied.push(.None)
+            continue
+        }
+        let kind = kind_of(movies[i].tracks[pick.number])
+        let (t, size, last) = if fragments {
+            let (take, facts) = fragmented_track(movies[i], i, timescale)?
+            if p.m.info { pages.push(page_of_movie(c.inputs[i].name, movies[i], inputs[i].size, .Some(facts))?) }
+            (move take, facts.bytes, facts.last)
+        } else {
+            let l = lane_of(movies[i], Stream { input: 0, number: pick.number })?
+            let (from, end, zero) = cut_lane(l, Span {}, .None)?
+            take_of(move l, first[i] + pick.number, from, end, zero)?
+        }
+        t.origins = [mp4.Origin { input: i, until: t.packets.len() }]
+        copied.push(.Some(move t))
+        if kind == .Video { told.video += size } else if kind == .Audio { told.audio += size } else { told.titles += size }
+        told.until = .Some(std.num.max(told.until ?? 0, std.num.max(last, 0).to_u64()))
+    }
+    let all = movies.try_remove(0) ?? fail hand("there is no input")
+    for m in movies { merge(mut all, m) }
+    check_user_data(mut all, format)?
+    all.brand = mp4.tag(match format { "mov" => "qt  ", "ipod" => "M4A ", _ => "isom" })
+    let takes = add_words(mut all, mut inputs, move copied, written, mut told)?
+    told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", double, if texts { named } else { [] })
+    try { save_movie(move inputs, all, move takes, mp4.Look { timescale, titles: true, turns: true }, place)? } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+    told.size = size_of_new(place)?
+    told
+}
+
+/// Makes the tracks for titles and puts them where `copied` has nothing, in their order.
+pub fn add_words(mut m: mp4.Movie, mut inputs: Vec<mp4.Input>, move copied: Vec<Option<mp4.Take>>, written: Vec<Track>, mut told: Told) -> Vec<mp4.Take> fails { Hand } {
+    let out: Vec<mp4.Take> = []
+    let k: u64 = 0
+    for t in move copied {
+        if move t is .Some(x) {
+            out.push(move x)
+            continue
+        }
+        let (take, held) = add_track(mut m, written[k], k == 0, inputs.len())?
+        // The empty ones between them do not count.
+        for q in take.packets { if q.size > 2 { told.titles += q.size } }
+        inputs.push(mp4.Input.held(move held))
+        out.push(move take)
+        k += 1
+    }
+    out
+}
+
+/// Copies from one MP4 or MOV file into another.
+pub fn copy_movie(mut c: Command, format: str, place: str, p: Pulse, named: bool) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks, net.Web } fails { Hand } {
+    let s = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    let (m, input) = open_movie(c.inputs[0].name)?
+    let picks = choose_with(mut c.outputs[0], [[kind_of(t) for t in m.tracks]], false)?
+    check_movie(m, [p.number for p in picks], true)?
+    if !named { for p in picks { if kind_of(m.tracks[p.number]) == .Text { fail hand("there is no word about how subtitles are written") } } }
+    if s.seek is .Some(_) || s.skip is .Some(_) || s.long is .Some(_) { for p in picks { if kind_of(m.tracks[p.number]) == .Text { fail hand("subtitles are cut") } } }
+    if s.seek is .Some(_) && s.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
+    let pages: Vec<Page> = if p.m.info { [page_of_movie(c.inputs[0].name, m, input.size)?] } else { [] }
+    check_format([mp4.tag_text(m.tracks[x.number].format) for x in picks], format)?
+    check_user_data(mut m, format)?
+    if format == "ipod" { for p in picks { if kind_of(m.tracks[p.number]) == .Video { fail hand("an M4A file with pictures") } } }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for copying here") }
+    if start_of(m)? != 0.0 { fail hand("the input does not begin at zero") }
+    let key = key_of(m, s)?
+    let takes: Vec<mp4.Take> = []
+    let told = Told { format: format.clone() }
+    // Of several tracks with text only the first is shown without being asked for; the others keep the mark that they have.
+    let texts: u64 = 0
+    for p in picks {
+        if kind_of(m.tracks[p.number]) != .Text { continue }
+        if format != "mp4" { fail hand("subtitles in a file of the kind $format") }
+        if texts > 0 { m.tracks[p.number].made = true }
+        texts += 1
+    }
+    for p in picks {
+        let l = lane_of(m, p)?
+        let kind = l.kind
+        let (from, end, zero) = cut_lane(l, s, if kind == .Video { .None } else { key })?
+        let (t, size, last) = take_of(move l, p.number, from, end, zero)?
+        takes.push(move t)
+        if kind == .Video { told.video += size } else if kind == .Audio { told.audio += size } else { told.titles += size }
+        told.until = .Some(std.num.max(told.until ?? 0, std.num.max(last, 0).to_u64()))
+    }
+    let old = m.brand == mp4.QUICKTIME || m.brand == 0
+    if old && format != "mov" { for p in picks { plain_name(mut m, p.number) } }
+    m.brand = mp4.tag(match format { "mov" => "qt  ", "ipod" => "M4A ", _ => "isom" })
+    let look = mp4.Look { timescale: 1000, titles: true }
+    told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .None, "", "")
+    try { save_movie([move input], m, move takes, look, place)? } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+    told.size = .Some((std.sys.Fs.stat(place) catch { _ => fail hand("the output cannot be written") }).len)
+    told
+}
+
+/// QuickTime writes the name of a track with its length in front, ISO files write it with a zero behind it.
+priv fn plain_name(mut m: mp4.Movie, track: u64) {
+    let h = m.tracks[track].handler_box
+    if h.len < 26 { return }
+    let body = m.head.view_range(h.at, h.at + h.len).to_vec()
+    let n = body[24].to_u64()
+    if n == 0 || 25 + n > h.len { return }
+    let new = std.bytes.Bytes.new()
+    new.push_bytes(body[..24])
+    new.push_bytes(body[25..25 + n])
+    new.push_byte(0)
+    m.tracks[track].handler_box = mp4.Span { at: m.head.len(), len: new.len() }
+    m.head.push_bytes(new.view_of())
+}

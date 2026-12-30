@@ -1,0 +1,220 @@
+/// Reads subtitle files: SubRip (.srt) and WebVTT (.vtt), in UTF-8 or UTF-16.
+///
+/// SubRip has no standard. What is read here is what the common programs write, and where files leave something open the
+/// reading agrees with ffmpeg 6.1, which was found by comparing outputs. WebVTT follows the W3C document.
+namespace titles
+
+/// Limits for subtitle files; long films have about 100 KB and 2,000 titles.
+pub const MOST_TEXT: u64 = 16777216
+pub const MOST_CUES: u64 = 200000
+
+/// A title: when it is shown, from `from` up to but not including `to` in milliseconds, and its lines in `text`, still
+/// with their markup.
+pub struct Cue { from: u64, to: u64, text: str, web: bool = false }
+
+/// Text of a file with every kind of line end as one LF.
+pub fn decode_text(d: [u8]) -> str fails { Bad } {
+    if d.len() > MOST_TEXT { fail Bad { why: "the subtitles are larger than $MOST_TEXT bytes" } }
+    let out = std.bytes.Bytes.with_capacity(d.len())
+    let wide = d.len() >= 2 && (d[0] == 0xFF && d[1] == 0xFE || d[0] == 0xFE && d[1] == 0xFF)
+    let plain: Vec<u8> = []
+    if wide { plain = from_utf16(d[2..], d[0] == 0xFE)? }
+    let s: [u8] = if wide { plain.view_of() } else if d.len() >= 3 && d[0] == 0xEF && d[1] == 0xBB && d[2] == 0xBF { d[3..] } else { d }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c == 13 {
+            out.push_byte(10)
+            if i < s.len() && s[i] == 10 { i += 1 }
+        } else { out.push_byte(if c == 0 { 32 } else { c }) }
+    }
+    out.to_str() catch { std.Malformed { at } => {
+        let line: u64 = 1
+        for k in 0..std.num.min(at, out.len()) { if out.view_of()[k] == 10 { line += 1 } }
+        fail Bad { why: "the subtitles are not UTF-8 (line $line); convert them first, for example with: iconv -f WINDOWS-1252 -t UTF-8" }
+    } }
+}
+
+priv fn from_utf16(d: [u8], big: bool) -> Vec<u8> fails { Bad } {
+    let out: Vec<u8> = Vec.with_capacity(d.len())
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        let c: u32 = if big { (d[i].to_u32() << 8) | d[i + 1].to_u32() } else { (d[i + 1].to_u32() << 8) | d[i].to_u32() }
+        i += 2
+        if c >= 0xD800 && c < 0xDC00 && i + 1 < d.len() {
+            let l: u32 = if big { (d[i].to_u32() << 8) | d[i + 1].to_u32() } else { (d[i + 1].to_u32() << 8) | d[i].to_u32() }
+            if l >= 0xDC00 && l < 0xE000 {
+                c = 0x10000 + ((c - 0xD800) << 10) + (l - 0xDC00)
+                i += 2
+            }
+        }
+        if c >= 0xD800 && c < 0xE000 { fail Bad { why: "the subtitles are damaged: half a character in UTF-16" } }
+        push_char(mut out, c)
+    }
+    out
+}
+
+priv fn push_char(mut out: Vec<u8>, c: u32) {
+    if c < 0x80 { out.push(c.to_u8()) } else if c < 0x800 {
+        out.push((0xC0 | (c >> 6)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        out.push((0xE0 | (c >> 12)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    } else {
+        out.push((0xF0 | (c >> 18)).to_u8())
+        out.push((0x80 | ((c >> 12) & 63)).to_u8())
+        out.push((0x80 | ((c >> 6) & 63)).to_u8())
+        out.push((0x80 | (c & 63)).to_u8())
+    }
+}
+
+/// Reads titles, of WebVTT if the text begins with that word and of SubRip otherwise. They come in the order of time.
+pub fn read_cues(d: [u8]) -> Vec<Cue> fails { Bad } {
+    let all = decode_text(d)?
+    let lines = std.text.split_views(all, "\n")
+    let web = lines.len() > 0 && (lines[0] == "WEBVTT" || lines[0].starts_with("WEBVTT ") || lines[0].starts_with("WEBVTT\t"))
+    let cues = if web { read_web(lines)? } else { read_plain(lines)? }
+    if cues.is_empty() { fail Bad { why: "there are no titles in the subtitles; .srt and .vtt files can be read" } }
+    cues.sort_by { a, b => a.from.cmp(b.from) }
+    // A title that ends before it begins is a mistake in the file. It is shown until the next one, as ffmpeg does it.
+    for i in 0..cues.len() {
+        if cues[i].to < cues[i].from { cues[i].to = if i + 1 < cues.len() { cues[i + 1].from } else { cues[i].from } }
+    }
+    cues.retain { c => c.to > c.from }
+    cues
+}
+
+priv fn check_count(n: u64) fails { Bad } { if n >= MOST_CUES { fail Bad { why: "there are more than $MOST_CUES titles in the subtitles" } } }
+
+priv fn read_plain(lines: Vec<view str>) -> Vec<Cue> fails { Bad } {
+    let cues: Vec<Cue> = []
+    let n = lines.len()
+    let i: u64 = 0
+    // The line of times that comes next, once it is known.
+    let span: Option<(u64, u64, u64)> = .None
+    while i < n {
+        if span is .None { span = times(lines[i], false) }
+        let .Some((from, to, rest)) = span else {
+            i += 1
+            continue
+        }
+        span = .None
+        let glued = lines[i][rest..].trim().clone()
+        // The text goes on to the next line of times, however many empty lines are in it.
+        let first = i + 1
+        i = first
+        while i < n {
+            span = times(lines[i], false)
+            if span is .Some(_) { break }
+            i += 1
+        }
+        let end = i
+        // The number of the next title stands right before its times.
+        if i < n && end > first && is_number(lines[end - 1]) { end -= 1 }
+        check_count(cues.len())?
+        let text = join(lines, first, end)
+        cues.push(Cue { from, to, text: if glued.is_empty() { text } else { "$glued\n$text" } })
+    }
+    cues
+}
+
+priv fn read_web(lines: Vec<view str>) -> Vec<Cue> fails { Bad } {
+    let cues: Vec<Cue> = []
+    let n = lines.len()
+    let i: u64 = 1
+    while i < n {
+        if lines[i].is_empty() {
+            i += 1
+            continue
+        }
+        // A block goes to the next empty line. It is a title if times stand in its first or second line.
+        let first = i
+        while i < n && !lines[i].is_empty() { i += 1 }
+        for k in first..std.num.min(first + 2, i) {
+            if times(lines[k], true) is .Some((from, to, _)) {
+                check_count(cues.len())?
+                cues.push(Cue { from, to, text: join(lines, k + 1, i), web: true })
+                break
+            }
+        }
+    }
+    cues
+}
+
+/// Joins lines, without empty ones.
+priv fn join(lines: Vec<view str>, from: u64, to: u64) -> str {
+    let s = ""
+    for i in from..to {
+        let l = lines[i].trim()
+        if l.is_empty() { continue }
+        if !s.is_empty() { s.push("\n") }
+        s.push(l)
+    }
+    s
+}
+
+priv fn is_number(s: view str) -> bool {
+    let t = s.trim()
+    let b: [u8] = t
+    for c in b { if c < 48 || c > 57 { return false } }
+    b.len() > 0
+}
+
+/// Reads "00:01:02,345 --> 00:01:05,000", or gives nothing. The third number is where text begins that follows without a
+/// blank, a common mistake in .srt files. What comes after a blank says where the title stands and is not used.
+pub fn times(s: str, web: bool) -> Option<(u64, u64, u64)> {
+    let b: [u8] = s
+    let at: u64 = 0
+    skip_blank(b, mut at)
+    let from = stamp(b, mut at, web)?
+    skip_blank(b, mut at)
+    // "-->", and "->", which stands in some files.
+    if at + 3 > b.len() || b[at] != 45 { return .None }
+    at += if b[at + 1] == 45 && b[at + 2] == 62 { 3u64 } else if b[at + 1] == 62 && !web { 2u64 } else { return .None }
+    skip_blank(b, mut at)
+    let to = stamp(b, mut at, web)?
+    let glued = at < b.len() && b[at] != 32 && b[at] != 9
+    if glued && web { return .None }
+    .Some((from, to, if glued { at } else { b.len() }))
+}
+
+priv fn skip_blank(b: [u8], mut at: u64) { while at < b.len() && (b[at] == 32 || b[at] == 9) { at += 1 } }
+
+/// A whole number of 1 to 9 digits, and how many there were.
+priv fn digits(b: [u8], mut at: u64) -> Option<(u64, u64)> {
+    let v: u64 = 0
+    let n: u64 = 0
+    while at < b.len() && b[at] >= 48 && b[at] <= 57 {
+        if n == 9 { return .None }
+        v = v * 10 + (b[at] - 48).to_u64()
+        n += 1
+        at += 1
+    }
+    if n == 0 { .None } else { .Some((v, n)) }
+}
+
+/// A time in milliseconds. SubRip has hours always, WebVTT only if they are needed.
+priv fn stamp(b: [u8], mut at: u64, web: bool) -> Option<u64> {
+    let parts: [u64; 3] = [0u64; 3]
+    let n: u64 = 0
+    loop {
+        parts[n] = digits(b, mut at)?.0
+        n += 1
+        if n == 3 || at >= b.len() || b[at] != 58 { break }
+        at += 1
+    }
+    if n < 2 || !web && n < 3 { return .None }
+    let (h, m, s) = if n == 3 { (parts[0], parts[1], parts[2]) } else { (0u64, parts[0], parts[1]) }
+    if h > 100000 || m > 59 || s > 59 { return .None }
+    let ms: u64 = 0
+    if at < b.len() && (b[at] == 46 || b[at] == 44 && !web) {
+        at += 1
+        let (v, count) = digits(b, mut at)?
+        if web && count != 3 || v > 999 { return .None }
+        ms = v
+    } else if web { return .None }
+    .Some(((h * 60 + m) * 60 + s) * 1000 + ms)
+}

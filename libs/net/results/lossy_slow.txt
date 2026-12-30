@@ -1,0 +1,12 @@
+4 runs of 30 parts of 2 s, 5% of the answers spoiled, 2.5 s of delay for each part
+| Program | Lost in each run | Lost in all | Runs that hung | Spoiled answers | Times off by at most |
+|---|---|---|---|---|---|
+| bbnet | 0, 0, 0, 0 | 0 | 0 | 7 | 0 ms |
+| ffmpeg | 6, 8, 28, 6 | 48 | 1 | 6 | 64 ms |
+| ffmpeg, retries, 1 s patience | 30, 30, 30, 30 | 120 | 0 | 1 | 0 ms |
+| ffmpeg, retries, 2 s patience | 30, 30, 30, 30 | 120 | 0 | 2 | 0 ms |
+| ffmpeg, retries, 4 s patience | 6, 8, 6, 6 | 26 | 0 | 6 | 64 ms |
+parts that "ffmpeg" has and bbnet has not: []
+parts that "ffmpeg, retries, 1 s patience" has and bbnet has not: []
+parts that "ffmpeg, retries, 2 s patience" has and bbnet has not: []
+parts that "ffmpeg, retries, 4 s patience" has and bbnet has not: []

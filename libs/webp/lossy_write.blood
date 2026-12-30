@@ -1,0 +1,934 @@
+/// Writing lossy pictures: key frames of VP8 (RFC 6386).
+///
+/// A picture is gone through three times. First every macroblock is sorted into one of four segments by how lively it is. Then
+/// each is predicted, transformed and rounded, and what is left becomes a list of bools without their probabilities. When all
+/// are known, the best probabilities are worked out and the list is written with them.
+namespace webp
+
+/// Where the planes of a picture in 4:2:0 lie in memory.
+@derive(Copy)
+pub struct Source { w: u64, h: u64, u: u64, v: u64, ys: u64, cs: u64 }
+
+/// All luma, then Cb, then Cr, without gaps.
+pub fn Source.packed(w: u64, h: u64) -> Source {
+    let cw = (w + 1) / 2
+    Source { w, h, u: w * h, v: w * h + cw * ((h + 1) / 2), ys: w, cs: cw }
+}
+
+/// Numbers that were found by trying, see docs/webp.md: how far the step follows the liveliness of a segment (percent), a factor for all
+/// steps, how much of a step is added before rounding down (1/256; coefficients, then Y2), the filter level for a step (percent), what a
+/// bit is worth in squares of the step (1/1000), and from how many bits on a macroblock is tried with
+/// blocks of 4x4 (0: never). The optional search measures all four predictors after rounding.
+/// The DC bias for chroma is also in units of 1/256.
+@derive(Copy)
+pub struct Tuning { search: bool = false, chroma_dc: i32 = 120, v: [i64; 16] = [45, 100, 120, 110, 35, 35, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+
+/// How a macroblock is written.
+@derive(Copy)
+priv struct Plan { segment: u8 = 0, empty: bool = false, small: bool = false, luma: u8 = 0, chroma: u8 = 0, modes: [u8; 16] = [0; 16] }
+
+/// What the levels of a segment are made with.
+@derive(Copy)
+priv struct Tools { y: Wide, flat: Scale, c: Wide, lambda: u32 }
+
+/// Tables that do not depend on the picture.
+priv struct Tables {
+    moulds: Moulds
+    /// Which places of the zigzag belong to four bits of a row of a block.
+    ranks: [u16; 64]
+    /// What each mode of a block of 4x4 costs, in 1/16 bits, by the modes above and on the left.
+    prices: [[u16; 16]; 100]
+}
+
+priv fn Tables.new() -> Tables {
+    let e = Tables { moulds: Moulds.new(), ranks: [0; 64], prices: [[0; 16]; 100] }
+    for n in 0..16u64 {
+        let at = ZIGZAG[n].to_u64()
+        for bits in 0..16u64 { if (bits >> (at & 3)) & 1 == 1 { e.ranks[(at >> 2) * 16 + bits] |= 1 << n.to_u16() } }
+    }
+    for i in 0..100u64 {
+        for mode in 0..10u64 {
+            let sum: u64 = 0
+            for w in WAYS[mode] {
+                if w == 255 { break }
+                let p = MODE_PROBS[i * 9 + (w >> 1).to_u64()].to_u64()
+                sum += price(if w & 1 == 0 { p } else { 256 - p })
+            }
+            e.prices[i][mode] = (sum / 16).to_u16()
+        }
+    }
+    e
+}
+
+/// What is decided for a whole picture before its macroblocks are written.
+@derive(Copy)
+priv struct Order { s: Source, across: u64, down: u64, tools: [Tools; 4], small: bool, search: bool, most_whole: u32 }
+
+/// The memory of one thread that writes macroblocks: the one at work, and the last lines, contexts and modes of the row above. Each
+/// macroblock that is done puts its own in the place of those above it.
+priv struct Hand {
+    cell: [u8; 1024] = [0; 1024]
+    from: [u8; 1024] = [0; 1024]
+    /// Levels: four rows of four blocks of luma, two of chroma, Y2; each as rows of four blocks.
+    levels: [i16; 448] = [0; 448]
+    /// Which places of the zigzag have a level, for each block.
+    marks: [u32; 25] = [0; 25]
+    y: Vec<u8> = []
+    u: Vec<u8> = []
+    v: Vec<u8> = []
+    modes: Vec<u8> = []
+    full: Vec<u8> = []
+    left_modes: [u8; 4] = [0; 4]
+    left_full: [u8; 9] = [0; 9]
+}
+
+/// Prepares the memory for a picture of `across` macroblocks in a row.
+priv fn Hand.size(mut e: Hand, across: u64) {
+    if e.y.len() != across * 16 + 16 {
+        e.y = Vec.zeroed_u8(across * 16 + 16)
+        e.u = Vec.zeroed_u8(across * 8 + 8)
+        e.v = Vec.zeroed_u8(across * 8 + 8)
+        e.modes = Vec.zeroed_u8(across * 4)
+        e.full = Vec.zeroed_u8(across * 9)
+    }
+    for x in mut e.modes { x = 0 }
+    for x in mut e.full { x = 0 }
+}
+
+/// Everything that is needed to write lossy pictures, kept from picture to picture.
+pub struct Lossy {
+    priv tables: Tables
+    priv hand: Hand
+    priv plans: Vec<Plan>
+    /// How lively each macroblock is, 8 times a logarithm.
+    priv lively: Vec<u8>
+    /// Tokens of 16 bits, a list for each part of the file, and how many there are.
+    priv lists: [Vec<u8>; 4]
+    priv count: [u64; 4]
+    priv pairs: [Pair; 2]
+    out: Vec<u8>
+}
+
+pub fn Lossy.new() -> Lossy {
+    Lossy { tables: Tables.new(), hand: Hand {}, plans: [], lively: [], lists: [[], [], [], []], count: [0; 4], pairs: [Pair {}, Pair {}], out: [] }
+}
+
+/// Copies a macroblock to a cell. Behind the ends of the picture its last samples go on.
+@overflow(wrap)
+priv fn load_source(px: [u8], s: Source, mx: u64, my: u64, mut c: [u8; 1024]) {
+    if mx * 16 + 16 <= s.w && my * 16 + 16 <= s.h {
+        let at = my * 16 * s.ys + mx * 16
+        for y in 0..16u64 { std.simd.u8x16.load(px, at + y * s.ys).store(mut c, LUMA + y * LINE) }
+        let at = my * 8 * s.cs + mx * 8
+        for y in 0..8u64 {
+            std.bytes.store_u64_le_slice(mut c, CB + y * LINE, std.bytes.load_u64_le(px, s.u + at + y * s.cs))
+            std.bytes.store_u64_le_slice(mut c, CR + y * LINE, std.bytes.load_u64_le(px, s.v + at + y * s.cs))
+        }
+        return
+    }
+    for y in 0..16u64 {
+        let row = std.num.min(my * 16 + y, s.h - 1) * s.ys
+        for x in 0..16u64 { c[LUMA + y * LINE + x] = px[row + std.num.min(mx * 16 + x, s.w - 1)] }
+    }
+    let (cw, ch) = ((s.w + 1) / 2, (s.h + 1) / 2)
+    for y in 0..8u64 {
+        let row = std.num.min(my * 8 + y, ch - 1) * s.cs
+        for x in 0..8u64 {
+            let k = row + std.num.min(mx * 8 + x, cw - 1)
+            c[CB + y * LINE + x] = px[s.u + k]
+            c[CR + y * LINE + x] = px[s.v + k]
+        }
+    }
+}
+
+@inline(always)
+priv fn row_16(c: [u8; 1024], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, at)) }
+
+/// Eight samples of Cb and eight of Cr.
+@inline(always)
+@overflow(wrap)
+priv fn row_8(c: [u8; 1024], y: u64) -> simd<i16, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(c, CB + y * LINE))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(c, CR + y * LINE))
+    std.simd.i16x16.widen_u8(std.simd.u8x16.load(t, 0))
+}
+
+/// How lively the luma of a macroblock is, seen on half of its rows: of the variances of its four quarters, each weighed as SSIM does it, where an error
+/// counts for less the more is going on. The result is 8 times the logarithm of the variance of a sample, doubled, plus 58.
+@overflow(wrap)
+priv fn liveliness(c: [u8], at: u64, stride: u64) -> u8 {
+    let weight = 0.0f32
+    for half in 0..2u64 {
+        let sum = words(0)
+        let square = std.simd.i32x8.splat(0)
+        for y in 0..4u64 {
+            let r = std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, at + (half * 8 + y * 2 + (y & 1)) * stride))
+            sum = sum + r
+            square = square + r.madd(r)
+        }
+        let s = sum.madd(words(1)).to_array()
+        let q = square.to_array()
+        for k in 0..2u64 {
+            let a = (s[k * 4] + s[k * 4 + 1] + s[k * 4 + 2] + s[k * 4 + 3]).to_f32()
+            let b = (q[k * 4] + q[k * 4 + 1] + q[k * 4 + 2] + q[k * 4 + 3]).to_f32()
+            weight += 1.0 / ((b - a * a / 32.0) / 16.0 + 58.0)
+        }
+    }
+    // The logarithm of a number from the bits of its float form is good enough here.
+    let bits = std.f32.to_bits(4.0 / weight)
+    std.num.min((bits >> 20) - 127 * 8, 255).to_u8()
+}
+
+/// The sum of squares of differences.
+@inline(always)
+priv fn whole_32(v: simd<i32, 8>) -> u32 { v.reduce_add().to_u32() }
+
+/// Chooses the prediction of 16x16 luma by the squares of what is left.
+@overflow(wrap)
+priv fn Hand.choose_luma(e: Hand, left: bool, above: bool) -> u8 {
+    let up = row_16(e.cell, LUMA - LINE)
+    let corner = words(e.cell[LUMA - LINE - 1].to_i16())
+    let slope = up - corner
+    let sum: u32 = 0
+    if above { sum += up.reduce_add().to_u32() }
+    if left { for y in 0..16u64 { sum += e.cell[LUMA + y * LINE - 1].to_u32() } }
+    let dc = words((if above && left { (sum + 16) >> 5 } else if above || left { (sum + 8) >> 4 } else { 128 }).to_i16())
+    let zero = std.simd.i32x8.splat(0)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    // Every second row is enough to choose by, now an even and now an odd one.
+    for i in 0..8u64 {
+        let y = i * 2 + (i & 1)
+        let v = row_16(e.from, LUMA + y * LINE)
+        let l = words(e.cell[LUMA + y * LINE - 1].to_i16())
+        let (p, q, r, s) = (v - dc, v - clip_16(slope + l), v - up, v - l)
+        a = a + p.madd(p)
+        b = b + q.madd(q)
+        c = c + r.madd(r)
+        d = d + s.madd(s)
+    }
+    least([whole_32(a), whole_32(b), whole_32(c), whole_32(d)])
+}
+
+@inline(always)
+priv fn least(v: [u32; 4]) -> u8 {
+    let (best, at) = (v[0], 0u8)
+    for i in 1..4u64 {
+        if v[i] < best {
+            best = v[i]
+            at = i.to_u8()
+        }
+    }
+    at
+}
+
+/// The same for both blocks of chroma, which share a mode.
+@overflow(wrap)
+priv fn Hand.choose_chroma(e: Hand, left: bool, above: bool) -> u8 {
+    let up: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut up, 0, std.bytes.load_u64_le(e.cell, CB - LINE))
+    std.bytes.store_u64_le_slice(mut up, 8, std.bytes.load_u64_le(e.cell, CR - LINE))
+    let (su, sv) = (0u32, 0u32)
+    for i in 0..8u64 {
+        if above {
+            su += up[i].to_u32()
+            sv += up[8 + i].to_u32()
+        }
+        if left {
+            su += e.cell[CB + i * LINE - 1].to_u32()
+            sv += e.cell[CR + i * LINE - 1].to_u32()
+        }
+    }
+    let (add, shift) = if above && left { (8u32, 4u32) } else { (4u32, 3u32) }
+    if !above && !left {
+        su = 1024
+        sv = 1024
+    }
+    let row = std.simd.i16x16.widen_u8(std.simd.u8x16.load(up, 0))
+    let dc = halves(((su + add) >> shift).to_i16(), ((sv + add) >> shift).to_i16())
+    let slope = row - halves(e.cell[CB - LINE - 1].to_i16(), e.cell[CR - LINE - 1].to_i16())
+    let zero = std.simd.i32x8.splat(0)
+    let (a, b, c, d) = (zero, zero, zero, zero)
+    for i in 0..4u64 {
+        let y = i * 2 + (i & 1)
+        let v = row_8(e.from, y)
+        let l = halves(e.cell[CB + y * LINE - 1].to_i16(), e.cell[CR + y * LINE - 1].to_i16())
+        let (p, q, r, s) = (v - dc, v - clip_16(slope + l), v - row, v - l)
+        a = a + p.madd(p)
+        b = b + q.madd(q)
+        c = c + r.madd(r)
+        d = d + s.madd(s)
+    }
+    least([whole_32(a), whole_32(b), whole_32(c), whole_32(d)])
+}
+
+/// Eight times one number and eight times another.
+@inline(always)
+priv fn halves(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, a, a, a, a, a, a, a, b, b, b, b, b, b, b, b]) }
+
+/// Notes which places of four blocks have levels. `row` is the first of the four rows of levels.
+@inline(always)
+@overflow(wrap)
+priv fn Hand.mark(mut e: Hand, ranks: [u16; 64], l: [simd<i16, 16>; 4], row: u64, first: u64) -> u32 {
+    let zero = words(0)
+    let m: [u32; 4] = [0; 4]
+    for y in 0..4u64 {
+        std.simd.i16x16.store_slice(l[y], mut e.levels, row * 16 + y * 16)
+        m[y] = (l[y] > zero).bitmask() | (l[y] < zero).bitmask()
+    }
+    for b in 0..4u64 {
+        let s = (b * 4).to_u32()
+        e.marks[first + b] = (ranks[((m[0] >> s) & 15).to_u64()] | ranks[16 + ((m[1] >> s) & 15).to_u64()] | ranks[32 + ((m[2] >> s) & 15).to_u64()] | ranks[48 + ((m[3] >> s) & 15).to_u64()]).to_u32()
+    }
+    m[0] | m[1] | m[2] | m[3]
+}
+
+/// Writes 16x16 luma: the prediction is in the cell. Returns whether any level is left, and what it costs, as in [[Choice]].
+@overflow(wrap)
+priv fn Hand.write_luma(mut e: Hand, g: Tables, t: Tools) -> (bool, u32) {
+    let error = std.simd.i32x8.splat(0)
+    let rate = words(0)
+    let none = words(0)
+    let steps: [[simd<i16, 16>; 4]; 4] = [[none; 4]; 4]
+    let flat: [i16; 16] = [0; 16]
+    let any: u32 = 0
+    let no_dc = std.simd.i16x16.from_array([0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1, 0, -1, -1, -1])
+    for by in 0..4u64 {
+        let r = [none, none, none, none]
+        for y in 0..4u64 { r[y] = row_16(e.from, LUMA + (by * 4 + y) * LINE) - row_16(e.cell, LUMA + (by * 4 + y) * LINE) }
+        let f = forward(r)
+        let dc = f[0].to_array()
+        for b in 0..4u64 { flat[by * 4 + b] = dc[b * 4] }
+        f[0] = f[0] & no_dc
+        let l = [levels_of(f[0], t.y.part[0], t.y.more[0]), levels_of(f[1], t.y.part[1], t.y.more[1]), levels_of(f[2], t.y.part[2], t.y.more[2]), levels_of(f[3], t.y.part[3], t.y.more[3])]
+        any |= e.mark(g.ranks, l, by * 4, by * 4)
+        for y in 0..4u64 {
+            steps[by][y] = l[y] * t.y.step[y]
+            let d = f[y] - steps[by][y]
+            error = error + d.madd(d)
+            rate = rate + bits_of(l[y])
+        }
+    }
+    let first = std.simd.i16x16.from_array(walsh(flat))
+    let w = levels_of(first, std.simd.i16x16.from_array(t.flat.part), std.simd.i16x16.from_array(t.flat.more))
+    let q = w * std.simd.i16x16.from_array(t.flat.step)
+    // Y2 is four times as large once more, in squares.
+    let d = first - q
+    let cost = error.reduce_add().to_u32() * 4 + d.madd(d).reduce_add().to_u32() + (rate + bits_of(w)).madd(words(1)).reduce_add().to_u32() * 16 * t.lambda
+    let a = w.to_array()
+    // Y2 lies in the first of four blocks.
+    let mark: u32 = 0
+    for n in 0..16u64 {
+        let k = ZIGZAG[n].to_u64()
+        e.levels[384 + (k >> 2) * 16 + (k & 3)] = a[k]
+        if a[k] != 0 { mark |= 1 << n.to_u32() }
+    }
+    e.marks[24] = mark
+    if any == 0 && mark == 0 { return (false, cost) }
+    let dcs = walsh_back(q.to_array())
+    for by in 0..4u64 {
+        let d = steps[by]
+        let first: [i16; 16] = [0; 16]
+        for b in 0..4u64 { first[b * 4] = dcs[by * 4 + b] }
+        d[0] = d[0] | std.simd.i16x16.from_array(first)
+        let r = back(d)
+        for y in 0..4u64 {
+            let k = LUMA + (by * 4 + y) * LINE
+            pack(clip_16(row_16(e.cell, k) + r[y])).store(mut e.cell, k)
+        }
+    }
+    (true, cost)
+}
+
+/// Writes luma as sixteen blocks of 4x4, each predicted on its own. Gives up as soon as it costs more than `most`, and returns
+/// whether it did not.
+@overflow(wrap)
+priv fn Hand.write_small(mut e: Hand, g: Tables, t: Tools, mx: u64, most: u32, mut modes: [u8; 16]) -> bool {
+    let more = std.bytes.load_u32_le(e.cell, LUMA - LINE + 16)
+    for i in 1..4u64 { std.bytes.store_u32_le_slice(mut e.cell, LUMA - LINE + 16 + i * 128, more) }
+    let above = [e.modes[mx * 4], e.modes[mx * 4 + 1], e.modes[mx * 4 + 2], e.modes[mx * 4 + 3]]
+    let left = e.left_modes
+    // The flag for this kind of macroblock is a little dearer than the other.
+    let cost: u32 = 16 * t.lambda
+    for i in 0..16u64 {
+        let (x, y) = (i & 3, i >> 2)
+        let at = small_at(i)
+        let c = choose_small(edges(e.cell, at), four_in(e.from, at, LINE), t.y, g.prices[above[x].to_u64() * 10 + left[y].to_u64()], t.lambda, g.ranks)
+        cost += c.cost
+        if cost >= most { return false }
+        above[x] = c.mode
+        left[y] = c.mode
+        modes[i] = c.mode
+        e.marks[i] = c.mark
+        for r in 0..4u64 { for k in 0..4u64 { e.levels[y * 64 + r * 16 + x * 4 + k] = c.levels[r * 4 + k] } }
+        put_small(mut e.cell, at, c.rows)
+    }
+    for i in 0..4u64 { e.modes[mx * 4 + i] = above[i] }
+    e.left_modes = left
+    true
+}
+
+/// The same for chroma.
+@overflow(wrap)
+priv fn Hand.write_chroma(mut e: Hand, g: Tables, t: Tools, search: bool) -> (bool, u32) {
+    let error = std.simd.i32x8.splat(0)
+    let rate = words(0)
+    let none = words(0)
+    let any: u32 = 0
+    for by in 0..2u64 {
+        let r = [none, none, none, none]
+        let p = r
+        for y in 0..4u64 {
+            p[y] = row_8(e.cell, by * 4 + y)
+            r[y] = row_8(e.from, by * 4 + y) - p[y]
+        }
+        let f = forward(r)
+        let l = [levels_of(f[0], t.c.part[0], t.c.more[0]), levels_of(f[1], t.c.part[1], t.c.more[1]), levels_of(f[2], t.c.part[2], t.c.more[2]), levels_of(f[3], t.c.part[3], t.c.more[3])]
+        if search {
+            for y in 0..4u64 {
+                let d = f[y] - l[y] * t.c.step[y]
+                error = error + d.madd(d)
+                rate = rate + bits_of(l[y])
+            }
+        }
+        let some = e.mark(g.ranks, l, 16 + by * 4, 16 + by * 4)
+        if some == 0 { continue }
+        any |= some
+        let r = back([l[0] * t.c.step[0], l[1] * t.c.step[1], l[2] * t.c.step[2], l[3] * t.c.step[3]])
+        for y in 0..4u64 {
+            let o: [u8; 16] = [0; 16]
+            pack(clip_16(p[y] + r[y])).store(mut o, 0)
+            let k = (by * 4 + y) * LINE
+            std.bytes.store_u64_le_slice(mut e.cell, CB + k, std.bytes.load_u64_le(o, 0))
+            std.bytes.store_u64_le_slice(mut e.cell, CR + k, std.bytes.load_u64_le(o, 8))
+        }
+    }
+    (any != 0, error.reduce_add().to_u32() * 4 + rate.madd(words(1)).reduce_add().to_u32() * 16 * t.lambda)
+}
+
+/// Puts all levels of a macroblock on the list.
+@overflow(wrap)
+priv fn Hand.put_levels(mut e: Hand, g: Tables, mx: u64, small: bool, mut list: Vec<u8>, mut total: u64) {
+    let count = total
+    // The most a macroblock can take: 25 blocks of up to 320 tokens of two bytes.
+    if list.len() < count * 2 + 16384 { list.resize_u8(list.len() * 2 + 65536, 0) }
+    let a = mx * 9
+    if !small {
+        let f = put_block(mut list, mut count, g.moulds, e.levels, 384, 1, (e.full[a + 8] + e.left_full[8]).to_u64(), 0, e.marks[24])
+        e.full[a + 8] = f
+        e.left_full[8] = f
+    }
+    let (kind, first) = if small { (3u64, 0u64) } else { (0u64, 1u64) }
+    for i in 0..16u64 {
+        let (x, y) = (i & 3, i >> 2)
+        let f = put_block(mut list, mut count, g.moulds, e.levels, y * 64 + x * 4, kind, (e.full[a + x] + e.left_full[y]).to_u64(), first, e.marks[i])
+        e.full[a + x] = f
+        e.left_full[y] = f
+    }
+    for i in 0..8u64 {
+        let (x, y) = ((i >> 2) * 2 + (i & 1), (i >> 1) & 1)
+        let l = 4 + (i >> 2) * 2 + y
+        let f = put_block(mut list, mut count, g.moulds, e.levels, 256 + y * 64 + x * 4, 2, (e.full[a + 4 + x] + e.left_full[l]).to_u64(), 0, e.marks[16 + y * 4 + x])
+        e.full[a + 4 + x] = f
+        e.left_full[l] = f
+    }
+    total = count
+}
+
+/// Puts the rows above into the cell, as [[load_above]] does for reading.
+@overflow(wrap)
+priv fn Hand.above(mut e: Hand, mx: u64, top: bool, last: bool) {
+    if top {
+        for i in 0..20u64 { e.cell[LUMA - LINE + i] = 127 }
+        for i in 0..8u64 {
+            e.cell[CB - LINE + i] = 127
+            e.cell[CR - LINE + i] = 127
+        }
+        return
+    }
+    std.simd.u8x16.load(e.y, mx * 16).store(mut e.cell, LUMA - LINE)
+    let more = if last { e.y[mx * 16 + 15].to_u32() * 0x01010101 } else { std.bytes.load_u32_le(e.y, mx * 16 + 16) }
+    std.bytes.store_u32_le_slice(mut e.cell, LUMA - LINE + 16, more)
+    std.bytes.store_u64_le_slice(mut e.cell, CB - LINE, std.bytes.load_u64_le(e.u, mx * 8))
+    std.bytes.store_u64_le_slice(mut e.cell, CR - LINE, std.bytes.load_u64_le(e.v, mx * 8))
+}
+
+/// Sorts the macroblocks into four groups by how lively they are, so that the members of each are close together. Returns the
+/// middles, 8 times a logarithm each.
+@overflow(wrap)
+priv fn Lossy.group(mut e: Lossy) -> [i64; 4] {
+    let many: [u64; 256] = [0; 256]
+    for v in e.lively { many[v.to_u64()] += 1 }
+    let (lo, hi) = (0u64, 255u64)
+    while lo < 255 && many[lo] == 0 { lo += 1 }
+    while hi > lo && many[hi] == 0 { hi -= 1 }
+    let mid: [u64; 4] = [0; 4]
+    for i in 0..4u64 { mid[i] = lo + (hi - lo) * (2 * i + 1) / 8 }
+    let own: [u8; 256] = [0; 256]
+    for _ in 0..6 {
+        let sum: [u64; 4] = [0; 4]
+        let n: [u64; 4] = [0; 4]
+        for v in lo..hi + 1 {
+            let best: u64 = 0
+            for i in 1..4u64 { if apart(v, mid[i]) < apart(v, mid[best]) { best = i } }
+            own[v] = best.to_u8()
+            sum[best] += v * many[v]
+            n[best] += many[v]
+        }
+        for i in 0..4u64 { if n[i] > 0 { mid[i] = (sum[i] + n[i] / 2) / n[i] } }
+    }
+    for i in 0..e.lively.len() { e.plans[i].segment = own[e.lively[i].to_u64()] }
+    [mid[0].to_i64(), mid[1].to_i64(), mid[2].to_i64(), mid[3].to_i64()]
+}
+
+@inline(always)
+priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+/// The index of the step that is nearest to `step`, in 1/16.
+priv fn index_of(step: i64) -> i64 {
+    let i: u64 = 0
+    while i < 127 && AC_STEPS[i].to_i64() * 16 < step { i += 1 }
+    i.to_i64()
+}
+
+/// How often the step doubles from quality 100 down, times 100. The places between were chosen so that a quality gives about the
+/// same likeness (SSIM) here as with libwebp, to which people are used.
+priv const COARSENESS: [(i64, i64); 6] = [(0, 600), (40, 420), (60, 365), (75, 326), (90, 173), (100, 0)]
+
+priv fn coarseness(quality: i64) -> i64 {
+    for i in 1..6u64 {
+        let ((a, x), (b, y)) = (COARSENESS[i - 1], COARSENESS[i])
+        if quality <= b { return x + (y - x) * (quality - a) / (b - a) }
+    }
+    0
+}
+
+/// 2 to the power of x / 64, times 65536.
+priv fn power(x: i64) -> i64 { (std.f64.pow(2.0, x.to_f64() / 64.0) * 65536.0).to_i64() }
+
+@inline(always)
+priv fn Hand.try_mode(mut e: Hand, g: Tables, t: Tools, left: bool, above: bool, chroma: bool, mode: u8, search: bool) -> (bool, u32) {
+    if chroma {
+        predict_square(mut e.cell, CB, 8, mode, left, above)
+        predict_square(mut e.cell, CR, 8, mode, left, above)
+        e.write_chroma(g, t, search)
+    } else {
+        predict_square(mut e.cell, LUMA, 16, mode, left, above)
+        e.write_luma(g, t)
+    }
+}
+
+/// On a graphic, a predictor with a larger residual can still leave fewer coefficients or a
+/// cleaner edge after quantisation. Try all four, starting with the usual prediction so that
+/// perfect blocks take just one try. Only the winning reconstruction may reach the next block.
+@inline(always)
+priv fn Hand.square(mut e: Hand, g: Tables, t: Tools, left: bool, above: bool, chroma: bool, search: bool) -> (u8, bool, u32) {
+    let first = if chroma { e.choose_chroma(left, above) } else { e.choose_luma(left, above) }
+    let (any, cost) = e.try_mode(g, t, left, above, chroma, first, search)
+    if !search || cost == 0 { return (first, any, cost) }
+    let best = first
+    let (cell, levels, marks) = (e.cell, e.levels, e.marks)
+    for i in 1..4u8 {
+        let mode = (first + i) & 3
+        let (some, score) = e.try_mode(g, t, left, above, chroma, mode, true)
+        if score == 0 { return (mode, some, score) }
+        if score < cost {
+            best = mode
+            any = some
+            cost = score
+            cell = e.cell
+            levels = e.levels
+            marks = e.marks
+        }
+    }
+    e.cell = cell
+    e.levels = levels
+    e.marks = marks
+    (best, any, cost)
+}
+
+/// Writes macroblocks from `from` to `to` of row `my`: decides how, and puts their levels on the list.
+@overflow(wrap)
+priv fn Hand.write_span(mut e: Hand, g: Tables, o: Order, px: [u8], my: u64, from: u64, to: u64, mut plans: [Plan], mut list: Vec<u8>, mut count: u64) {
+    for mx in from..to {
+        load_source(px, o.s, mx, my, mut e.from)
+        if mx > 0 { step_right(mut e.cell) }
+        e.above(mx, my == 0, mx + 1 == o.across)
+        let p = plans[mx]
+        let t: view Tools = o.tools[(p.segment & 3).to_u64()]
+        let (mode, any, cost) = e.square(g, t, mx > 0, my > 0, false, o.search)
+        p.luma = mode
+        // Smaller blocks take at least 16 modes more, so they are tried only where there is something to gain.
+        if o.small && cost > o.most_whole * t.lambda {
+            let (cell, levels, marks) = (e.cell, e.levels, e.marks)
+            p.small = e.write_small(g, t, mx, cost, mut p.modes)
+            if p.small {
+                any = false
+                for i in 0..16u64 { if e.marks[i] != 0 { any = true } }
+            } else {
+                e.cell = cell
+                e.levels = levels
+                e.marks = marks
+            }
+        }
+        if !p.small {
+            for i in 0..4u64 { e.modes[mx * 4 + i] = p.luma }
+            e.left_modes = [p.luma; 4]
+        }
+        let (uv, colour, _) = e.square(g, t, mx > 0, my > 0, true, o.search)
+        p.chroma = uv
+        any = colour || any
+        if any { e.put_levels(g, mx, p.small, mut list, mut count) } else {
+            p.empty = true
+            let last: u64 = if p.small { 8 } else { 9 }
+            for i in 0..last {
+                e.full[mx * 9 + i] = 0
+                e.left_full[i] = 0
+            }
+        }
+        plans[mx] = p
+        std.simd.u8x16.load(e.cell, LUMA + 15 * LINE).store(mut e.y, mx * 16)
+        std.bytes.store_u64_le_slice(mut e.u, mx * 8, std.bytes.load_u64_le(e.cell, CB + 7 * LINE))
+        std.bytes.store_u64_le_slice(mut e.v, mx * 8, std.bytes.load_u64_le(e.cell, CR + 7 * LINE))
+    }
+}
+
+/// Begins a row.
+priv fn Hand.begin(mut e: Hand, my: u64) {
+    e.left_full = [0; 9]
+    e.left_modes = [0; 4]
+    left_edge(mut e.cell, my == 0)
+}
+
+/// Macroblocks that are handed from one row to the next at a time.
+priv const SPAN: u64 = 16
+
+/// What the row below needs of a span.
+priv struct Ledge { y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, modes: Vec<u8>, full: Vec<u8> }
+
+priv fn Hand.ledge(e: Hand, from: u64, to: u64) -> Ledge {
+    let l = Ledge { y: [], u: [], v: [], modes: [], full: [] }
+    l.y.push_bytes(e.y.view_of()[from * 16..to * 16])
+    l.u.push_bytes(e.u.view_of()[from * 8..to * 8])
+    l.v.push_bytes(e.v.view_of()[from * 8..to * 8])
+    l.modes.push_bytes(e.modes.view_of()[from * 4..to * 4])
+    l.full.push_bytes(e.full.view_of()[from * 9..to * 9])
+    l
+}
+
+priv fn Hand.take(mut e: Hand, l: Ledge, from: u64) {
+    let n = l.y.len() / 16
+    let _ = std.slice.copy_bytes(mut e.y.slice_mut(from * 16, (from + n) * 16), l.y)
+    let _ = std.slice.copy_bytes(mut e.u.slice_mut(from * 8, (from + n) * 8), l.u)
+    let _ = std.slice.copy_bytes(mut e.v.slice_mut(from * 8, (from + n) * 8), l.v)
+    let _ = std.slice.copy_bytes(mut e.modes.slice_mut(from * 4, (from + n) * 4), l.modes)
+    let _ = std.slice.copy_bytes(mut e.full.slice_mut(from * 9, (from + n) * 9), l.full)
+}
+
+/// The next span from the row above. It mostly comes within some millionths of a second, and going to sleep takes longer.
+priv fn wait_for(line: std.sync.Channel<Ledge>) -> Option<Ledge> {
+    for _ in 0..3000 {
+        match line.try_recv() {
+            .Ok(l) => { return .Some(l) }
+            .Err(_) => ()
+        }
+    }
+    try {
+        let l = line.recv()?
+        .Some(move l)
+    } catch { _ => .None }
+}
+
+/// A finished row of macroblocks.
+priv struct Row { my: u64, plans: Vec<Plan>, list: Vec<u8>, count: u64 }
+
+/// Writes all rows with several threads. Each takes every n-th row and gets what it needs of the row above from the thread before
+/// it, span by span, one span ahead. So all threads are at work, and none ever sees memory that another one changes.
+priv fn Lossy.write_rows(mut e: Lossy, o: Order, px: [u8], threads: u64) needs { std.tasks.Tasks } {
+    let channels: Vec<std.sync.Channel<Ledge>> = Vec.new_linear()
+    for _ in 0..threads { channels.push_linear(std.sync.Channel.unbounded()) }
+    let lines: [std.sync.Channel<Ledge>] = channels.view_linear()
+    let plans: [Plan] = e.plans
+    let g = e.tables
+    let done = std.tasks.run_workers(threads) { nth =>
+        let hand = Hand {}
+        hand.size(o.across)
+        let rows: Vec<Row> = []
+        let my = nth
+        while my < o.down {
+            let r = Row { my, plans: std.slice.to_vec(plans[my * o.across..(my + 1) * o.across]), list: [], count: 0 }
+            hand.begin(my)
+            let at: u64 = 0
+            let got: u64 = 0
+            while at < o.across {
+                let to = std.num.min(at + SPAN, o.across)
+                // The last macroblock of a span looks at the first one above the next.
+                while my > 0 && got < std.num.min(to + 1, o.across) {
+                    let .Some(l) = wait_for(lines[(nth + threads - 1) % threads]) else { break }
+                    hand.take(l, got)
+                    got += l.y.len() / 16
+                }
+                hand.write_span(g, o, px, my, at, to, mut r.plans, mut r.list, mut r.count)
+                if my + 1 < o.down { let _ = lines[nth].send(hand.ledge(at, to)) }
+                at = to
+            }
+            rows.push(move r)
+            my += threads
+        }
+        rows
+    }
+    channels.drain_with { move c => std.sync.Channel.release(move c) }
+    // Rows come back sorted by thread; their lists have to go together in the order of the rows.
+    for my in 0..o.down {
+        let r = done[my % threads][my / threads]
+        for mx in 0..o.across { e.plans[my * o.across + mx] = r.plans[mx] }
+        let part = my & 3
+        e.lists[part].truncate(e.count[part] * 2)
+        e.lists[part].push_bytes(r.list.view_of()[0..r.count * 2])
+        e.count[part] += r.count
+    }
+    for part in 0..4u64 { e.lists[part].resize_u8(e.count[part] * 2 + 16, 0) }
+}
+
+/// Writes a picture, the data of a VP8 chunk, to `out`. Returns its length. The bytes do not depend on `threads`.
+pub fn Lossy.write(mut e: Lossy, px: [u8], s: Source, quality: u64, tune: Tuning, threads: u64) -> u64 needs { std.tasks.Tasks } fails { Bad } {
+    let (across, down) = ((s.w + 15) / 16, (s.h + 15) / 16)
+    e.plans = Vec.filled(across * down, Plan {})
+    e.count = [0; 4]
+    // A uniform step needs neither an activity pass nor clustering. Fresh plans use segment zero.
+    let mid: [i64; 4] = [64; 4]
+    if tune.v[0] != 0 {
+        if e.lively.len() != across * down { e.lively = Vec.zeroed_u8(across * down) }
+        if threads > 1 {
+            let rows = (down + threads - 1) / threads
+            std.tasks.par_for_chunks_mut(mut e.lively, rows * across) { i, mut part => look_at(px, s, across, i * rows, mut part) }
+        } else { look_at(px, s, across, 0, mut e.lively) }
+        mid = e.group()
+    }
+    // The step for something of middling life, in 1/16: 4 at quality 100, and up from there.
+    let base = 64 * power(coarseness(quality.to_i64()) * tune.v[1] * 64 / 10000) / 65536
+    let q: [i64; 4] = [0; 4]
+    let level: [i64; 4] = [0; 4]
+    let none = Scale.of(8, 8, 0, 0)
+    let tools: [Tools; 4] = [Tools { y: none.wide(), flat: none, c: none.wide(), lambda: 0 }; 4]
+    for i in 0..4u64 {
+        // The best step grows with the square root of the liveliness; tune.v[0] percent of that is followed.
+        q[i] = index_of(base * power((mid[i] - 64) * 8 * tune.v[0] / 200) / 65536)
+        let t = steps_of(q[i], [0; 5])
+        tools[i] = Tools {
+            y: Scale.of(t.y_dc, t.y_ac, 128, tune.v[2].to_i32()).wide(), flat: Scale.of(t.flat_dc, t.flat_ac, 128, tune.v[3].to_i32()),
+            c: Scale.of(t.c_dc, t.c_ac, tune.chroma_dc, tune.v[2].to_i32()).wide(), lambda: (t.y_ac.to_u32() * t.y_ac.to_u32() * tune.v[5].to_u32() + 500) / 1000,
+        }
+        level[i] = std.num.clamp(t.y_ac.to_i64() * tune.v[4] / 100, 0, 63)
+    }
+    let o = Order { s, across, down, tools, small: tune.v[6] > 0, search: tune.search, most_whole: (tune.v[6] * 16).to_u32() }
+    if threads > 1 && down > 1 { e.write_rows(o, px, std.num.min(threads, down)) } else {
+        e.hand.size(across)
+        for my in 0..down {
+            e.hand.begin(my)
+            e.hand.write_span(e.tables, o, px, my, 0, across, mut e.plans.slice_mut(my * across, (my + 1) * across), mut e.lists[my & 3], mut e.count[my & 3])
+        }
+    }
+    e.pack(s, across, down, q, level, tune.v[0] != 0, threads)?
+}
+
+/// Measures the macroblocks from row `first` on, as many as `lively` has places.
+@overflow(wrap)
+priv fn look_at(px: [u8], s: Source, across: u64, first: u64, mut lively: [u8]) {
+    let c: [u8; 1024] = [0; 1024]
+    for i in 0..lively.len() {
+        let (mx, my) = (i % across, first + i / across)
+        lively[i] = if mx * 16 + 16 <= s.w && my * 16 + 16 <= s.h { liveliness(px, my * 16 * s.ys + mx * 16, s.ys) } else {
+            load_source(px, s, mx, my, mut c)
+            liveliness(c, LUMA, LINE)
+        }
+    }
+}
+
+/// A probability of a 0 from counts, for 256 parts, from 1 to 255.
+@overflow(wrap)
+priv fn chance(zeros: u64, ones: u64) -> u64 { if zeros + ones == 0 { 255 } else { std.num.clamp((zeros * 256 + (zeros + ones) / 2) / (zeros + ones), 1, 255) } }
+
+/// What a bool of a probability of p / 256 costs, in 1/256 bits.
+priv fn price(p: u64) -> u64 { (0.5 - std.f64.log2(p.to_f64() / 256.0) * 256.0).to_u64() }
+
+/// Two parts of the file, written at once. The memory is kept from picture to picture.
+priv struct Pair { out: Vec<u8> = [], first: u64 = 0, from: u64 = 0, last: u64 = 0 }
+
+priv fn Pair.write(mut p: Pair, lists: [Vec<u8>], count: [u64; 4], nth: u64, probs: [u8; 2048]) {
+    let (a, b) = (nth * 2, nth * 2 + 1)
+    // A token takes at most 8 bits.
+    p.from = count[a] + 64
+    if p.out.len() < count[a] + count[b] + 128 { p.out = Vec.zeroed_u8((count[a] + count[b]) * 5 / 4 + 128) }
+    let (x, y) = (BoolWriter { at: 0 }, BoolWriter { at: p.from })
+    write_two(lists[a], count[a], lists[b], count[b], probs, mut x, mut y, mut p.out)
+    p.first = x.at
+    p.last = y.at
+}
+
+priv fn Pair.part(p: Pair, nth: u64) -> [u8] { if nth == 0 { p.out.view_of()[0..p.first] } else { p.out.view_of()[p.from..p.last] } }
+
+/// Puts header, modes and tokens together.
+priv fn Lossy.pack(mut e: Lossy, s: Source, across: u64, down: u64, q: [i64; 4], level: [i64; 4], segments: bool, threads: u64) -> u64 needs { std.tasks.Tasks } fails { Bad } {
+    // The first part has at most 40 + 16 * 8 bits for each macroblock and the header; a token takes at most 8 bits.
+    let room = across * down * 24 + 4096 + e.count[0] + e.count[1] + e.count[2] + e.count[3] + 4 * 64
+    if e.out.len() < room { e.out = Vec.zeroed_u8(room) }
+    let w = BoolWriter { at: 10 }
+    let out: [u8] = e.out.view_of_mut()
+    w.literal(mut out, 0, 2)
+    let many: [u64; 4] = [0; 4]
+    let empty: u64 = 0
+    for p in e.plans {
+        many[(p.segment & 3).to_u64()] += 1
+        empty += if p.empty { 1 } else { 0 }
+    }
+    let tree = [chance(many[0] + many[1], many[2] + many[3]), chance(many[0], many[1]), chance(many[2], many[3])]
+    if segments {
+        w.literal(mut out, 0b1111, 4)
+        for i in 0..4u64 { w.maybe(mut out, q[i], 7) }
+        for i in 0..4u64 { w.maybe(mut out, level[i], 6) }
+        for p in tree {
+            w.literal(mut out, if p < 255 { 1 } else { 0 }, 1)
+            if p < 255 { w.literal(mut out, p, 8) }
+        }
+    } else { w.literal(mut out, 0, 1) }
+    // The normal filter, its level, which only must not be 0 if one of a segment is not, and no sharpness; no more adjustments.
+    w.literal(mut out, 0, 1)
+    w.literal(mut out, std.num.max(std.num.max(level[0], level[1]), std.num.max(level[2], level[3])).to_u64(), 6)
+    w.literal(mut out, 0, 3)
+    w.literal(mut out, 0, 1)
+    // Four parts with coefficients. The step for all, which no segment uses, and no differences.
+    w.literal(mut out, 2, 2)
+    w.literal(mut out, q[0].to_u64(), 7)
+    w.literal(mut out, 0, 5)
+    // The probabilities are not kept.
+    w.literal(mut out, 0, 1)
+    let prices: [u64; 257] = [0; 257]
+    for i in 1..256u64 { prices[i] = price(i) }
+    let probs: [u8; 2048] = [0; 2048]
+    for i in 0..32u64 { probs[FIXED + i] = FIXED_PROBS[i] }
+    // In a large picture a quarter of the rows tells enough.
+    let counts: [u32; 4096] = [0; 4096]
+    let total = e.count[0] + e.count[1] + e.count[2] + e.count[3]
+    let some = segments && total > 200000 && e.count[0] > total / 8
+    for i in 0..(if some { 1u64 } else { 4 }) { count_tokens(e.lists[i], e.count[i], mut counts) }
+    let times: u64 = if some { 4 } else { 1 }
+    for i in 0..1056u64 {
+        let (zeros, ones) = (counts[i * 2].to_u64() * times, counts[i * 2 + 1].to_u64() * times)
+        let (old, new, keep) = (START_PROBS[i].to_u64(), chance(zeros, ones), UPDATE_PROBS[i].to_u64())
+        let before = zeros * prices[old] + ones * prices[256 - old] + prices[keep]
+        let after = zeros * prices[new] + ones * prices[256 - new] + prices[256 - keep] + 8 * 256
+        let change = after < before
+        w.put(mut out, if change { 1 } else { 0 }, keep)
+        if change { w.literal(mut out, new, 8) }
+        probs[i] = (if change { new } else { old }).to_u8()
+    }
+    let skip = chance(across * down - empty, empty)
+    w.literal(mut out, 1, 1)
+    w.literal(mut out, skip, 8)
+    let above: Vec<u8> = Vec.filled(across * 4, 0)
+    for my in 0..down {
+        let left: [u8; 4] = [0; 4]
+        for mx in 0..across {
+            let p = e.plans[my * across + mx]
+            if segments {
+                let g = p.segment.to_u64()
+                w.put(mut out, g >> 1, tree[0])
+                w.put(mut out, g & 1, tree[1 + (g >> 1)])
+            }
+            w.put(mut out, if p.empty { 1 } else { 0 }, skip)
+            put_plan(mut w, mut out, p, mut above, mut left, mx)
+        }
+    }
+    w.finish(mut out)
+    let first = w.at - 10
+    if first >= 1 << 19 { fail Bad { why: "the picture is too large for a lossy WebP file of this quality" } }
+    // Behind the first part come the sizes of three parts, then the four.
+    let sizes = w.at
+    let at = sizes + 9
+    let pairs = std.mem.replace(mut e.pairs, [Pair {}, Pair {}])
+    let lists: [Vec<u8>] = e.lists
+    let count = e.count
+    if threads > 1 && total > 50000 {
+        std.tasks.par_for_chunks_mut(mut pairs, 1) { i, mut p => p[0].write(lists, count, i, probs) }
+    } else { for i in 0..2u64 { pairs[i].write(lists, count, i, probs) } }
+    for i in 0..4u64 {
+        let p: [u8] = pairs[i / 2].part(i & 1)
+        if i < 3 {
+            if p.len() >= 1 << 24 { fail Bad { why: "the picture is too large for a lossy WebP file of this quality" } }
+            for k in 0..3u64 { out[sizes + i * 3 + k] = (p.len() >> (8 * k)).to_u8() }
+        }
+        let _ = std.slice.copy_bytes(mut out[at..at + p.len()], p)
+        at += p.len()
+    }
+    e.pairs = move pairs
+    // The header without coding (section 9.1): a key frame that is shown.
+    let tag = (first << 5) | 16
+    for i in 0..3u64 { out[i] = (tag >> (8 * i)).to_u8() }
+    out[3] = 0x9d
+    out[4] = 0x01
+    out[5] = 0x2a
+    std.bytes.store_u16_le_slice(mut out, 6, s.w.to_u16())
+    std.bytes.store_u16_le_slice(mut out, 8, s.h.to_u16())
+    at
+}
+
+/// Writes the modes of a macroblock (section 11).
+@overflow(wrap)
+priv fn put_plan(mut w: BoolWriter, mut out: [u8], p: Plan, mut above: [u8], mut left: [u8; 4], mx: u64) {
+    if p.small {
+        w.put(mut out, 0, 145)
+        for i in 0..16u64 {
+            let (x, y) = (i & 3, i >> 2)
+            let row = above[mx * 4 + x].to_u64() * 90 + left[y].to_u64() * 9
+            put_mode(mut w, mut out, p.modes[i], row)
+            above[mx * 4 + x] = p.modes[i]
+            left[y] = p.modes[i]
+        }
+    } else {
+        w.put(mut out, 1, 145)
+        match p.luma {
+            0 => {
+                w.put(mut out, 0, 156)
+                w.put(mut out, 0, 163)
+            }
+            2 => {
+                w.put(mut out, 0, 156)
+                w.put(mut out, 1, 163)
+            }
+            3 => {
+                w.put(mut out, 1, 156)
+                w.put(mut out, 0, 128)
+            }
+            _ => {
+                w.put(mut out, 1, 156)
+                w.put(mut out, 1, 128)
+            }
+        }
+        for i in 0..4u64 {
+            above[mx * 4 + i] = p.luma
+            left[i] = p.luma
+        }
+    }
+    w.put(mut out, if p.chroma == 0 { 0 } else { 1 }, 142)
+    if p.chroma != 0 {
+        w.put(mut out, if p.chroma == 2 { 0 } else { 1 }, 114)
+        if p.chroma != 2 { w.put(mut out, if p.chroma == 3 { 0 } else { 1 }, 183) }
+    }
+}
+
+/// The way to each mode of a 4x4 block in its tree (section 11.2): pairs of place * 2 + bool, from the lowest byte on, 255 at the end.
+priv const WAYS: [[u8; 8]; 10] = [
+    [0, 255, 0, 0, 0, 0, 0, 0], [1, 2, 255, 0, 0, 0, 0, 0], [1, 3, 4, 255, 0, 0, 0, 0], [1, 3, 5, 6, 8, 255, 0, 0], [1, 3, 5, 7, 12, 255, 0, 0],
+    [1, 3, 5, 6, 9, 10, 255, 0], [1, 3, 5, 6, 9, 11, 255, 0], [1, 3, 5, 7, 13, 14, 255, 0], [1, 3, 5, 7, 13, 15, 16, 255], [1, 3, 5, 7, 13, 15, 17, 255],
+]
+
+@overflow(wrap)
+priv fn put_mode(mut w: BoolWriter, mut out: [u8], mode: u8, row: u64) {
+    let way = WAYS[mode.to_u64()]
+    let i: u64 = 0
+    while i < 8 && way[i] != 255 {
+        w.put(mut out, (way[i] & 1).to_u64(), MODE_PROBS[row + (way[i] >> 1).to_u64()].to_u64())
+        i += 1
+    }
+}

@@ -1,0 +1,420 @@
+# Command lines that are odd, wrong, or use what is not here. Everything seen from outside must be as with ffmpeg alone.
+
+-version
+-h
+-h full
+-h long
+-h encoder=aac
+-h filter=scale
+-h muxer=mp4
+-h nosuch
+-L
+-formats
+-muxers
+-demuxers
+-codecs
+-decoders
+-encoders
+-bsfs
+-protocols
+-filters
+-pix_fmts
+-layouts
+-sample_fmts
+-dispositions
+-colors
+-devices
+-buildconf
+-hwaccels
+-sources pulse
+-hide_banner
+-y
+-n
+--help
+--version
+-help
+-?
+help
+a.mp4
+o.mp4
+-i
+-i a.mp4
+-i a.mp4 -hide_banner
+-i nosuch.mp4 o.mp4
+-i trash.mp4 o.mp4
+-i empty.mp3 o.wav
+-i a.mp4 nosuch/o.mp4
+-i a.mp4 -c copy nosuch/o.mp4
+-y -i a.mp4 -c copy
+-y -i a.mp4 -c copy o.nosuch
+-y -i a.mp4 -c copy o
+-y -i a.mp4 -c copy -f nosuch o.mp4
+-y -i a.mp4 -c nosuch o.mp4
+-y -i a.mp4 -c:v nosuch o.mp4
+-y -i a.mp4 -c:a nosuch o.wav
+-y -i a.mp4 -nosuch 1 o.mp4
+-y -i a.mp4 -nosuch o.wav
+-y -nosuch -i a.mp4 o.wav
+-y -c copy -i a.mp4 o.mp4
+-y -vn -i a.mp4 -c copy o.mp4
+-y -an -i a.mp4 o.wav
+-y -i a.mp4 o.wav -c copy
+-y -i a.mp4 o.wav -vn
+-y -i a.mp4 o.wav -y
+-y -i a.mp4 -c copy o.mp4 -c copy
+-y -i a.mp4 -c copy o.mp4 -c copy p.mp4
+-y -i a.mp4 o.wav p.wav
+-y -i a.mp4 -c copy o.mp4 -vn p.wav
+-y -y -i a.mp3 o.wav -y
+-y -n -i a.mp3 o.wav
+-n -i a.mp3 s16.wav
+-n -i a.mp4 -c copy b.mp4
+-i a.mp3 s16.wav
+-nostdin -i a.mp3 s16.wav
+-nostdin -i a.mp4 -c copy b.mp4
+-y -i a.mp4 -c copy a.mp4
+-y -i s16.wav s16.wav
+-y -i a.mp3 -t nonsense o.wav
+-y -i a.mp3 -t -1 o.wav
+-y -i a.mp3 -t 0 o.wav
+-y -i a.mp3 -ss nonsense o.wav
+-y -ss -1 -i a.mp3 o.wav
+-y -ss 1:2:3:4 -i a.mp3 o.wav
+-y -ss 1:99 -i a.mp3 o.wav
+-y -ss 100 -i a.mp3 o.wav
+-y -ss 100 -i a.mp4 -c copy o.mp4
+-y -i a.mp4 -ss 100 -c copy o.mp4
+-y -i a.mp4 -ss 5 -to 3 -c copy o.mp4
+-y -ss 5 -to 3 -i a.mp4 -c copy o.mp4
+-y -ss 1 -t 2 -to 4 -i a.mp4 -c copy o.mp4
+-y -sseof -2 -i a.mp4 -c copy o.mp4
+-y -sseof -2 -i a.mp3 o.wav
+-y -itsoffset 1 -i a.mp4 -c copy o.mp4
+-y -i a.mp4 -itsoffset 1 -c copy o.mp4
+-y -copyts -ss 2 -i a.mp4 -c copy o.mp4
+-y -ss 2 -i a.mp4 -copyts -c copy o.mp4
+-y -ss 2 -noaccurate_seek -i a.mp4 -frames:v 1 o.png
+-y -ss 2 -i a.mp4 -c copy -avoid_negative_ts make_zero o.mp4
+-y -ss 2 -i a.mp4 -c copy -avoid_negative_ts 1 o.mp4
+-y -i a.mp4 -c copy -map 0:5 o.mp4
+-y -i a.mp4 -c copy -map 1:0 o.mp4
+-y -i a.mp4 -c copy -map 0:s o.mp4
+-y -i a.mp4 -c copy -map 0:x o.mp4
+-y -i a.mp4 -c copy -map nonsense o.mp4
+-y -i a.mp4 -c copy -map 0 -map -0:a o.mp4
+-y -i a.mp4 -c copy -map 0:v:1 o.mp4
+-y -i a.mp4 -c copy -map 0:v:1? o.mp4
+-y -i a.mp4 -c copy -map 0:m:language:eng o.mp4
+-y -i a.mp4 -c copy -map 0:v -map 0:v o.mp4
+-y -i a.mp4 -c copy -map_metadata -1 o.mp4
+-y -i chap.mp4 -c copy -map_chapters -1 o.mp4
+-y -i a.mp4 -c copy -metadata title=New o.mp4
+-y -i a.mp4 -c copy -metadata:s:a language=fra o.mp4
+-y -i a.mp4 -c copy -disposition:a 0 o.mp4
+-y -i a.mp4 -c copy -movflags frag_keyframe+empty_moov o.mp4
+-y -i a.mp4 -c copy -movflags nonsense o.mp4
+-y -i a.mp4 -c copy -movflags +faststart+use_metadata_tags o.mp4
+-y -i a.mp4 -c copy -brand mp42 o.mp4
+-y -i a.mp4 -c copy -f mp4 o.dat
+-y -i a.mp4 -c copy -f mov o.dat
+-y -f mp4 -i a.mp4 -c copy o.mp4
+-y -f mp3 -i a.mp4 -c copy o.mp4
+-y -f wav -i a.mp3 o.wav
+-y -f lavfi -i testsrc=d=1:s=64x64 o.png
+-y -f lavfi -i sine=d=1 o.wav
+-y -f lavfi -i nosuch o.wav
+-y -f lavfi -i anullsrc -t 1 o.wav
+-y -f s16le -ar 44100 -ac 2 -i trash.mp4 o.wav
+-y -f rawvideo -s 16x16 -pix_fmt rgb24 -i trash.mp4 -frames:v 1 o.png
+-y -i a.mp4 -c:v copy -c:a aac o.mp4
+-y -i a.mp4 -c:v copy -c:a libmp3lame o.mp4
+-y -i a.mp4 -c:v copy -af volume=2 o.mp4
+-y -i a.mp4 -vf hflip -c copy o.mp4
+-y -i a.mp4 -af volume=2 -c copy o.mp4
+-y -i a.mp4 -vf hflip -c:v libx264 -preset ultrafast -an o.mp4
+-y -i a.mp4 -c:v libx264 -preset ultrafast -t 1 -an o.mp4
+-y -i a.mp4 -t 1 -c:v mpeg4 -an o.mp4
+-y -i a.mp4 -t 1 o.avi
+-y -i a.mp4 -c copy o.mkv
+-y -i a.mp4 -c copy o.ts
+-y -i a.mp4 -c copy o.avi
+-y -i a.mp4 -c copy o.webm
+-y -i a.mp4 -c copy o.m4a
+-y -i a.mp4 -c copy -f null -
+-y -i a.mp4 -f null -
+-y -i a.mp4 -f md5 -
+-y -i a.mp4 -f framemd5 -
+-y -i a.mp4 -c copy -f streamhash -
+-y -i a.mp4 -t 1 -f rawvideo o.yuv
+-y -i a.mp4 -t 1 o.y4m
+-y -i a.mp3 -filter:a nosuch o.wav
+-y -i a.mp3 -af volume=nonsense o.wav
+-y -i a.mp3 -af volume=0.5:nosuch=1 o.wav
+-y -i a.mp3 -af volume=volume=0.5 o.wav
+-y -i a.mp3 -af volume=0.5:precision=fixed o.wav
+-y -i a.mp3 -af "volume=0.5, volume=0.5" o.wav
+-y -i a.mp3 -af volume=enable='between(t,1,2)':volume=0 o.wav
+-y -i a.mp3 -af volume=0 o.wav
+-y -i a.mp3 -af anull o.wav
+-y -i a.mp3 -af aresample=8000 o.wav
+-y -i a.mp3 -af atrim=1:2 o.wav
+-y -i a.mp3 -af areverse o.wav
+-y -i a.mp3 -af silencedetect -f null -
+-y -i a.mp3 -af astats -f null -
+-y -i a.mp3 -af replaygain -f null -
+-y -i a.mp3 -af "volumedetect,volume=2" -f null -
+-y -i a.mp3 -filter_complex amovie=s16.wav o.wav
+-y -i a.mp3 -i s16.wav -filter_complex amix=inputs=2 o.wav
+-y -i a.mp3 -i s16.wav -filter_complex amerge o.wav
+-y -i a.mp3 -filter_complex "[0:a]volume=2[a]" -map "[a]" o.wav
+-y -i a.mp3 -filter_complex "[0:a]volume=2[a]" o.wav
+-y -i a.mp3 -filter_complex "[1:a]volume=2" o.wav
+-y -i a.mp3 -ar nonsense o.wav
+-y -i a.mp3 -ar 0 o.wav
+-y -i a.mp3 -ar 7 o.wav
+-y -i a.mp3 -ar 44.1k o.wav
+-y -i a.mp3 -ac 0 o.wav
+-y -i a.mp3 -ac 3 o.wav
+-y -i a.mp3 -ac 99 o.wav
+-y -i a.mp3 -ar:a:0 16000 o.wav
+-y -i a.mp3 -ac:a 1 o.wav
+-y -i a.mp3 -channel_layout mono o.wav
+-y -i a.mp3 -sample_fmt s32 o.wav
+-y -i a.mp3 -sample_fmt u8 o.wav
+-y -i a.mp3 -c:a pcm_u8 o.wav
+-y -i a.mp3 -c:a pcm_mulaw o.wav
+-y -i a.mp3 -c:a adpcm_ima_wav o.wav
+-y -i a.mp3 -c:a pcm_s16be o.wav
+-y -i a.mp3 -c:a flac o.wav
+-y -i a.mp3 -c:a pcm_s16le o.flac
+-y -i a.mp3 -c:a copy o.wav
+-y -i a.mp3 -c:a copy o.mp3
+-y -i a.mp3 -c copy -ss 1 -t 2 o.mp3
+-y -i a.flac -c:a copy o.flac
+-y -i s16.wav -c copy o.wav
+-y -i a.mp3 -f wav o.dat
+-y -i a.mp3 -f flac o.dat
+-y -i a.mp3 -bitexact o.wav
+-y -i a.mp3 -fflags +bitexact o.wav
+-y -fflags +genpts -i a.mp3 o.wav
+-y -i a.mp3 -flags bitexact o.wav
+-y -i a.mp3 -map_metadata -1 o.wav
+-y -i a.mp3 -metadata artist=X o.wav
+-y -i a.mp3 -write_bext 1 o.wav
+-y -i a.mp3 -rf64 always o.wav
+-y -i a.mp3 -dither_method triangular o.wav
+-y -i a.mp3 -threads nonsense o.wav
+-y -i a.mp3 -threads -1 o.wav
+-y -i a.mp3 -frames:a 10 o.wav
+-y -i a.mp3 -fs 100000 o.wav
+-y -i a.mp3 -shortest o.wav
+-y -i a.mp3 -apad o.wav
+-y -i a.mp3 -async 1 o.wav
+-y -i a.mp3 -vol 128 o.wav
+-y -i a.mp3 -timelimit 10 o.wav
+-y -benchmark -i a.mp3 o.wav
+-y -report nosuch -i a.mp3 o.wav
+-y -xerror -i a.mp3 o.wav
+-y -max_alloc 100000000 -i a.mp3 o.wav
+-y -cpuflags 0 -i a.mp3 o.wav
+-y -copy_unknown -i a.mp3 o.wav
+-y -stats_period 1 -i a.mp3 o.wav
+-y -err_detect explode -i a.mp3 o.wav
+-y -analyzeduration 100M -probesize 100M -i a.mp3 o.wav
+-y -loglevel nonsense -i a.mp3 o.wav
+-y -loglevel debug -i empty.mp3 o.wav
+-y -loglevel repeat+info -i a.mp3 o.wav
+-y -loglevel level+error -i nosuch.mp3 o.wav
+-y -v 24 -i nosuch.mp3 o.wav
+-y -v 40 -i nosuch.mp3 o.wav
+-y -progress nosuch/x -i a.mp3 o.wav
+-y -i a.mp3 -progress progress.txt o.wav
+-y -i a.aac o.wav
+-y -i a.ac3 o.wav
+-y -i a.ogg o.wav
+-y -i a.mkv o.wav
+-y -i u8.wav o.wav
+-y -i six.wav o.wav
+-y -i six.wav -ac 2 o.wav
+-y -i vp9.webm -t 1 o.wav
+-y -i cover.mp3 o.mp3
+-y -i cover.mp3 -vn o.mp3
+-y -i s16.wav -q:a 5 o.mp3
+-y -i s16.wav -b:a 100 o.mp3
+-y -i s16.wav -b:a nonsense o.m4a
+-y -i s16.wav -b:a 9999k o.m4a
+-y -i s16.wav -q:a 2 o.m4a
+-y -i s16.wav -c:a aac -aac_coder fast o.m4a
+-y -i s16.wav -c:a aac -profile:a aac_he o.m4a
+-y -i s16.wav -c:a aac -cutoff 15000 o.m4a
+-y -i s16.wav -c:a alac o.m4a
+-y -i s16.wav -c:a libopus -vbr off o.opus
+-y -i s16.wav -c:a libvorbis o.ogg
+-y -i s16.wav -c:a ac3 o.ac3
+-y -i s16.wav -compression_level nonsense o.flac
+-y -i s16.wav -compression_level 99 o.flac
+-y -i s16.wav -lpc_type none o.flac
+-y -i s16.wav -frame_size 1024 o.flac
+-y -i s16.wav o.aiff
+-y -i s16.wav o.caf
+-y -i s16.wav o.au
+-y -i s16.wav o.w64
+-y -i a.mp4 -vf nosuch o%d.png
+-y -i a.mp4 -vf fps o%02d.png
+-y -i a.mp4 -vf fps=0 o%d.png
+-y -i a.mp4 -vf fps=-1 o%d.png
+-y -i a.mp4 -vf fps=film -t 0.2 o%d.png
+-y -i a.mp4 -vf fps=1:round=up o%d.png
+-y -i a.mp4 -vf fps=fps=1:start_time=1 o%d.png
+-y -i a.mp4 -vf fps=1,fps=2 o%d.png
+-y -i a.mp4 -vf scale -frames:v 1 o.png
+-y -i a.mp4 -vf scale=0:0 -frames:v 1 o.png
+-y -i a.mp4 -vf scale=iw/2:ih/2 -frames:v 1 o.png
+-y -i a.mp4 -vf scale=-3:50 -frames:v 1 o.png
+-y -i a.mp4 -vf scale=100:100:force_original_aspect_ratio=decrease -frames:v 1 o.png
+-y -i a.mp4 -vf scale=100:100:flags=neighbor -frames:v 1 o.png
+-y -i a.mp4 -vf scale=100:100:flags=nosuch -frames:v 1 o.png
+-y -i a.mp4 -vf scale=100x100 -frames:v 1 o.png
+-y -i a.mp4 -vf scale=hd720 -frames:v 1 o.png
+-y -i a.mp4 -s 100x100 -frames:v 1 o.png
+-y -i a.mp4 -vf crop=100:100 -frames:v 1 o.png
+-y -i a.mp4 -vf hflip -frames:v 1 o.png
+-y -i a.mp4 -vf transpose=1 -frames:v 1 o.png
+-y -i a.mp4 -vf format=gray -frames:v 1 o.png
+-y -i a.mp4 -vf "select=eq(n\,3)" -frames:v 1 o.png
+-y -i a.mp4 -vf thumbnail -frames:v 1 o.png
+-y -i a.mp4 -vf fps=1,scale=80:-1,tile=4x2 -frames:v 1 o.png
+-y -i a.mp4 -vf drawbox=1:1:50:50:red -frames:v 1 o.png
+-y -i a.mp4 -pix_fmt gray -frames:v 1 o.png
+-y -i a.mp4 -pix_fmt nosuch -frames:v 1 o.png
+-y -i a.mp4 -pix_fmt rgba -frames:v 1 o.png
+-y -i a.mp4 -frames:v 0 o.png
+-y -i a.mp4 -frames:v nonsense o.png
+-y -i a.mp4 -frames:v -1 o%d.png
+-y -i a.mp4 -t 0.2 o.png
+-y -i a.mp4 -frames:v 2 -update 1 o.png
+-y -i a.mp4 -frames:v 1 o%d%d.png
+-y -i a.mp4 -frames:v 1 o%s.png
+-y -i a.mp4 -frames:v 1 o%5d.png
+-y -i a.mp4 -frames:v 1 o%%.png
+-y -i a.mp4 -frames:v 1 -strftime 1 o.png
+-y -i a.mp4 -frames:v 1 -f image2pipe -
+-y -i a.mp4 -frames:v 1 -f image2 -c:v png -
+-y -i a.mp4 -frames:v 1 -q:v 0 o.jpg
+-y -i a.mp4 -frames:v 1 -q:v 99 o.jpg
+-y -i a.mp4 -frames:v 1 -q:v nonsense o.jpg
+-y -i a.mp4 -frames:v 1 -q:v 2.5 o.jpg
+-y -i a.mp4 -frames:v 1 -qmin 1 -q:v 1 o.jpg
+-y -i a.mp4 -frames:v 1 -huffman default -q:v 3 o.jpg
+-y -i a.mp4 -frames:v 1 -c:v png o.jpg
+-y -i a.mp4 -frames:v 1 -c:v mjpeg o.png
+-y -i a.mp4 -frames:v 1 o.bmp
+-y -i a.mp4 -frames:v 1 o.tiff
+-y -i a.mp4 -frames:v 1 o.webp
+-y -i a.mp4 -frames:v 1 -compression_level 9 o.png
+-y -i a.mp4 -frames:v 1 -pred mixed o.png
+-y -skip_frame nokey -i a.mp4 -fps_mode vfr o%d.png
+-y -skip_frame nokey -i a.mp4 -vsync 0 o%d.png
+-y -i a.mp4 -vsync 0 -t 0.2 o%d.png
+-y -i a.mp4 -fps_mode passthrough -t 0.2 o%d.png
+-y -i a.mp4 -r 2 -t 1 o%d.png
+-y -r 10 -i a.mp4 -frames:v 1 o.png
+-y -noautorotate -i turned.mp4 -frames:v 1 o.png
+-y -hwaccel none -i a.mp4 -frames:v 1 o.png
+-y -i ten.mp4 -frames:v 1 o.png
+-y -i s444.mp4 -frames:v 1 o.png
+-y -i hevc.mp4 -frames:v 1 o.png
+-y -i m2.mp4 -frames:v 1 o.png
+-y -i lace.mp4 -frames:v 1 o.png
+-y -i short.mp4 -frames:v 1 o.png
+-y -i frag.mp4 -frames:v 1 o.png
+-y -i p%d.png o.gif
+-y -i p.png o.gif
+-y -i p.gif o.png
+-y -i p.png o.bmp
+-y -i p.png -vf hflip o.png
+-y -i p.png -pix_fmt gray o.png
+-y -i rgba.png o.jpg
+-y -i p.png -i rgba.png -filter_complex overlay o.png
+-y -loop 1 -i p.png -t 0.2 o%d.png
+-y -i a.mp4 -t 1 -final_delay 100 o.gif
+-y -i a.mp4 -t 1 -gifflags 0 o.gif
+-y -i a.mp4 -t 1 -loop nonsense o.gif
+-y -i a.mp4 -t 1 -vf fps=60 o.gif
+-y -i a.mp4 -vf palettegen o.png
+-y -i a.mp4 -t 1 -vf split[a][b];[a]palettegen[p];[b][p]paletteuse=dither=bayer o.gif
+-y -i a.mp4 -t 1 -vf split[a][b];[a]palettegen[p];[a][p]paletteuse o.gif
+-y -i a.mp4 -t 1 -c:v gif -f mp4 o.mp4
+-y -i a.mp4 -c copy -f hls -hls_time 2 o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_playlist_type nonsense o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_playlist_type event o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_list_size 0 -hls_flags single_file o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_list_size 0 -hls_segment_type fmp4 o.m3u8
+-y -i a.mp4 -c copy -f hls -hls_time 2 -hls_list_size 0 -hls_base_url http://x/ o.m3u8
+-y -i a.mp4 -c copy -f segment -segment_time 2 o%d.mp4
+-y -i a.mp4 -c copy -f dash o.mpd
+-y -f concat -i list.txt -c copy o.mkv
+-y -f concat -safe 1 -i nosuch.txt -c copy o.mp4
+-y -f concat -i chapters.txt -c copy o.mp4
+-y -i concat:a.ts|b.ts -c copy o.mp4
+-y -i file:a.mp3 o.wav
+-y -i ./a.mp3 o.wav
+-y -i a.mp3 file:o.wav
+-y -i cache:a.mp3 o.wav
+-y -i data:nonsense o.wav
+-y -i http://127.0.0.1:9/x.mp3 o.wav
+-y -i https://127.0.0.1:9/x.mp3 o.wav
+-y -i nosuch:a.mp3 o.wav
+-y -i "" o.wav
+-y -i a.mp3 ""
+-y -i . o.wav
+-y -i a.mp3 .
+-y -i a.mp3 /dev/null
+-y -i a.mp3 -f wav /dev/null
+-y -i a.mp3 -f wav -
+-y -i a.mp3 -f tee "o.wav|p.wav"
+-y -i - o.wav < empty.mp3
+-y -i - o.wav |< trash.mp4
+-y -i - -c copy o.mp4 |< a.mp4
+-y -i - -nosuch o.wav |< a.mp3
+-y -i a.mp3 -i - -filter_complex amix o.wav |< s16.wav
+-y -dump -i a.mp3 o.wav
+-y -re -i mono.mp3 -t 0.1 o.wav
+-y -stream_loop 1 -i a.mp3 o.wav
+-y -i a.mp3 -attach p.jpg o.wav
+-y -i a.mp3 -dn -sn -vn -an o.wav
+-y -i a.mp4 -vn -an o.mp4
+-y -init_hw_device nosuch -i a.mp3 o.wav
+-y -filter_threads 1 -i a.mp3 o.wav
+-y -vstats -i a.mp3 o.wav
+-y -i a.mp4 -c copy -t 1 -bsf:v h264_mp4toannexb o.mp4
+-y -i a.mp4 -c copy -tag:v avc3 o.mp4
+-y -i a.mp4 -c copy -video_track_timescale 90000 o.mp4
+-y -i a.mp4 -c copy -aspect 4:3 o.mp4
+-y -i a.mp4 -c copy -r 30 o.mp4
+-y -i a.mp4 -c copy -copytb 1 o.mp4
+-y -i a.mp4 -c copy -start_at_zero o.mp4
+-y -i a.mp4 -c copy -muxdelay 0 o.mp4
+-y -i a.mp4 -c copy -max_interleave_delta 0 o.mp4
+-y -i a.mp4 -c copy -shortest o.mp4
+-y -i a.mp4 -c copy -strict -2 o.mp4
+-y -i a.mp4 -c copy -c copy -an o.mp4
+-y -i a.mp4 -preset fast -c copy o.mp4
+-y -i a.mp4 -profile:v high -c copy o.mp4
+-y -i a.mp4 -q:v 2 -c copy o.mp4
+-y -i a.mp4 -b:v 1M -c copy o.mp4
+-y -i a.mp4 -vframes 10 -c copy o.mp4
+-y -i a.mp4 -ar 44100 -c copy o.mp4
+-y -i a.mp4 -pix_fmt yuv420p -c copy o.mp4
+-y -i a.mp4 -loop 0 -c copy o.mp4
+-y -i s16.wav -af volume=0.5 s16.wav
+-y -i a.mp4 -t 2 -c copy a.mp4
+-y -i a.mp4 -c copy ./a.mp4
+-y -i p.png -vf scale=50:-1 p.png
+-y -i a.mp4 -i a.m4a -map 0:v -map 1:a -c copy a.m4a
+-y -i a.mp3 -c:a pcm_s16le a.mp3
+-y -i file:a.mp4 -c copy file:o.mp4
+-hide_banner -y -loglevel repeat+info -i file:a.mp4 -i file:a.mp3 -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.mp4
+-y -ss 1 -i file:a.mp4 -frames:v 1 file:o.png
+-y -i file:a.mp4 -c copy -hls_time 2 file:o.m3u8
+-y -i a.mp4 -i file:a.mp4 -map 0:v -map 1:a -c copy o.mp4

@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-labelledby="title description">
+  <title id="title">smear</title>
+  <desc id="description">Audio and video tools in Blood. A playback cursor crosses a green waveform.</desc>
+  <defs>
+    <linearGradient id="base" x2="1" y2=".55">
+      <stop stop-color="#102826"/><stop offset=".72" stop-color="#12362f"/><stop offset="1" stop-color="#122d2c"/>
+    </linearGradient>
+    <linearGradient id="tint"><stop stop-color="#3d806f"/><stop offset=".35" stop-color="#80eaaa"/><stop offset=".56" stop-color="#b4ffc3"/><stop offset="1" stop-color="#42a48c"/></linearGradient>
+    <linearGradient id="edge"><stop stop-color="white" stop-opacity="0"/><stop offset=".5" stop-color="white"/></linearGradient>
+    <pattern id="grid" width="64" height="64" x="0" y="32" patternUnits="userSpaceOnUse">
+      <path d="M0 64V0h64" fill="none" stroke="#9ff2d4" opacity=".145"/>
+    </pattern>
+    <pattern id="rule" width="64" height="18" patternUnits="userSpaceOnUse">
+      <path d="M0 0v18M16 0v7M32 0v7M48 0v7" stroke="#b1e5cf" stroke-width="1.5"/>
+    </pattern>
+    <mask id="fade"><rect width="1280" height="320" fill="url(#edge)"/></mask>
+    <clipPath id="shape"><rect width="1280" height="320" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#shape)">
+    <path fill="url(#base)" d="M0 0h1280v320H0z"/>
+    <g mask="url(#fade)">
+      <rect width="1280" height="320" fill="url(#grid)"/>
+      <path d="M384 160h896" stroke="#a8ebd3" opacity=".23" stroke-dasharray="4 5"/>
+      <path d="M448 36h832v18H448z" fill="url(#rule)" opacity=".46"/>
+      <path d="M448 270h832v18H448z" fill="url(#rule)" opacity=".46" transform="translate(0 558) scale(1 -1)"/>
+    </g>
+    <path d="M565.0 156v8 M573.2 156v8 M581.4 155v10 M589.6 154v12 M597.8 155v10 M606.0 157v6 M614.2 156v8 M622.4 153v14 M630.6 152v16 M638.8 149v22 M647.0 141v38 M655.2 139v42 M663.4 145v30 M671.6 139v42 M679.8 125v70 M688.0 120v80 M696.2 104v112 M704.4 74v172 M712.6 78v164 M720.8 108v104 M729.0 114v92 M737.2 115v90 M745.4 131v58 M753.6 122v76 M761.8 97v126 M770.0 102v116 M778.2 122v76 M786.4 126v68 M794.6 132v56 M802.8 143v34 M811.0 143v34 M819.2 135v50 M827.4 136v48 M835.6 140v40 M843.8 136v48 M852.0 136v48 M860.2 147v26 M868.4 141v38 M876.6 111v98 M884.8 95v130 M893.0 86v148 M901.2 61v198 M909.4 62v196 M917.6 101v118 M925.8 108v104 M934.0 88v144 M942.2 94v132 M950.4 101v118 M958.6 89v142 M966.8 101v118 M975.0 133v54 M983.2 139v42 M991.4 133v54 M999.6 136v48 M1007.8 135v50 M1016.0 122v76 M1024.2 118v84 M1032.4 128v64 M1040.6 130v60 M1048.8 125v70 M1057.0 134v52 M1065.2 130v60 M1073.4 98v124 M1081.6 88v144 M1089.8 106v108 M1098.0 109v102 M1106.2 112v96 M1114.4 131v58 M1122.6 135v50 M1130.8 127v66 M1139.0 131v58 M1147.2 143v34 M1155.4 147v26 M1163.6 152v16 M1171.8 157v6 M1180.0 158v4 M1188.2 156v8 M1196.4 156v8 M1204.6 156v8 M1212.8 155v10 M1221.0 155v10 M1229.2 157v6 M1237.4 158v4 M1245.6 157v6" stroke="url(#tint)" stroke-width="4.5" stroke-linecap="round"/>
+    <path d="M963 42v231" stroke="#ffb684" stroke-width="2"/>
+    <path d="M954 34h18v14l-9 10-9-10z" fill="#ffb684"/>
+    <circle cx="963" cy="272" r="4" fill="#ffb684"/>
+    <g transform="translate(72 105)">
+      <rect width="80" height="80" rx="22" fill="#97efb5"/>
+      <path d="M17 19 42 40 17 61zm25 0 25 21-25 21z" fill="#102b29"/>
+    </g>
+    <g font-family="Helvetica Neue, Helvetica, Arial, sans-serif">
+      <text x="173" y="174" font-size="95" font-weight="700" letter-spacing="-6" fill="#f5fff7">smear</text>
+      <text x="76" y="233" font-size="27" font-weight="400" letter-spacing="-.5" fill="#c8ded7">Audio and video tools in Blood</text>
+    </g>
+  </g>
+</svg>

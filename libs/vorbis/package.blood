@@ -1,0 +1,13 @@
+/// Vorbis sound: reading Ogg, WebM and Matroska files into WAV files.
+Package {
+    name: "vorbis"
+    version: "0.1.0"
+    entry: "vorbis.main"
+    deps: [
+        Dep { name: "aac", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "opus", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "resample", caps: [.Fs, .Stdio, .Env] },
+    ]
+}

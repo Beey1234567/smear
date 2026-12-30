@@ -1,0 +1,327 @@
+/// Where the frames are in a file.
+namespace dts
+
+/// One frame. Its bytes are at `at` in the file, behind [[Source.front]]. `stored` is their number, or zero for a packet that holds no
+/// frame, which then stands for as much silence.
+///
+/// `sub` bytes behind it, from the next multiple of four on, are an extension substream. A frame can also be a substream alone.
+@derive(Copy)
+pub struct Frame { pub at: u64, pub stored: u32, pub sub: u32 = 0, pub steps: u16, pub packing: Packing }
+
+@inline
+pub fn Frame.sub_at(f: Frame) -> u64 { f.at + (f.stored.to_u64() + 3) / 4 * 4 }
+
+/// The end of the frame in the file.
+@inline
+pub fn Frame.end(f: Frame) -> u64 { if f.sub > 0 { f.sub_at() + f.sub.to_u64() } else { f.at + f.stored.to_u64() } }
+
+pub struct Source {
+    pub kind: str
+    /// The first frame that can be decoded; the others must fit to it.
+    pub head: Head
+    pub frames: Vec<Frame>
+    /// Time steps of 32 samples in all frames.
+    pub steps: u64 = 0
+    /// Bytes between frames.
+    pub junk: u64 = 0
+    /// What is decoded, its rate, samples in a time step, and the loudspeakers of WAVE_FORMAT_EXTENSIBLE with the coded channel for each,
+    /// the lowest bit first. The LFE channel of the core has number 5, further channels follow from 6 on.
+    pub layer: Layer = .Core
+    pub more: u64 = 0
+    pub rate: u64 = 0
+    pub per: u64 = 32
+    pub mask: u32 = 0
+    pub plain: Vec<u64> = []
+    /// Extensions that were seen in the first frames, and why the best of them is not used.
+    pub seen: str = ""
+    pub left: str = ""
+    /// Bytes that belong in front of every frame, because the container took them off.
+    pub front: Vec<u8> = []
+    /// Samples to leave out at the start, and samples that are to be heard, if the file says so.
+    pub skip: u64 = 0
+    pub heard: Option<u64> = .None
+}
+
+/// Two days of the shortest frames; more is taken for damage.
+const MOST_FRAMES: u64 = 40_000_000
+const PIECE: u64 = 4194304
+
+/// Up to `len` bytes at `at`, behind what `into` has; fewer only at the end of the file.
+fn read_more(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let done: u64 = 0
+    while done < len {
+        let n = std.sys.Fs.read_at(fd, at + done, len - done, mut into)?
+        if n == 0 { break }
+        done += n
+    }
+}
+
+/// A part of the file in memory, for looking at a few bytes here and there.
+struct Look {
+    size: u64
+    base: u64 = 0
+    window: std.bytes.Bytes
+    /// Bytes of headers whose check word was wrong.
+    vain: u64 = 0
+}
+
+/// Makes sure that `len` bytes at `at` are in the window.
+fn Look.load(mut w: Look, fd: std.os.Fd, at: u64, len: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if at > w.size || len > w.size - at { return false }
+    if at >= w.base && at + len <= w.base + w.window.len() { return true }
+    w.window.clear()
+    w.base = at
+    read_more(fd, at, std.num.min(std.num.max(len, PIECE), w.size - at), mut w.window)?
+    w.window.len() >= len
+}
+
+fn Look.head(mut w: Look, fd: std.os.Fd, at: u64) -> Option<Head> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !w.load(fd, at, LOOK)? { return .None }
+    find_head(w.window.view_of(), at - w.base)
+}
+
+/// [[LOOK]] bytes at `at`, or none. The window stays where it is: many false beginnings, each of which names another place for the next
+/// frame, must not make it move back and forth.
+fn Look.few(w: Look, fd: std.os.Fd, at: u64) -> [u8; 20] needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: [u8; 20] = [0; 20]
+    if at > w.size || LOOK > w.size - at { return out }
+    if at >= w.base && at + LOOK <= w.base + w.window.len() {
+        for i in 0..LOOK { out[i] = w.window.view_of()[at - w.base + i] }
+        return out
+    }
+    let b = std.bytes.Bytes.with_capacity(LOOK)
+    read_more(fd, at, LOOK, mut b)?
+    if b.len() == LOOK { for i in 0..LOOK { out[i] = b.view_of()[i] } }
+    out
+}
+
+/// Bytes of the extension substream that begins at `at`, or zero.
+fn Look.sub(w: Look, fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let few = w.few(fd, at)?
+    let .Some((_, size)) = sub_size(few, 0) else { return 0 }
+    if size > w.size - at { 0 } else { size }
+}
+
+/// The first asset of the substream at `at`, which has `size` bytes, or `.None` if it is damaged or cannot be decoded.
+fn Look.asset(mut w: Look, fd: std.os.Fd, at: u64) -> Option<Asset> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !w.load(fd, at, LOOK)? { return .None }
+    let .Some((head, size)) = sub_size(w.window.view_of(), at - w.base) else { return .None }
+    // A file can consist of nothing but false headers; at some point they are no longer worth a look.
+    if w.vain > PIECE + w.size { return .None }
+    if size > w.size - at || !w.load(fd, at, head)? { return .None }
+    let b = std.bytes.Bytes.with_capacity(head + SLACK)
+    b.push_bytes(w.window.view_of()[at - w.base..at - w.base + head])
+    b.resize(head + SLACK, 0)
+    let a = (try read_asset(b.view_of(), size)).ok()
+    if a is .None { w.vain += head }
+    a
+}
+
+/// A substream that is coded without a core, as a frame.
+fn Look.alone(mut w: Look, fd: std.os.Fd, at: u64) -> Option<Frame> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(a) = w.asset(fd, at)? else { return .None }
+    if a.coded_with_core || a.parts != PART_XLL || a.samples == 0 || a.samples % 32 != 0 || a.samples > LL_SAMPLES { return .None }
+    .Some(Frame { at, stored: 0, sub: a.size.to_u32(), steps: (a.samples / 32).to_u16(), packing: .Big16 })
+}
+
+/// A source of frames that are lossless and have no core. It has no core header, so the head is made up.
+fn Look.lossless_source(mut w: Look, fd: std.os.Fd, f: Frame) -> Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rate = if w.asset(fd, f.at)? is .Some(a) { a.rate } else { 48000 }
+    let h = Head {
+        packing: .Big16, size: 96, stored: 96, steps: 8, mode: 0, channels: 1, rate, rate_code: 0, ranges: false, time: false, more: false, extension: 0, extended: false,
+        checks: false, low: 0, history: false, crc: false, perfect: false, front_sum: false, back_sum: false, depth: 24, surround: false, at: 0,
+    }
+    Source { kind: "raw", head: h, frames: [], layer: .Lossless, rate }
+}
+
+/// Zeros that can fill the space behind a frame, as on DTS CDs.
+const FILL: u64 = 16384
+
+/// Whether a frame is certain to begin at `at`: where it ends the next one begins, at once or behind zeros, or the file ends.
+fn Look.certain(mut w: Look, fd: std.os.Fd, f: Frame) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let next = f.end()
+    if next == w.size { return true }
+    let few = w.few(fd, next)?
+    if packing_at(few, 0) is .Some(p) { return p == f.packing }
+    if std.bytes.load_u32_le(few, 0) != 0 || w.vain > PIECE + w.size { return false }
+    let b = std.bytes.Bytes.new()
+    read_more(fd, next, std.num.min(FILL + LOOK, w.size - next), mut b)?
+    let i: u64 = 0
+    while i < b.len() && b.view_of()[i] == 0 { i += 1 }
+    if next + i == w.size { return true }
+    if i + LOOK <= b.len() && packing_at(b.view_of(), i) is .Some(p) && p == f.packing { return true }
+    w.vain += b.len()
+    false
+}
+
+/// The next place from `at` on where the bytes of a sync word stand, or the end of the file.
+fn Look.search(mut w: Look, fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = at
+    while w.load(fd, p, LOOK)? {
+        let b = w.window.view_of()
+        let i = p - w.base
+        let end = b.len() - LOOK + 1
+        while i < end {
+            let c = b[i]
+            if (c == 0x7F || c == 0xFE || c == 0x1F || c == 0xFF) && packing_at(b, i) is .Some(_) { return w.base + i }
+            if c == 0x64 && sub_size(b, i) is .Some(_) { return w.base + i }
+            i += 1
+        }
+        p = w.base + i
+    }
+    w.size
+}
+
+fn Source.add(mut s: Source, f: Frame) fails { Bad } {
+    if s.frames.len() >= MOST_FRAMES { fail Bad { why: "more than $MOST_FRAMES frames" } }
+    s.frames.push(f)
+    s.steps += f.steps.to_u64()
+}
+
+/// Whether a frame has the same channels and rate as the first one.
+pub fn Source.fits(s: Source, h: Head) -> bool { h.rate == s.head.rate && h.mode == s.head.mode && (h.low > 0) == (s.head.low > 0) }
+
+/// Finds the frames of a raw stream. What stands between them, or in front, is passed over.
+pub fn read_raw(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let w = Look { size: std.sys.Fs.size(fd)?, window: std.bytes.Bytes.new() }
+    let found: Vec<Source> = []
+    let at: u64 = 0
+    let junk: u64 = 0
+    // In step: the last frame ended here.
+    let running = false
+    while at + LOOK <= w.size {
+        if w.head(fd, at)? is .Some(h) {
+            if h.stored <= w.size - at {
+                let f = Frame { at, stored: h.stored.to_u32(), steps: h.steps.to_u16(), packing: h.packing }
+                if h.packing == .Big16 { f.sub = w.sub(fd, f.sub_at())?.to_u32() }
+                if running || w.certain(fd, f)? {
+                    if found.is_empty() { found.push(Source { kind: "raw", head: h, frames: [] }) }
+                    found[0].add(f)?
+                    at = f.end()
+                    running = true
+                    continue
+                }
+            }
+        }
+        // A substream without a core. Behind a core it belongs to the frame before, so here it stands alone.
+        if w.alone(fd, at)? is .Some(f) {
+            if found.is_empty() { found.push(w.lossless_source(fd, f)?) }
+            if found[0].layer == .Lossless { found[0].add(f)? } else { junk += f.end() - at }
+            at = f.end()
+            running = true
+            continue
+        }
+        running = false
+        let next = w.search(fd, at + 1)?
+        junk += next - at
+        at = next
+    }
+    if found.is_empty() { fail Bad { why: "no DTS frames in this file" } }
+    let s = found.pop() catch { _ => fail Bad { why: "no DTS frames in this file" } }
+    s.junk = junk + (w.size - at)
+    s
+}
+
+/// Adds the frame of a packet with `len` bytes at `at`.
+fn add_packet(mut found: Vec<Source>, kind: str, front: [u8], mut w: Look, fd: std.os.Fd, at: u64, len: u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let head: Option<Head> = .None
+    if front.len() + len >= LOOK && w.load(fd, at, LOOK - std.num.min(front.len(), LOOK))? {
+        let b = std.bytes.Bytes.with_capacity(64)
+        b.push_bytes(front)
+        b.push_bytes(w.window.view_of()[at - w.base..at - w.base + LOOK - std.num.min(front.len(), LOOK)])
+        head = find_head(b.view_of(), 0)
+    }
+    if head is .Some(h) && h.stored <= front.len() + len {
+        if found.is_empty() { found.push(Source { kind: kind.clone(), head: h, frames: [], front: front.to_vec() }) }
+        let f = Frame { at, stored: h.stored.to_u32(), steps: h.steps.to_u16(), packing: h.packing }
+        if front.is_empty() && h.packing == .Big16 && f.sub_at() < at + len {
+            let sub = w.sub(fd, f.sub_at())?
+            if sub <= at + len - f.sub_at() { f.sub = sub.to_u32() }
+        }
+        found[0].add(f)?
+        return
+    }
+    if front.is_empty() && w.alone(fd, at)? is .Some(f) && f.end() <= at + len {
+        if found.is_empty() {
+            found.push(w.lossless_source(fd, f)?)
+            found[0].kind = kind.clone()
+        }
+        if found[0].layer == .Lossless {
+            found[0].add(f)?
+            return
+        }
+    }
+    // What comes before the first frame has no length.
+    if found.is_empty() { return }
+    let h = found[0].head
+    found[0].frames.push(Frame { at, stored: 0, steps: h.steps.to_u16(), packing: h.packing })
+    found[0].steps += h.steps
+}
+
+priv fn only(move found: Vec<Source>) -> Source fails { Bad } { found.pop() catch { _ => fail Bad { why: "no DTS frames in the DTS track" } } }
+
+/// The first DTS track of a Matroska file, with the reader of the package `mkv`.
+pub fn read_matroska(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let f = mkv.File.read(fd, .Dts) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let n: u64 = 0
+    while n < f.tracks.len() && !f.tracks[n].codec_id.starts_with("A_DTS") { n += 1 }
+    if n == f.tracks.len() { fail Bad { why: "no DTS track in this file" } }
+    let k = f.tracks[n]
+    if k.closed != "" { fail Bad { why: "the DTS track cannot be read: ${k.closed}" } }
+    let front = f.head.view_of()[k.front.at..k.front.at + k.front.len]
+    if front.len() > 1024 { fail Bad { why: "the file keeps ${front.len()} bytes of every packet apart" } }
+    let w = Look { size: std.sys.Fs.size(fd)?, window: std.bytes.Bytes.new() }
+    let found: Vec<Source> = []
+    for p in k.packets { add_packet(mut found, "matroska", front, mut w, fd, p.pos, p.size.to_u64())? }
+    let s = only(move found)?
+    s.junk = f.damaged
+    s
+}
+
+/// The first DTS track of an MP4 or MOV file, with the reader of the package `mp4`. An edit list with one part is followed.
+pub fn read_movie(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let m = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let n: u64 = 0
+    while n < m.tracks.len() && !is_dts(m.tracks[n]) { n += 1 }
+    if n == m.tracks.len() { fail Bad { why: "no DTS track in this file" } }
+    let w = Look { size: std.sys.Fs.size(fd)?, window: std.bytes.Bytes.new() }
+    let found: Vec<Source> = []
+    let walk = mp4.Samples.new(n)
+    loop {
+        let next = walk.next(m) catch { mp4.Bad { why } => fail Bad { why } }
+        let .Some(p) = next else { break }
+        add_packet(mut found, "mp4", b"", mut w, fd, p.pos, p.size)?
+    }
+    let s = only(move found)?
+    let plan = mp4.plan(m, n) catch { mp4.Bad { why } => fail Bad { why } }
+    let scale = m.tracks[n].timescale
+    if plan.parts.len() == 1 && scale > 0 {
+        let from = std.num.clamp(plan.parts[0].from, 0, LATEST).to_u64()
+        let to = std.num.clamp(plan.parts[0].to, 0, LATEST).to_u64()
+        let rate = s.head.rate
+        s.skip = in_rate(from, rate, scale)
+        if to > from { s.heard = .Some(in_rate(to - from, rate, scale)) }
+        // Edit lists count in units that do not fit to samples. An end that is missed by less than a frame is the end.
+        let all = s.steps * 32
+        if s.heard is .Some(n) && s.skip + n < all && s.skip + n + s.head.steps * 32 > all { s.heard = .None }
+    }
+    s
+}
+
+/// The highest time that is taken from an edit list; more is as good as none.
+const LATEST: i64 = 10_000_000_000_000
+
+/// `x` counts in `scale`; `x` is at most [[LATEST]], a rate below 2^16 and a scale below 2^32, so nothing gets above 2^60.
+priv fn in_rate(x: u64, rate: u64, scale: u64) -> u64 { x / scale * rate + (x % scale * rate + scale / 2) / scale }
+
+priv fn is_dts(t: mp4.Track) -> bool {
+    if t.codec == "dts" { return true }
+    for name in ["dtsc", "dtsh", "dtsl", "DTS "] { if t.format == mp4.tag(name) { return true } }
+    false
+}

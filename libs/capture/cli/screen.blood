@@ -1,0 +1,375 @@
+/// The screen: a picture is taken whenever something was drawn or the pointer moved, at most as often as was asked for. As long as nothing
+/// happens nothing is copied and nothing is encoded, but for one picture a second that keeps the file going.
+namespace capture.cli
+
+pub struct View { pub x: u64, pub y: u64, pub width: u64, pub height: u64 }
+
+/// Pictures that are shared with the server at the same time: while one is being converted, the next can already be taken.
+priv const SHARED: u64 = 3
+
+pub linear struct Screen {
+    pub server: Server
+    priv shared: Vec<capture.border.Shared>
+    priv part: View
+    priv mixer: capture.Mixer
+    /// The names of the shared memories, the watch over what is drawn, and the codes of the extensions.
+    priv segments: Vec<u64>
+    priv watch: u64
+    priv shm: capture.Extension
+    priv fixes: Option<capture.Extension>
+    priv damages: Option<capture.Extension>
+    priv pointer: capture.Pointer
+}
+
+/// Gets ready to record a part of a screen. `every` takes a picture each time, also if the server says that nothing was drawn.
+pub fn Screen.open(name: str, wish: Option<(u64, u64)>, at: (u64, u64), pointer: bool, every: bool) -> Screen needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Poll, std.sys.Clock, capture.border.Kernel } fails { capture.Bad } {
+    let server = Server.open(name)?
+    let ready = try prepare(mut server, wish, at, pointer, every)
+    match move ready {
+        .Ok(Ready { shared, part, segments, watch, shm, fixes, damages }) => {
+            // The same rule as the encoder has when nothing is said.
+            let mixer = capture.Mixer.of(is_hd(part.width, part.height))
+            Screen { server: move server, shared: move shared, part: move part, mixer, segments: move segments, watch, shm, fixes, damages, pointer: capture.Pointer {} }
+        }
+        .Err(capture.Bad { why }) => {
+            server.close()
+            fail capture.Bad { why: why.clone() }
+        }
+    }
+}
+
+/// Which colours players assume when a file does not say it.
+pub fn is_hd(width: u64, height: u64) -> bool { width >= 1280 || height > 576 }
+
+pub fn Screen.view(s: Screen) -> View { View { x: s.part.x, y: s.part.y, width: s.part.width, height: s.part.height } }
+
+/// Whether the server says when something was drawn.
+pub fn Screen.is_told(s: Screen) -> bool { s.damages is .Some(_) }
+
+priv linear struct Ready {
+    shared: Vec<capture.border.Shared>
+    part: View
+    segments: Vec<u64>
+    watch: u64
+    shm: capture.Extension
+    fixes: Option<capture.Extension>
+    damages: Option<capture.Extension>
+}
+
+priv fn prepare(mut s: Server, wish: Option<(u64, u64)>, at: (u64, u64), pointer: bool, every: bool) -> Ready needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, capture.border.Kernel } fails { capture.Bad } {
+    let w = s.welcome
+    if !w.plain { fail capture.Bad { why: "the X server stores its pixels in another way than 32 bits for blue, green and red, which is not supported" } }
+    if at.0 >= w.width || at.1 >= w.height { fail capture.Bad { why: "the place ${at.0},${at.1} is outside of the screen, which has ${w.width}x${w.height} pixels" } }
+    // 4:2:0 needs even sizes; a screen with an odd one loses its last row or column.
+    let part = if wish is .Some((a, b)) { View { x: at.0, y: at.1, width: a, height: b } } else { View { x: at.0, y: at.1, width: (w.width - at.0) / 2 * 2, height: (w.height - at.1) / 2 * 2 } }
+    if part.width < 16 || part.height < 16 || part.width % 2 != 0 || part.height % 2 != 0 { fail capture.Bad { why: "the size is ${part.width}x${part.height}, but must be even and at least 16x16" } }
+    if part.width > w.width - at.0 || part.height > w.height - at.1 { fail capture.Bad { why: "${part.width}x${part.height} from ${at.0},${at.1} on is more than the screen has, which is ${w.width}x${w.height}" } }
+    let .Some(shm) = s.extension("MIT-SHM")? else { fail capture.Bad { why: "the X server cannot share memory (MIT-SHM)" } }
+    let fixes = s.extension("XFIXES")?
+    let damages: Option<capture.Extension> = if every { .None } else { s.extension("DAMAGE")? }
+    if fixes is .Some(x) {
+        // The versions that this program knows; the server wants to hear them first.
+        capture.request(mut s.out, x.code, 0, [2, 0])
+        let _ = s.ask(1, 0)?
+    } else { damages = .None }
+    if !pointer { fixes = .None }
+    let watch = s.id()
+    let shared: Vec<capture.border.Shared> = Vec.new_linear()
+    let segments: Vec<u64> = []
+    let r = try share(mut s, shm, part.width * part.height * 4, mut shared, mut segments)
+    if r is .Ok(_) { r = try s.attach(damages, watch) }
+    if r is .Err(capture.Bad { why }) {
+        shared.drain_with { move x => x.close() }
+        fail capture.Bad { why: why.clone() }
+    }
+    Ready { shared: move shared, part: move part, segments: move segments, watch, shm, fixes, damages }
+}
+
+/// Makes the shared memories and has the server attach them.
+priv fn share(mut s: Server, shm: capture.Extension, size: u64, mut shared: Vec<capture.border.Shared>, mut segments: Vec<u64>) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, capture.border.Kernel } fails { capture.Bad } {
+    for i in 0..SHARED {
+        shared.push_linear(capture.border.Shared.new(size)?)
+        let id = s.id()
+        segments.push(id)
+        // Attach, and something that has an answer, because an error for the first comes before it.
+        capture.request(mut s.out, shm.code, 1, [id, shared[i].id(), 0])
+        capture.request(mut s.out, shm.code, 0, [])
+        let r = try s.ask(2, 0)
+        // From now on the memory goes away with the last program that uses it.
+        shared[i].forget()
+        let _ = r?
+    }
+}
+
+priv fn Server.attach(mut s: Server, damages: Option<capture.Extension>, watch: u64) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    if damages is .Some(d) {
+        capture.request(mut s.out, d.code, 0, [1, 1])
+        let _ = s.ask(1, 0)?
+        s.damage = d.event
+        // The whole screen; an event when something is drawn for the first time since the last picture.
+        let root = s.welcome.root
+        capture.request(mut s.out, d.code, 1, [watch, root, 3])
+        s.send(1)?
+    }
+    s.since = s.count()
+    s.drawn = true
+}
+
+pub fn Screen.close(move s: Screen) needs { std.sys.Fs, std.sys.Poll, capture.border.Kernel } {
+    let Screen { server, shared, .. } = move s
+    server.close()
+    shared.drain_with { move x => x.close() }
+}
+
+/// Has the server copy the screen into one of the shared memories, and asks for the pointer in the same breath.
+priv fn Screen.grab(mut s: Screen, place: u64, studio: capture.Studio, over: std.sync.Atomic<u64>) -> Got needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let count: u64 = 1
+    if s.damages is .Some(d) {
+        capture.request(mut s.server.out, d.code, 3, [s.watch, 0, 0])
+        count += 1
+    }
+    let root = s.server.welcome.root
+    capture.request(mut s.server.out, s.shm.code, 4, [root, capture.both(s.part.x, s.part.y), capture.both(s.part.width, s.part.height), 0xFFFF_FFFF, 2, s.segments[place], 0])
+    let number = s.server.count() + count
+    if s.fixes is .Some(x) {
+        capture.request(mut s.server.out, x.code, 4, [])
+        count += 1
+    }
+    s.server.since = s.server.count() + 1
+    s.server.drawn = false
+    s.server.whole = false
+    s.server.send(count)?
+    match s.server.reply(number, studio, over)? {
+        .Answer(_) => {}
+        .Refused(_) => return if s.is_there(studio, over)? { .Later } else { .Over }
+        .Over => return .Over
+    }
+    if s.fixes is .Some(_) {
+        match s.server.reply(number + 1, studio, over)? {
+            .Answer(d) => s.pointer = pointer_of(d),
+            // A screen without a mouse has no pointer.
+            .Refused(_) => s.pointer = capture.Pointer {},
+            .Over => return .Over
+        }
+    }
+    .Taken
+}
+
+/// What asking for a picture gave.
+@derive(Copy, Eq)
+priv enum Got { Taken, Later, Over }
+
+/// A pointer that makes no sense is none.
+priv fn pointer_of(d: [u8]) -> capture.Pointer { capture.Pointer.read(d) catch { capture.Bad { .. } => capture.Pointer {} } }
+
+/// After a refusal: whether the part that is recorded is still on the screen. If not, the recording has to end. False if it is over already.
+priv fn Screen.is_there(mut s: Screen, studio: capture.Studio, over: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    // GetGeometry of the root window.
+    let root = s.server.welcome.root
+    capture.request(mut s.server.out, 14, 0, [root])
+    s.server.send(1)?
+    let number = s.server.count()
+    match s.server.reply(number, studio, over)? {
+        .Answer(d) => {
+            let (w, h) = capture.size_of(d)?
+            if s.part.x + s.part.width > w || s.part.y + s.part.height > h {
+                fail capture.Bad { why: "the screen has become ${w}x$h, and the part that was recorded is no longer on it" }
+            }
+            true
+        }
+        .Refused(_) => true
+        .Over => false
+    }
+}
+
+/// Asks where the pointer is. True if it moved or changed.
+priv fn Screen.look(mut s: Screen, studio: capture.Studio, over: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { capture.Bad } {
+    let .Some(x) = s.fixes else { return false }
+    capture.request(mut s.server.out, x.code, 4, [])
+    s.server.send(1)?
+    let number = s.server.count()
+    let p = match s.server.reply(number, studio, over)? {
+        .Answer(d) => pointer_of(d)
+        .Refused(_) => capture.Pointer {}
+        .Over => return false
+    }
+    let same = p.x == s.pointer.x && p.y == s.pointer.y && p.serial == s.pointer.serial
+    s.pointer = move p
+    !same
+}
+
+/// A picture that was taken and has to be converted.
+priv struct Taken { frame: u64, place: u64, pointer: capture.Pointer, samples: Vec<u8> }
+
+/// What the thread that converts works with.
+priv struct Desk {
+    part: View
+    mixer: capture.Mixer
+    todo: std.sync.Channel<Taken>
+    /// The shared memories that can be used again.
+    free: std.sync.Channel<u64>
+}
+
+/// Converts pictures until no more come.
+priv fn Desk.work(d: Desk, shared: [capture.border.Shared], studio: capture.Studio) needs { capture.border.Kernel } {
+    // Two rows as they are on the screen.
+    let rows: Vec<u8> = Vec.zeroed_u8(d.part.width * 8)
+    while (try d.todo.recv()).ok() is .Some(t) {
+        let Taken { frame, place, pointer, samples } = move t
+        d.paint(shared[place], pointer, mut rows, mut samples)
+        let _ = d.free.send(place)
+        studio.send(.Picture { frame, samples: move samples })
+    }
+}
+
+/// Converts what is in a shared memory, with the pointer on top.
+priv fn Desk.paint(d: Desk, shared: capture.border.Shared, pointer: capture.Pointer, mut rows: Vec<u8>, mut out: [u8]) needs { capture.border.Kernel } {
+    let (w, h) = (d.part.width, d.part.height)
+    let line = w * 4
+    let (px, py) = (pointer.x - d.part.x.to_i64(), pointer.y - d.part.y.to_i64())
+    for k in 0..h / 2 {
+        let y = 2 * k
+        // Two rows are taken at a time, so that they stay in the first cache.
+        let _ = shared.read(y * line, mut rows)
+        if y.to_i64() + 2 > py && y.to_i64() < py + pointer.height.to_i64() && px < w.to_i64() {
+            pointer.draw(y.to_i64() + d.part.y.to_i64(), d.part.x.to_i64(), mut rows.slice_mut(0, line))
+            pointer.draw(y.to_i64() + 1 + d.part.y.to_i64(), d.part.x.to_i64(), mut rows.slice_mut(line, 2 * line))
+        }
+        d.mixer.rows(rows.view_of()[0..line], rows.view_of()[line..2 * line], w, mut out, capture.Place.of(w, h, y))
+    }
+}
+
+/// So long after the first sign of drawing a picture is taken, because programs draw in several steps. When most of the screen was drawn at
+/// once, as by a player or a compositor, it is taken immediately.
+priv const SETTLE: u64 = 1_500_000
+/// A picture comes at least this often, also if nothing happens.
+priv const BEAT: u64 = 1_000_000_000
+
+/// A server that refuses every picture for so long, and so many of them, will not give one any more.
+priv const REFUSED: u64 = 10_000_000_000
+priv const REFUSALS: u64 = 20
+
+/// What a recording thread has to tell at the end.
+pub struct Seen {
+    /// Frames up to and with the last picture.
+    pub frames: u64 = 0
+    /// How often no picture could be taken because too many were waiting.
+    pub busy: u64 = 0
+    /// Pictures that the camera lost, or that were damaged.
+    pub lost: u64 = 0
+    /// How long the X server took for an answer at most, or the camera for a picture, in ns.
+    pub silent: u64 = 0
+    /// What did not work, but was no reason to end.
+    pub note: str = ""
+    pub why: str = ""
+}
+
+/// Takes pictures until `over`, which can still change.
+pub fn Screen.watch(mut s: Screen, studio: capture.Studio, rate: u64, per: u64, start: u64, over: std.sync.Atomic<u64>) -> Seen needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, capture.border.Kernel } {
+    let seen = Seen {}
+    let desk = Desk { part: s.view(), mixer: s.mixer, todo: std.sync.Channel.unbounded(), free: std.sync.Channel.unbounded() }
+    for i in 0..SHARED { let _ = desk.free.send(i) }
+    // The memories change hands for this time: only the thread that converts reads them. The lock is there because a task cannot be lent them
+    // directly, and nobody else ever waits for it.
+    let shared = std.sync.Mutex.new(std.mem.replace(mut s.shared, Vec.new_linear()))
+    let r = scope {
+        let painter = fork { shared.with { mut x => desk.work(x, studio) } }
+        s.server.strict = false
+        let r = try s.watching(studio, desk, rate, per, start, over, mut seen)
+        seen.silent = s.server.silent
+        desk.todo.close()
+        std.tasks.Task.join_ok(move painter)
+        r
+    }
+    let none = std.mem.replace(mut s.shared, std.sync.Mutex.into_inner(move shared))
+    none.drain_with { move x => x.close() }
+    let Desk { todo, free, .. } = move desk
+    todo.close_drain { move _t => {} }
+    free.close_drain { move _x => {} }
+    if r is .Err(capture.Bad { why }) { seen.why = why.clone() }
+    seen
+}
+
+priv fn Screen.watching(mut s: Screen, studio: capture.Studio, desk: Desk, rate: u64, per: u64, start: u64, over: std.sync.Atomic<u64>, mut seen: Seen) needs { std.sys.Fs, std.sys.Poll, std.sys.Clock, capture.border.Kernel } fails { capture.Bad } {
+    let pace = capture.Pace { rate, per, start }
+    let size = s.part.width * s.part.height * 3 / 2
+    let period = per * 1_000_000_000 / rate
+    // The next time at which the pointer is looked for; when something was drawn, and when the last picture was taken.
+    let tick: u64 = 0
+    let drawn_at = start
+    let last: u64 = 0
+    let moved = false
+    let blocked: u64 = 0
+    // How often in a row the server has refused a picture, and since when.
+    let refusals: u64 = 0
+    let refused: u64 = 0
+    while !studio.stop.load(.Acquire) {
+        let now = std.sys.Clock.now()
+        let end = over.load(.Acquire)
+        if now >= end { break }
+        if s.damages is .None && now >= pace.time_of(tick) { s.server.drawn = true }
+        if s.server.drawn && drawn_at == 0 { drawn_at = now }
+        if now >= pace.time_of(tick) {
+            if !s.server.drawn && s.look(studio, over)? { moved = true }
+            tick = pace.frame_at(now) + 1
+        }
+        let beat = now >= last + BEAT
+        let wake = std.num.min(std.num.min(pace.time_of(tick), last + BEAT), end)
+        if s.server.drawn || moved || beat {
+            let ready = std.num.max(std.num.max(if s.server.drawn && !s.server.whole && s.damages is .Some(_) { drawn_at + SETTLE } else { 0 }, pace.open()), blocked)
+            if now >= ready {
+                // With an end that is known, the last frame is the one before it.
+                if end != std.u64.MAX && pace.next > pace.frame_at(end - 1) {
+                    if s.server.wait(std.num.min(end, now + 10_000_000))? { s.server.listen()? }
+                    continue
+                }
+                // If all memories are still being read, one is free in a moment.
+                let .Ok(place) = desk.free.recv_timeout(2_000_000) else { continue }
+                if studio.room_for(size) is .Some(v) {
+                    let .Some(frame) = pace.take(now) else {
+                        // Too early for one more picture. That can never be a reason to end: it has to wait.
+                        let _ = desk.free.send(place)
+                        studio.skip()
+                        blocked = std.num.min(pace.open(), now + period)
+                        continue
+                    }
+                    // Something can be drawn while this is under way: then there will be another picture.
+                    drawn_at = 0
+                    match s.grab(place, studio, over)? {
+                        .Taken => {
+                            refusals = 0
+                            let _ = desk.todo.send(Taken { frame, place, pointer: s.pointer.clone(), samples: move v })
+                            seen.frames = frame + 1
+                            last = now
+                            moved = false
+                        }
+                        .Later => {
+                            // The server had no picture to give this time.
+                            let _ = desk.free.send(place)
+                            studio.skip()
+                            if refusals == 0 { refused = now }
+                            refusals += 1
+                            // Both, because time also passes while this program is stopped.
+                            if refusals > REFUSALS && now.saturating_sub(refused) > REFUSED { fail capture.Bad { why: "the X server has refused every picture for ${REFUSED / 1_000_000_000} seconds" } }
+                            seen.note = "the X server refused some pictures"
+                            s.server.drawn = true
+                            blocked = now + period
+                        }
+                        .Over => {
+                            let _ = desk.free.send(place)
+                            studio.skip()
+                            break
+                        }
+                    }
+                } else {
+                    let _ = desk.free.send(place)
+                    seen.busy += 1
+                    blocked = now + period
+                }
+                continue
+            }
+            wake = std.num.min(wake, ready)
+        }
+        if s.server.wait(wake)? { s.server.listen()? }
+    }
+}

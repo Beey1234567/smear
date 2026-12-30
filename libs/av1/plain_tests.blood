@@ -1,0 +1,1504 @@
+/// The formulas of the specification written down one sample at a time, to check the fast versions against.
+///
+/// The functions that begin with `plain_` are the first version of this decoder, which gave the right pictures for all public test streams.
+namespace av1
+
+/// Grain as the plain version keeps it.
+priv struct PlainNoise { y: Vec<i16>, cb: Vec<i16>, cr: Vec<i16>, scale: [[u8; 257]; 3] }
+
+/// predict_intra (7.11.2.1).
+@overflow(wrap)
+priv fn Worker.plain_predict_intra(mut w: Worker, a: Ask) {
+    let (wide, high) = (1u64 << a.wide_log, 1u64 << a.high_log)
+    let c = a.c
+    let line = w.line[c]
+    let at = w.place(c, a.x, a.y)
+    let n = wide + high
+    let base = 1i16 << (w.depth - 1).to_i16()
+    // The row above, before it was filtered.
+    if a.has_up {
+        let last = std.num.min(w.wide4[c] * 4, a.x + if a.has_up_right { 2 * wide } else { wide }) - a.x
+        let count = std.num.min(last, n)
+        if a.y == w.base[c] {
+            let from = PAD + a.x
+            let _ = std.slice.copy_from(mut w.edges.up.slice_mut(E0, E0 + count), w.above[c].view_of()[from..from + count])
+            w.edges.up[E0 - 1] = w.above[c][from - 1]
+        } else {
+            let from = at - line
+            let _ = std.slice.copy_from(mut w.edges.up.slice_mut(E0, E0 + count), w.image[c].view_of()[from..from + count])
+            w.edges.up[E0 - 1] = w.image[c][from - 1]
+        }
+        let v = w.edges.up[E0 + count - 1]
+        for i in count..n { w.edges.up[E0 + i] = v }
+        if !a.has_left { w.edges.up[E0 - 1] = w.edges.up[E0] }
+    } else {
+        let v = if a.has_left { w.image[c][at - 1] } else { base - 1 }
+        for i in 0..n { w.edges.up[E0 + i] = v }
+        w.edges.up[E0 - 1] = if a.has_left { v } else { base }
+    }
+    if a.has_left {
+        let last = std.num.min(w.high4[c] * 4, a.y + if a.has_down_left { 2 * high } else { high }) - a.y
+        let count = std.num.min(last, n)
+        for i in 0..count { w.edges.side[E0 + i] = w.image[c][at - 1 + i * line] }
+        let v = w.edges.side[E0 + count - 1]
+        for i in count..n { w.edges.side[E0 + i] = v }
+    } else {
+        let v = if a.has_up { w.edges.up[E0] } else { base + 1 }
+        for i in 0..n { w.edges.side[E0 + i] = v }
+    }
+    w.edges.side[E0 - 1] = w.edges.up[E0 - 1]
+
+    if a.filter != NO_FILTER {
+        w.plain_predict_filtered(at, line, wide, high, a.filter.to_u64())
+    } else if a.mode >= VERTICAL && a.mode <= LEAN_67 {
+        w.plain_predict_direction(a, at, line, wide, high)
+    } else if a.mode >= SMOOTH_BOTH && a.mode <= SMOOTH_ACROSS {
+        w.plain_predict_smooth(c, at, line, wide, high, a.mode)
+    } else if a.mode == PAETH {
+        w.plain_predict_paeth(c, at, line, wide, high)
+    } else {
+        w.plain_predict_flat(a, at, line, wide, high)
+    }
+}
+
+/// The DC intra prediction process.
+@overflow(wrap)
+priv fn Worker.plain_predict_flat(mut w: Worker, a: Ask, at: u64, line: u64, wide: u64, high: u64) {
+    let sum: u64 = 0
+    if a.has_up { for i in 0..wide { sum += w.edges.up[E0 + i].to_u64() } }
+    if a.has_left { for i in 0..high { sum += w.edges.side[E0 + i].to_u64() } }
+    let v = if a.has_up && a.has_left {
+        (sum + ((wide + high) >> 1)) / (wide + high)
+    } else if a.has_up {
+        (sum + (wide >> 1)) >> a.wide_log
+    } else if a.has_left {
+        (sum + (high >> 1)) >> a.high_log
+    } else {
+        1u64 << (w.depth - 1)
+    }
+    let v = v.to_i16()
+    for y in 0..high { std.slice.fill(mut w.image[a.c].slice_mut(at + y * line, at + y * line + wide), v) }
+}
+
+/// The basic intra prediction process.
+@overflow(wrap)
+priv fn Worker.plain_predict_paeth(mut w: Worker, c: u64, at: u64, line: u64, wide: u64, high: u64) {
+    let corner = w.edges.up[E0 - 1].to_i32()
+    for y in 0..high {
+        let l = w.edges.side[E0 + y].to_i32()
+        for x in 0..wide {
+            let u = w.edges.up[E0 + x].to_i32()
+            let base = u + l - corner
+            let (by_l, by_u, by_c) = (abs_32(base - l), abs_32(base - u), abs_32(base - corner))
+            w.image[c][at + y * line + x] = (if by_l <= by_u && by_l <= by_c { l } else if by_u <= by_c { u } else { corner }).to_i16()
+        }
+    }
+}
+
+/// The smooth intra prediction process.
+@overflow(wrap)
+priv fn Worker.plain_predict_smooth(mut w: Worker, c: u64, at: u64, line: u64, wide: u64, high: u64, mode: u8) {
+    let right = w.edges.up[E0 + wide - 1].to_i32()
+    let bottom = w.edges.side[E0 + high - 1].to_i32()
+    for y in 0..high {
+        let l = w.edges.side[E0 + y].to_i32()
+        let b = SMOOTH[high + y].to_i32()
+        for x in 0..wide {
+            let u = w.edges.up[E0 + x].to_i32()
+            let a = SMOOTH[wide + x].to_i32()
+            let down = b * u + (256 - b) * bottom
+            let across = a * l + (256 - a) * right
+            w.image[c][at + y * line + x] = (if mode == SMOOTH_BOTH { (down + across + 256) >> 9 } else if mode == SMOOTH_DOWN { (down + 128) >> 8 } else { (across + 128) >> 8 }).to_i16()
+        }
+    }
+}
+
+/// The recursive intra prediction process: luma only, in pieces of 4 x 2 samples.
+@overflow(wrap)
+priv fn Worker.plain_predict_filtered(mut w: Worker, at: u64, line: u64, wide: u64, high: u64, mode: u64) {
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let y: u64 = 0
+    while y < high {
+        let x: u64 = 0
+        while x < wide {
+            let k = at + y * line + x
+            let p: [i32; 7] = [0; 7]
+            for i in 0..5u64 {
+                p[i] = (if y == 0 { w.edges.up[E0 + x + i - 1] } else if x == 0 && i == 0 { w.edges.side[E0 + y - 1] } else { w.image[0][k - line + i - 1] }).to_i32()
+            }
+            for i in 0..2u64 { p[5 + i] = (if x == 0 { w.edges.side[E0 + y + i] } else { w.image[0][k + i * line - 1] }).to_i32() }
+            for i in 0..8u64 {
+                let sum: i32 = 0
+                for j in 0..7u64 { sum += FILTER_PAIRS[mode * 64 + j / 2 * 16 + i * 2 + j % 2].to_i32() * p[j] }
+                let v = if sum >= 0 { (sum + 8) >> 4 } else { 0 - ((8 - sum) >> 4) }
+                w.image[0][k + (i >> 2) * line + (i & 3)] = std.num.clamp(v, 0, most).to_i16()
+            }
+            x += 4
+        }
+        y += 2
+    }
+}
+
+/// The intra edge filter strength selection process.
+priv fn plain_edge_strength(n: u64, smooth: bool, d: i64) -> u64 {
+    if !smooth {
+        if n <= 8 { return if d >= 56 { 1 } else { 0 } }
+        if n <= 16 { return if d >= 40 { 1 } else { 0 } }
+        if n <= 24 { return if d >= 32 { 3 } else if d >= 16 { 2 } else if d >= 8 { 1 } else { 0 } }
+        if n <= 32 { return if d >= 32 { 3 } else if d >= 4 { 2 } else { 1 } }
+        return 3
+    }
+    if n <= 8 { return if d >= 64 { 2 } else if d >= 40 { 1 } else { 0 } }
+    if n <= 16 { return if d >= 48 { 2 } else if d >= 20 { 1 } else { 0 } }
+    if n <= 24 { return if d >= 4 { 3 } else { 0 } }
+    3
+}
+
+/// The intra edge filter process for `n` samples from the corner on.
+@overflow(wrap)
+priv fn plain_filter_edge(mut e: [i16], n: u64, strength: u64) {
+    if strength == 0 { return }
+    let taps: [i32; 15] = [0, 4, 8, 4, 0, 0, 5, 6, 5, 0, 2, 4, 4, 4, 2]
+    let k = (strength - 1) * 5
+    // The samples, with the first and the last repeated twice.
+    let old: [i32; 136] = [0; 136]
+    for i in 0..n { old[i + 2] = e[E0 - 1 + i].to_i32() }
+    old[0] = old[2]
+    old[1] = old[2]
+    old[n + 2] = old[n + 1]
+    old[n + 3] = old[n + 1]
+    for i in 1..n {
+        let s = taps[k] * (old[i] + old[i + 4]) + taps[k + 1] * (old[i + 1] + old[i + 3]) + taps[k + 2] * old[i + 2]
+        e[E0 - 1 + i] = ((s + 8) >> 4).to_i16()
+    }
+}
+
+/// The intra edge upsample process for `n` samples.
+@overflow(wrap)
+priv fn plain_double_edge(mut e: [i16], n: u64, most: i32) {
+    let old: [i32; 24] = [0; 24]
+    old[0] = e[E0 - 1].to_i32()
+    for i in 0..n + 1 { old[i + 1] = e[E0 - 1 + i].to_i32() }
+    old[n + 2] = e[E0 + n - 1].to_i32()
+    e[E0 - 2] = old[0].to_i16()
+    for i in 0..n {
+        let s = 9 * (old[i + 1] + old[i + 2]) - old[i] - old[i + 3]
+        e[E0 + 2 * i - 1] = std.num.clamp((s + 8) >> 4, 0, most).to_i16()
+        e[E0 + 2 * i] = old[i + 2].to_i16()
+    }
+}
+
+/// The directional intra prediction process.
+@overflow(wrap)
+priv fn Worker.plain_predict_direction(mut w: Worker, a: Ask, at: u64, line: u64, wide: u64, high: u64) {
+    let angle = MODE_ANGLE[a.mode.to_u64()].to_i64() + a.angle.to_i64() * 3
+    let c = a.c
+    if angle == 90 {
+        for y in 0..high { for x in 0..wide { w.image[c][at + y * line + x] = w.edges.up[E0 + x] } }
+        return
+    }
+    if angle == 180 {
+        for y in 0..high { std.slice.fill(mut w.image[c].slice_mut(at + y * line, at + y * line + wide), w.edges.side[E0 + y]) }
+        return
+    }
+    let n = wide + high
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let (up_twice, side_twice) = (0u64, 0u64)
+    if w.edge_filter {
+        if angle > 90 && angle < 180 && n >= 24 {
+            let s = w.edges.side[E0].to_i32() * 5 + w.edges.up[E0 - 1].to_i32() * 6 + w.edges.up[E0].to_i32() * 5
+            w.edges.up[E0 - 1] = ((s + 8) >> 4).to_i16()
+            w.edges.side[E0 - 1] = w.edges.up[E0 - 1]
+        }
+        let (from_up, from_side) = (abs(angle - 90), abs(angle - 180))
+        if a.has_up {
+            let count = std.num.min(wide, w.wide4[c] * 4 - a.x) + (if angle < 90 { high } else { 0 }) + 1
+            plain_filter_edge(mut w.edges.up.slice_mut(0, EDGE_ROOM), count, plain_edge_strength(n, a.smooth, from_up))
+        }
+        if a.has_left {
+            let count = std.num.min(high, w.high4[c] * 4 - a.y) + (if angle > 180 { wide } else { 0 }) + 1
+            plain_filter_edge(mut w.edges.side.slice_mut(0, EDGE_ROOM), count, plain_edge_strength(n, a.smooth, from_side))
+        }
+        let small: u64 = if a.smooth { 8 } else { 16 }
+        if from_up > 0 && from_up < 40 && n <= small {
+            up_twice = 1
+            plain_double_edge(mut w.edges.up.slice_mut(0, EDGE_ROOM), wide + if angle < 90 { high } else { 0 }, most)
+        }
+        if from_side > 0 && from_side < 40 && n <= small {
+            side_twice = 1
+            plain_double_edge(mut w.edges.side.slice_mut(0, EDGE_ROOM), high + if angle > 180 { wide } else { 0 }, most)
+        }
+    }
+    if angle < 90 {
+        let dx = SLOPE[angle.to_u64()].to_u64()
+        let last = (n - 1) << up_twice
+        for y in 0..high {
+            let idx = (y + 1) * dx
+            let shift = (((idx << up_twice) >> 1) & 31).to_i32()
+            for x in 0..wide {
+                let base = (idx >> (6 - up_twice)) + (x << up_twice)
+                w.image[c][at + y * line + x] = if base < last { plain_mix_edge(w.edges.up, E0 + base, shift) } else { w.edges.up[E0 + last] }
+            }
+        }
+    } else if angle > 180 {
+        let dy = SLOPE[(270 - angle).to_u64()].to_u64()
+        for x in 0..wide {
+            let idx = (x + 1) * dy
+            let shift = (((idx << side_twice) >> 1) & 31).to_i32()
+            for y in 0..high { w.image[c][at + y * line + x] = plain_mix_edge(w.edges.side, E0 + (idx >> (6 - side_twice)) + (y << side_twice), shift) }
+        }
+    } else {
+        let dx = SLOPE[(180 - angle).to_u64()].to_i64()
+        let dy = SLOPE[(angle - 90).to_u64()].to_i64()
+        for y in 0..high {
+            for x in 0..wide {
+                let idx = (x.to_i64() << 6) - (y.to_i64() + 1) * dx
+                let base = idx >> (6 - up_twice.to_i64())
+                w.image[c][at + y * line + x] = if base >= 0 - (1i64 << up_twice.to_i64()) {
+                    plain_mix_edge(w.edges.up, (E0.to_i64() + base).to_u64(), (((idx << up_twice.to_i64()) >> 1) & 31).to_i32())
+                } else {
+                    let i = (y.to_i64() << 6) - (x.to_i64() + 1) * dy
+                    let k = i >> (6 - side_twice.to_i64())
+                    plain_mix_edge(w.edges.side, (E0.to_i64() + k).to_u64(), (((i << side_twice.to_i64()) >> 1) & 31).to_i32())
+                }
+            }
+        }
+    }
+}
+
+/// A value between two samples of an edge.
+@inline(always)
+@overflow(wrap)
+priv fn plain_mix_edge(e: [i16], i: u64, shift: i32) -> i16 { ((e[i].to_i32() * (32 - shift) + e[i + 1].to_i32() * shift + 16) >> 5).to_i16() }
+
+/// predict_chroma_from_luma (7.11.5) on top of a flat prediction. `(right, bottom)` is how far luma of this block is there, in the plane of luma.
+@overflow(wrap)
+priv fn Worker.plain_predict_from_luma(mut w: Worker, a: Ask, alpha: i32, right: u64, bottom: u64) {
+    let (wide, high) = (1u64 << a.wide_log, 1u64 << a.high_log)
+    let sum: i32 = 0
+    for y in 0..high {
+        let row = std.num.min((a.y + y) << 1, bottom - 2)
+        let at = w.place(0, 0, row)
+        for x in 0..wide {
+            let k = at + std.num.min((a.x + x) << 1, right - 2)
+            let v = (w.image[0][k].to_i32() + w.image[0][k + 1].to_i32() + w.image[0][k + w.line[0]].to_i32() + w.image[0][k + w.line[0] + 1].to_i32()) << 1
+            w.luma[y * 32 + x] = v.to_i16()
+            sum += v
+        }
+    }
+    let shift = (a.wide_log + a.high_log).to_i32()
+    let mean = (sum + (1i32 << (shift - 1))) >> shift
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(a.c, a.x, a.y)
+    for y in 0..high {
+        for x in 0..wide {
+            let k = at + y * w.line[a.c] + x
+            let v = alpha * (w.luma[y * 32 + x].to_i32() - mean)
+            let scaled = if v >= 0 { (v + 32) >> 6 } else { 0 - ((32 - v) >> 6) }
+            w.image[a.c][k] = std.num.clamp(w.image[a.c][k].to_i32() + scaled, 0, most).to_i16()
+        }
+    }
+}
+
+/// Filters `w.fetched`, first across and then down. `across` and `down` are places in [[SUBPEL]].
+@overflow(wrap)
+priv fn Worker.plain_interpolate(mut w: Worker, c: u64, x: u64, y: u64, wide: u64, high: u64, across: u64, down: u64, pair: u64) {
+    for i in 0..high + 7 {
+        for j in 0..wide {
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[across + t].to_i32() * w.fetched[i * FETCH + j + t].to_i32() }
+            w.between[i * SIDE + j] = ((s + 4) >> 3).to_i16()
+        }
+    }
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(c, x, y)
+    for i in 0..high {
+        for j in 0..wide {
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[down + t].to_i32() * w.between[(i + t) * SIDE + j].to_i32() }
+            if pair < 2 {
+                w.pairs[pair][i * SIDE + j] = (((s + 64) >> 7) - BIAS).to_i16()
+            } else if pair == ASIDE {
+                w.blend[i * SIDE + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            } else {
+                w.image[c][at + i * w.line[c] + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            }
+        }
+    }
+}
+
+/// Predicts `wide` x `high` samples at (x, y) of plane `c` from reference `r`, counted from 0, or from this picture when it is [[OWN]]: the motion
+/// vector scaling process and the block inter prediction process. The result goes to the window, or with `pair` below 2 to that buffer.
+@overflow(wrap)
+priv fn Worker.plain_predict_block(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, h: Header, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, m: Mv, filter_y: u8, filter_x: u8, pair: u64) {
+    let less: i64 = if c == 0 { 0 } else { 1 }
+    let (fx, fy) = (filter_for(filter_x, wide), filter_for(filter_y, high))
+    if r != OWN && w.scaled[r] {
+        w.plain_predict_scaled(refs, h, r, c, x, y, wide, high, m, fy, fx, pair)
+        return
+    }
+    // Without scaling the place is exact in 1/16 samples.
+    let (px, py) = ((x.to_i64() << 4) + ((2 * m.x().to_i64()) >> less), (y.to_i64() << 4) + ((2 * m.y().to_i64()) >> less))
+    let (ax, ay) = ((px & 15).to_u64(), (py & 15).to_u64())
+    let (left, top) = ((px >> 4) - 3, (py >> 4) - 3)
+    if r == OWN { w.fetch_own(c, left, top, wide + 7, high + 7) } else { w.fetch(refs, r, c, left, top, wide + 7, high + 7) }
+    if w.fault { return }
+    w.plain_interpolate(c, x, y, wide, high, fx * 128 + ax * 8, fy * 128 + ay * 8, pair)
+}
+
+/// The same from a picture of another size, where every sample has a filter of its own.
+@overflow(wrap)
+priv fn Worker.plain_predict_scaled(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, h: Header, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, m: Mv, fy: u64, fx: u64, pair: u64) {
+    let less: i64 = if c == 0 { 0 } else { 1 }
+    let (sx, sy) = (h.scale_x(r).to_i64(), h.scale_y(r).to_i64())
+    let ox = (x.to_i64() << 4) + ((2 * m.x().to_i64()) >> less) + 8
+    let oy = (y.to_i64() << 4) + ((2 * m.y().to_i64()) >> less) + 8
+    let from_x = round_signed(ox * sx - (8 << 14), 8) + 32
+    let from_y = round_signed(oy * sy - (8 << 14), 8) + 32
+    let (step_x, step_y) = (round_signed(sx, 4), round_signed(sy, 4))
+    let rows = ((((high.to_i64() - 1) * step_y + 1023) >> 10) + 8).to_u64()
+    let most = (1i32 << w.depth.to_i32()) - 1
+    // References are at most twice as large, so that up to 263 rows of up to 263 samples are needed; they are taken row by row.
+    let last = (((from_x + step_x * (wide.to_i64() - 1)) >> 10) + 5 - ((from_x >> 10) - 3)).to_u64()
+    for i in 0..rows {
+        let j: u64 = 0
+        while j < last {
+            // Pieces of 128 samples, one after the other in the buffer.
+            let n = std.num.min(last - j, 128)
+            w.fetch(refs, r, c, (from_x >> 10) - 3 + j.to_i64(), (from_y >> 10) - 3 + i.to_i64(), n, 1)
+            if w.fault { return }
+            for k in 0..n { w.wide_row[j + k] = w.fetched[k] }
+            j += n
+        }
+        for j in 0..wide {
+            let p = from_x + step_x * j.to_i64()
+            let k = ((p >> 10) - (from_x >> 10)).to_u64()
+            let f = fx * 128 + ((p >> 6) & 15).to_u64() * 8
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[f + t].to_i32() * w.wide_row[k + t].to_i32() }
+            w.between[i * SIDE + j] = ((s + 4) >> 3).to_i16()
+        }
+    }
+    let at = w.place(c, x, y)
+    for i in 0..high {
+        let p = (from_y & 1023) + step_y * i.to_i64()
+        let k = (p >> 10).to_u64()
+        let f = fy * 128 + ((p >> 6) & 15).to_u64() * 8
+        for j in 0..wide {
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[f + t].to_i32() * w.between[(k + t) * SIDE + j].to_i32() }
+            if pair < 2 {
+                w.pairs[pair][i * SIDE + j] = (((s + 64) >> 7) - BIAS).to_i16()
+            } else if pair == ASIDE {
+                w.blend[i * SIDE + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            } else {
+                w.image[c][at + i * w.line[c] + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            }
+        }
+    }
+}
+
+/// The block warp process for a whole block, in pieces of 8 x 8 samples.
+@overflow(wrap)
+priv fn Worker.plain_predict_warped(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, v: Warp, pair: u64) {
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let less_i = less.to_i64()
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(c, x, y)
+    let by: u64 = 0
+    while by < high {
+        let bx: u64 = 0
+        while bx < wide {
+            let sx = ((x + bx + 4) << less).to_i64()
+            let sy = ((y + by + 4) << less).to_i64()
+            let dx = (v.m[2].to_i64() * sx + v.m[3].to_i64() * sy + v.m[0].to_i64()) >> less_i
+            let dy = (v.m[4].to_i64() * sx + v.m[5].to_i64() * sy + v.m[1].to_i64()) >> less_i
+            w.fetch(refs, r, c, (dx >> 16) - 7, (dy >> 16) - 7, 15, 15)
+            if w.fault { return }
+            let (fx, fy) = ((dx & 65535).to_i32(), (dy & 65535).to_i32())
+            let mid: [i32; 120] = [0; 120]
+            for i in 0..15u64 {
+                for j in 0..8u64 {
+                    let p = fx + v.alpha * (j.to_i32() - 4) + v.beta * (i.to_i32() - 7)
+                    let f = (((p + 512) >> 10) + 64).to_u64() * 8
+                    let s: i32 = 0
+                    for t in 0..8u64 { s += WARP_TAPS[f + t].to_i32() * w.fetched[i * FETCH + j + t].to_i32() }
+                    mid[i * 8 + j] = (s + 4) >> 3
+                }
+            }
+            for i in 0..8u64 {
+                for j in 0..8u64 {
+                    let p = fy + v.gamma * (j.to_i32() - 4) + v.delta * (i.to_i32() - 4)
+                    let f = (((p + 512) >> 10) + 64).to_u64() * 8
+                    let s: i32 = 0
+                    for t in 0..8u64 { s += WARP_TAPS[f + t].to_i32() * mid[(i + t) * 8 + j] }
+                    if pair < 2 {
+                        w.pairs[pair][(by + i) * SIDE + bx + j] = (((s + 64) >> 7) - BIAS).to_i16()
+                    } else {
+                        w.image[c][at + (by + i) * w.line[c] + bx + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+                    }
+                }
+            }
+            bx += 8
+        }
+        by += 8
+    }
+}
+
+/// Combines both predictions: (first * a + second * b) / 2^shift.
+@overflow(wrap)
+priv fn Worker.plain_mix_pair(mut w: Worker, c: u64, x: u64, y: u64, wide: u64, high: u64, a: i32, b: i32, shift: i32) {
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(c, x, y)
+    let round = (1i32 << (shift - 1)) + (a + b) * BIAS
+    for i in 0..high {
+        for j in 0..wide {
+            let k = i * SIDE + j
+            let v = (w.pairs[0][k].to_i32() * a + w.pairs[1][k].to_i32() * b + round) >> shift
+            w.image[c][at + i * w.line[c] + j] = std.num.clamp(v, 0, most).to_i16()
+        }
+    }
+}
+
+/// The difference weight mask process.
+@overflow(wrap)
+priv fn Worker.plain_mask_by_difference(mut w: Worker, wide: u64, high: u64, turned: bool) {
+    let shift = (w.depth - 8 + 4).to_i32()
+    let half = 1i32 << (shift - 1)
+    for i in 0..high {
+        for j in 0..wide {
+            let k = i * SIDE + j
+            let v = (abs_32(w.pairs[0][k].to_i32() - w.pairs[1][k].to_i32()) + half) >> shift
+            let m = std.num.min(38 + v / 16, 64)
+            w.mask[k] = (if turned { 64 - m } else { m }).to_u8()
+        }
+    }
+}
+
+/// The value of the mask for a sample of plane `c`: that of luma, or the mean of four.
+@inline(always)
+@overflow(wrap)
+priv fn plain_mask_at(m: [u8], c: u64, i: u64, j: u64) -> i32 {
+    if c == 0 { return m[i * SIDE + j].to_i32() }
+    let k = i * 2 * SIDE + j * 2
+    (m[k].to_i32() + m[k + 1].to_i32() + m[k + SIDE].to_i32() + m[k + SIDE + 1].to_i32() + 2) >> 2
+}
+
+/// The mask blend process for two predictions.
+@overflow(wrap)
+priv fn Worker.plain_mix_masked(mut w: Worker, c: u64, x: u64, y: u64, wide: u64, high: u64) {
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(c, x, y)
+    for i in 0..high {
+        for j in 0..wide {
+            let m = plain_mask_at(w.mask, c, i, j)
+            let k = i * SIDE + j
+            let v = (w.pairs[0][k].to_i32() * m + w.pairs[1][k].to_i32() * (64 - m) + 64 * BIAS + 512) >> 10
+            w.image[c][at + i * w.line[c] + j] = std.num.clamp(v, 0, most).to_i16()
+        }
+    }
+}
+
+/// The blend of a block with an intra prediction: that is in `w.blend`, the other one in the window.
+@overflow(wrap)
+priv fn Worker.plain_mix_intra(mut w: Worker, b: Block, c: u64, x: u64, y: u64, wide: u64, high: u64) {
+    let at = w.place(c, x, y)
+    let step = 128 / std.num.max(wide, high)
+    for i in 0..high {
+        for j in 0..wide {
+            let m = if b.blend_wedge {
+                plain_mask_at(w.mask, c, i, j)
+            } else {
+                match b.blend_mode {
+                    0 => 32,
+                    1 => BLEND_INTRA[i * step].to_i32(),
+                    2 => BLEND_INTRA[j * step].to_i32(),
+                    _ => BLEND_INTRA[std.num.min(i, j) * step].to_i32(),
+                }
+            }
+            let k = at + i * w.line[c] + j
+            w.image[c][k] = ((m * w.blend[i * SIDE + j].to_i32() + (64 - m) * w.image[c][k].to_i32() + 32) >> 6).to_i16()
+        }
+    }
+}
+
+/// The sample filtering process for the samples on both sides of an edge; `at` is the first behind it, `s` the distance between them.
+@overflow(wrap)
+priv fn plain_deblock_sample(mut d: Vec<i16>, at: u64, s: u64, taps: u64, limit: i32, blimit: i32, thresh: i32, depth: i32) {
+    let up = depth - 8
+    let (p, q) = ([0i32; 7], [0i32; 7])
+    for i in 0..if taps == 16 { 7u64 } else { taps / 2 } {
+        q[i] = d[at + i * s].to_i32()
+        p[i] = d[at - (i + 1) * s].to_i32()
+    }
+    let (p0, p1, q0, q1) = (p[0], p[1], q[0], q[1])
+    let hev = abs_32(p1 - p0) > thresh << up || abs_32(q1 - q0) > thresh << up
+    let (l, bl, one) = (limit << up, blimit << up, 1i32 << up)
+    if abs_32(p1 - p0) > l || abs_32(q1 - q0) > l || abs_32(p0 - q0) * 2 + abs_32(p1 - q1) / 2 > bl { return }
+    if taps >= 6 { if abs_32(p[2] - p1) > l || abs_32(q[2] - q1) > l { return } }
+    if taps >= 8 { if abs_32(p[3] - p[2]) > l || abs_32(q[3] - q[2]) > l { return } }
+    let flat = false
+    if taps >= 6 {
+        flat = abs_32(p1 - p0) <= one && abs_32(q1 - q0) <= one && abs_32(p[2] - p0) <= one && abs_32(q[2] - q0) <= one
+        if taps >= 8 { flat = flat && abs_32(p[3] - p0) <= one && abs_32(q[3] - q0) <= one }
+    }
+    if !flat {
+        let (lo, hi) = (0 - (1i32 << (depth - 1)), (1i32 << (depth - 1)) - 1)
+        let half = 128i32 << up
+        let (ps1, ps0, qs0, qs1) = (p1 - half, p0 - half, q0 - half, q1 - half)
+        let x = if hev { std.num.clamp(ps1 - qs1, lo, hi) } else { 0 }
+        x = std.num.clamp(x + 3 * (qs0 - ps0), lo, hi)
+        let f1 = std.num.clamp(x + 4, lo, hi) >> 3
+        let f2 = std.num.clamp(x + 3, lo, hi) >> 3
+        d[at] = (std.num.clamp(qs0 - f1, lo, hi) + half).to_i16()
+        d[at - s] = (std.num.clamp(ps0 + f2, lo, hi) + half).to_i16()
+        if !hev {
+            let g = (f1 + 1) >> 1
+            d[at + s] = (std.num.clamp(qs1 - g, lo, hi) + half).to_i16()
+            d[at - 2 * s] = (std.num.clamp(ps1 + g, lo, hi) + half).to_i16()
+        }
+        return
+    }
+    let wide = taps == 16
+    if wide { for i in 4..7u64 { if abs_32(p[i] - p0) > one || abs_32(q[i] - q0) > one { wide = false } } }
+    // The wide filter process.
+    let log: i32 = if wide { 4 } else { 3 }
+    let n: i64 = if wide { 6 } else if taps == 6 { 2 } else { 3 }
+    let n2: i64 = if !wide && taps >= 8 { 0 } else { 1 }
+    let v: [i32; 14] = [0; 14]
+    for i in 0..14u64 { if i.to_i64() >= 7 - (n + 1) && i.to_i64() <= 7 + n { v[i] = d[at + i * s - 7 * s].to_i32() } }
+    for i in 0 - n..n {
+        let t: i32 = 0
+        for j in 0 - n..n + 1 {
+            let k = std.num.clamp(i + j, 0 - (n + 1), n)
+            t += v[(k + 7).to_u64()] * if abs(j) <= n2 { 2 } else { 1 }
+        }
+        d[(at.to_i64() + i * s.to_i64()).to_u64()] = ((t + (1i32 << (log - 1))) >> log).to_i16()
+    }
+}
+
+/// The CDEF direction process: the direction, and how clear it is.
+@overflow(wrap)
+priv fn Worker.plain_cdef_direction(w: Worker, x0: u64, y0: u64) -> (u64, i32) {
+    let part: [[i32; 15]; 8] = [[0; 15]; 8]
+    let at = w.place(0, x0, y0)
+    let up = (w.depth - 8).to_i32()
+    for i in 0..8u64 {
+        for j in 0..8u64 {
+            let x = (w.image[0][at + i * w.line[0] + j].to_i32() >> up) - 128
+            part[0][i + j] += x
+            part[1][i + j / 2] += x
+            part[2][i] += x
+            part[3][3 + i - j / 2] += x
+            part[4][7 + i - j] += x
+            part[5][3 - i / 2 + j] += x
+            part[6][j] += x
+            part[7][i / 2 + j] += x
+        }
+    }
+    let table: [i32; 9] = [0, 840, 420, 280, 210, 168, 140, 120, 105]
+    let cost: [i32; 8] = [0; 8]
+    for i in 0..8u64 {
+        cost[2] += part[2][i] * part[2][i]
+        cost[6] += part[6][i] * part[6][i]
+    }
+    cost[2] *= 105
+    cost[6] *= 105
+    for i in 0..7u64 {
+        cost[0] += (part[0][i] * part[0][i] + part[0][14 - i] * part[0][14 - i]) * table[i + 1]
+        cost[4] += (part[4][i] * part[4][i] + part[4][14 - i] * part[4][14 - i]) * table[i + 1]
+    }
+    cost[0] += part[0][7] * part[0][7] * 105
+    cost[4] += part[4][7] * part[4][7] * 105
+    for k in 0..4u64 {
+        let i = 2 * k + 1
+        for j in 0..5u64 { cost[i] += part[i][3 + j] * part[i][3 + j] }
+        cost[i] *= 105
+        for j in 0..3u64 { cost[i] += (part[i][j] * part[i][j] + part[i][10 - j] * part[i][10 - j]) * table[2 * j + 2] }
+    }
+    let (best, way) = (0i32, 0u64)
+    for i in 0..8u64 {
+        if cost[i] > best {
+            best = cost[i]
+            way = i
+        }
+    }
+    (way, (best - cost[(way + 4) & 7]) >> 10)
+}
+
+/// constrain (7.15.3).
+@inline(always)
+@overflow(wrap)
+priv fn plain_constrain(x: i32, strength: i32, damping: i32) -> i32 {
+    if strength == 0 { return 0 }
+    let shift = std.num.max(damping - floor_log(strength.to_u64()).to_i32(), 0)
+    let a = abs_32(x)
+    let v = std.num.clamp(strength - (a >> shift), 0, a)
+    if x < 0 { 0 - v } else { v }
+}
+
+/// The CDEF filter process for a block of `n` x `n` samples of plane `c`; `row` is its place in the stripe.
+@overflow(wrap)
+priv fn Worker.plain_cdef_block(mut w: Worker, h: Header, c: u64, x0: u64, y0: u64, row: u64, n: u64, first: i32, second: i32, damping: i32, way: u64) {
+    if first == 0 && second == 0 { return }
+    let line = w.line[c]
+    let at = w.place(c, x0, y0)
+    let to = (row + 3) * line + PAD + x0
+    let up = w.depth.to_i32() - 8
+    let odd = (first >> up) & 1 == 1
+    let (wide, high) = ((w.wide4[c] * 4).to_i64(), (w.high4[c] * 4).to_i64())
+    for i in 0..n {
+        for j in 0..n {
+            let x = w.image[c][at + i * line + j].to_i32()
+            let (sum, most, least) = (0i32, x, x)
+            for k in 0..2u64 {
+                for way2 in 0..3u64 {
+                    // The direction itself, and those at 45 degrees to it.
+                    let d = if way2 == 0 { way } else if way2 == 1 { (way + 6) & 7 } else { (way + 2) & 7 }
+                    let (dy, dx) = (CDEF_WAY[d * 4 + k * 2].to_i64(), CDEF_WAY[d * 4 + k * 2 + 1].to_i64())
+                    let taps = if way2 > 0 { 2 - k.to_i32() } else if odd { 3 } else { 4 - 2 * k.to_i32() }
+                    for side in 0..2u64 {
+                        let sign: i64 = if side == 0 { -1 } else { 1 }
+                        let py = (y0 + i).to_i64() + sign * dy
+                        let px = (x0 + j).to_i64() + sign * dx
+                        if py < 0 || py >= high || px < 0 || px >= wide { continue }
+                        let v = w.image[c][w.place(c, px.to_u64(), py.to_u64())].to_i32()
+                        sum += taps * if way2 == 0 { plain_constrain(v - x, first, damping) } else { plain_constrain(v - x, second, damping) }
+                        most = std.num.max(most, v)
+                        least = std.num.min(least, v)
+                    }
+                }
+            }
+            let v = x + ((8 + sum - if sum < 0 { 1 } else { 0 }) >> 4)
+            w.strips.rows[c][to + i * line + j] = std.num.clamp(v, least, most).to_i16()
+        }
+    }
+}
+
+/// The Wiener filter process.
+@overflow(wrap)
+priv fn Worker.plain_wiener(mut w: Worker, c: u64, x0: u64, wide: u64, high: u64, u: Unit) {
+    let line = w.line[c]
+    let depth = w.depth.to_i32()
+    let (down, across) = ([0i32; 7], [0i32; 7])
+    for i in 0..3u64 {
+        down[i] = u.v[i].to_i32()
+        across[i] = u.v[i + 3].to_i32()
+        down[6 - i] = down[i]
+        across[6 - i] = across[i]
+    }
+    down[3] = 128 - 2 * (down[0] + down[1] + down[2])
+    across[3] = 128 - 2 * (across[0] + across[1] + across[2])
+    let offset = 1i32 << (depth + 3)
+    let limit = (1i32 << (depth + 5)) - 1
+    let most = (1i32 << depth) - 1
+    for y in 0..high + 6 {
+        let at = y * line + PAD + x0
+        for x in 0..wide {
+            let s: i32 = 0
+            for t in 0..7u64 { s += across[t] * w.strips.rows[c][at + x + t - 3].to_i32() }
+            w.strips.first[y * line + x] = std.num.clamp((s + 4) >> 3, 0 - offset, limit - offset)
+        }
+    }
+    for y in 0..high {
+        let at = (y + 3) * line + PAD + x0
+        for x in 0..wide {
+            let s: i32 = 0
+            for t in 0..7u64 { s += down[t] * w.strips.first[(y + t) * line + x] }
+            w.strips.done[c][at + x] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+        }
+    }
+}
+
+/// The box filter process: fills `first` or, for pass 1, `second`.
+@overflow(wrap)
+priv fn Worker.plain_box_filter(mut w: Worker, c: u64, x0: u64, wide: u64, high: u64, set: u64, pass: u64) {
+    let line = w.line[c]
+    let r = SGR_SETS[set * 4 + pass * 2].to_i64()
+    let eps = SGR_SETS[set * 4 + pass * 2 + 1].to_u64()
+    let n = ((2 * r + 1) * (2 * r + 1)).to_u64()
+    let s = ((1u64 << 20) + n * n * eps / 2) / (n * n * eps)
+    let share = (4096 + n / 2) / n
+    let up = w.depth - 8
+    // Places are shifted by one, so that -1 can be asked for.
+    for i in 0..high + 2 {
+        for j in 0..wide + 2 {
+            let (a, b) = (0u64, 0u64)
+            for dy in 0 - r..r + 1 {
+                for dx in 0 - r..r + 1 {
+                    let y = i.to_i64() + 2 + dy
+                    let x = (PAD + x0 + j).to_i64() - 1 + dx
+                    let v = w.strips.rows[c][y.to_u64() * line + x.to_u64()].to_u64()
+                    a += v * v
+                    b += v
+                }
+            }
+            let (a8, b8) = (a, b)
+            if up > 0 {
+                a8 = (a + (1u64 << (2 * up - 1))) >> (2 * up)
+                b8 = (b + (1u64 << (up - 1))) >> up
+            }
+            let p = if a8 * n > b8 * b8 { a8 * n - b8 * b8 } else { 0 }
+            let z = (p * s + (1u64 << 19)) >> 20
+            let a2 = if z >= 255 { 256 } else if z == 0 { 1 } else { ((z << 8) + z / 2) / (z + 1) }
+            w.strips.a[i * line + j] = a2.to_i32()
+            w.strips.b[i * line + j] = (((256 - a2) * b * share + 2048) >> 12).to_i32()
+        }
+    }
+    for i in 0..high {
+        let shift: i32 = if pass == 0 && i & 1 == 1 { 4 } else { 5 }
+        for j in 0..wide {
+            let (a, b) = (0i32, 0i32)
+            for dy in 0..3u64 {
+                for dx in 0..3u64 {
+                    let weight: i32 = if pass == 0 { if (i + dy) & 1 == 1 { 0 } else if dx == 1 { 6 } else { 5 } } else if dx == 1 || dy == 1 { 4 } else { 3 }
+                    a += weight * w.strips.a[(i + dy) * line + j + dx]
+                    b += weight * w.strips.b[(i + dy) * line + j + dx]
+                }
+            }
+            let v = a * w.strips.rows[c][(i + 3) * line + PAD + x0 + j].to_i32() + b
+            let x = (v + (1i32 << (8 + shift - 4 - 1))) >> (8 + shift - 4)
+            if pass == 0 { w.strips.first[i * line + j] = x } else { w.strips.second[i * line + j] = x }
+        }
+    }
+}
+
+/// The self guided filter process.
+@overflow(wrap)
+priv fn Worker.plain_self_guided(mut w: Worker, c: u64, x0: u64, wide: u64, high: u64, u: Unit) {
+    let line = w.line[c]
+    let set = u.set.to_u64()
+    let (one, two) = (SGR_SETS[set * 4] != 0, SGR_SETS[set * 4 + 2] != 0)
+    if one { w.plain_box_filter(c, x0, wide, high, set, 0) }
+    if two { w.plain_box_filter(c, x0, wide, high, set, 1) }
+    let (w0, w1) = (u.v[0].to_i32(), u.v[1].to_i32())
+    let w2 = 128 - w0 - w1
+    let most = (1i32 << w.depth.to_i32()) - 1
+    for i in 0..high {
+        let at = (i + 3) * line + PAD + x0
+        for j in 0..wide {
+            let v = w.strips.rows[c][at + j].to_i32() << 4
+            let s = w1 * v + w0 * (if one { w.strips.first[i * line + j] } else { v }) + w2 * (if two { w.strips.second[i * line + j] } else { v })
+            w.strips.done[c][at + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+        }
+    }
+}
+
+/// The generate grain process and the scaling lookup initialization process.
+@overflow(wrap)
+priv fn PlainNoise.new(g: Grain, depth: u64, grey: bool) -> PlainNoise {
+    let up = (depth - 8).to_i32()
+    let (least, most) = (0 - (128i32 << up), (128i32 << up) - 1)
+    let shift = 12 - depth.to_i32() + g.scale_shift.to_i32()
+    let lag = g.lag.to_i64()
+    let n = PlainNoise { y: Vec.filled(73 * 82, 0), cb: Vec.filled(38 * 44, 0), cr: Vec.filled(38 * 44, 0), scale: [[0; 257]; 3] }
+    let r = g.seed
+    if g.y_count > 0 {
+        for i in 0..73 * 82u64 { n.y[i] = halve(GAUSSIAN[random(mut r, 11)].to_i32(), shift).to_i16() }
+        for y in 3..73u64 {
+            for x in 3..79u64 {
+                let (sum, k) = (0i32, 0u64)
+                for dy in 0 - lag..1 {
+                    for dx in 0 - lag..lag + 1 {
+                        if dy == 0 && dx >= 0 { break }
+                        sum += n.y[((y.to_i64() + dy) * 82 + x.to_i64() + dx).to_u64()].to_i32() * g.y[k].to_i32()
+                        k += 1
+                    }
+                }
+                let at = y * 82 + x
+                n.y[at] = std.num.clamp(n.y[at].to_i32() + halve(sum, g.ar_shift.to_i32()), least, most).to_i16()
+            }
+        }
+    }
+    if !grey {
+        for c in 0..2u64 {
+            if (if c == 0 { g.cb_count } else { g.cr_count }) == 0 && !g.from_luma { continue }
+            let r = g.seed ^ if c == 0 { 0xb524 } else { 0x49d8 }
+            let v: Vec<i16> = Vec.filled(38 * 44, 0)
+            for i in 0..38 * 44u64 { v[i] = halve(GAUSSIAN[random(mut r, 11)].to_i32(), shift).to_i16() }
+            let taps = if c == 0 { g.cb } else { g.cr }
+            for y in 3..38u64 {
+                for x in 3..41u64 {
+                    let (sum, k) = (0i32, 0u64)
+                    for dy in 0 - lag..1 {
+                        for dx in 0 - lag..lag + 1 {
+                            if dy == 0 && dx >= 0 { break }
+                            sum += v[((y.to_i64() + dy) * 44 + x.to_i64() + dx).to_u64()].to_i32() * taps[k].to_i32()
+                            k += 1
+                        }
+                    }
+                    if g.y_count > 0 {
+                        let l = ((y - 3) * 2 + 3) * 82 + (x - 3) * 2 + 3
+                        sum += halve(n.y[l].to_i32() + n.y[l + 1].to_i32() + n.y[l + 82].to_i32() + n.y[l + 83].to_i32(), 2) * taps[k].to_i32()
+                    }
+                    let at = y * 44 + x
+                    v[at] = std.num.clamp(v[at].to_i32() + halve(sum, g.ar_shift.to_i32()), least, most).to_i16()
+                }
+            }
+            if c == 0 { n.cb = move v } else { n.cr = move v }
+        }
+    }
+    for c in 0..3u64 {
+        let (from, count) = if c == 0 || g.from_luma { (0u64, g.y_count) } else if c == 1 { (16u64, g.cb_count) } else { (32u64, g.cr_count) }
+        if count == 0 { continue }
+        for x in 0..g.at[from].to_u64() { n.scale[c][x] = g.scale[from] }
+        for i in from..from + count - 1 {
+            let (x0, x1) = (g.at[i].to_i64(), g.at[i + 1].to_i64())
+            let step = (g.scale[i + 1].to_i64() - g.scale[i].to_i64()) * ((65536 + ((x1 - x0) >> 1)) / (x1 - x0))
+            for x in 0..x1 - x0 { n.scale[c][(x0 + x).to_u64()] = (g.scale[i].to_i64() + ((x * step + 32768) >> 16)).to_u8() }
+        }
+        let last = from + count - 1
+        for x in g.at[last].to_u64()..257 { n.scale[c][x] = g.scale[last] }
+    }
+    n
+}
+
+/// scale_lut.
+@inline(always)
+@overflow(wrap)
+priv fn plain_strength(t: [u8; 257], v: i32, up: i32) -> i32 {
+    let x = (v >> up).to_u64()
+    if up == 0 || x >= 255 { return t[x].to_i32() }
+    let (a, b) = (t[x].to_i32(), t[x + 1].to_i32())
+    a + halve((b - a) * (v - (x.to_i32() << up)), up)
+}
+
+/// The noise of one stripe of 32 rows of luma, for plane `c`: 34 rows or, for chroma, 17, each `line` long.
+@overflow(wrap)
+priv fn PlainNoise.stripe(n: PlainNoise, g: Grain, c: u64, number: u64, wide: u64, line: u64, least: i32, most: i32, mut out: Vec<i16>) {
+    let r = g.seed ^ (((number * 37 + 178) & 255) << 8) ^ ((number * 173 + 105) & 255)
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let side = 34u64 >> less
+    let x: u64 = 0
+    while x < (wide + 1) / 2 {
+        let v = random(mut r, 8)
+        let (ox, oy) = (v >> 4, v & 15)
+        let (px, py) = if c == 0 { (9 + ox * 2, 9 + oy * 2) } else { (6 + ox, 6 + oy) }
+        let to = if c == 0 { x * 2 } else { x }
+        for i in 0..side {
+            for j in 0..side {
+                if to + j >= line { break }
+                let k = if c == 0 { (py + i) * 82 + px + j } else { (py + i) * 44 + px + j }
+                let q = (if c == 0 { n.y[k] } else if c == 1 { n.cb[k] } else { n.cr[k] }).to_i32()
+                if g.overlap && x > 0 && j < (2 >> less) {
+                    let old = out[i * line + to + j].to_i32()
+                    q = std.num.clamp((plain_join_noise(old, q, c, j) + 16) >> 5, least, most)
+                }
+                out[i * line + to + j] = q.to_i16()
+            }
+        }
+        x += 16
+    }
+}
+
+/// Where two blocks of noise meet: row or column `i` of the overlap.
+@inline(always)
+@overflow(wrap)
+priv fn plain_join_noise(old: i32, new: i32, c: u64, i: u64) -> i32 {
+    if c > 0 { old * 23 + new * 22 } else if i == 0 { old * 27 + new * 17 } else { old * 17 + new * 27 }
+}
+
+/// The add noise synthesis process. The planes have rows of exactly their width.
+@overflow(wrap)
+priv fn plain_add_grain(g: Grain, depth: u64, grey: bool, plain_colour: bool, wide: u64, high: u64, mut planes: [Vec<i16>; 3]) {
+    let n = PlainNoise.new(g, depth, grey)
+    let up = (depth - 8).to_i32()
+    let (least, most) = (0 - (128i32 << up), (128i32 << up) - 1)
+    let low = if g.narrow { 16i32 << up } else { 0 }
+    let top = if g.narrow { 235i32 << up } else { (256i32 << up) - 1 }
+    let top_uv = if g.narrow && !plain_colour { 240i32 << up } else { top }
+    let all = (256i32 << up) - 1
+    let shift = g.shift.to_i32()
+    // Chroma first, because it looks at luma without grain.
+    for step in 0..if grey { 1u64 } else { 3 } {
+        let c = if grey { 0 } else { (step + 1) % 3 }
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let count = if c == 0 { g.y_count } else if c == 1 { g.cb_count } else { g.cr_count }
+        if count == 0 && !(c > 0 && g.from_luma) { continue }
+        let (w, h) = ((wide + less) >> less, (high + less) >> less)
+        let now: Vec<i16> = Vec.filled(34 * w, 0)
+        let before: Vec<i16> = Vec.filled(34 * w, 0)
+        let rows = 32u64 >> less
+        for y in 0..h {
+            let (number, i) = (y / rows, y % rows)
+            if i == 0 {
+                std.mem.swap(mut now, mut before)
+                n.stripe(g, c, number, wide, w, least, most, mut now)
+            }
+            for x in 0..w {
+                let q = now[i * w + x].to_i32()
+                if g.overlap && number > 0 && i < (2 >> less) {
+                    q = std.num.clamp((plain_join_noise(before[(i + rows) * w + x].to_i32(), q, c, i) + 16) >> 5, least, most)
+                }
+                let v = planes[c][y * w + x].to_i32()
+                let index = v
+                if c > 0 {
+                    let l = (y << 1) * wide + (x << 1)
+                    let mean = (planes[0][l].to_i32() + planes[0][(y << 1) * wide + std.num.min((x << 1) + 1, wide - 1)].to_i32() + 1) >> 1
+                    index = if g.from_luma {
+                        mean
+                    } else {
+                        let k = (c - 1) * 3
+                        std.num.clamp(((mean * g.mix[k + 1] + v * g.mix[k]) >> 6) + (g.mix[k + 2] << up), 0, all)
+                    }
+                }
+                let noise = halve(plain_strength(n.scale[c], index, up) * q, shift)
+                planes[c][y * w + x] = std.num.clamp(v + noise, low, if c == 0 { top } else { top_uv }).to_i16()
+            }
+        }
+    }
+}
+
+// The tests.
+
+/// Numbers that look random, the same in every run (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { r.next() % n }
+
+/// From `a` to `b`.
+priv fn Dice.from_to(mut r: Dice, a: i64, b: i64) -> i64 { a + r.below((b - a + 1).to_u64()).to_i64() }
+
+/// Fills `v` with samples: anything, only the lowest and the highest, nearly the same everywhere, or steps.
+priv fn Dice.samples(mut r: Dice, depth: u64, mut v: Vec<i16>) {
+    let most = (1u64 << depth) - 1
+    let base = r.below(most - 3)
+    let how = r.below(4)
+    for i in 0..v.len() {
+        v[i] = (match how {
+            0 => r.below(most + 1),
+            1 => if r.below(2) == 0 { 0 } else { most },
+            2 => base + r.below(3),
+            _ => std.num.min(base + (i / 5 % 3) * r.below(9), most),
+        }).to_i16()
+    }
+}
+
+/// How long the rows of the window are here, and how many it has.
+priv const LONG: u64 = 416
+priv const TALL: u64 = 168
+
+/// A worker whose window has room for blocks of 128 x 128, full of samples.
+priv fn stage(mut r: Dice, depth: u64) -> Worker {
+    let w = Worker.new()
+    w.depth = depth
+    w.side = 128
+    w.shape = Shape { wide: 128, high: 128, deep: depth > 8, grey: false }
+    for c in 0..3u64 {
+        w.line[c] = LONG
+        w.wide4[c] = if c == 0 { 32 } else { 16 }
+        w.high4[c] = w.wide4[c]
+        w.image[c] = shorts(TALL * LONG)
+        w.above[c] = shorts(LONG)
+        r.samples(depth, mut w.image[c])
+        r.samples(depth, mut w.above[c])
+        w.strips.rows[c] = shorts(STRIPE * LONG)
+        w.strips.done[c] = shorts(STRIPE * LONG)
+        r.samples(depth, mut w.strips.rows[c])
+    }
+    w.strips.squares = longs(STRIPE * LONG)
+    w.strips.columns = shorts(STRIPE * LONG)
+    w.strips.middle = shorts(STRIPE * LONG)
+    w.strips.a = longs(STRIPE * LONG)
+    w.strips.b = longs(STRIPE * LONG)
+    w.strips.first = longs(STRIPE * LONG)
+    w.strips.second = longs(STRIPE * LONG)
+    w
+}
+
+/// Whether a block is the same in both windows.
+priv fn alike(a: Vec<i16>, b: Vec<i16>, at: u64, line: u64, wide: u64, high: u64) -> bool {
+    for y in 0..high { for x in 0..wide { if a[at + y * line + x] != b[at + y * line + x] { return false } } }
+    true
+}
+
+test "intra prediction in all modes and sizes" {
+    let r = Dice { state: 1 }
+    for depth in [8u64, 10] {
+        for round in 0..6u64 {
+            let w = stage(mut r, depth)
+            for wl in 2..7u64 {
+                for hl in 2..7u64 {
+                    if wl > hl + 2 || hl > wl + 2 { continue }
+                    for mode in 0..18u64 {
+                        let c = if mode >= 13 { 0 } else { r.below(3) }
+                        let a = Ask {
+                            c, x: 4 * r.below(9), y: 4 * r.below(9), wide_log: wl, high_log: hl, mode: if mode < 13 { mode.to_u8() } else { 0 },
+                            has_left: r.below(5) > 0, has_up: r.below(5) > 0, has_up_right: r.below(2) == 0, has_down_left: r.below(2) == 0, smooth: r.below(2) == 0,
+                        }
+                        if mode >= 1 && mode <= 8 { a.angle = (r.from_to(-3, 3) * 3).to_i8() }
+                        if mode >= 13 {
+                            if wl > 5 || hl > 5 { continue }
+                            a.filter = (mode - 13).to_u8()
+                        }
+                        w.edge_filter = r.below(2) == 0
+                        let before = w.image[c].clone()
+                        w.plain_predict_intra(a)
+                        let good = std.mem.replace(mut w.image[c], move before)
+                        w.predict_intra(a)
+                        assert alike(w.image[c], good, w.place(c, a.x, a.y), LONG, 1 << wl, 1 << hl)
+                    }
+                }
+            }
+            w.close()
+        }
+    }
+}
+
+test "chroma from luma" {
+    let r = Dice { state: 2 }
+    for i in 0..400u64 {
+        let w = stage(mut r, if i % 2 == 0 { 8 } else { 10 })
+        let (wl, hl) = (2 + r.below(4), 2 + r.below(4))
+        let c = 1 + r.below(2)
+        let a = Ask { c, x: 4 * r.below(8), y: 4 * r.below(8), wide_log: wl, high_log: hl, mode: 0, has_left: true, has_up: true, has_up_right: false, has_down_left: false }
+        let (right, bottom) = ((a.x + 4 * (1 + r.below(1 << (wl - 2)))) * 2, (a.y + 4 * (1 + r.below(1 << (hl - 2)))) * 2)
+        let alpha = r.from_to(-16, 16).to_i32()
+        // It is written over a prediction that is the same everywhere.
+        w.plain_predict_flat(a, w.place(c, a.x, a.y), LONG, 1 << wl, 1 << hl)
+        let v = w.image[c][w.place(c, a.x, a.y)]
+        for y in 0..1u64 << hl { for x in 0..1u64 << wl { w.image[c][w.place(c, a.x + x, a.y + y)] = v } }
+        let before = w.image[c].clone()
+        w.plain_predict_from_luma(a, alpha, right, bottom)
+        let good = std.mem.replace(mut w.image[c], move before)
+        w.predict_from_luma(a, alpha, right, bottom)
+        assert alike(w.image[c], good, w.place(c, a.x, a.y), LONG, 1 << wl, 1 << hl)
+        w.close()
+    }
+}
+
+/// A picture of random samples as others refer to it.
+priv fn some_picture(mut r: Dice, s: Shape, depth: u64) -> Picture {
+    let p = Picture.new(0, s)
+    for k in 0..s.bands() {
+        let b = Band { bytes: Vec.zeroed_u8(s.size()) }
+        for c in 0..if s.grey { 1u64 } else { 3 } {
+            let (wide, _) = s.plane(c)
+            let v = shorts(wide + 64)
+            for y in 0..64u64 >> if c == 0 { 0 } else { 1 } {
+                r.samples(depth, mut v)
+                let (to, n) = (s.start(c) + y * s.line(c), b.bytes.len())
+                put_row(v, 0, wide, s.deep, mut b.bytes.slice_mut(0, n), to)
+                put_edges(mut b.bytes.slice_mut(0, n), to, wide, s.deep)
+            }
+        }
+        let h = std.sync.Shared.new(move b)
+        p.publish(k, h)
+        h.release()
+    }
+    p
+}
+
+/// Checks one prediction, wherever it goes.
+priv fn check_inter(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, h: Header, mut r: Dice, warp: Option<Warp>) {
+    let c = r.below(3)
+    let (wide, high) = if warp is .Some(_) { (8u64 << r.below(4), 8u64 << r.below(4)) } else { (2u64 << r.below(7), 2u64 << r.below(7)) }
+    let pair = if warp is .Some(_) { r.below(3) } else { r.below(4) }
+    let (x, y) = (4 * r.below(16), 4 * r.below(2))
+    // Vectors lead far out of the picture, too.
+    let far = if r.below(3) == 0 { 3000i64 } else { 200 }
+    let m = mv(r.from_to(0 - far, far), r.from_to(0 - far, far))
+    if r.below(4) == 0 { m = mv(((m.y() >> 4) << 4).to_i64(), ((m.x() >> 4) << 4).to_i64()) }
+    let (fy, fx) = (r.below(4).to_u8(), r.below(4).to_u8())
+    let before = w.image[c].clone()
+    match warp {
+        .Some(v) => w.plain_predict_warped(refs, 0, c, x, y, wide, high, v, pair),
+        .None => w.plain_predict_block(refs, h, 0, c, x, y, wide, high, m, fy, fx, pair),
+    }
+    let good = if pair < 2 { w.pairs[pair].clone() } else if pair == ASIDE { w.blend.clone() } else { std.mem.replace(mut w.image[c], move before) }
+    match warp {
+        .Some(v) => w.predict_warped(refs, 0, c, x, y, wide, high, v, pair),
+        .None => w.predict_block(refs, h, 0, c, x, y, wide, high, m, fy, fx, pair),
+    }
+    assert !w.fault
+    if pair < 2 {
+        assert alike(w.pairs[pair], good, 0, SIDE, wide, high)
+    } else if pair == ASIDE {
+        assert alike(w.blend, good, 0, SIDE, wide, high)
+    } else {
+        assert alike(w.image[c], good, w.place(c, x, y), LONG, wide, high)
+    }
+}
+
+/// Predictions from a picture of the size `wide` x `high` for one of 128 x 128.
+priv fn check_reference(seed: u64, depth: u64, wide: u64, high: u64, warped: bool, count: u64) {
+    let r = Dice { state: seed }
+    let w = stage(mut r, depth)
+    let s = Shape { wide, high, deep: depth > 8, grey: false }
+    let h = Header { wide: 128, full: 128, high: 128, cols: 32, rows: 32 }
+    h.ref_wide[0] = wide
+    h.ref_high[0] = high
+    w.scaled[0] = h.is_scaled(0)
+    w.shapes[0] = s
+    let refs = Vec.new_linear<Option<std.sync.Shared<Picture>>>()
+    refs.push_linear(.Some(std.sync.Shared.new(some_picture(mut r, s, depth))))
+    let shelf = Shelf.new()
+    for _ in 0..count {
+        let map: Option<Warp> = .None
+        if warped {
+            let small = 1i64 << r.below(13).to_i64()
+            let m: [i32; 6] = [0; 6]
+            for i in 0..6u64 { m[i] = r.from_to(0 - small, small).to_i32() * if i < 2 { 256 } else { 1 } + if i == 2 || i == 5 { 65536 } else { 0 } }
+            let v = Warp.new(m)
+            if !v.ok { continue }
+            map = .Some(v)
+        }
+        check_inter(mut w, refs, h, mut r, map)
+    }
+    w.let_go(shelf)
+    w.close()
+    refs.drain_with { move x => if move x is .Some(p) { shelf.drop_picture(move p) } }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+test "prediction from other pictures" {
+    for i in 0..12u64 { check_reference(100 + i, if i % 2 == 0 { 8 } else { 10 }, 128, 128, false, 60) }
+}
+
+test "prediction from pictures of another size" {
+    for i in 0..8u64 { check_reference(200 + i, if i % 2 == 0 { 8 } else { 10 }, [256u64, 96, 131, 9][i / 2], [256u64, 150, 64, 8][i / 2], false, 30) }
+}
+
+test "warped prediction" {
+    for i in 0..10u64 { check_reference(300 + i, if i % 2 == 0 { 8 } else { 10 }, 128, 128, true, 60) }
+}
+
+test "mixtures of two predictions" {
+    let r = Dice { state: 4 }
+    for i in 0..300u64 {
+        let depth: u64 = if i % 2 == 0 { 8 } else { 10 }
+        let w = stage(mut r, depth)
+        // What the filters can give at most: 184 / 128 of the largest sample, and 56 / 128 below 0.
+        let top = 16i64 << depth.to_i64()
+        for k in 0..2u64 { for j in 0..16_384u64 { w.pairs[k][j] = (r.from_to(0 - top / 2, top * 3 / 2) - BIAS.to_i64()).to_i16() } }
+        for j in 0..16_384u64 { w.blend[j] = r.below(1 << depth).to_i16() }
+        let c = r.below(3)
+        let (wide, high) = (4u64 << r.below(4), 4u64 << r.below(4))
+        let (x, y) = (4 * r.below(16), 4 * r.below(16))
+        let how = r.below(4)
+        let (a, turned) = ([8i32, 9, 13, 4][r.below(4)], r.below(2) == 0)
+        let b = Block { blend_wedge: r.below(2) == 0, blend_mode: r.below(4).to_u8() }
+        w.plain_mask_by_difference(128, 128, turned)
+        let mask = w.mask.clone()
+        w.mask_by_difference(128, 128, turned)
+        assert mask == w.mask
+        let before = w.image[c].clone()
+        match how {
+            0 => w.plain_mix_pair(c, x, y, wide, high, a, 16 - a, 8),
+            1 => w.plain_mix_pair(c, x, y, wide, high, 1, 1, 5),
+            2 => w.plain_mix_masked(c, x, y, wide, high),
+            _ => w.plain_mix_intra(b, c, x, y, wide, high),
+        }
+        let good = std.mem.replace(mut w.image[c], move before)
+        match how {
+            0 => w.mix_pair(c, x, y, wide, high, a, 16 - a, 8),
+            1 => w.mix_pair(c, x, y, wide, high, 1, 1, 5),
+            2 => w.mix_masked(c, x, y, wide, high),
+            _ => w.mix_intra(b, c, x, y, wide, high),
+        }
+        assert alike(w.image[c], good, w.place(c, x, y), LONG, wide, high)
+        w.close()
+    }
+}
+
+test "the edge filter" {
+    let r = Dice { state: 5 }
+    for i in 0..6000u64 {
+        let depth: u64 = if i % 2 == 0 { 8 } else { 10 }
+        let v = shorts(32 * 64)
+        // Steps of a few values on both sides of the edge are what the filters look for.
+        let most = (1i64 << depth.to_i64()) - 1
+        let base = r.from_to(0, most)
+        let (step, rough) = (r.from_to(-30, 30), r.below(1 << r.below(depth)))
+        for k in 0..v.len() {
+            let side = if i % 4 < 2 { k % 64 >= 16 } else { k / 64 >= 16 }
+            v[k] = std.num.clamp(base + (if side { step } else { 0 }) + r.from_to(0, rough.to_i64()), 0, most).to_i16()
+        }
+        let chroma = r.below(3) == 0
+        let (kinds, levels) = (0u32, 0u32)
+        let good = v.clone()
+        let sharpness = r.below(8)
+        for q in 0..4u64 {
+            let kind = [0u64, 1, 2, 2, 0, 1, 3, 4][if chroma { r.below(4) } else { 4 + r.below(4) }]
+            let level = 1 + r.below(63)
+            kinds |= kind.to_u32() << (8 * q).to_u32()
+            levels |= level.to_u32() << (8 * q).to_u32()
+            if kind == 0 { continue }
+            let limit = std.num.max(level >> if sharpness > 4 { 2u64 } else if sharpness > 0 { 1 } else { 0 }, 1)
+            if sharpness > 0 { limit = std.num.min(limit, 9 - sharpness) }
+            for n in 0..4u64 {
+                let (at, across) = if i % 4 < 2 { ((q * 4 + n) * 64 + 16, 1u64) } else { (16 * 64 + q * 4 + n, 64u64) }
+                plain_deblock_sample(mut good, at, across, [0u64, 4, 6, 8, 16][kind], limit.to_i32(), (2 * (level + 2) + limit).to_i32(), (level >> 4).to_i32(), depth.to_i32())
+            }
+        }
+        let (n, l) = (v.len(), Limits.new(sharpness, depth.to_i32()))
+        if i % 4 < 2 { upright(mut v.slice_mut(0, n), 16, 64, kinds, levels, l) } else { level_edge(mut v.slice_mut(0, n), 16 * 64, 64, kinds, levels, l) }
+        assert v == good
+    }
+}
+
+test "CDEF" {
+    let r = Dice { state: 6 }
+    for i in 0..200u64 {
+        let depth: u64 = if i % 2 == 0 { 8 } else { 10 }
+        let w = stage(mut r, depth)
+        let up = depth.to_i32() - 8
+        let ways: [(u64, i32); 64] = [(0, 0); 64]
+        for k in 0..64u64 {
+            ways[k] = w.plain_cdef_direction(k % 8 * 8, k / 8 * 8)
+            assert w.cdef_direction(k % 8 * 8, k / 8 * 8) == ways[k]
+        }
+        // The picture ends where the window does, on all sides.
+        for c in 0..3u64 {
+            w.wide4[c] = if c == 0 { 16 } else { 8 }
+            w.high4[c] = w.wide4[c]
+        }
+        let clean = [w.image[0].clone(), w.image[1].clone(), w.image[2].clone()]
+        let b = Band {}
+        for k in 0..64u64 {
+            let c = r.below(3)
+            let n: u64 = if c == 0 { 8 } else { 4 }
+            let (x, y) = (k % 8 * n, k / 8 * n)
+            let first = r.below(16).to_i32() << up
+            let second = [0i32, 1, 2, 4][r.below(4)] << up
+            let damping = 3 + r.below(4).to_i32() + up - if c == 0 { 0 } else { 1 }
+            let before = w.strips.rows[c].clone()
+            let h = Header {}
+            w.image[c] = clean[c].clone()
+            w.plain_cdef_block(h, c, x, y, y, n, first, second, damping, ways[k].0)
+            let good = std.mem.replace(mut w.strips.rows[c], move before)
+            w.fence(0, 64, 3)
+            w.cdef_block(mut b, 0, c, x, y, y, n, first, second, damping, ways[k].0)
+            assert alike(w.strips.rows[c], good, 0, LONG, LONG, STRIPE)
+        }
+        w.close()
+    }
+}
+
+test "the filters of loop restoration" {
+    let r = Dice { state: 7 }
+    for i in 0..240u64 {
+        let depth: u64 = if i % 2 == 0 { 8 } else { 10 }
+        let w = stage(mut r, depth)
+        let c = r.below(3)
+        let u = Unit {}
+        let (wide, high) = (1 + r.below(200), 1 + r.below(if c == 0 { 64 } else { 32 }))
+        let wiener = r.below(2) == 0
+        if wiener {
+            let (least, most) = ([-5i64, -23, -17, -5, -23, -17], [10i64, 8, 46, 10, 8, 46])
+            for k in 0..6u64 { u.v[k] = (match r.below(3) { 0 => least[k], 1 => most[k], _ => r.from_to(least[k], most[k]) }).to_i16() }
+        } else {
+            u.set = r.below(16).to_u8()
+            u.v[0] = r.from_to(-96, 31).to_i16()
+            u.v[1] = r.from_to(-32, 95).to_i16()
+        }
+        if wiener { w.plain_wiener(c, 0, wide, high, u) } else { w.plain_self_guided(c, 0, wide, high, u) }
+        let good = std.mem.replace(mut w.strips.done[c], shorts(STRIPE * LONG))
+        if wiener { w.wiener(c, 0, wide, high, u) } else { w.self_guided(c, 0, wide, high, u) }
+        assert alike(w.strips.done[c], good, 3 * LONG + PAD, LONG, wide, high)
+        w.close()
+    }
+}
+
+/// The inverse cosine transform as it is defined, with the factor that the integer version has.
+priv fn cosines(v: [f64; 64], n: u64, x: u64) -> f64 {
+    let sum = v[0] * std.f64.sqrt(0.5)
+    for k in 1..n { sum += v[k] * std.f64.cos(3.141592653589793 * (2 * x + 1).to_f64() * k.to_f64() / (2 * n).to_f64()) }
+    sum
+}
+
+test "the cosine transforms are cosine transforms" {
+    let r = Dice { state: 8 }
+    let (lo, hi) = (one(-32768), one(32767))
+    for i in 0..300u64 {
+        for log in 2..7u64 {
+            let n = 1u64 << log
+            let used = std.num.min(1 + r.below(n), 32)
+            let t: [simd<i32, 8>; 64] = [one(0); 64]
+            let v: [f64; 64] = [0.0; 64]
+            for k in 0..used {
+                let x = r.from_to(-900, 900)
+                t[k] = one(x.to_i32())
+                v[k] = x.to_f64()
+            }
+            flow(mut t, 0, log, used, lo, hi)
+            // Each of the up to twelve steps rounds, and up to 32 numbers come together.
+            for x in 0..n { assert std.f64.abs(std.simd.i32x8.lane(t[x], i % 8).to_f64() - cosines(v, n, x)) < 10.0 }
+        }
+    }
+}
+
+test "transforms of few numbers are the whole ones" {
+    let r = Dice { state: 9 }
+    let (lo, hi) = (one(-32768), one(32767))
+    for i in 0..500u64 {
+        for used in [1u64, 4, 5, 8, 9, 16] {
+            let t: [simd<i32, 8>; 64] = [one(0); 64]
+            for k in 0..used { t[k] = one((if i % 3 == 0 { [-32768i64, 32767][r.below(2)] } else { r.from_to(-32768, 32767) }).to_i32()) }
+            for kind in 0..2u8 {
+                for log in 3..if kind == 0 { 7u64 } else { 5 } {
+                    if used > 1 << log { continue }
+                    let (a, b) = (t, t)
+                    flow(mut a, kind, log, used, lo, hi)
+                    flow(mut b, kind, log, std.num.min(1u64 << log, 32), lo, hi)
+                    for x in 0..1u64 << log { assert std.simd.i32x8.to_array(a[x]) == std.simd.i32x8.to_array(b[x]) }
+                }
+            }
+        }
+    }
+}
+
+test "film grain" {
+    let r = Dice { state: 10 }
+    let shelf = Shelf.new()
+    // One worker for all, because nothing of one picture may be left for the next.
+    let w = Worker.new()
+    for i in 0..200u64 {
+        let depth: u64 = if i % 2 == 0 { 8 } else { 10 }
+        let s = Shape { wide: 1 + r.below(300), high: 1 + r.below(200), deep: depth > 8, grey: r.below(8) == 0 }
+        let g = Grain { on: true, seed: r.below(65536), y_count: r.below(4), from_luma: r.below(4) == 0, shift: 8 + r.below(4), lag: r.below(4), ar_shift: 6 + r.below(4), scale_shift: r.below(4), overlap: r.below(2) == 0, narrow: r.below(2) == 0 }
+        if !s.grey && !g.from_luma && g.y_count > 0 {
+            g.cb_count = r.below(4)
+            g.cr_count = r.below(4)
+        }
+        if s.grey { g.from_luma = false }
+        for from in [0u64, 16, 32] {
+            for k in 0..4u64 {
+                g.at[from + k] = (k * 64 + r.below(64)).to_u8()
+                g.scale[from + k] = r.next().to_u8()
+            }
+        }
+        let small = 1 + r.below(40).to_i64()
+        for k in 0..24u64 { g.y[k] = r.from_to(0 - small, small).to_i8() }
+        for k in 0..25u64 {
+            g.cb[k] = r.from_to(0 - small, small).to_i8()
+            g.cr[k] = r.from_to(0 - small, small).to_i8()
+        }
+        for k in 0..6u64 { g.mix[k] = r.from_to(if k % 3 == 2 { -256 } else { -128 }, if k % 3 == 2 { 255 } else { 127 }).to_i32() }
+        let plain_colour = r.below(4) == 0
+        let of = some_picture(mut r, s, depth)
+        let to = Picture.new(1, s)
+        w.noise.start(g, depth, plain_colour, s.wide)
+        w.add_all_noise(of, to, shelf)
+        assert !w.fault
+        let before = Image { picture: std.sync.Shared.new(move of), width: s.wide, height: s.high, depth, grey: s.grey, time: .None }
+        let after = Image { picture: std.sync.Shared.new(move to), width: s.wide, height: s.high, depth, grey: s.grey, time: .None }
+        let (x, y) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        before.write(mut x)
+        after.write(mut y)
+        let planes: [Vec<i16>; 3] = [[], [], []]
+        let at: u64 = 0
+        for c in 0..3u64 {
+            let (wide, high) = s.plane(c)
+            for _ in 0..wide * high {
+                planes[c].push(if s.deep { std.bytes.load_i16_le(x, at) } else { x.byte(at).to_i16() })
+                at += if s.deep { 2 } else { 1 }
+            }
+        }
+        plain_add_grain(g, depth, s.grey, plain_colour, s.wide, s.high, mut planes)
+        at = 0
+        for c in 0..3u64 {
+            for v in planes[c] {
+                assert v == if s.deep { std.bytes.load_i16_le(y, at) } else { y.byte(at).to_i16() }
+                at += if s.deep { 2 } else { 1 }
+            }
+        }
+        shelf.drop_picture(move before.picture)
+        shelf.drop_picture(move after.picture)
+    }
+    w.close()
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+/// The symbol decoder as 8.2 describes it, bit by bit, with cumulated probabilities that rise.
+priv struct PlainArith { value: u64, range: u64, left: i64, at: u64 }
+
+priv fn plain_bit(d: [u8], at: u64) -> u64 { if at / 8 < d.len() { d[at / 8].to_u64() >> (7 - at % 8) & 1 } else { 0 } }
+
+priv fn PlainArith.new(d: [u8]) -> PlainArith {
+    let n = std.num.min(d.len() * 8, 15)
+    let v: u64 = 0
+    for i in 0..n { v = v * 2 + plain_bit(d, i) }
+    PlainArith { value: ((1 << 15) - 1) ^ (v << (15 - n)), range: 1 << 15, left: d.len().to_i64() * 8 - 15, at: n }
+}
+
+priv fn PlainArith.symbol(mut a: PlainArith, d: [u8], mut cdf: Vec<u64>, adapt: bool) -> u64 {
+    let n = cdf.len() - 1
+    let cur = a.range
+    let symbol: u64 = 0
+    let first = true
+    let prev = cur
+    while first || a.value < cur {
+        if !first { symbol += 1 }
+        first = false
+        prev = cur
+        let f = (1 << 15) - cdf[symbol]
+        cur = (((a.range >> 8) * (f >> 6)) >> 1) + 4 * (n - symbol - 1)
+    }
+    a.range = prev - cur
+    a.value -= cur
+    let bits = 15 - floor_log(a.range)
+    a.range <<= bits
+    let num = std.num.min(bits.to_i64(), std.num.max(0, a.left)).to_u64()
+    let data: u64 = 0
+    for _ in 0..num {
+        data = data * 2 + plain_bit(d, a.at)
+        a.at += 1
+    }
+    a.value = (data << (bits - num)) ^ (((a.value + 1) << bits) - 1)
+    a.left -= bits.to_i64()
+    if adapt {
+        let rate = 3 + (if cdf[n] > 15 { 1u64 } else { 0 }) + (if cdf[n] > 31 { 1 } else { 0 }) + std.num.min(floor_log(n), 2)
+        let tmp: u64 = 0
+        for i in 0..n - 1 {
+            if i == symbol { tmp = 1 << 15 }
+            if tmp < cdf[i] { cdf[i] -= (cdf[i] - tmp) >> rate } else { cdf[i] += (tmp - cdf[i]) >> rate }
+        }
+        if cdf[n] < 32 { cdf[n] += 1 }
+    }
+    symbol
+}
+
+test "the symbol decoder" {
+    let r = Dice { state: 11 }
+    for i in 0..60u64 {
+        // Long runs of the same byte lead to the ends of the range.
+        let d: Vec<u8> = []
+        while d.len() < 1 + i * 20 {
+            let (v, n) = (r.next().to_u8(), if r.below(8) == 0 { r.below(30) } else { 1 })
+            for _ in 0..n { d.push(if n > 1 { v & 1 * 255 } else { v }) }
+        }
+        let adapt = r.below(8) > 0
+        let table: [i16; 11_136] = [0; 11_136]
+        let plain: Vec<Vec<u64>> = []
+        for n in 2..17u64 {
+            let cdf: Vec<u64> = []
+            for k in 0..n { cdf.push((k + 1) * 32768 / n) }
+            for k in 0..n { table[n * 32 + k] = (32768 - cdf[k]).to_i16() }
+            cdf.push(0)
+            plain.push(move cdf)
+        }
+        let (a, b) = (Arith.new(d, 0, d.len(), adapt), PlainArith.new(d))
+        for _ in 0..d.len() * 6 + 40 {
+            let n = 2 + r.below(15)
+            let want = b.symbol(d, mut plain[n - 2], adapt)
+            let got = if n == 2 { a.two(d, mut table, 64) } else if n == 4 && r.below(2) == 0 { a.four(d, mut table, 128) } else { a.symbol(d, mut table, n * 32, n) }
+            assert got == want
+            for k in 0..n - 1 { assert table[n * 32 + k].to_u64() == 32768 - plain[n - 2][k] }
+            if n > 2 { assert table[n * 32 + n].to_u64() == plain[n - 2][n] }
+            assert a.is_over() == (b.left + 15 < 0)
+        }
+    }
+}

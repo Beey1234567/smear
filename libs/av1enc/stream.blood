@@ -1,0 +1,777 @@
+/// The encoder as others use it. One thread hands in pictures one after the other and takes finished ones out, while others encode:
+///
+///     let crew = av1enc.Crew.new()
+///     let e = av1enc.Encoder.new(move options, shape)
+///     scope {
+///         ... fork { crew.work(file) } four times ...
+///         for each picture {
+///             e.push(crew, .None, .Own(move samples))
+///             while e.pull(crew, false) is .Some(u) { ... u.bytes ...; u.close(crew) }
+///         }
+///         e.end(crew)
+///         while e.pull(crew, true) is .Some(u) { ... }
+///         crew.stop()
+///     }
+///     e.close(crew)
+///     crew.close()
+///
+/// av1enc.cli shows it in full. With `threads: 1` nobody has to be started: [[Encoder.push]] encodes by itself. What comes out never depends on the number
+/// of threads.
+///
+/// Pictures come in groups. The last one of a group is encoded first, from the last ones of the two groups before; then the one in the middle, from the pictures at both
+/// ends; and so on inwards. Those that are not shown at once are shown later by a header of a few bytes.
+namespace av1enc
+
+pub struct Options {
+    /// The quantizer of the pictures that others do not refer to, from 1 to 255.
+    pub quality: u64 = 140
+    /// A picture that needs no other comes at least this often.
+    pub gop: u64 = 240
+    /// How many pictures a group has: 1, 2, 4, 8, 16 or 32.
+    pub group: u64 = 16
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+    /// 1 makes files 3 to 6 % smaller than 2 and takes half as much time more.
+    pub speed: u64 = 2
+}
+
+/// Where the samples of a picture are: planar 4:2:0, luma first.
+pub enum Source {
+    /// At this place in the file.
+    File(u64)
+    Own(Vec<u8>)
+}
+
+pub enum Job {
+    Read { source: Source, shape: Shape, to: std.sync.Shared<Later<Fresh>> }
+    /// Looks for the parts of a picture in others, which are that many pictures away.
+    Look { shape: Shape, enough: u32, now: std.sync.Shared<Later<Fresh>>, old: Vec<(std.sync.Shared<Later<Fresh>>, u64)>, to: std.sync.Shared<Later<Look>> }
+    /// Finds out how much of a picture is new against the one before it.
+    Change { shape: Shape, now: std.sync.Shared<Later<Fresh>>, before: std.sync.Shared<Later<Fresh>>, to: std.sync.Shared<Later<Change>> }
+    /// Finds out how much the parts of the pictures of a group are worth.
+    Weigh { shape: Shape, over: bool, looks: Vec<std.sync.Shared<Later<Look>>>, ties: Vec<Tie>, to: std.sync.Shared<Later<Worth>> }
+    /// Takes noise out of a picture with the help of others.
+    Calm { shape: Shape, now: std.sync.Shared<Later<Fresh>>, others: Vec<(std.sync.Shared<Later<Fresh>>, u64)>, to: std.sync.Shared<Later<Fresh>> }
+    Code(Coding)
+}
+
+pub struct Coding {
+    id: u64
+    shape: Shape
+    head: Head
+    careful: bool
+    fresh: std.sync.Shared<Later<Fresh>>
+    look: std.sync.Shared<Later<Look>>
+    worth: std.sync.Shared<Later<Worth>>
+    /// Which picture of the group it is, counted from 1; 0 is the end of the group before. And how deep it lies.
+    number: u64
+    level: u64
+    refs: Vec<Option<std.sync.Shared<Picture>>>
+    primary: Option<std.sync.Shared<Picture>>
+    own: std.sync.Shared<Picture>
+}
+
+/// A frame that is encoded, or what went wrong while a picture was read.
+pub struct Done { id: u64, bytes: Vec<u8> = [], trouble: Option<str> = .None }
+
+/// What the threads share.
+pub struct Crew {
+    priv jobs: std.sync.Channel<Job>
+    priv done: std.sync.Channel<Done>
+    priv shelf: Shelf
+}
+
+/// What comes into the stream, in this order.
+struct Item {
+    /// A frame that is encoded, or the slot of a picture that is shown again.
+    id: Option<u64>
+    slot: u64 = 0
+    key: bool = false
+    /// The picture that it shows, if it does, and its place in the video.
+    shows: Option<std.sync.Shared<Picture>> = .None
+}
+
+/// All that has to be known to show one more picture (a temporal unit).
+pub struct Unit {
+    pub bytes: Vec<u8> = []
+    pub key: bool = false
+    priv picture: Option<std.sync.Shared<Picture>> = .None
+}
+
+pub struct Encoder {
+    pub shape: Shape
+    priv options: Options
+    priv worker: Worker = Worker.new()
+    /// Pictures that came in and belong to the group that is not complete yet.
+    priv waiting: Vec<std.sync.Shared<Later<Fresh>>> = Vec.new_linear()
+    /// How new each of them is.
+    priv changes: Vec<std.sync.Shared<Later<Change>>> = Vec.new_linear()
+    /// The same of the last picture before them.
+    priv change: Change = Change {}
+    priv items: Vec<Item> = Vec.new_linear()
+    /// Frames that are done, but wait for others.
+    priv ready: Vec<Done> = []
+    /// The pictures in the slots, and their places in the order of showing.
+    priv slots: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+    priv orders: [u64; 8] = [0; 8]
+    /// The same pictures as they came in.
+    priv sources: Vec<Option<std.sync.Shared<Later<Fresh>>>> = Vec.new_linear()
+    /// The last few pictures before those that wait.
+    priv passed: Vec<std.sync.Shared<Later<Fresh>>> = Vec.new_linear()
+    /// The place of the first picture that waits, whether any was encoded, how many frames were begun and how many are done.
+    priv next: u64 = 0
+    priv begun_any: bool = false
+    priv begun: u64 = 0
+    priv finished: u64 = 0
+    /// The place of the last picture whose group is complete, that of the last key picture, and the slots of the last two that ended a group.
+    priv last: u64 = 0
+    priv last_key: u64 = 0
+    priv ends: [u64; 2] = [0; 2]
+    priv end_orders: [u64; 2] = [0; 2]
+    /// The group that is prepared.
+    priv due: Vec<Due> = Vec.new_linear()
+    pub trouble: Option<str> = .None
+}
+
+pub fn Crew.new() -> Crew { Crew { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), shelf: Shelf.new() } }
+
+/// Encodes pictures until [[Crew.stop]]; for a thread of its own.
+pub fn Crew.work(c: Crew, file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let w = Worker.new()
+    while (try c.jobs.recv()).ok() is .Some(j) {
+        if w.run(c.shelf, file, move j) is .Some(d) { let _ = c.done.send(move d) }
+    }
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what was handed in.
+pub fn Crew.stop(c: Crew) { c.jobs.close() }
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { jobs, done, shelf } = move c
+    jobs.close_drain { move j => j.close(shelf) }
+    done.release()
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+priv fn Job.close(move j: Job, s: Shelf) {
+    match move j {
+        .Read { to, .. } => let_go(move to),
+        .Calm { now, others, to, .. } => {
+            let_go(move now)
+            others.drain_with { move o => let_go(move o.0) }
+            let_go(move to)
+        }
+        .Change { now, before, to, .. } => {
+            let_go(move now)
+            let_go(move before)
+            let_go(move to)
+        }
+        .Weigh { looks, to, .. } => {
+            looks.drain_with { move o => let_go(move o) }
+            let_go(move to)
+        }
+        .Look { now, old, to, .. } => {
+            let_go(move now)
+            old.drain_with { move o => let_go(move o.0) }
+            let_go(move to)
+        }
+        .Code(x) => {
+            let Coding { fresh, look, worth, refs, primary, own, .. } = move x
+            let_go(move fresh)
+            let_go(move look)
+            let_go(move worth)
+            refs.drain_with { move r => if move r is .Some(p) { s.drop_picture(move p) } }
+            if move primary is .Some(p) { s.drop_picture(move p) }
+            s.drop_picture(move own)
+        }
+    }
+}
+
+/// Does a job. Nothing is returned for a picture that was read without trouble.
+priv fn Worker.run(mut w: Worker, shelf: Shelf, file: Option<std.os.Fd>, move j: Job) -> Option<Done> needs { std.sys.Fs } {
+    match move j {
+        .Read { source, shape, to } => {
+            let trouble: Option<str> = .None
+            match source {
+                .Own(v) => {
+                    let h = std.sync.Shared.new(Fresh.read(shape, v))
+                    to.with { a => a.give(h) }
+                    h.release()
+                }
+                .File(at) => {
+                    let size = shape.frame_size()
+                    // The memory of the last one is used again.
+                    let raw = std.mem.replace(mut w.taken_in, std.bytes.Bytes.new())
+                    raw.clear()
+                    raw.reserve(size)
+                    if file is .Some(fd) {
+                        while raw.len() < size {
+                            let n = std.sys.Fs.read_at(fd, at + raw.len(), size - raw.len(), mut raw) catch {
+                                x => {
+                                    trouble = .Some("${x.kind}")
+                                    0
+                                }
+                            }
+                            if n == 0 { break }
+                        }
+                    }
+                    if raw.len() < size {
+                        if trouble is .None { trouble = .Some("the file became shorter while it was read") }
+                        while raw.len() < size { raw.push_byte(128) }
+                    }
+                    let h = std.sync.Shared.new(Fresh.read(shape, raw))
+                    to.with { a => a.give(h) }
+                    h.release()
+                    w.taken_in = move raw
+                }
+            }
+            let_go(move to)
+            if trouble is .Some(_) { .Some(Done { id: NOT_A_FRAME, trouble }) } else { .None }
+        }
+        .Look { shape, enough, now, old, to } => {
+            w.look_enough = enough
+            let l = Look {}
+            let mine = now.with { a => a.take() }
+            if move mine is .Some(f) {
+                f.with { x => l.predict_alone(x.small, shape.wide, shape.high) }
+                for r in 0..old.len() {
+                    let other = old[r].0.with { a => a.take() }
+                    if move other is .Some(g) {
+                        f.with { x => g.with { y => l.find(r, x.small, y.small, shape.wide, shape.high, old[r].1, w.look_enough) } }
+                        g.release()
+                    }
+                }
+                f.release()
+            }
+            let h = std.sync.Shared.new(move l)
+            to.with { a => a.give(h) }
+            h.release()
+            Job.close(.Look { shape, enough, now: move now, old: move old, to: move to }, shelf)
+            .None
+        }
+        .Change { shape, now, before, to } => {
+            let (a, b) = (now.with { a => a.take() }, before.with { a => a.take() })
+            let c = Change {}
+            if move a is .Some(f) {
+                if b is .Some(g) { f.with { x => g.with { y => c = Change.new(x.small, y.small, shape.wide, shape.high) } } }
+                f.release()
+            }
+            if move b is .Some(g) { g.release() }
+            let h = std.sync.Shared.new(c)
+            to.with { a => a.give(h) }
+            h.release()
+            Job.close(.Change { shape, now: move now, before: move before, to: move to }, shelf)
+            .None
+        }
+        .Weigh { shape, over, looks, ties, to } => {
+            let all = Vec.new_linear<Option<std.sync.Shared<Look>>>()
+            for l in looks { all.push_linear(l.with { a => a.take() }) }
+            let h = std.sync.Shared.new(Worth.new(all, ties, shape.wide, shape.high, over))
+            to.with { a => a.give(h) }
+            h.release()
+            all.drain_with { move o => if move o is .Some(x) { x.release() } }
+            Job.close(.Weigh { shape, over, looks: move looks, ties: move ties, to: move to }, shelf)
+            .None
+        }
+        .Calm { shape, now, others, to } => {
+            let mine = now.with { a => a.take() }
+            if move mine is .Some(f) {
+                let high = shape.high * 64
+                let noise: u32 = 0
+                f.with { x => noise = std.num.max(x.noise(high) * 3, 300) }
+                let c = f.with { x => Calm.new(x, high) }
+                for r in 0..others.len() {
+                    let other = others[r].0.with { a => a.take() }
+                    if move other is .Some(g) {
+                        let l = Look {}
+                        f.with { x => g.with { y =>
+                            l.find(0, x.small, y.small, shape.wide, shape.high, others[r].1, 0)
+                            c.add(x, y, l, noise)
+                        } }
+                        g.release()
+                    }
+                }
+                let h = std.sync.Shared.new(c.end())
+                to.with { a => a.give(h) }
+                h.release()
+                f.release()
+            }
+            Job.close(.Calm { shape, now: move now, others: move others, to: move to }, shelf)
+            .None
+        }
+        .Code(x) => {
+            let bytes: Vec<u8> = []
+            w.careful = x.careful
+            w.level = x.level
+            let share = x.fresh.with { a => a.take() }
+            if move share is .Some(f) {
+                let looked = x.look.with { a => a.take() }
+                let worth = x.worth.with { a => a.take() }
+                if move worth is .Some(v) {
+                    v.with { z => w.more = if x.number < z.more.len() { z.more[x.number].clone() } else { [] } }
+                    v.release()
+                }
+                if move looked is .Some(l) {
+                    f.with { q => l.with { k => x.own.with { own => bytes = w.encode(shelf, x.shape, x.head, q, k, own, x.refs, x.primary) } } }
+                    l.release()
+                }
+                f.release()
+            }
+            let d = Done { id: x.id, bytes: move bytes }
+            Job.close(.Code(move x), shelf)
+            .Some(move d)
+        }
+    }
+}
+
+priv const NOT_A_FRAME: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Checks what was asked for.
+pub fn Options.check(o: Options) fails { Bad } {
+    if o.quality < 1 || o.quality > 255 { fail Bad { why: "the quality is ${o.quality}, but must be from 1 to 255" } }
+    if o.gop == 0 { fail Bad { why: "there must be at least one picture from one key frame to the next" } }
+    if !(o.group == 1 || o.group == 2 || o.group == 4 || o.group == 8 || o.group == 16 || o.group == 32) { fail Bad { why: "a group has 1, 2, 4, 8, 16 or 32 pictures" } }
+    if o.threads < 1 || o.threads > 64 { fail Bad { why: "${o.threads} threads were asked for; from 1 to 64 are possible" } }
+    if o.speed != 1 && o.speed != 2 { fail Bad { why: "the speed is ${o.speed}, but must be 1 or 2" } }
+}
+
+pub fn Encoder.new(move o: Options, shape: Shape) -> Encoder {
+    let e = Encoder { shape, options: move o }
+    for _ in 0..8 {
+        e.slots.push_linear(.None)
+        e.sources.push_linear(.None)
+    }
+    e
+}
+
+/// Ends the encoder and gives back what it still holds.
+pub fn Encoder.close(move e: Encoder, c: Crew) {
+    let Encoder { waiting, changes, passed, due, items, slots, sources, .. } = move e
+    waiting.drain_with { move a => let_go(move a) }
+    changes.drain_with { move a => let_go(move a) }
+    passed.drain_with { move a => let_go(move a) }
+    due.drain_with { move d =>
+        match move d {
+            .Key { fresh, worth, .. } => {
+                let_go(move fresh)
+                let_go(move worth)
+            }
+            .Code { fresh, look, worth, .. } => {
+                let_go(move fresh)
+                let_go(move look)
+                let_go(move worth)
+            }
+            .Again { .. } => (),
+        }
+    }
+    items.drain_with { move i =>
+        let Item { shows, .. } = move i
+        if move shows is .Some(p) { c.shelf.drop_picture(move p) }
+    }
+    slots.drain_with { move p => if move p is .Some(x) { c.shelf.drop_picture(move x) } }
+    sources.drain_with { move p => if move p is .Some(x) { let_go(move x) } }
+}
+
+pub fn Unit.close(move u: Unit, c: Crew) {
+    let Unit { picture, .. } = move u
+    if move picture is .Some(p) { c.shelf.drop_picture(move p) }
+}
+
+/// The picture that this unit shows, as a decoder must have it: planar 4:2:0. For tests.
+pub fn Unit.write_picture(u: Unit, mut out: std.bytes.Bytes) { if u.picture is .Some(p) { p.with { q => q.write(mut out) } } }
+
+/// Gives a job to the threads, or does it.
+priv fn Encoder.give(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, move j: Job) needs { std.sys.Fs } {
+    if e.options.threads == 1 {
+        if e.worker.run(c.shelf, file, move j) is .Some(d) { e.receive(move d) }
+        return
+    }
+    match c.jobs.send(move j) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => item.close(c.shelf),
+        .Err(.Closed { item }) => item.close(c.shelf),
+    }
+}
+
+/// Hands in the next picture. `file` is what the threads were started with.
+pub fn Encoder.push(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, move source: Source) needs { std.sys.Fs } {
+    let a = std.sync.Shared.new(Later.new<Fresh>())
+    e.give(c, file, .Read { source: move source, shape: e.shape, to: a.share() })
+    let change = std.sync.Shared.new(Later.new<Change>())
+    let (many, gone) = (e.waiting.len(), e.passed.len())
+    if many + gone > 0 {
+        let before = if many > 0 { e.waiting[many - 1].share() } else { e.passed[gone - 1].share() }
+        e.give(c, file, .Change { shape: e.shape, now: a.share(), before: move before, to: change.share() })
+    } else {
+        let nothing = std.sync.Shared.new(Change {})
+        change.with { l => l.give(nothing) }
+        nothing.release()
+    }
+    e.changes.push_linear(move change)
+    e.waiting.push_linear(move a)
+    e.advance(c, file, false)
+}
+
+/// No more pictures come.
+pub fn Encoder.end(mut e: Encoder, c: Crew, file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    e.advance(c, file, true)
+    e.carry_out(c, file)
+}
+
+/// So many pictures behind a group have to be there before it is begun, because they help to take the noise out of its last one.
+priv const AHEAD: u64 = 2
+
+/// How new picture `i` of those that wait is; waits until that is known.
+priv fn Encoder.change_of(e: Encoder, i: u64) -> Change {
+    let c = Change {}
+    let h = e.changes[i].with { a => a.take() }
+    if move h is .Some(x) {
+        x.with { y => c = y }
+        x.release()
+    }
+    c
+}
+
+/// Whether the video cuts to something else at picture `i` of those that wait. Little of it comes from the picture before, and that is unlike what happens before and after it: a
+/// single picture that is different, like a flash, is no cut, and neither is motion that nothing can be found in.
+priv fn Encoder.is_cut(e: Encoder, i: u64) -> bool {
+    let c = e.change_of(i)
+    if c.left * 100 < c.alone * 75 { return false }
+    let before = if i > 0 { e.change_of(i - 1) } else { e.change }
+    if c.left * before.alone < 2 * before.left * c.alone && !c.keeps_less(before) { return false }
+    if i + 1 >= e.waiting.len() { return true }
+    let after = e.change_of(i + 1)
+    2 * c.left * after.alone >= 3 * after.left * c.alone || c.keeps_less(after)
+}
+
+/// Encodes what can be encoded of the pictures that wait; with `all` nothing more comes.
+priv fn Encoder.advance(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, all: bool) needs { std.sys.Fs } {
+    loop {
+        let have = e.waiting.len()
+        if have == 0 { return }
+        // A key picture goes together with the group behind it.
+        if !all && have < 1 + e.options.group + AHEAD { return }
+        let due = !e.begun_any || e.next - e.last_key >= e.options.gop || e.is_cut(0)
+        let first: u64 = if due { 1 } else { 0 }
+        let most = std.num.min(e.options.group, if due { e.options.gop - 1 } else { e.options.gop - (e.next - e.last_key) })
+        let n = std.num.min(most, have - first)
+        // A group ends where the video cuts.
+        for i in std.num.max(first, 1)..first + n {
+            if e.is_cut(i) {
+                n = i - first
+                break
+            }
+        }
+        let size = first + n
+        let over = size == have || e.is_cut(size) || e.next + size - (if due { e.next } else { e.last_key }) >= e.options.gop
+        e.change = e.change_of(size - 1)
+        e.group(c, file, due, n, over)
+        e.next += size
+        let rest = std.mem.replace(mut e.waiting, Vec.new_linear())
+        let i: u64 = 0
+        rest.drain_with { move x =>
+            // The last few that are done help with the next group.
+            if i >= size { e.waiting.push_linear(move x) } else { e.passed.push_linear(move x) }
+            i += 1
+        }
+        let changes = std.mem.replace(mut e.changes, Vec.new_linear())
+        i = 0
+        changes.drain_with { move x =>
+            if i >= size { e.changes.push_linear(move x) } else { let_go(move x) }
+            i += 1
+        }
+        let old = std.mem.replace(mut e.passed, Vec.new_linear())
+        let many = old.len()
+        i = 0
+        old.drain_with { move x =>
+            if i + AHEAD >= many { e.passed.push_linear(move x) } else { let_go(move x) }
+            i += 1
+        }
+    }
+}
+
+/// Picture `i` of those that wait without its noise, as far as its neighbours show it.
+priv fn Encoder.calm(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, i: u64) -> std.sync.Shared<Later<Fresh>> needs { std.sys.Fs } {
+    let others = Vec.new_linear<(std.sync.Shared<Later<Fresh>>, u64)>()
+    for k in 1..(if e.options.speed == 1 { AHEAD } else { 1 }) + 1 {
+        if i >= k { others.push_linear((e.waiting[i - k].share(), k)) }
+        if i < k && e.passed.len() + i >= k && e.last_key != e.next + i { others.push_linear((e.passed[e.passed.len() + i - k].share(), k)) }
+        if i + k < e.waiting.len() { others.push_linear((e.waiting[i + k].share(), k)) }
+    }
+    let to = std.sync.Shared.new(Later.new<Fresh>())
+    e.give(c, file, .Calm { shape: e.shape, now: e.waiting[i].share(), others: move others, to: to.share() })
+    to
+}
+
+/// Where a picture belongs and what it refers to.
+@derive(Copy)
+struct Place {
+    order: u64
+    /// The slots of its references, and their places in the video.
+    a: u64
+    b: u64
+    order_a: u64
+    order_b: u64
+    /// Its own slot.
+    to: u64
+    /// How deep it lies in its group.
+    level: u64
+    show: bool
+}
+
+/// What to do for a group, in this order.
+@derive(Copy)
+enum Step { Code(Place), Again(u64) }
+
+/// The pictures between places `low` and `high`, which are in slots `a` and `b`.
+priv fn inside(mut steps: Vec<Step>, low: u64, high: u64, a: u64, b: u64, level: u64) {
+    if high - low < 2 { return }
+    let mid = low + (high - low) / 2
+    // Slots 3 to 5 are for the levels between, 6 for the pictures that nobody refers to, whose probabilities go on in the next one.
+    let to: u64 = if high - low == 2 { 6 } else if level < 4 { 2 + level } else { 7 }
+    let show = mid == low + 1
+    steps.push(.Code(Place { order: mid, a, b, order_a: low, order_b: high, to, level, show }))
+    inside(mut steps, low, mid, a, to, level + 1)
+    if !show { steps.push(.Again(to)) }
+    inside(mut steps, mid, high, to, b, level + 1)
+}
+
+/// A step of a group with all that it needs.
+linear enum Due {
+    Key { fresh: std.sync.Shared<Later<Fresh>>, worth: std.sync.Shared<Later<Worth>>, order: u64 }
+    Code { fresh: std.sync.Shared<Later<Fresh>>, look: std.sync.Shared<Later<Look>>, worth: std.sync.Shared<Later<Worth>>, number: u64, place: Place }
+    Again { slot: u64 }
+}
+
+/// Encodes what was prepared.
+priv fn Encoder.carry_out(mut e: Encoder, c: Crew, file: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let all = std.mem.replace(mut e.due, Vec.new_linear())
+    all.drain_with { move d =>
+        match move d {
+            .Key { fresh, worth, order } => e.code_key(c, file, move fresh, move worth, order),
+            .Code { fresh, look, worth, number, place } => e.code(c, file, move fresh, move look, move worth, number, place),
+            .Again { slot } => e.again(slot),
+        }
+    }
+}
+
+/// Prepares the first `n` pictures that wait as a group, behind the first one as a key picture if `key` says so. `over` says that no later picture refers to them. Then the group before it is encoded: what the threads have to find out
+/// about pictures before they are encoded is always done a group ahead, so that nobody has to wait for it.
+priv fn Encoder.group(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, key: bool, n: u64, over: bool) needs { std.sys.Fs } {
+    let skip: u64 = if key { 1 } else { 0 }
+    let key_place = e.next
+    if key {
+        e.begun_any = true
+        e.last_key = e.next
+        e.last = e.next
+        e.ends = [0, 0]
+        let raw = e.waiting[0].share()
+        e.note_source(0, raw)
+        let_go(move raw)
+        e.end_orders = [e.next, e.next]
+    }
+    let from = e.last
+    let steps: Vec<Step> = []
+    // The end of a group goes to one of three slots that no later picture needs any more.
+    let to = 3 - e.ends[0] - if e.ends[0] == e.ends[1] { if e.ends[0] == 0 { 2u64 } else { 0 } } else { e.ends[1] }
+    if n > 0 {
+        let (a, b) = (e.ends[0], e.ends[1])
+        steps.push(.Code(Place { order: from + n, a, b, order_a: from, order_b: e.end_orders[1], to, level: 0, show: n == 1 }))
+        inside(mut steps, from, from + n, a, to, 1)
+        if n > 1 { steps.push(.Again(to)) }
+    }
+    // First everything is compared with what it will refer to, as it came in.
+    let looks = Vec.new_linear<std.sync.Shared<Later<Look>>>()
+    let ties: Vec<Tie> = []
+    for s in steps {
+        if s is .Code(p) {
+            let look = std.sync.Shared.new(Later.new<Look>())
+            let old = Vec.new_linear<(std.sync.Shared<Later<Fresh>>, u64)>()
+            old.push_linear((e.source(p.a, p.order_a, from, skip), p.order - p.order_a))
+            if p.a != p.b { old.push_linear((e.source(p.b, p.order_b, from, skip), abs(p.order_b.to_i64() - p.order.to_i64()).to_u64())) }
+            e.give(c, file, .Look { shape: e.shape, enough: if e.options.speed == 1 { 0 } else { 48 }, now: e.waiting[skip + p.order - from - 1].share(), old: move old, to: look.share() })
+            looks.push_linear(move look)
+            ties.push(Tie { a: p.order_a - from, b: if p.a == p.b || p.order_b < from { 99 } else { p.order_b - from }, number: p.order - from })
+        }
+    }
+    let worth = std.sync.Shared.new(Later.new<Worth>())
+    if n > 0 {
+        let all = Vec.new_linear<std.sync.Shared<Later<Look>>>()
+        for l in looks { all.push_linear(l.share()) }
+        e.give(c, file, .Weigh { shape: e.shape, over, looks: move all, ties: move ties, to: worth.share() })
+    } else {
+        let nothing = std.sync.Shared.new(Worth {})
+        worth.with { l => l.give(nothing) }
+        nothing.release()
+    }
+    let due = Vec.new_linear<Due>()
+    if key { due.push_linear(.Key { fresh: e.calm(c, file, 0), worth: worth.share(), order: key_place }) }
+    let k: u64 = 0
+    for s in steps {
+        match s {
+            .Again(slot) => due.push_linear(.Again { slot }),
+            .Code(p) => {
+                let i = skip + p.order - from - 1
+                let fresh = if p.level == 0 { e.calm(c, file, i) } else { e.waiting[i].share() }
+                due.push_linear(.Code { fresh: move fresh, look: looks[k].share(), worth: worth.share(), number: p.order - from, place: p })
+                k += 1
+            }
+        }
+    }
+    looks.drain_with { move l => let_go(move l) }
+    let_go(move worth)
+    if n > 0 {
+        let raw = e.waiting[skip + n - 1].share()
+        e.note_source(to, raw)
+        let_go(move raw)
+        e.ends = [to, e.ends[0]]
+        e.end_orders = [from + n, e.end_orders[0]]
+    }
+    e.last = from + n
+    e.carry_out(c, file)
+    due.drain_with { move d => e.due.push_linear(move d) }
+}
+
+/// The picture at place `order` as it came in: one of those that wait, or one in slot `slot`.
+priv fn Encoder.source(e: Encoder, slot: u64, order: u64, from: u64, skip: u64) -> std.sync.Shared<Later<Fresh>> {
+    if order > from { return e.waiting[skip + order - from - 1].share() }
+    if e.sources[slot] is .Some(s) { return s.share() }
+    // There is always one; the encoder begins with a key picture.
+    e.waiting[0].share()
+}
+
+priv fn Encoder.has(e: Encoder, slot: u64) -> bool { e.slots[slot] is .Some(_) }
+
+priv fn Encoder.code_key(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, move fresh: std.sync.Shared<Later<Fresh>>, move worth: std.sync.Shared<Later<Worth>>, order: u64) needs { std.sys.Fs } {
+    let head = Head { key: true, show: true, order, refresh: 255, q: std.num.max(e.options.quality * 65 / 100, 1) }
+    head.levels = [0; 4]
+    let own = std.sync.Shared.new(Picture.new(Room.new(e.shape)))
+    for i in 0..8u64 {
+        let old = std.mem.replace(mut e.slots[i], .Some(own.share()))
+        if move old is .Some(p) { c.shelf.drop_picture(move p) }
+        e.orders[i] = order
+    }
+    // Only slot 0 is meant; the others wait for pictures of their own.
+    for i in 1..8u64 {
+        let old = std.mem.replace(mut e.slots[i], .None)
+        if move old is .Some(p) { c.shelf.drop_picture(move p) }
+    }
+    let look = std.sync.Shared.new(Later.new<Look>())
+    let nothing = std.sync.Shared.new(Look {})
+    look.with { l => l.give(nothing) }
+    nothing.release()
+    e.items.push_linear(Item { id: .Some(e.begun), key: true, shows: .Some(own.share()) })
+    let j = Coding { id: e.begun, shape: e.shape, head, careful: e.options.speed == 1, fresh: move fresh, look: move look, worth: move worth, number: 0, level: 0, refs: Vec.new_linear(), primary: .None, own: move own }
+    e.begun += 1
+    e.give(c, file, .Code(move j))
+}
+
+priv fn Encoder.code(mut e: Encoder, c: Crew, file: Option<std.os.Fd>, move fresh: std.sync.Shared<Later<Fresh>>, move look: std.sync.Shared<Later<Look>>, move worth: std.sync.Shared<Later<Worth>>, number: u64, p: Place) needs { std.sys.Fs } {
+    let head = Head { show: p.show, order: p.order, refresh: 1 << p.to, q: e.quantizer(p.level), pairs: p.a != p.b }
+    // It goes on with the probabilities of the last picture of its level.
+    let donor = if p.level > 0 && e.has(p.to) && apart(e.orders[p.to], p.order) > -64 { p.to } else { p.a }
+    let slots = [p.a, p.a, p.a, donor, p.b, p.b, p.b]
+    for i in 0..7u64 {
+        head.refs[i] = slots[i].to_u8()
+        head.orders[i] = e.orders[slots[i]]
+    }
+    head.primary = 3
+    let (x, y) = head.skip_refs()
+    head.skip_mode = x == REF_A && y == REF_B
+    let own = std.sync.Shared.new(Picture.new(Room.new(e.shape)))
+    let refs = Vec.new_linear<Option<std.sync.Shared<Picture>>>()
+    refs.push_linear(e.share(p.a))
+    if p.a != p.b { refs.push_linear(e.share(p.b)) }
+    let primary = e.share(donor)
+    let old = std.mem.replace(mut e.slots[p.to], .Some(own.share()))
+    if move old is .Some(q) { c.shelf.drop_picture(move q) }
+    e.orders[p.to] = p.order
+    e.items.push_linear(Item { id: .Some(e.begun), shows: if p.show { .Some(own.share()) } else { .None } })
+    let j = Coding { id: e.begun, shape: e.shape, head, careful: e.options.speed == 1, fresh: move fresh, look: move look, worth: move worth, number, level: p.level, refs: move refs, primary: move primary, own: move own }
+    e.begun += 1
+    e.give(c, file, .Code(move j))
+}
+
+priv fn Encoder.note_source(mut e: Encoder, slot: u64, fresh: std.sync.Shared<Later<Fresh>>) {
+    let old = std.mem.replace(mut e.sources[slot], .Some(fresh.share()))
+    if move old is .Some(x) { let_go(move x) }
+}
+
+/// Hundredths of the quality that the quantizers of the levels of a group are.
+priv const SHARES: [u64; 5] = [74, 90, 100, 110, 110]
+
+/// The quantizer for a level of a group: the deeper, the coarser.
+priv fn Encoder.quantizer(e: Encoder, level: u64) -> u64 {
+    std.num.clamp(e.options.quality * SHARES[std.num.min(level, 4)] / 100, 1, 255)
+}
+
+priv fn Encoder.share(e: Encoder, slot: u64) -> Option<std.sync.Shared<Picture>> { if e.slots[slot] is .Some(p) { .Some(p.share()) } else { .None } }
+
+/// Shows the picture in a slot.
+priv fn Encoder.again(mut e: Encoder, slot: u64) {
+    let p = e.share(slot)
+    e.items.push_linear(Item { id: .None, slot, shows: move p })
+}
+
+/// Takes a finished frame in.
+priv fn Encoder.receive(mut e: Encoder, move d: Done) {
+    if d.trouble is .Some(why) { e.trouble = .Some(why.clone()) }
+    if d.id == NOT_A_FRAME { return }
+    e.finished += 1
+    e.ready.push(move d)
+}
+
+/// How many frames may be in work or wait, so that memory stays bounded.
+priv fn Encoder.most(e: Encoder) -> u64 { if e.options.threads == 1 { 1 } else { e.options.threads + e.options.group + 2 } }
+
+/// The next temporal unit, in the order of showing. Waits for it when enough frames are in work, or when `all` says that no more pictures come.
+pub fn Encoder.pull(mut e: Encoder, c: Crew, all: bool) -> Option<Unit> {
+    loop {
+        while c.done.try_recv().ok() is .Some(d) { e.receive(move d) }
+        // The items up to the first that shows something.
+        let n: u64 = 0
+        let whole = true
+        for i in e.items {
+            if i.id is .Some(id) { if e.ready.find_index({ d => d.id == id }) is .None { whole = false } }
+            n += 1
+            if i.shows is .Some(_) { break }
+        }
+        if n == 0 { return .None }
+        if whole { return .Some(e.unit(c, n)) }
+        if !all && e.begun - e.finished < e.most() { return .None }
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { e.receive(move d) } else { return .None }
+    }
+}
+
+/// Makes a unit of the first `n` items, whose frames are all there.
+priv fn Encoder.unit(mut e: Encoder, c: Crew, n: u64) -> Unit {
+    let u = Unit {}
+    put_unit(mut u.bytes, UNIT_TIME, [], [])
+    let all = std.mem.replace(mut e.items, Vec.new_linear())
+    let k: u64 = 0
+    all.drain_with { move i =>
+        if k >= n {
+            e.items.push_linear(move i)
+        } else {
+            let Item { id, slot, key, shows } = move i
+            if key {
+                u.key = true
+                put_unit(mut u.bytes, UNIT_SEQUENCE, e.shape.sequence(), [])
+            }
+            if id is .Some(x) {
+                if e.ready.find_index({ d => d.id == x }) is .Some(at) {
+                    let d = try e.ready.swap_remove(at)
+                    if d is .Ok(v) { u.bytes.push_bytes(v.bytes) }
+                }
+            } else {
+                put_again(mut u.bytes, slot)
+            }
+            let old = std.mem.replace(mut u.picture, move shows)
+            if move old is .Some(p) { c.shelf.drop_picture(move p) }
+        }
+        k += 1
+    }
+    u
+}

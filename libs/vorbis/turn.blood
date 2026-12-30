@@ -1,0 +1,398 @@
+/// The transform between spectral lines and samples, for blocks of 64 to 8192 samples (Vorbis I, section 4.3.7).
+///
+/// A block of N samples has N/2 lines. Their DCT-IV is a complex Fourier transform of N/4 points between two rotations. From 64
+/// points on it runs in eight lanes side by side: lane l has the points l, l + 8 ..., and a last step of eight points across the
+/// lanes joins them. The steps inside the lanes are those of Stockham, which need no sorting. The step of eight points is that of
+/// the package `aac` of this repository.
+///
+/// The functions run without overflow checks: all places come from the block length, and slices are checked.
+namespace vorbis
+
+/// Constants for one block length, the same for all threads.
+pub struct Turn {
+    /// Samples of the block.
+    pub block: u64
+    /// Points of the Fourier transform.
+    points: u64
+    /// Rotations: cos and sin of pi (8 k + 1) / (4 N).
+    rot_c: Vec<f32>, rot_s: Vec<f32>,
+    /// For each step inside the lanes the points it joins; then the rotations of all steps, one behind the other.
+    steps: Vec<u64>
+    step_c: Vec<f32>, step_s: Vec<f32>,
+    /// Rotations before the last step, eight lanes for each row.
+    last_c: Vec<f32>, last_s: Vec<f32>,
+    /// The rising half of the window from its middle on: outwards to the end, and outwards to the start.
+    up: Vec<f32>, down: Vec<f32>,
+}
+
+pub fn Turn.new(block: u64) -> Turn {
+    assert block >= 64 && block <= MOST_BLOCK && std.u64.popcount(block) == 1
+    let n = block / 4
+    let t = Turn { block, points: n, rot_c: [], rot_s: [], steps: [], step_c: [], step_s: [], last_c: [], last_s: [], up: [], down: [] }
+    for k in 0..n {
+        let a = std.f64.PI * (8 * k + 1).to_f64() / (4 * block).to_f64()
+        t.rot_c.push(std.f64.cos(a).to_f32())
+        t.rot_s.push(std.f64.sin(a).to_f32())
+    }
+    // Small blocks are turned in steps of two.
+    let rest = if n >= 64 { n / 8 } else { n }
+    while rest > 1 {
+let odd = std.u64.trailing_zeros(rest) % 3
+        let r: u64 = if n < 64 || odd == 1 { 2 } else if odd == 2 { 4 } else { 8 }
+        t.steps.push(r)
+        for p in 0..rest / r {
+            for k in 0..r {
+                let a = std.f64.TAU * (p * k).to_f64() / rest.to_f64()
+                t.step_c.push(std.f64.cos(a).to_f32())
+                t.step_s.push(std.f64.sin(a).to_f32())
+            }
+        }
+        rest = rest / r
+    }
+    if n >= 64 {
+        for k in 0..n / 8 {
+            for lane in 0..8u64 {
+                let a = std.f64.TAU * (k * lane).to_f64() / n.to_f64()
+                t.last_c.push(std.f64.cos(a).to_f32())
+                t.last_s.push(std.f64.sin(a).to_f32())
+            }
+        }
+    }
+    let half = block / 2
+    let slope: Vec<f32> = []
+    for i in 0..half {
+        let x = std.f64.sin((i.to_f64() + 0.5) / block.to_f64() * std.f64.PI)
+        slope.push(std.f64.sin(std.f64.PI / 2.0 * x * x).to_f32())
+    }
+    for j in 0..half / 2 {
+        t.up.push(slope[half / 2 + j])
+        t.down.push(slope[half / 2 - 1 - j])
+    }
+    t
+}
+
+/// Room for one transform.
+pub struct Desk {
+    re: [f32; 2048], im: [f32; 2048], re2: [f32; 2048], im2: [f32; 2048],
+    /// The upper half of the result from its end on.
+    high: [f32; 2048]
+}
+
+pub fn Desk.new() -> Desk { Desk { re: [0.0; 2048], im: [0.0; 2048], re2: [0.0; 2048], im2: [0.0; 2048], high: [0.0; 2048] } }
+
+const HALF_ROOT: f32 = 0.70710678
+
+/// Eight points in every lane, from (at + n * step) to (to + k * leap).
+@inline(always)
+@overflow(wrap)
+priv fn eight_points(xr: [f32], xi: [f32], at: u64, step: u64, mut yr: [f32], mut yi: [f32], to: u64, leap: u64) {
+    let r0 = std.simd.f32x8.load_slice(xr, at)
+    let r1 = std.simd.f32x8.load_slice(xr, at + step)
+    let r2 = std.simd.f32x8.load_slice(xr, at + 2 * step)
+    let r3 = std.simd.f32x8.load_slice(xr, at + 3 * step)
+    let r4 = std.simd.f32x8.load_slice(xr, at + 4 * step)
+    let r5 = std.simd.f32x8.load_slice(xr, at + 5 * step)
+    let r6 = std.simd.f32x8.load_slice(xr, at + 6 * step)
+    let r7 = std.simd.f32x8.load_slice(xr, at + 7 * step)
+    let i0 = std.simd.f32x8.load_slice(xi, at)
+    let i1 = std.simd.f32x8.load_slice(xi, at + step)
+    let i2 = std.simd.f32x8.load_slice(xi, at + 2 * step)
+    let i3 = std.simd.f32x8.load_slice(xi, at + 3 * step)
+    let i4 = std.simd.f32x8.load_slice(xi, at + 4 * step)
+    let i5 = std.simd.f32x8.load_slice(xi, at + 5 * step)
+    let i6 = std.simd.f32x8.load_slice(xi, at + 6 * step)
+    let i7 = std.simd.f32x8.load_slice(xi, at + 7 * step)
+    let sr04 = r0.add(r4)
+    let si04 = i0.add(i4)
+    let dr04 = r0.sub(r4)
+    let di04 = i0.sub(i4)
+    let sr26 = r2.add(r6)
+    let si26 = i2.add(i6)
+    let dr26 = r2.sub(r6)
+    let di26 = i2.sub(i6)
+    let sr15 = r1.add(r5)
+    let si15 = i1.add(i5)
+    let dr15 = r1.sub(r5)
+    let di15 = i1.sub(i5)
+    let sr37 = r3.add(r7)
+    let si37 = i3.add(i7)
+    let dr37 = r3.sub(r7)
+    let di37 = i3.sub(i7)
+    let er0 = sr04.add(sr26)
+    let ei0 = si04.add(si26)
+    let er1 = sr04.sub(sr26)
+    let ei1 = si04.sub(si26)
+    let or0 = sr15.add(sr37)
+    let oi0 = si15.add(si37)
+    let or1 = sr15.sub(sr37)
+    let oi1 = si15.sub(si37)
+    er0.add(or0).store_slice(mut yr, to)
+    ei0.add(oi0).store_slice(mut yi, to)
+    er0.sub(or0).store_slice(mut yr, to + 4 * leap)
+    ei0.sub(oi0).store_slice(mut yi, to + 4 * leap)
+    er1.add(oi1).store_slice(mut yr, to + 2 * leap)
+    ei1.sub(or1).store_slice(mut yi, to + 2 * leap)
+    er1.sub(oi1).store_slice(mut yr, to + 6 * leap)
+    ei1.add(or1).store_slice(mut yi, to + 6 * leap)
+    let fr0 = dr04.add(di26)
+    let fi0 = di04.sub(dr26)
+    let fr1 = dr04.sub(di26)
+    let fi1 = di04.add(dr26)
+    let gr0 = dr15.add(di37)
+    let gi0 = di15.sub(dr37)
+    let gr1 = dr15.sub(di37)
+    let gi1 = di15.add(dr37)
+    let h = std.simd.f32x8.splat(HALF_ROOT)
+    // Times (1 - i) / sqrt 2, and times (-1 - i) / sqrt 2.
+    let hr0 = gr0.add(gi0).mul(h)
+    let hi0 = gi0.sub(gr0).mul(h)
+    let hr1 = gi1.sub(gr1).mul(h)
+    let hi1 = gr1.add(gi1).mul(h)
+    fr0.add(hr0).store_slice(mut yr, to + leap)
+    fi0.add(hi0).store_slice(mut yi, to + leap)
+    fr0.sub(hr0).store_slice(mut yr, to + 5 * leap)
+    fi0.sub(hi0).store_slice(mut yi, to + 5 * leap)
+    fr1.add(hr1).store_slice(mut yr, to + 3 * leap)
+    fi1.sub(hi1).store_slice(mut yi, to + 3 * leap)
+    fr1.sub(hr1).store_slice(mut yr, to + 7 * leap)
+    fi1.add(hi1).store_slice(mut yi, to + 7 * leap)
+}
+
+/// Multiplies the vector at `at` by (c - i s).
+@inline(always)
+priv fn spin(mut re: [f32], mut im: [f32], at: u64, c: simd<f32, 8>, s: simd<f32, 8>) {
+    let r = std.simd.f32x8.load_slice(re, at)
+    let i = std.simd.f32x8.load_slice(im, at)
+    std.simd.f32x8.fma(r, c, i.mul(s)).store_slice(mut re, at)
+    i.mul(c).sub(r.mul(s)).store_slice(mut im, at)
+}
+
+/// One step of radix `r` inside the lanes: `rows` rows in groups that are `s` rows apart.
+@inline(never)
+@overflow(wrap)
+priv fn lane_step(c: [f32], d: [f32], r: u64, rows: u64, s: u64, xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let m = rows / (r * s)
+    let step = 8 * s * m
+    for p in 0..m {
+        for q in 0..s {
+            let at = 8 * (q + s * p)
+            let to = 8 * (q + s * r * p)
+            if r == 8 {
+                eight_points(xr, xi, at, step, mut yr, mut yi, to, 8 * s)
+            } else if r == 4 {
+                four_points(xr, xi, at, step, mut yr, mut yi, to, 8 * s)
+            } else {
+                let ar = std.simd.f32x8.load_slice(xr, at)
+                let ai = std.simd.f32x8.load_slice(xi, at)
+                let br = std.simd.f32x8.load_slice(xr, at + step)
+                let bi = std.simd.f32x8.load_slice(xi, at + step)
+                ar.add(br).store_slice(mut yr, to)
+                ai.add(bi).store_slice(mut yi, to)
+                ar.sub(br).store_slice(mut yr, to + 8 * s)
+                ai.sub(bi).store_slice(mut yi, to + 8 * s)
+            }
+        }
+        if p == 0 { continue }
+        for k in 1..r {
+            let cv = std.simd.f32x8.splat(c[p * r + k])
+            let sv = std.simd.f32x8.splat(d[p * r + k])
+            for q in 0..s { spin(mut yr, mut yi, 8 * (q + s * (r * p + k)), cv, sv) }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn four_points(xr: [f32], xi: [f32], at: u64, step: u64, mut yr: [f32], mut yi: [f32], to: u64, leap: u64) {
+    let ar = std.simd.f32x8.load_slice(xr, at)
+    let ai = std.simd.f32x8.load_slice(xi, at)
+    let br = std.simd.f32x8.load_slice(xr, at + step)
+    let bi = std.simd.f32x8.load_slice(xi, at + step)
+    let cr = std.simd.f32x8.load_slice(xr, at + 2 * step)
+    let ci = std.simd.f32x8.load_slice(xi, at + 2 * step)
+    let dr = std.simd.f32x8.load_slice(xr, at + 3 * step)
+    let di = std.simd.f32x8.load_slice(xi, at + 3 * step)
+    let pr = ar.add(cr)
+    let pi = ai.add(ci)
+    let qr = ar.sub(cr)
+    let qi = ai.sub(ci)
+    let sr = br.add(dr)
+    let si = bi.add(di)
+    let ur = br.sub(dr)
+    let ui = bi.sub(di)
+    pr.add(sr).store_slice(mut yr, to)
+    pi.add(si).store_slice(mut yi, to)
+    qr.add(ui).store_slice(mut yr, to + leap)
+    qi.sub(ur).store_slice(mut yi, to + leap)
+    pr.sub(sr).store_slice(mut yr, to + 2 * leap)
+    pi.sub(si).store_slice(mut yi, to + 2 * leap)
+    qr.sub(ui).store_slice(mut yr, to + 3 * leap)
+    qi.add(ur).store_slice(mut yi, to + 3 * leap)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn transpose8(x: [f32], at: u64, mut y: [f32; 64]) {
+    for a in 0..8u64 { for b in 0..8u64 { y[b * 8 + a] = x[at + a * 8 + b] } }
+}
+
+/// The steps inside the lanes, or for a small block all steps. True when the result is in (re2, im2).
+@overflow(wrap)
+priv fn all_steps(t: Turn, rows: u64, mut m: Desk) -> bool {
+    let flip = false
+    let s: u64 = 1
+    let at: u64 = 0
+    for r in t.steps {
+        let c = t.step_c.view_of()[at..]
+        let d = t.step_s.view_of()[at..]
+        if t.points < 64 {
+            if flip { small_step(c, d, rows, s, m.re2, m.im2, mut m.re, mut m.im) } else { small_step(c, d, rows, s, m.re, m.im, mut m.re2, mut m.im2) }
+        } else if flip {
+            lane_step(c, d, r, rows, s, m.re2, m.im2, mut m.re, mut m.im)
+        } else {
+            lane_step(c, d, r, rows, s, m.re, m.im, mut m.re2, mut m.im2)
+        }
+        flip = !flip
+        at += rows / s
+        s *= r
+    }
+    flip
+}
+
+/// One step of radix 2 for blocks of 64 and 128 samples.
+@overflow(wrap)
+priv fn small_step(c: [f32], d: [f32], n: u64, s: u64, xr: [f32], xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let m = n / (2 * s)
+    for p in 0..m {
+        for q in 0..s {
+            let a = q + s * p
+            let b = a + s * m
+            let to = q + 2 * s * p
+            let r = xr[a] - xr[b]
+            let i = xi[a] - xi[b]
+            yr[to] = xr[a] + xr[b]
+            yi[to] = xi[a] + xi[b]
+            yr[to + s] = r * c[2 * p + 1] + i * d[2 * p + 1]
+            yi[to + s] = i * c[2 * p + 1] - r * d[2 * p + 1]
+        }
+    }
+}
+
+/// The last step: across the lanes of the rows in (xr, xi).
+@inline(always)
+@overflow(wrap)
+priv fn join_lanes(t: Turn, rows: u64, mut xr: [f32], mut xi: [f32], mut yr: [f32], mut yi: [f32]) {
+    let r: [f32; 64] = [0.0; 64]
+    let i: [f32; 64] = [0.0; 64]
+    for g in 0..rows / 8 {
+        for a in g * 8..g * 8 + 8 { spin(mut xr, mut xi, a * 8, std.simd.f32x8.load_slice(t.last_c, a * 8), std.simd.f32x8.load_slice(t.last_s, a * 8)) }
+        transpose8(xr, g * 64, mut r)
+        transpose8(xi, g * 64, mut i)
+        eight_points(r, i, 0, 8, mut yr, mut yi, g * 8, rows)
+    }
+}
+
+/// Turns the lines of a block. The first half of the DCT-IV goes to `low`, the second half, from its end on, to `m.high`: the
+/// samples of the block are these two and their mirror images.
+@inline(never)
+@overflow(wrap)
+pub fn turn_block(t: Turn, line: [f32], mut m: Desk, mut low: [f32]) {
+    let n = t.points
+    let line = line[0..2 * n]
+    let c = t.rot_c.view_of()[0..n]
+    let s = t.rot_s.view_of()[0..n]
+    for k in 0..n {
+        let a = line[2 * k]
+        let b = line[2 * n - 1 - 2 * k]
+        m.re[k] = a * c[k] + b * s[k]
+        m.im[k] = b * c[k] - a * s[k]
+    }
+    if n < 64 {
+        if all_steps(t, n, mut m) { finish(c, s, m.re2, m.im2, mut low, mut m.high) } else { finish(c, s, m.re, m.im, mut low, mut m.high) }
+        return
+    }
+    if all_steps(t, n / 8, mut m) {
+        join_lanes(t, n / 8, mut m.re2, mut m.im2, mut m.re, mut m.im)
+        finish(c, s, m.re, m.im, mut low, mut m.high)
+    } else {
+        join_lanes(t, n / 8, mut m.re, mut m.im, mut m.re2, mut m.im2)
+        finish(c, s, m.re2, m.im2, mut low, mut m.high)
+    }
+}
+
+/// The second rotation.
+@inline(always)
+@overflow(wrap)
+priv fn finish(c: [f32], s: [f32], re: [f32], im: [f32], mut low: [f32], mut high: [f32]) {
+    let n = c.len()
+    let re = re[0..n]
+    let im = im[0..n]
+    let half = n / 2
+    for j in 0..half {
+        let k = n - 1 - j
+        low[2 * j] = re[j] * c[j] + im[j] * s[j]
+        low[2 * j + 1] = re[k] * s[k] - im[k] * c[k]
+        high[2 * j] = re[j] * s[j] - im[j] * c[j]
+        high[2 * j + 1] = re[k] * c[k] + im[k] * s[k]
+    }
+}
+
+/// The samples between the middles of two blocks (section 4.3.8). `low` is what [[turn_block]] left of the block before, which had
+/// `before` samples; `high` is from this one, which has `now`. `t` belongs to the shorter one.
+@inline(never)
+@overflow(wrap)
+pub fn join_blocks(t: Turn, before: u64, now: u64, low: [f32], high: [f32], mut out: [f32]) {
+    let a = before / 4
+    let b = now / 4
+    let n = t.block / 4
+    // Only the block before sounds here, then only this one.
+    for i in 0..a - n { out[i] = -low[a - 1 - i] }
+    for i in n..b { out[a + i] = -high[i] }
+    let up = t.up.view_of()[0..n]
+    let down = t.down.view_of()[0..n]
+    let low = low[0..n]
+    let high = high[0..n]
+    for j in 0..n {
+        out[a - 1 - j] = high[j] * down[j] - low[j] * up[j]
+        out[a + j] = -(low[j] * down[j] + high[j] * up[j])
+    }
+}
+
+/// The same by the formula of the transform, slowly.
+priv fn slow_block(line: Vec<f64>) -> Vec<f64> {
+    let n = line.len()
+    let out: Vec<f64> = []
+    for i in 0..2 * n {
+        let sum: f64 = 0.0
+        for k in 0..n { sum += line[k] * std.f64.cos(std.f64.PI / n.to_f64() * (i.to_f64() + 0.5 + n.to_f64() / 2.0) * (k.to_f64() + 0.5)) }
+        out.push(sum)
+    }
+    out
+}
+
+test "blocks of all lengths against the formula" {
+    let m = Desk.new()
+    let block: u64 = 64
+    while block <= 8192 {
+        let t = Turn.new(block)
+        let n = block / 2
+        let line: Vec<f32> = []
+        let wide: Vec<f64> = []
+        let x: u64 = 12345
+        for _ in 0..n {
+            x = (x * 1103515245 + 12345) % 2147483648
+            line.push((x >> 16).to_f32() / 16384.0 - 1.0)
+            wide.push(line[line.len() - 1].to_f64())
+        }
+        let want = slow_block(wide)
+        let low: [f32; 2048] = [0.0; 2048]
+        turn_block(t, line, mut m, mut low)
+        for i in 0..n / 2 {
+            assert (m.high[i].to_f64() - want[n / 2 - 1 - i]).abs() < 0.002
+            assert (-m.high[i].to_f64() - want[n / 2 + i]).abs() < 0.002
+            assert (-low[n / 2 - 1 - i].to_f64() - want[n + i]).abs() < 0.002
+            assert (-low[i].to_f64() - want[n + n / 2 + i]).abs() < 0.002
+        }
+        block *= 2
+    }
+}

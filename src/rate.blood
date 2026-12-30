@@ -1,0 +1,104 @@
+/// Frame rates, and which output frames lie between two source frames.
+namespace smear
+
+/// Frames per second as a fraction, such as 60000/1001.
+@derive(Copy, Eq, Show) pub struct Rate { pub num: i64, pub den: i64 }
+
+pub fn Rate.per_second(r: Rate) -> f64 { r.num.to_f64() / r.den.to_f64() }
+
+priv fn gcd(a: i64, b: i64) -> i64 {
+    let x = a
+    let y = b
+    while y != 0 { let t = x % y; x = y; y = t }
+    x
+}
+
+/// The rate that a measured number stands for: a whole one, one of the 1000/1001 rates of
+/// television, or the number itself to three digits.
+pub fn rate_near(fps: f64) -> Rate {
+    let whole = std.f64.round(fps)
+    if whole >= 1.0 && std.f64.abs(fps - whole) < 0.0005 * whole { return Rate { num: whole.to_i64(), den: 1 } }
+    if whole >= 1.0 && std.f64.abs(fps - whole / 1.001) < 0.0002 * whole { return Rate { num: whole.to_i64() * 1000, den: 1001 } }
+    let n = std.f64.round(fps * 1000.0).to_i64()
+    let g = gcd(n, 1000)
+    Rate { num: n / g, den: 1000 / g }
+}
+
+/// Reads "60", "59.94" or "60000/1001".
+pub fn parse_fps(s: str) -> Rate fails { Error } {
+    let wrong = "--fps wants a number from 1 to 240 such as 60, 59.94 or 60000/1001, not $s"
+    let parts = s.split("/")
+    let r = if parts.len() == 2 {
+        let num = std.num.parse_u64(parts[0]) catch { _ => fail Error { message: wrong } }
+        let den = std.num.parse_u64(parts[1]) catch { _ => fail Error { message: wrong } }
+        if den == 0 || den > 100000 || num == 0 || num > 10000000 { fail Error { message: wrong } }
+        let g = gcd(num.to_i64(), den.to_i64())
+        Rate { num: num.to_i64() / g, den: den.to_i64() / g }
+    } else {
+        let v = std.num.parse_f64(s) catch { _ => fail Error { message: wrong } }
+        if !(v >= 1.0 && v <= 240.0) { fail Error { message: wrong } }
+        rate_near(v)
+    }
+    if r.per_second() < 1.0 || r.per_second() > 240.0 { fail Error { message: wrong } }
+    r
+}
+
+/// Seconds between two frames from which on the earlier one simply stays: it was meant to stand.
+priv const STILL: f64 = 0.25
+/// A wanted time this close to a source frame, as a part of the distance, takes that frame.
+priv const SNAP: f64 = 0.03
+
+/// The output frames, one after the other. Times are seconds; `slow` stretches them.
+pub struct Timeline { pub rate: Rate, pub slow: f64, pub start: f64, pub next: i64 = 0 }
+
+/// What the encoder gets: a place between two source frames (0 the first, 1 the second) and
+/// the number of the output frame.
+@derive(Copy) pub struct Step { pub phase: f32, pub number: i64 }
+
+/// The time in the source that output frame `n` shows.
+priv fn Timeline.at(t: Timeline, n: i64) -> f64 {
+    t.start + (n * t.rate.den).to_f64() / t.rate.num.to_f64() / t.slow
+}
+
+/// Output frames from source time `a` up to, but not with, `b`. At a cut nothing is made: the
+/// nearer of the two frames is repeated.
+pub fn Timeline.between(mut t: Timeline, a: f64, b: f64, cut: bool) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if b <= a { return out }
+    while true {
+        let p = (t.at(t.next) - a) / (b - a)
+        if p >= 1.0 - SNAP { break }
+        let phase = if p <= SNAP || b - a > STILL { 0.0 } else if cut { if p <= 0.5 { 0.0 } else { 1.0 } } else { p }
+        out.push(Step { phase: phase.to_f32(), number: t.next })
+        t.next += 1
+    }
+    out
+}
+
+/// The rest up to `end`: the last source frame stays.
+pub fn Timeline.rest(mut t: Timeline, end: f64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let total = std.f64.round((end - t.start) * t.slow * t.rate.per_second()).to_i64()
+    while t.next < total {
+        out.push(Step { phase: 0.0, number: t.next })
+        t.next += 1
+    }
+    out
+}
+
+/// The output rate for a source. A wish that misses a multiple of the source rate by the 0.1 %
+/// between 60 and 59.94 becomes that multiple: otherwise nearly every frame would have to be made.
+pub fn output_rate(source: Rate, wish: Option<Rate>, slow: u64) -> Rate fails { Error } {
+    let .Some(w) = wish else { return source }
+    let base = source.per_second()
+    let times = std.f64.round(w.per_second() / base)
+    if times >= 1.0 && std.f64.abs(w.per_second() / (base * times) - 1.0) < 0.0015 {
+        w = Rate { num: source.num * times.to_i64(), den: source.den }
+        let g = gcd(w.num, w.den)
+        w = Rate { num: w.num / g, den: w.den / g }
+    }
+    if slow == 1 && w.per_second() <= base * 1.0001 {
+        fail Error { message: "the input already has ${std.f64.round(base * 1000.0) / 1000.0} frames per second; --fps only makes more" }
+    }
+    w
+}

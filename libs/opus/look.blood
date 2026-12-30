@@ -1,0 +1,313 @@
+/// What the encoder finds out about the sound of a part before it codes it: pitch, sudden sounds, the lines and the energies.
+///
+/// All of this is the encoder's own choice (RFC 6716, section 5.3). The pitch search and the choice of the resolution in time
+/// follow the ideas of the source listing (pitch.c, celt.c; copyright notice in tables.blood).
+///
+/// The functions run without overflow checks: all numbers are places in the buffers of a part, whose length is fixed.
+namespace opus
+
+/// Samples before a part that are looked at: the longest pitch lag, its filter, and the overlap.
+const PAST: u64 = 1200
+/// Samples of a frame.
+const FRAME: u64 = 960
+/// Lines of one channel that are ever coded.
+const LINES: u64 = 800
+
+/// The numbers that were tuned; `BBOPUS_KNOBS` changes them for experiments.
+@derive(Copy)
+pub struct Knobs {
+    /// Short blocks from this rise of the energy on, see [[attack_of]].
+    pub attack: f32 = 4.0
+    /// How much a usual frame gets of the mean, and how much more for tones, for a pitch, and for an attack.
+    pub base: f32 = 0.68
+    pub tone_bonus: f32 = 2.0
+    /// Extra budget for a narrow tone well above the other bands.
+    pub peak_bonus: f32 = 0.0
+    /// Stop enhancing peaks when the boosts already use this share of the remaining bits.
+    pub peak_share: f32 = 0.0
+    pub pitch_bonus: f32 = 0.3
+    pub short_bonus: f32 = 1.0
+    /// The strength of the pitch filter.
+    pub pitch: f32 = 1.0
+    /// Bits for each line of a band and each 6 dB by which it stands out, and how much of that in the bands up to 1.6 kHz, up
+    /// to 4.8 kHz, and above. With short blocks more, for attacks between `weak` and `weak` + `strong`.
+    pub boost: f32 = 0.5
+    pub low: f32 = 2.0
+    pub middle: f32 = 1.0
+    pub high: f32 = 0.2
+    pub boost_short: f32 = 2.0
+    pub weak: f32 = 10.0
+    pub strong: f32 = 100.0
+    /// How fast the envelope rises and falls from band to band, in steps of 6 dB, and its lowest level.
+    pub rise: f32 = 1.0
+    pub fall: f32 = 1.0
+    pub ground: f32 = 1.0
+}
+
+/// For stereo at 96 kbit/s. Reserve more of the frame for steady sounds, take
+/// less for attacks and pitch alone, and give prominent bands more of the bits.
+pub fn Knobs.stereo_96() -> Knobs {
+    Knobs { base: 0.75, tone_bonus: 1.5, pitch_bonus: 0.25, short_bonus: 0.9, peak_bonus: 0.22, peak_share: 0.75, boost: 0.8, high: 0.32 }
+}
+
+/// What is known of a frame.
+@derive(Copy)
+struct Look {
+    short: bool = false
+    comb: Comb = Comb {}
+    /// The energy of each band in steps of 6 dB less the usual one, 21 for each channel, and as an amplitude.
+    energy: [f32; 42] = [0.0; 42]
+    loud: [f32; 42] = [0.0; 42]
+    silent: bool = false
+    /// How many bits the frame would like, compared with others.
+    wish: f32 = 0.0
+    /// How sudden the loudest attack is.
+    attack: f32 = 0.0
+    bytes: u64 = 0
+}
+
+/// Products of a[i + k] and b[j + k], summed over `n`.
+@inline(always)
+@overflow(wrap)
+fn dot(a: [f32], i: u64, b: [f32], j: u64, n: u64) -> f32 {
+    let s0 = std.simd.f32x8.splat(0.0)
+    let s1 = std.simd.f32x8.splat(0.0)
+    let k: u64 = 0
+    while k + 16 <= n {
+        s0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + k), std.simd.f32x8.load_slice(b, j + k), s0)
+        s1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(a, i + k + 8), std.simd.f32x8.load_slice(b, j + k + 8), s1)
+        k += 16
+    }
+    let s = s0.add(s1).reduce_add()
+    while k < n {
+        s += a[i + k] * b[j + k]
+        k += 1
+    }
+    s
+}
+
+/// Room for the pitch search: the sound at half and at a quarter of the rate, 1024 samples of the past first.
+struct Pitch { half: [f32; 1000], quarter: [f32; 500], score: [f32; 512] }
+
+fn Pitch.new() -> Pitch { Pitch { half: [0.0; 1000], quarter: [0.0; 500], score: [0.0; 512] } }
+
+/// The two best lags among `count`, by the square of the product over the energy.
+@inline
+@overflow(wrap)
+priv fn two_best(score: [f32], energy: f32, y: [f32], len: u64, count: u64) -> [u64; 2] {
+    let best: [u64; 2] = [0, 1]
+    let num: [f32; 2] = [-1.0; 2]
+    let den: [f32; 2] = [0.0; 2]
+    let yy = energy
+    for i in 0..count {
+        if score[i] > 0.0 {
+            let q = score[i] * score[i]
+            if q * den[1] > num[1] * yy {
+                if q * den[0] > num[0] * yy {
+                    num[1] = num[0]
+                    den[1] = den[0]
+                    best[1] = best[0]
+                    num[0] = q
+                    den[0] = yy
+                    best[0] = i
+                } else {
+                    num[1] = q
+                    den[1] = yy
+                    best[1] = i
+                }
+            }
+        }
+        yy = std.f32.max(1.0, yy + y[i + len] * y[i + len] - y[i] * y[i])
+    }
+    best
+}
+
+/// Which multiple is looked at together with a fraction of the lag.
+const PARTNER: [u64; 16] = [0, 0, 3, 2, 3, 2, 5, 2, 3, 2, 3, 2, 5, 2, 3, 2]
+
+/// The pitch lag of the frame at e[at..], in samples from 15 to 1022, and how well the sound repeats, from 0 to 1.
+@inline(never)
+@overflow(wrap)
+fn Pitch.find(mut p: Pitch, e: [Vec<f32>; 2], channels: u64, at: u64, last: Comb) -> (u64, f32) {
+    // 512 samples of the past and 480 of the frame, at half the rate, both channels together.
+    let from = at - 1024
+    for i in 0..992u64 {
+        let k = from + 2 * i
+        let s = 0.5 * e[0][k] + 0.25 * (e[0][k - 1] + (if k + 1 < at + FRAME { e[0][k + 1] } else { e[0][k] }))
+        if channels == 2 { s += 0.5 * e[1][k] + 0.25 * (e[1][k - 1] + (if k + 1 < at + FRAME { e[1][k + 1] } else { e[1][k] })) }
+        p.half[i] = s
+    }
+    let ac = [0.0f32; 5]
+    for lag in 0..5u64 { ac[lag] = dot(p.half, lag, p.half, 0, 992 - lag) }
+    ac[0] = (ac[0] + 10.0) * 1.0001
+    for i in 1..5u64 {
+        let w = 0.008 * i.to_f32()
+        ac[i] -= ac[i] * w * w
+    }
+    let f = [0.0f32; 4]
+    predictor(ac, 4, mut f)
+    let g: f32 = 1.0
+    for i in 0..4u64 {
+        g *= 0.9
+        f[i] = f[i] * g
+    }
+    let m = [0.0f32; 4]
+    let before: f32 = 0.0
+    for i in 0..992u64 {
+        let x = p.half[i]
+        let y = x + f[0] * m[0] + f[1] * m[1] + f[2] * m[2] + f[3] * m[3]
+        m = [x, m[0], m[1], m[2]]
+        p.half[i] = y + 0.8 * before
+        before = y
+    }
+    for i in 0..496u64 { p.quarter[i] = p.half[2 * i] }
+    // Lag 1024 - 4 i at a quarter of the rate, then around the two best ones at half.
+    let xx = dot(p.quarter, 256, p.quarter, 256, 240)
+    if xx < 1.0 { return (15, 0.0) }
+    for i in 0..252u64 { p.score[i] = dot(p.quarter, 256, p.quarter, i, 240) }
+    let best = two_best(p.score, 1.0 + dot(p.quarter, 0, p.quarter, 0, 240), p.quarter, 240, 252)
+    for i in 0..504u64 {
+        let near = i + 2 >= 2 * best[0] && i <= 2 * best[0] + 2 || i + 2 >= 2 * best[1] && i <= 2 * best[1] + 2
+        p.score[i] = if near { dot(p.half, 512, p.half, i, 480) } else { 0.0 }
+    }
+    best = two_best(p.score, 1.0 + dot(p.half, 0, p.half, 0, 480), p.half, 480, 504)
+    let lag = std.num.min(512 - best[0], 511)
+    p.refine(lag, last)
+}
+
+/// Looks for a shorter lag that repeats nearly as well, as the best one is often a multiple; `lag` is at half the rate.
+@overflow(wrap)
+priv fn Pitch.refine(mut p: Pitch, lag: u64, last: Comb) -> (u64, f32) {
+    let x: u64 = 512
+    let xx = dot(p.half, x, p.half, x, 480)
+    let xy = dot(p.half, x, p.half, x - lag, 480)
+    let yy = dot(p.half, x - lag, p.half, x - lag, 480)
+    let g0 = xy / std.f32.sqrt(1.0 + xx * yy)
+    let best = lag
+    let top = g0
+    let best_xy = xy
+    let best_yy = yy
+    let old = last.lag / 2
+    for k in 2..16u64 {
+        let a = (2 * lag + k) / (2 * k)
+        if a < 7 { break }
+        let b = if k == 2 { if a + lag > 512 { lag } else { lag + a } } else { (2 * PARTNER[k] * lag + k) / (2 * k) }
+        if b > 512 { continue }
+        let xy2 = dot(p.half, x, p.half, x - a, 480) + dot(p.half, x, p.half, x - b, 480)
+        let yy2 = dot(p.half, x - a, p.half, x - a, 480) + dot(p.half, x - b, p.half, x - b, 480)
+        let g = xy2 / std.f32.sqrt(1.0 + 2.0 * xx * yy2)
+        let d = if a > old { a - old } else { old - a }
+        let bonus = if d <= 1 { last.gain } else if d <= 2 && 5 * k * k < lag { 0.5 * last.gain } else { 0.0 }
+        if g > 0.3 + 0.4 * g0 - bonus {
+            best = a
+            top = g
+            best_xy = xy2
+            best_yy = yy2
+        }
+    }
+    let gain = if best_yy <= best_xy { 1.0 } else { best_xy / (best_yy + 1.0) }
+    gain = std.f32.min(gain, top)
+    let c = [0.0f32; 3]
+    for k in 0..3u64 { c[k] = dot(p.half, x, p.half, x - std.num.min(best + k - 1, 512), 480) }
+    let out = 2 * best
+    if c[2] - c[0] > 0.7 * (c[1] - c[0]) { out += 1 } else if c[0] - c[2] > 0.7 * (c[1] - c[2]) { out -= 1 }
+    (std.num.min(std.num.max(out, 15), 1022), std.f32.max(gain, 0.0))
+}
+
+/// How sudden the sound of z[at..at + 1080] is: the largest rise of the energy above what was just before, as a ratio.
+@inline(never)
+@overflow(wrap)
+fn attack_of(z: [f32], at: u64) -> f32 {
+    // High tones show attacks best. Energies of 40 samples.
+    let e: [f32; 27] = [0.0; 27]
+    let a = z[at]
+    let b = z[at]
+    for k in 0..27u64 {
+        let s: f32 = 0.0
+        for i in at + 40 * k..at + 40 * k + 40 {
+            let x = z[i]
+            let y = x - 2.0 * a + b
+            b = a
+            a = x
+            s += y * y
+        }
+        e[k] = s
+    }
+    // What was heard hides what follows for a while: 3 dB less for every 40 samples.
+    let worst: f32 = 0.0
+    let mask = std.f32.max(e[0], std.f32.max(e[1], e[2]))
+    for k in 3..27u64 {
+        let floor = mask + 4000.0
+        worst = std.f32.max(worst, e[k] / floor)
+        mask = std.f32.max(e[k], 0.7 * mask)
+    }
+    worst
+}
+
+/// The spectrum of z[at..at + 1080] into `out`: 960 lines, or eight times 120 in turn. The lines have the scale of the decoder's.
+@inline(never)
+@overflow(wrap)
+fn forward(t: Turns, mut m: Room, z: [f32], at: u64, short: bool, mut out: [f32], to: u64) {
+    let n: u64 = if short { SHORT } else { FRAME }
+    let g = 2.0 / n.to_f32()
+    // The folded samples of each block; those of short blocks are put in turn, as the transform wants them.
+    let v: [f32; 960] = [0.0; 960]
+    for b in 0..FRAME / n {
+        let from = at + n * b
+        let start = n * b
+        for j in 0..60u64 {
+            v[start + n - 60 + j] = t.window[j] * z[from + j] - t.window[119 - j] * z[from + 119 - j]
+            v[start + 59 - j] = - t.window[119 - j] * z[from + n + j] - t.window[j] * z[from + n + 119 - j]
+        }
+        for j in SHORT..n { v[start + n + 59 - j] = - z[from + j] }
+    }
+    if short {
+        for b in 0..8u64 { for k in 0..SHORT { m.line[8 * k + b] = v[SHORT * b + k] } }
+        dct_short(t, mut m, 3)
+        for b in 0..8u64 { for k in 0..100u64 { out[to + 8 * k + b] = g * m.line[SHORT * b + k] } }
+    } else {
+        for k in 0..FRAME { m.line[k] = v[k] }
+        dct_long(t, mut m, 3)
+        for k in 0..LINES { out[to + k] = g * m.line[k] }
+    }
+}
+
+test "the way there and back gives the samples again" {
+    let t = Turns.new()
+    let m = Room.new()
+    let z: Vec<f32> = []
+    let seed: u32 = 1
+    for _ in 0..4000 {
+        seed = dice(seed)
+        z.push((seed.to_i32() >> 18).to_f32())
+    }
+    let out: Vec<f32> = Vec.filled(4200, 0.0)
+    let v: [f32; 960] = [0.0; 960]
+    for f in 0..3u64 {
+        let short = f == 1
+        let n: u64 = if short { SHORT } else { FRAME }
+        // All 960 lines are needed here, so the folding is done as in [[forward]], but without leaving any out.
+        for b in 0..FRAME / n {
+            let from = FRAME * f + n * b
+            for j in 0..60u64 {
+                v[n * b + n - 60 + j] = t.window[j] * z[from + j] - t.window[119 - j] * z[from + 119 - j]
+                v[n * b + 59 - j] = - t.window[119 - j] * z[from + n + j] - t.window[j] * z[from + n + 119 - j]
+            }
+            for j in SHORT..n { v[n * b + n + 59 - j] = - z[from + j] }
+        }
+        if short {
+            for b in 0..8u64 { for k in 0..SHORT { m.line[8 * k + b] = v[SHORT * b + k] } }
+            dct_short(t, mut m, 3)
+            let copy = m.line
+            for b in 0..8u64 { for k in 0..SHORT { m.line[8 * k + b] = copy[SHORT * b + k] * 2.0 / 120.0 } }
+        } else {
+            for k in 0..FRAME { m.line[k] = v[k] }
+            dct_long(t, mut m, 3)
+            for k in 0..FRAME { m.line[k] = m.line[k] * 2.0 / 960.0 }
+        }
+        backward(t, mut m, 3, short, mut out, FRAME * f)
+    }
+    let worst: f32 = 0.0
+    for i in SHORT..2 * FRAME { worst = std.f32.max(worst, (out[i] - z[i]).abs()) }
+    assert worst < 0.05
+}

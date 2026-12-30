@@ -1,0 +1,706 @@
+/// Matroska and WebM (RFC 9559): a [[Report]] from the headers and the first packets. The packets as a list are left to ffprobe, which makes up times for decoding that the file does not have.
+///
+/// Every element of the headers is one that is known here, or ffprobe does the job.
+namespace probe
+
+/// More than ffprobe reads to learn about the streams: 5 seconds and 5,000,000 bytes.
+priv const FAR_NS: i64 = 6_500_000_000
+priv const FAR_BYTES: u64 = 8_000_000
+/// Headers and tags longer than this are left to ffprobe.
+priv const LONGEST: u64 = 4_000_000
+
+/// The element at a place in the file.
+priv fn element(fd: std.os.Fd, at: u64, size: u64) -> mkv.Element needs { std.sys.Fs } fails { Hand } {
+    let b = read_some(fd, at, 16)?
+    b.resize(16, 0)
+    let .Some(e) = mkv.element_at(b.view_of(), 0) else { fail hand("the input has parts that are not known here") }
+    if e.unknown { fail hand("the input has parts of unknown length") }
+    if e.at + e.size > size - at { fail hand("the input is cut off") }
+    e.at += at
+    e
+}
+
+priv fn content(fd: std.os.Fd, e: mkv.Element) -> std.bytes.Bytes needs { std.sys.Fs } fails { Hand } {
+    if e.size > LONGEST { fail hand("the input has very long headers") }
+    read_some(fd, e.at, e.size)?
+}
+
+/// All elements inside of `from` to `to`.
+priv fn inside(d: [u8], from: u64, to: u64) -> Vec<mkv.Element> fails { Hand } {
+    let out: Vec<mkv.Element> = []
+    let at = from
+    while at < to {
+        let .Some(e) = mkv.element_at(d, at) else { fail hand("the input is damaged") }
+        if !e.fits(to) { fail hand("the input is damaged") }
+        at = e.end()
+        out.push(e)
+    }
+    out
+}
+
+priv fn whole_number(d: [u8]) -> u64 fails { Hand } {
+    if d.len() > 8 { fail hand("the input is damaged") }
+    let x: u64 = 0
+    for b in d { x = x << 8 | b.to_u64() }
+    x
+}
+
+priv fn fraction(d: [u8]) -> f64 fails { Hand } { if d.len() == 8 { std.f64.from_bits(std.bytes.load_u64_be(d, 0)) } else if d.len() == 4 { std.f32.from_bits(std.bytes.load_u32_be(d, 0)).to_f64() } else { fail hand("the input has a strange number") } }
+
+/// A text without zeros at its end.
+priv fn words(d: [u8]) -> str fails { Hand } { clean(d[..std.bytes.find_byte(d, 0, d.len(), 0)])? }
+
+/// The fraction nearest to `n / d` whose numbers do not go above `most`: the convergents of a continued fraction, and what lies between the last two.
+fn nearest(n: u64, d: u64, most: u64) -> Rate {
+    let g = std.num.max(mp4.gcd(n, d), 1)
+    let (a, b) = (n / g, d / g)
+    if a <= most && b <= most { return Rate { n: a, per: b } }
+    let (p0, q0, p1, q1): (u64, u64, u64, u64) = (0, 1, 1, 0)
+    while b != 0 {
+        let x = a / b
+        let rest = a - x * b
+        let (p2, q2) = (x * p1 + p0, x * q1 + q0)
+        if p2 > most || q2 > most {
+            if p1 != 0 { x = (most - p0) / p1 }
+            if q1 != 0 { x = std.num.min(x, (most - q0) / q1) }
+            // Only when it is nearer than the last one.
+            if b * (2 * x * q1 + q0) > a * q1 { return Rate { n: x * p1 + p0, per: x * q1 + q0 } }
+            break
+        }
+        p0 = p1
+        q0 = q1
+        p1 = p2
+        q1 = q2
+        a = b
+        b = rest
+    }
+    Rate { n: p1, per: q1 }
+}
+
+/// A track with what its entry says and what its first packet is like.
+priv struct Entry {
+    number: u64 = 0
+    uid: u64 = 0
+    kind: u64 = 0
+    codec: str = ""
+    step: u64 = 0
+    delay: u64 = 0
+    settings: std.bytes.Bytes
+    /// 1 is made of fields, 2 whole.
+    fields: u64 = 0
+    width: u64 = 0
+    height: u64 = 0
+    shown_width: u64 = 0
+    shown_height: u64 = 0
+    /// Codes as in ITU-T H.273; the range is 1 for television and 2 for all.
+    primaries: u64 = 2
+    transfer: u64 = 2
+    matrix: u64 = 2
+    range: u64 = 0
+    rate: f64 = 8000.0
+    channels: u64 = 1
+    /// The first packet: its time in ticks, where it lies, and how many packets with pictures came before.
+    first: Option<i64> = .None
+    place: u64 = 0
+    behind: u64 = 0
+    /// Its first bytes, and how many stand in front of them in its block.
+    lead: u64 = 0
+    front: std.bytes.Bytes
+    s: Stream
+}
+
+priv fn read_colour(d: [u8], e: mkv.Element, mut t: Entry) fails { Hand } {
+    for x in inside(d, e.at, e.end())? {
+        let v = whole_number(d[x.at..std.num.min(x.end(), x.at + 8)])?
+        match x.id {
+            0x55B1 => t.matrix = v, 0x55BA => t.transfer = v, 0x55BB => t.primaries = v, 0x55B9 => t.range = v,
+            // Bits and how colour is thinned out are told by the stream too.
+            0x55B2 | 0x55B3 | 0x55B4 | 0xEC => {}
+            // Colour begins at the left and in the middle of two rows.
+            0x55B7 => if v != 1 { fail hand("the pictures of the input have a rare place for colour") } else { t.s.looks.place = .Some(0) }
+            0x55B8 => if v != 2 { fail hand("the pictures of the input have a rare place for colour") }
+            _ => fail hand("the pictures of the input have more to tell than is described here"),
+        }
+    }
+}
+
+priv fn read_entry(d: [u8], e: mkv.Element) -> Entry fails { Hand } {
+    let t = Entry { settings: std.bytes.Bytes.new(), front: std.bytes.Bytes.new(), s: Stream { main: true, units: Rate { n: 1, per: 1000 } } }
+    let language = "eng"
+    let name = ""
+    let odd = hand("a track of the input has more to tell than is described here")
+    for x in inside(d, e.at, e.end())? {
+        let v = d[x.at..x.end()]
+        match x.id {
+            0xD7 => t.number = whole_number(v)?,
+            0x73C5 => t.uid = whole_number(v)?,
+            0x83 => t.kind = whole_number(v)?,
+            0x86 => t.codec = words(v)?,
+            0x536E => name = words(v)?,
+            0x22B59C => language = words(v)?,
+            0x88 => t.s.main = whole_number(v)? != 0,
+            0x55AA => t.s.forced = whole_number(v)? != 0,
+            0x23E383 => t.step = whole_number(v)?,
+            0x56AA => t.delay = whole_number(v)?,
+            0x63A2 => t.settings = std.bytes.Bytes.from_vec(v.to_vec()),
+            // Marks such as "commentary" or "for the hard of hearing" (RFC 9559, 5.1.4.1.8 to 5.1.4.1.12).
+            0x55AB | 0x55AC | 0x55AD | 0x55AE | 0x55AF => if whole_number(v)? != 0 { fail odd }
+            0xB9 => if whole_number(v)? != 1 { fail odd }
+            // The language in a longer form, lacing, what a reader keeps in memory, how far back a jump goes, and room.
+            0x22B59D | 0x9C | 0x6DE7 | 0x6DF8 | 0x56BB | 0xEC | 0x258688 => {}
+            0x55EE => if whole_number(v)? != 0 { fail odd }
+            // mkvmerge writes an empty entry when nothing is compressed.
+            0x6D80 => for y in inside(d, x.at, x.end())? { if y.id != 0x6240 || y.size != 0 { fail hand("a track of the input is compressed or encrypted") } }
+            0xE0 => for y in inside(d, x.at, x.end())? {
+                let w = d[y.at..y.end()]
+                match y.id {
+                    0xB0 => t.width = whole_number(w)?,
+                    0xBA => t.height = whole_number(w)?,
+                    0x54B0 => t.shown_width = whole_number(w)?,
+                    0x54BA => t.shown_height = whole_number(w)?,
+                    0x54B2 => if whole_number(w)? != 0 { fail odd }
+                    0x9A => t.fields = whole_number(w)?,
+                    0x55B0 => read_colour(d, y, mut t)?,
+                    0xEC => {}
+                    _ => fail odd,
+                }
+            }
+            0xE1 => for y in inside(d, x.at, x.end())? {
+                let w = d[y.at..y.end()]
+                match y.id {
+                    0xB5 => t.rate = fraction(w)?,
+                    0x9F => t.channels = whole_number(w)?,
+                    0x6264 | 0xEC => {}
+                    _ => fail hand("the sound of the input may be HE-AAC, or has more to tell"),
+                }
+            }
+            _ => fail odd,
+        }
+    }
+    if language != "und" && language != "" {
+        if language.len() != 3 { fail hand("the input names a language in a new way") }
+        t.s.tags.push(("language", language))
+    }
+    if name != "" { t.s.tags.push(("title", name)) }
+    t
+}
+
+/// Where the first packet of a block begins: several packets in one block begin with a list of their lengths (RFC 9559, 10.3).
+priv fn behind_lengths(d: [u8]) -> u64 fails { Hand } {
+    let odd = hand("the input has packets of a rare form")
+    let kind = d[3] & 6
+    if kind == 0 { return 4 }
+    if d.len() < 6 { fail odd }
+    let left = d[4].to_u64()
+    let at: u64 = 5
+    // All of one length.
+    if kind == 4 { return at }
+    while left > 0 {
+        if at + 9 > d.len() { fail odd }
+        if kind == 2 {
+            while at + 1 < d.len() && d[at] == 255 { at += 1 }
+            at += 1
+        } else {
+            let (x, n) = (d[at], 1u64)
+            if x == 0 { fail odd }
+            while x & 0x80 == 0 {
+                x <<= 1
+                n += 1
+            }
+            at += n
+        }
+        left -= 1
+    }
+    if at >= d.len() { fail odd }
+    at
+}
+
+/// Kilobits in a second by the number in a head of AC-3 (ETSI TS 102 366, table 4.13).
+priv const AC3_RATES: [u64; 19] = [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 640]
+
+/// Reads the heads of the packets from the first cluster on, until every track had one or it is so far that ffprobe has stopped too. Times are those of the file, in ticks.
+priv fn first_packets(fd: std.os.Fd, from: u64, end: u64, tick: u64, mut tracks: Vec<Entry>) needs { std.sys.Fs } fails { Hand } {
+    let at = from
+    let pictures: u64 = 0
+    let begin: Option<i64> = .None
+    while at < end {
+        let e = element(fd, at, end)?
+        at = e.end()
+        if e.id != 0x1F43B675 { if e.id == 0x1C53BB6B || e.id == 0x1254C367 || e.id == 0xEC || e.id == 0xBF { continue } else { fail hand("the input has something between its packets") } }
+        let base: i64 = 0
+        let x = e.at
+        while x < e.end() {
+            let y = element(fd, x, e.end())?
+            x = y.end()
+            if y.id == 0xE7 {
+                let b = read_some(fd, y.at, std.num.min(y.size, 8))?
+                base = std.num.min(whole_number(b.view_of())?, 1 << 50).to_i64()
+                continue
+            }
+            let block = y
+            if y.id == 0xA0 {
+                // The block stands in a group, in front of what belongs to it.
+                block = element(fd, y.at, y.end())?
+                if block.id != 0xA1 { fail hand("the input has packets of a rare form") }
+            } else if y.id != 0xA3 { continue }
+            let b = read_some(fd, block.at, std.num.min(block.size, 12))?
+            let d = b.view_of()
+            if d.len() < 4 || d[0] & 0x80 == 0 { fail hand("the input has packets of a rare form") }
+            let number = (d[0] & 0x7F).to_u64()
+            let time = base + std.bytes.load_i16_be(d, 1).to_i64()
+            let start = begin ?? time
+            if begin is .None { begin = .Some(time) }
+            let left = false
+            for t in mut tracks {
+                if t.number == number && t.first is .None {
+                    t.first = .Some(time)
+                    t.place = block.at
+                    t.behind = pictures
+                    let more = read_some(fd, block.at, std.num.min(block.size, 400))?
+                    t.lead = behind_lengths(more.view_of())?
+                    t.front = std.bytes.Bytes.from_vec(more.view_of()[t.lead..].to_vec())
+                }
+                if t.number == number && t.kind == 1 { pictures += 1 }
+                if t.first is .None { left = true }
+            }
+            if !left || (time - start) * tick.to_i64() > FAR_NS || block.at - from > FAR_BYTES { return }
+        }
+    }
+}
+
+priv fn dress(mut t: Entry, fd: std.os.Fd, tick: u64) needs { std.sys.Fs } fails { Hand } {
+    let c = t.settings.view_of()
+    if t.kind == 1 {
+        t.s.kind = .Video
+        let none = hand("the pictures of the input are ${t.codec}")
+        t.s.codec = match t.codec { "V_MPEG4/ISO/AVC" => "h264", "V_MPEGH/ISO/HEVC" => "hevc", "V_AV1" => "av1", "V_VP9" => "vp9", _ => fail none }
+        if t.first is .None { fail hand("the pictures of the input come late") }
+        let place = t.s.looks.place
+        let k = match t.s.codec {
+            "h264" => looks_of_settings(c, false)?, "hevc" => looks_of_settings(c, true)?, "av1" => Looks.of_av1(c)?
+            _ => {
+                // Its settings say nothing that the pictures do not say.
+                Looks.of_vp9(t.front.view_of())?
+            }
+        }
+        if t.s.codec == "h264" { t.s.counted = (c[4] & 3).to_u64() + 1 }
+        if t.s.codec == "h264" || t.s.codec == "hevc" { check_start(fd, t.place + t.lead, 1 << 40, (if t.s.codec == "h264" { c[4] } else { c[21] } & 3).to_u64() + 1, t.s.codec == "hevc")? }
+        t.s.settings = if t.s.codec == "vp9" { 0 } else { c.len() }
+        let (a, b, m, r) = (t.primaries, t.transfer, t.matrix, t.range)
+        if r > 2 { fail hand("the pictures of the input have a rare range") }
+        mix_colours(mut k, a, b, m, if r == 0 { .None } else { .Some(r == 2) })?
+        if k.fields || t.fields == 1 || t.fields > 2 { fail hand("the pictures may be made of fields") }
+        t.s.whole = t.fields == 2 || t.s.codec == "h264"
+        if k.width != t.width || k.height != t.height { fail hand("the input tells two sizes of its pictures") }
+        let (x, y) = (t.shown_width, t.shown_height)
+        if x == 0 { x = t.width }
+        if y == 0 { y = t.height }
+        if x > 65535 || y > 65535 { fail hand("the input has a rare shape of pixels") }
+        let (i, j) = (x * t.height, y * t.width)
+        let g = mp4.gcd(i, j)
+        if k.across == 0 {
+            t.s.outer = true
+            k.across = i / g
+            k.down = j / g
+            if k.across > 255 || k.down > 255 { fail hand("the input has a rare shape of pixels") }
+        } else {
+            if i * k.down != j * k.across { fail hand("the input tells two shapes of its pixels") }
+            let h = mp4.gcd(k.across, k.down)
+            k.across /= h
+            k.down /= h
+        }
+        if k.waiting is .None { t.s.doubts.push(("has_b_frames", "the pictures do not say how many of them wait")) }
+        if k.place is .None { k.place = if t.s.codec == "h264" || (t.s.codec == "hevc" && k.samples.contains("420")) { .Some(0) } else { place } }
+        t.s.width = k.width
+        t.s.height = k.height
+        t.s.profile = k.profile.clone()
+        t.s.raw_bits = if t.s.codec == "h264" { k.deep } else { 0 }
+        t.s.looks = move k
+        if t.step == 0 {
+            t.s.doubts.push(("r_frame_rate", "the input does not say how long a picture is"))
+            t.s.doubts.push(("avg_frame_rate", "the input does not say how long a picture is"))
+        } else {
+            t.s.mean = nearest(1_000_000_000, t.step, 30000)
+            t.s.usual = t.s.mean
+        }
+    } else if t.kind == 2 {
+        t.s.kind = .Audio
+        t.s.usual = Rate { n: 0, per: 0 }
+        t.s.samples = "fltp"
+        if t.rate != t.rate.floor() || t.rate < 1000.0 || t.rate > 768000.0 { fail hand("the sound of the input has a rare rate") }
+        t.s.rate = t.rate.to_u64()
+        t.s.channels = t.channels
+        if t.first is .None { fail hand("the sound of the input comes late in the file") }
+        t.s.layout = match t.channels { 1 => "mono", 2 => "stereo", _ => if t.codec == "A_AC3" { "" } else { fail hand("the sound of the input has ${t.channels} channels") } }
+        t.s.settings = c.len()
+        if t.delay > 1_000_000_000 { fail hand("the sound of the input is described in a rare way") }
+        t.s.padding = (t.delay * t.s.rate + 500_000_000) / 1_000_000_000
+        match t.codec {
+            "A_AAC" => {
+                t.s.codec = "aac"
+                t.s.profile = "LC"
+                if c.len() < 2 || c[0] >> 3 != 2 || (c[1] >> 3 & 15).to_u64() != t.channels { fail hand("the sound of the input is not plain AAC-LC") }
+                let more: Option<bool> = if c.len() >= 5 && std.bytes.load_u16_be(c, 2) == 0x56E5 { .Some(c[4] & 0x80 != 0) } else { .None }
+                if more == .Some(true) || (more is .None && (t.s.rate <= 24000 || c.len() > 2)) { fail hand("the sound of the input may be HE-AAC") }
+            }
+            "A_OPUS" => {
+                t.s.codec = "opus"
+                if c.len() != 19 || t.s.rate != 48000 { fail hand("the sound of the input is described in a rare way") }
+                if std.bytes.load_u16_le(c, 10).to_u64() != t.s.padding { fail hand("the sound of the input is described in a rare way") }
+            }
+            "A_VORBIS" => {
+                if t.delay != 0 { fail hand("the sound of the input is described in a rare way") }
+                t.s.codec = "vorbis"
+            }
+            "A_FLAC" => {
+                // The settings are a whole head of a file: four letters, and the first block with its own head (RFC 9639, 8.2).
+                if c.len() < 42 || t.delay != 0 || !std.bytes.eq(c[..4], b"fLaC") || c[4] & 0x7F != 0 { fail hand("the sound of the input is described in a rare way") }
+                t.s.codec = "flac"
+                t.s.settings = 34
+                let deep = (std.bytes.load_u32_be(c, 18).to_u64() >> 4 & 31) + 1
+                if deep != 16 && deep != 24 { fail hand("the sound of the input has samples of $deep bits") }
+                t.s.samples = if deep == 16 { "s16" } else { "s32" }
+                t.s.raw_bits = deep
+            }
+            "A_MPEG/L3" => {
+                t.s.codec = "mp3"
+                t.s.settings = 0
+                if t.delay != 0 || t.front.len() < 4 { fail hand("the sound of the input is described in a rare way") }
+                // What the first frame has counts, also when others have more.
+                let f = read_frame(t.front.view_of())?
+                if t.s.rate != f.rate || t.channels != f.channels { fail hand("the input tells two things about its sound") }
+                t.s.speed = .Some(f.speed)
+            }
+            "A_AC3" => {
+                t.s.codec = "ac3"
+                t.s.settings = 0
+                let d = t.front.view_of()
+                // A mark, a sum, rate and length, version and service, and how the channels lie (ETSI TS 102 366, 4.3 and 4.4).
+                if d.len() < 8 || d[0] != 0x0B || d[1] != 0x77 || d[5] >> 3 > 8 || (d[4] & 63) / 2 >= 19 { fail hand("the sound of the input is not plain AC-3") }
+                if t.s.rate != (match d[4] >> 6 { 0 => 48000, 1 => 44100, 2 => 32000, _ => 0 }) { fail hand("the input tells two rates of its sound") }
+                let form = d[6] >> 5
+                let bits = std.bytes.load_u16_be(d, 6).to_u64()
+                let skip: u64 = 3 + (if form & 1 != 0 && form != 1 { 2u64 } else { 0 }) + (if form & 4 != 0 { 2u64 } else { 0 }) + (if form == 2 { 2u64 } else { 0 })
+                let deep = bits >> (15 - skip) & 1 == 1
+                t.s.channels = match form { 1 => 1, 2 => 2, 7 => if deep { 6 } else { 5 }, _ => fail hand("the sound of the input has a rare form") }
+                if deep && form != 7 { fail hand("the sound of the input has a rare form") }
+                t.s.layout = match t.s.channels { 1 => "mono", 2 => "stereo", 5 => "5.0(side)", _ => "5.1(side)" }
+                t.s.speed = .Some(1000 * AC3_RATES[((d[4] & 63) / 2).to_u64()])
+            }
+            _ => fail hand("the sound of the input is ${t.codec}"),
+        }
+    } else if t.kind == 17 {
+        t.s.kind = .Text
+        t.s.codec = match t.codec { "S_TEXT/UTF8" => "subrip", "S_TEXT/ASS" => "ass", "D_WEBVTT/SUBTITLES" => "webvtt", _ => fail hand("the input has subtitles of the kind ${t.codec}") }
+        t.s.settings = c.len()
+    } else { fail hand("the input has a track of a rare kind") }
+    t.s.units = nearest(tick, 1_000_000_000, 1 << 31)
+}
+
+/// The chapters of one edition (RFC 9559, 5.1.7).
+priv fn read_chapters(d: [u8], long: i64) -> Vec<Chapter> fails { Hand } {
+    let odd = hand("the input has chapters of a rare kind")
+    let out: Vec<Chapter> = []
+    let open: Vec<bool> = []
+    let editions: u64 = 0
+    for e in inside(d, 0, d.len())? {
+        if e.id == 0xEC || e.id == 0xBF { continue }
+        if e.id != 0x45B9 || editions > 0 { fail odd }
+        editions += 1
+        for x in inside(d, e.at, e.end())? {
+            match x.id {
+                0x45BC | 0xEC => continue,
+                0x45BD | 0x45DB | 0x45DD => {
+                    if x.id != 0x45DB && whole_number(d[x.at..x.end()])? != 0 { fail odd }
+                    continue
+                }
+                0xB6 => {}
+                _ => fail odd,
+            }
+            let c = Chapter { id: 0, units: Rate { n: 1, per: 1_000_000_000 }, start: 0, end: 0, tags: [] }
+            let ended = false
+            for y in inside(d, x.at, x.end())? {
+                let v = d[y.at..y.end()]
+                match y.id {
+                    0x73C4 => c.id = whole_number(v)?.to_i64(),
+                    0x91 => c.start = std.num.min(whole_number(v)?, 1 << 60).to_i64(),
+                    0x92 => {
+                        c.end = std.num.min(whole_number(v)?, 1 << 60).to_i64()
+                        ended = true
+                    }
+                    0x98 | 0x4598 => if whole_number(v)? != (if y.id == 0x98 { 0 } else { 1 }) { fail odd }
+                    0x80 => {
+                        for z in inside(d, y.at, y.end())? {
+                            if z.id == 0x85 {
+                                if !c.tags.is_empty() { fail odd }
+                                c.tags.push(("title", words(d[z.at..z.end()])?))
+                            } else if z.id != 0x437C && z.id != 0x437D && z.id != 0xEC { fail odd }
+                        }
+                    }
+                    0xEC => {}
+                    _ => fail odd,
+                }
+            }
+            if !out.is_empty() { if c.start <= out[out.len() - 1].start { fail odd } }
+            out.push(move c)
+            open.push(!ended)
+        }
+    }
+    for i in 0..out.len() { if open[i] { out[i].end = if i + 1 < out.len() { out[i + 1].start } else { long } } }
+    for c in out { if c.end < c.start { fail odd } }
+    out
+}
+
+/// Titles and the like, of the whole file and of its tracks (RFC 9559, 5.1.8).
+priv fn read_tags(d: [u8], mut r: Vec<(str, str)>, mut tracks: Vec<Entry>) fails { Hand } {
+    for tag in inside(d, 0, d.len())? {
+        if tag.id == 0xEC || tag.id == 0xBF { continue }
+        if tag.id != 0x7373 { fail hand("the input has tags of a rare form") }
+        let target: Option<u64> = .None
+        let level = ""
+        let all = inside(d, tag.at, tag.end())?
+        for x in all {
+            if x.id != 0x63C0 { continue }
+            for y in inside(d, x.at, x.end())? {
+                // The name of the level stands in front of the names of the texts then.
+                if y.id == 0x63CA {
+                    level = "${words(d[y.at..y.end()])?}/"
+                    continue
+                }
+                let v = whole_number(d[y.at..y.end()])?
+                if (y.id == 0x63C9 || y.id == 0x63C4 || y.id == 0x63C6) && v != 0 { fail hand("the input has tags for its parts") }
+                if y.id == 0x68CA && v != 50 { fail hand("the input has tags of another level") }
+                if y.id == 0x63C5 && v != 0 {
+                    for i in 0..tracks.len() { if tracks[i].uid == v { target = .Some(i) } }
+                    if target is .None { fail hand("the input has tags for a track that is not there") }
+                }
+            }
+        }
+        for x in all {
+            if x.id != 0x67C8 { continue }
+            let (key, text) = ("", "")
+            for y in inside(d, x.at, x.end())? {
+                let v = d[y.at..y.end()]
+                match y.id {
+                    0x45A3 => key = words(v)?, 0x4487 => text = words(v)?,
+                    0x447A => { let l = words(v)?; if l != "und" { fail hand("the input has tags in a language") } }
+                    0x447B | 0x4484 | 0xEC => {}
+                    _ => fail hand("the input has tags of a rare form"),
+                }
+            }
+            if key == "" { fail hand("the input has tags of a rare form") }
+            if level != "" && target is .Some(_) { fail hand("the input has tags of another level") }
+            key = "$level$key"
+            if target is .Some(i) { set(mut tracks[i].s.tags, key, text) } else { set(mut r, key, text) }
+        }
+    }
+}
+
+/// The head of the file: numbers of at most 4 bytes, sizes of at most 8, and a kind that is known.
+priv fn check_head(d: [u8]) fails { Hand } {
+    for x in inside(d, 0, d.len())? {
+        let v = d[x.at..x.end()]
+        let fits = match x.id {
+            0x4286 | 0x42F7 => whole_number(v)? == 1,
+            0x42F2 => whole_number(v)? <= 4,
+            0x42F3 => whole_number(v)? <= 8,
+            0x4282 => std.bytes.eq(v, b"matroska") || std.bytes.eq(v, b"webm"),
+            0x4287 | 0x4285 => whole_number(v)? <= 4,
+            _ => false,
+        }
+        if !fits { fail hand("the head of the input is of a rare kind") }
+    }
+}
+
+/// Whether everything behind the packets stands in the list at the start. ffprobe finds other parts only when it happens to read so far.
+priv fn check_end(fd: std.os.Fd, base: u64, from: u64, end: u64, named: Vec<(u64, u64)>) needs { std.sys.Fs } fails { Hand } {
+    let at = std.u64.MAX
+    for (_, place) in named { if place < end - base && base + place > from { at = std.num.min(at, base + place) } }
+    if at == std.u64.MAX { at = from }
+    let steps: u64 = 0
+    while at < end {
+        let e = element(fd, at, end)?
+        if e.id != 0x1F43B675 && e.id != 0xEC && e.id != 0x1C53BB6B {
+            let there = false
+            for (id, place) in named { if id == e.id && base + place == at { there = true } }
+            if !there { fail hand("the input has parts behind its packets that its list does not name") }
+        }
+        at = e.end()
+        steps += 1
+        if steps > 100_000 { fail hand("the input has very many parts") }
+    }
+}
+
+/// The packets with the entries that the file itself has: whose they are, when they are shown, how long they are and whether they are key pictures. What ffprobe makes up for decoding is not told.
+priv fn list_packets(fd: std.os.Fd, tick: u64, mut tracks: Vec<Entry>) -> Vec<Packet> needs { std.sys.Fs } fails { Hand } {
+    let f = mkv.File.read(fd, .All) catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the input cannot be read")
+    }
+    if f.damaged > 0 || f.places > 0 || f.incomplete || f.another || f.tracks.len() != tracks.len() { fail hand("the input is damaged") }
+    if f.beside { fail hand("the packets of the input have more beside them than is described here") }
+    let base = std.num.min(f.begin ?? 0, 1 << 50).to_i64()
+    let all: Vec<(u64, Packet)> = []
+    for i in 0..tracks.len() {
+        let t = f.tracks[i]
+        if t.number != tracks[i].number { fail hand("the input is damaged") }
+        // For the others ffprobe looks for the packets itself.
+        let plain = "h264 hevc vp9 av1 aac opus".split(" ").contains(tracks[i].s.codec)
+        tracks[i].s.vague = if !plain { "the packets of ${tracks[i].s.codec} in Matroska are not listed here" } else if t.drop_end > 0 || t.drop_front > 0 { "the sound of the input ends inside of a packet" } else { "" }
+        tracks[i].s.counted_packets = t.packets.len()
+        let delay = ((tracks[i].delay + tick / 2) / tick).to_i64()
+        for p in t.packets {
+            if p.time == std.i64.MIN {
+                tracks[i].s.vague = "several packets of the input share a time"
+                break
+            }
+            all.push((p.pos, Packet { stream: i, pts: .Some(p.time + base - delay), dts: .None, duration: 0, size: p.size.to_u64(), pos: p.pos, key: p.key }))
+        }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    [p.1.clone() for p in all]
+}
+
+pub fn report_of_matroska(name: str, fd: std.os.Fd, wants: Wants, count: bool) -> Report needs { std.sys.Fs } fails { Hand } {
+    let size = std.sys.Fs.size(fd) catch { _ => fail hand("the input cannot be read") }
+    let head = element(fd, 0, size)?
+    let b0 = content(fd, head)?
+    check_head(b0.view_of())?
+    let segment = element(fd, head.end(), size)?
+    if segment.id != 0x18538067 { fail hand("the input has no segment") }
+    let end = segment.end()
+    if end != size { fail hand("the input has something behind its end") }
+    let r = Report { name: name.clone(), format: "matroska,webm", format_long: "Matroska / WebM", size }
+    let tracks: Vec<Entry> = []
+    let (tick, long): (u64, f64) = (1_000_000, 0.0)
+    let (writer, made) = ("", "")
+    // Where the parts lie that the list at the start names.
+    let named: Vec<(u64, u64)> = []
+    let tags: Vec<mkv.Element> = []
+    let chapters: Option<mkv.Element> = .None
+    let seen = false
+    let first: Option<u64> = .None
+    let at = segment.at
+    while at < end {
+        let e = element(fd, at, end)?
+        match e.id {
+            0x114D9B74 => {
+                let b = content(fd, e)?
+                let d = b.view_of()
+                for x in inside(d, 0, d.len())? {
+                    if x.id != 0x4DBB { continue }
+                    let (id, place): (u64, u64) = (0, 0)
+                    for y in inside(d, x.at, x.end())? {
+                        if y.id == 0x53AB { id = whole_number(d[y.at..y.end()])? }
+                        if y.id == 0x53AC { place = whole_number(d[y.at..y.end()])? }
+                    }
+                    if id == 0x114D9B74 { fail hand("the input has a second list of its parts") }
+                    named.push((id, place))
+                }
+            }
+            0x1549A966 => {
+                if seen { fail hand("the input has two descriptions") }
+                seen = true
+                let b = content(fd, e)?
+                let d = b.view_of()
+                for x in inside(d, 0, d.len())? {
+                    let v = d[x.at..x.end()]
+                    match x.id {
+                        0x2AD7B1 => tick = whole_number(v)?,
+                        0x4489 => long = fraction(v)?,
+                        0x7BA9 => r.tags.push(("title", words(v)?)),
+                        0x4D80 => writer = words(v)?,
+                        0x4461 => {
+                            if v.len() != 8 { fail hand("the input has a strange date") }
+                            // Billionths of a second since 2001.
+                            let t = std.bytes.load_i64_be(v, 0)
+                            if t < 0 || t % 1000 != 0 { fail hand("the input has a strange date") }
+                            let s = date_of(t.to_u64() / 1_000_000_000 + 35430 * 86400)?
+                            made = "${s[..s.len() - 7]}${"${t.to_u64() / 1000 % 1_000_000 + 1_000_000}"[1..]}Z"
+                        }
+                        0x5741 | 0x73A4 | 0xEC | 0xBF => {}
+                        _ => fail hand("the input belongs to other files"),
+                    }
+                }
+            }
+            0x1654AE6B => {
+                if !tracks.is_empty() { fail hand("the input has two lists of tracks") }
+                let b = content(fd, e)?
+                let d = b.view_of()
+                for x in inside(d, 0, d.len())? { if x.id == 0xAE { tracks.push(read_entry(d, x)?) } else if x.id != 0xEC && x.id != 0xBF { fail hand("the input has a strange list of tracks") } }
+            }
+            0x1254C367 => tags.push(e),
+            0x1043A770 => chapters = .Some(e),
+            0x1F43B675 => {
+                first = .Some(at)
+                break
+            }
+            0xEC | 0xBF | 0x1C53BB6B => {}
+            _ => fail hand("the input has files in it or other parts that are not described here"),
+        }
+        at = e.end()
+    }
+    let .Some(from) = first else { fail hand("the input has no packets") }
+    if !seen || tracks.is_empty() || tick == 0 || tick > 1_000_000_000 { fail hand("the input lacks a description") }
+    for (id, place) in named {
+        // What lies behind the packets is found by this list only.
+        if place > end - segment.at || segment.at + place < from { continue }
+        if id == 0x1549A966 || id == 0x1654AE6B || id == 0x1941A469 { fail hand("the input has headers or files behind its packets") }
+        if id != 0x1254C367 && id != 0x1043A770 { continue }
+        let e = element(fd, segment.at + place, end)?
+        if e.id != id { fail hand("the input has a wrong list of its parts") }
+        if id == 0x1254C367 { tags.push(e) } else { chapters = .Some(e) }
+    }
+    check_end(fd, segment.at, from, end, named)?
+    if !(long > 0.0 && long * tick.to_f64() < 3e17) { fail hand("the input does not say how long it is") }
+    let ns = (long * tick.to_f64()).to_i64()
+    if writer != "" { r.tags.push(("encoder", writer)) }
+    if made != "" { r.tags.push(("creation_time", made)) }
+    if tags.len() > 1 { fail hand("the input has several lists of tags") }
+    for e in tags {
+        let b = content(fd, e)?
+        read_tags(b.view_of(), mut r.tags, mut tracks)?
+    }
+    if chapters is .Some(e) {
+        let b = content(fd, e)?
+        r.chapters = read_chapters(b.view_of(), ns)?
+    }
+    first_packets(fd, from, end, tick, mut tracks)?
+    let start: Option<i64> = .None
+    let (low, soon) = (std.u64.MAX, std.i64.MAX)
+    for t in mut tracks {
+        dress(mut t, fd, tick)?
+        t.s.vague = "ffprobe makes up the times for decoding in Matroska"
+        let .Some(x) = t.first else { continue }
+        if x.abs() > 1 << 40 { fail hand("the input tells an impossible time") }
+        low = std.num.min(low, t.place)
+        soon = std.num.min(soon, x)
+        // What the decoder of sound only needs to begin comes in front of zero.
+        let y = x - ((t.delay + tick / 2) / tick).to_i64()
+        t.s.start = .Some(y)
+        let us = y * tick.to_i64() / 1000
+        if t.kind != 17 { start = .Some(std.num.min(start ?? us, us)) }
+    }
+    let .Some(zero) = start else { fail hand("the input has neither pictures nor sound") }
+    let us = (ns.to_f64() / 1000.0).to_u64()
+    for t in mut tracks {
+        if t.kind == 17 {
+            // ffprobe looks at a few pictures and the packets between them. A title that comes there tells its own time; of one that comes later it takes the times of the whole file.
+            if t.first is .None && zero == 0 {
+                t.s.start = .Some(0)
+                t.s.long = .Some(us * 1000 / tick)
+            } else if t.first is .None || t.behind > 1 {
+                for key in ["start_pts", "start_time", "duration_ts", "duration"] { t.s.doubts.push((key.clone(), "it is not certain whether ffprobe sees a title at the start")) }
+            }
+        } else if t.kind == 2 && comes_late(((t.first ?? 0) - soon).to_f64() * tick.to_f64() / 1e9, t.place - low) { fail hand("the sound of the input comes late in the file") }
+    }
+    r.start = .Some(zero)
+    r.long = .Some(us)
+    r.speed = speed(size, us)
+    let told = "codec_type stream_index pts pts_time size flags".split(" ")
+    let more = wants.packet.all || wants.packet_side.on
+    for x in wants.packet.names { if !told.contains(x) { more = true } }
+    if (wants.packets() || count) && !more { r.packets = list_packets(fd, tick, mut tracks)? }
+    for t in move tracks { r.streams.push(move t.s) }
+    r
+}

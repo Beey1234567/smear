@@ -1,0 +1,156 @@
+/// Feeds damaged files to the decoder. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT`. With a COUNT of 1 the input is also written to fuzz-input.mp3.
+///
+/// Each input is decoded twice, in blocks of one or a few frames and in one long run. Both must give the same bytes.
+namespace mp3.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv struct Seed { name: str, bytes: Vec<u8>, frames: Vec<u64> }
+
+/// Where the frames of a good file start.
+priv fn find_starts(d: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 4 <= d.len() {
+        if mp3.read_head(std.bytes.load_u32_be(d, at)) is .Some(h) {
+            out.push(at)
+            at += h.len
+        } else {
+            at += 1
+        }
+    }
+    out
+}
+
+/// Replaces bytes `at` to `at + gone` with `with`.
+priv fn splice(mut b: Vec<u8>, at: u64, gone: u64, with: [u8]) {
+    let from = std.num.min(at, b.len())
+    let tail = b.view_of()[std.num.min(from + gone, b.len())..].to_vec()
+    b.truncate(from)
+    b.push_bytes(with)
+    b.push_bytes(tail)
+}
+
+priv fn noise(mut r: Dice, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..n { out.push(r.below(256).to_u8()) }
+    out
+}
+
+/// Damages a copy of the seed in one to eight places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(8) {
+        if b.is_empty() { return b }
+        let start = s.frames[r.below(s.frames.len())]
+        // Mostly the header, the side information or the note in the first frame.
+        let at = std.num.min(match r.below(6) {
+            0 => r.below(b.len())
+            1 => start + r.below(4)
+            2 => s.frames[0] + r.below(200)
+            _ => start + r.below(40)
+        }, b.len() - 1)
+        match r.below(14) {
+            0 | 1 | 2 | 3 => b[at] = r.below(256).to_u8()
+            4 | 5 | 6 => b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+            7 => b[at] = if r.below(2) == 0 { 255 } else { 0 }
+            8 => for i in 0..1 + r.below(40) { if at + i < b.len() { b[at + i] = r.below(256).to_u8() } }
+            9 => splice(mut b, at, 1 + r.below(600), [])
+            10 => {
+                let n = noise(mut r, 1 + r.below(600))
+                splice(mut b, at, 0, n)
+            }
+            11 => {
+                // A frame from elsewhere.
+                let from = s.frames[r.below(s.frames.len())]
+                let part = s.bytes.view_of()[from..std.num.min(from + 500, s.bytes.len())].to_vec()
+                splice(mut b, start, if r.below(2) == 0 { 0 } else { part.len() }, part)
+            }
+            12 => {
+                let tag = if r.below(2) == 0 { b"ID3\x04\x00\x00".to_vec() } else { b"APETAGEX\xD0\x07\x00\x00".to_vec() }
+                for x in noise(mut r, 24) { tag.push(if r.below(3) == 0 { 0 } else { x & 127 }) }
+                splice(mut b, if r.below(2) == 0 { 0 } else { start }, 0, tag)
+            }
+            _ => if r.below(4) == 0 { b.truncate(at) }
+        }
+    }
+    b
+}
+
+/// Decodes `data` twice. The answer is whether it was accepted, or nothing when the two results differ.
+priv fn try_input(data: Vec<u8>, block: u64, format: str) -> Option<bool> fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("in", data)?
+        let one = mp3.run(["decode", "in", "-o", "a", "--format", format.clone(), "--block", "$block"], 1)
+        let two = mp3.run(["decode", "in", "-o", "b", "--format", format.clone(), "--block", "1000000"], 1)
+        if one != two { return .None }
+        if one != 0 { return .Some(false) }
+        if !std.bytes.eq(std.sys.Fs.read("a")?, std.sys.Fs.read("b")?) { return .None }
+        .Some(true)
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let seeds: Vec<Seed> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let frames = find_starts(bytes)
+            if frames.is_empty() { continue }
+            seeds.push(Seed { name: name.clone(), bytes: move bytes, frames: move frames })
+        }
+        let slowest: u64 = 0
+        let accepted: u64 = 0
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input.mp3", data)? }
+            let start = std.perf.now_ns()
+            let format = match r.below(4) {
+                0 => "f32"
+                1 => "s24"
+                _ => "s16"
+            }
+            let .Some(fine) = try_input(data, 1 + r.below(5), format)? else {
+                std.sys.Stdio.eprintln("input $i from ${s.name}: blocks and one long run differ")
+                return 3
+            }
+            if fine { accepted += 1 }
+            slowest = std.num.max(slowest, std.perf.now_ns() - start)
+            if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                std.sys.Stdio.write_out("${i + 1} slowest_us=${slowest / 1000} accepted=$accepted\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

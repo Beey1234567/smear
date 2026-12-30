@@ -1,0 +1,398 @@
+namespace edit
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+fn Dice.from(mut r: Dice, lo: u64, hi: u64) -> u64 { lo + r.next() % (hi - lo + 1) }
+
+/// A picture as three planes of numbers that are not rounded, for the reference: one edit after the other, sample by
+/// sample, written from the description in the program's help and not from plan.blood.
+struct Slow { w: u64, h: u64, p: Vec<Vec<f64>> }
+
+fn half(n: u64) -> u64 { (n + 1) / 2 }
+
+fn Slow.wide(s: Slow, i: u64) -> u64 { if i == 0 { s.w } else { half(s.w) } }
+
+fn Slow.high(s: Slow, i: u64) -> u64 { if i == 0 { s.h } else { half(s.h) } }
+
+fn Slow.read(w: u64, h: u64, b: [u8]) -> Slow {
+    let s = Slow { w, h, p: [] }
+    let at: u64 = 0
+    for i in 0..3 {
+        let v: Vec<f64> = []
+        for _ in 0..s.wide(i) * s.high(i) {
+            v.push(b[at].to_f64())
+            at += 1
+        }
+        s.p.push(move v)
+    }
+    s
+}
+
+/// A picture of another size, each sample given by a function of the plane and its place.
+fn Slow.made(w: u64, h: u64, f: (u64, u64, u64) -> f64) -> Slow {
+    let s = Slow { w, h, p: [] }
+    for i in 0..3 {
+        let v: Vec<f64> = []
+        for y in 0..s.high(i) { for x in 0..s.wide(i) { v.push(f(i, x, y)) } }
+        s.p.push(move v)
+    }
+    s
+}
+
+fn Slow.at(s: Slow, i: u64, x: u64, y: u64) -> f64 { s.p[i][y * s.wide(i) + x] }
+
+/// The logo over one pixel: opacity and Y', Cb, Cr.
+fn logo_at(g: Image, x: i64, y: i64, opacity: f64, m: Matrix, px: u64, py: u64) -> (f64, f64, f64, f64) {
+    let (gx, gy) = (px.to_i64() - x, py.to_i64() - y)
+    if gx < 0 || gy < 0 || gx >= g.w.to_i64() || gy >= g.h.to_i64() { return (0.0, 0.0, 0.0, 0.0) }
+    let k = (gy.to_u64() * g.w + gx.to_u64()) * 4
+    let (l, u, v) = m.convert(g.rgba[k].to_f64(), g.rgba[k + 1].to_f64(), g.rgba[k + 2].to_f64())
+    (g.rgba[k + 3].to_f64() / 255.0 * opacity, l, u, v)
+}
+
+fn Slow.edited(s: Slow, e: Edit, m: Matrix, time: f64) -> Slow {
+    match e {
+        .Crop { w, h, x, y } => Slow.made(w, h) { i, px, py => if i == 0 { s.at(0, px + x, py + y) } else { s.at(i, px + x / 2, py + y / 2) } }
+        .Rotate { quarters } => {
+            let r = Slow.made(s.w, s.h) { i, x, y => s.at(i, x, y) }
+            for _ in 0..quarters { r = Slow.made(r.h, r.w) { i, x, y => r.at(i, y, r.high(i) - 1 - x) } }
+            r
+        }
+        .FlipAcross => Slow.made(s.w, s.h) { i, x, y => s.at(i, s.wide(i) - 1 - x, y) }
+        .FlipDown => Slow.made(s.w, s.h) { i, x, y => s.at(i, x, s.high(i) - 1 - y) }
+        .Pad { w, h, at, colour } => {
+            let (x, y) = at ?? ((w - s.w) / 4 * 2, (h - s.h) / 4 * 2)
+            let c = m.samples(colour)
+            Slow.made(w, h) { i, px, py =>
+                let (ox, oy) = if i == 0 { (x, y) } else { (x / 2, y / 2) }
+                if px < ox || py < oy || px >= ox + s.wide(i) || py >= oy + s.high(i) { c[i].to_f64() } else { s.at(i, px - ox, py - oy) }
+            }
+        }
+        .Logo { image, x, y, opacity, window } => {
+            if time < window.from || time >= window.to { return Slow.made(s.w, s.h) { i, px, py => s.at(i, px, py) } }
+            Slow.made(s.w, s.h) { i, px, py =>
+                let d = s.at(i, px, py)
+                if i == 0 {
+                    let (a, l, _, _) = logo_at(image, x, y, opacity, m, px, py)
+                    (1.0 - a) * d + a * l
+                } else {
+                    // The mean of the pixels that share this colour sample, each blended on its own.
+                    let sum: f64 = 0.0
+                    let n: f64 = 0.0
+                    for qy in py * 2..std.num.min(py * 2 + 2, s.h) {
+                        for qx in px * 2..std.num.min(px * 2 + 2, s.w) {
+                            let (a, _, u, v) = logo_at(image, x, y, opacity, m, qx, qy)
+                            sum += (1.0 - a) * d + a * (if i == 1 { u } else { v })
+                            n += 1.0
+                        }
+                    }
+                    sum / n
+                }
+            }
+        }
+        .Fade { out, start, length } => {
+            let t = std.num.clamp((time - start) / length, 0.0, 1.0)
+            let f = if out { 1.0 - t } else { t }
+            let black = m.black().to_f64()
+            Slow.made(s.w, s.h) { i, x, y =>
+                let b = if i == 0 { black } else { 128.0 }
+                b + (s.at(i, x, y) - b) * f
+            }
+        }
+    }
+}
+
+fn random_image(mut r: Dice) -> Image {
+    let (w, h) = (r.from(1, 40), r.from(1, 40))
+    let rgba: Vec<u8> = []
+    for _ in 0..w * h {
+        let v = r.next()
+        for i in 0..3 { rgba.push(((v >> (i * 8)) & 255).to_u8()) }
+        rgba.push(match (v >> 24) % 4 { 0 => 0u8, 1 => 255u8, _ => ((v >> 32) & 255).to_u8() })
+    }
+    Image { w, h, rgba: move rgba }
+}
+
+/// An edit that fits a picture of this size.
+fn random_edit(mut r: Dice, w: u64, h: u64, moves_only: bool) -> Edit {
+    let kind = r.from(0, if moves_only { 4 } else { 6 })
+    if kind == 0 {
+        let (cw, ch) = (r.from((w + 2) / 3, w), r.from((h + 2) / 3, h))
+        return .Crop { w: cw, h: ch, x: r.from(0, w - cw) / 2 * 2, y: r.from(0, h - ch) / 2 * 2 }
+    }
+    if kind == 2 { return .FlipAcross }
+    if kind == 3 { return .FlipDown }
+    if kind == 4 && w % 2 == 0 && h % 2 == 0 {
+        let (dx, dy) = (r.from(0, 20) * 2, r.from(0, 20) * 2)
+        let at: Option<(u64, u64)> = if r.from(0, 1) == 0 { .None } else { .Some((r.from(0, dx / 2) * 2, r.from(0, dy / 2) * 2)) }
+        return .Pad { w: w + dx, h: h + dy, at, colour: (r.from(0, 255).to_u8(), r.from(0, 255).to_u8(), r.from(0, 255).to_u8()) }
+    }
+    if kind == 5 {
+        let g = random_image(mut r)
+        let (x, y) = (r.from(0, w + 40).to_i64() - 40, r.from(0, h + 40).to_i64() - 40)
+        return .Logo { image: move g, x, y, opacity: r.from(0, 100).to_f64() / 100.0, window: Window { from: r.from(0, 3).to_f64() / 25.0, to: r.from(2, 6).to_f64() / 25.0 } }
+    }
+    if kind == 6 { return .Fade { out: r.from(0, 1) == 1, start: r.from(0, 4).to_f64() / 25.0, length: r.from(1, 8).to_f64() / 25.0 } }
+    .Rotate { quarters: r.from(1, 3) }
+}
+
+fn random_bytes(mut r: Dice, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _ in 0..n { v.push((r.next() >> 56).to_u8()) }
+    v
+}
+
+/// Runs a random chain through both ways and returns the largest difference to the reference that is not rounded.
+fn difference(seed: u64, count: u64, moves_only: bool) -> f64 fails { Bad } {
+    let r = Dice { state: seed }
+    let (w, h) = (r.from(1, 90), r.from(1, 90))
+    let source = random_bytes(mut r, picture_bytes(w, h))
+    let m = Matrix.named(if seed % 2 == 0 { "bt709" } else { "bt601" }, seed % 3 == 0, w, h)?
+    let n = r.from(0, 6)
+    let want = Slow.read(w, h, source)
+    let edits: Vec<Edit> = []
+    for _ in 0..count {
+        let e = random_edit(mut r, want.w, want.h, moves_only)
+        want = want.edited(e, m, n.to_f64() / 25.0)
+        edits.push(move e)
+    }
+    let p = Plan.new(w, h, 25, 1, m, edits)?
+    assert p.w == want.w && p.h == want.h && p.bytes_out() == picture_bytes(p.w, p.h)
+    let whole: Vec<u8> = Vec.zeroed_u8(p.bytes_out())
+    p.picture(n, source, mut whole)?
+    // In parts, with no more of the source than they ask for.
+    let split: Vec<u8> = Vec.zeroed_u8(p.bytes_out())
+    for (from, to) in p.parts(r.from(1, 9000)) {
+        let (a, b) = (p.line_at(from), p.line_at(to))
+        if p.stands(from, to) is .Some(s) {
+            let _ = std.slice.copy_bytes(mut split.slice_mut(a, b), source.view_of()[s.0..s.1])
+            p.finish_lines(n, from, to, mut split.slice_mut(a, b))
+        } else {
+            let (s, e) = p.needs(from, to)
+            p.make_lines(n, source.view_of()[s..e], s, from, to, mut split.slice_mut(a, b))
+        }
+    }
+    assert split == whole
+    let most: f64 = 0.0
+    let at: u64 = 0
+    for i in 0..3 {
+        for v in want.p[i] {
+            most = std.num.max(most, std.f64.abs(whole[at].to_f64() - v))
+            at += 1
+        }
+    }
+    most
+}
+
+test "plan: crops, turns, flips and borders in any order give exactly the samples of the slow way" {
+    for seed in 0..600u64 { assert difference(seed, 1 + seed % 6, true)? == 0.0 }
+}
+
+test "plan: one logo or fade is the nearest value to exact arithmetic" {
+    // Half a step is the best that rounding can do; what is above it comes from 16 bit arithmetic.
+    let most: f64 = 0.0
+    for seed in 1000..1800u64 { most = std.num.max(most, difference(seed, 1, false)?) }
+    assert most <= 0.515
+}
+
+test "plan: every step of a chain rounds once at most" {
+    for seed in 2000..2600u64 {
+        let count = 1 + seed % 6
+        assert difference(seed, count, false)? <= 0.515 * count.to_f64()
+    }
+}
+
+test "plan: parts cover all lines once, whatever size is asked for" {
+    for (w, h) in [(1u64, 1u64), (90, 7), (16384, 33), (3, 5000)] {
+        let p = Plan.new(w, h, 25, 1, Matrix.named("auto", false, w, h)?, [])?
+        for size in [0u64, 1, 5000, 393216, std.u64.MAX] {
+            let next: u64 = 0
+            for (from, to) in p.parts(size) {
+                assert from == next && to > from
+                next = to
+            }
+            assert next == p.lines()
+        }
+    }
+}
+
+test "plan: what does not fit is refused" {
+    let m = Matrix.named("auto", false, 64, 48)?
+    let bad: Vec<Edit> = [
+        .Crop { w: 65, h: 1, x: 0, y: 0 }, .Crop { w: 1, h: 49, x: 0, y: 0 }, .Crop { w: 64, h: 48, x: 2, y: 0 }, .Crop { w: 0, h: 1, x: 0, y: 0 },
+        .Crop { w: 10, h: 10, x: 1, y: 0 }, .Crop { w: 10, h: 10, x: std.u64.MAX, y: 0 }, .Crop { w: 10, h: 10, x: 0, y: std.u64.MAX - 3 },
+        .Pad { w: 62, h: 48, at: .None, colour: (0, 0, 0) }, .Pad { w: 65, h: 48, at: .None, colour: (0, 0, 0) },
+        .Pad { w: 80, h: 80, at: .Some((18, 0)), colour: (0, 0, 0) }, .Pad { w: 80, h: 80, at: .Some((1, 0)), colour: (0, 0, 0) },
+        .Pad { w: 80, h: 80, at: .Some((std.u64.MAX, 0)), colour: (0, 0, 0) }, .Pad { w: MOST_SIDE + 2, h: 48, at: .None, colour: (0, 0, 0) },
+        .Fade { out: false, start: 0.0, length: 0.0 }, .Fade { out: false, start: 0.0, length: 0.0 / 0.0 },
+        .Logo { image: Image { w: 1, h: 1, rgba: [0, 0, 0, 0] }, x: 0, y: 0, opacity: 1.5, window: Window { from: 0.0, to: 1.0 } },
+    ]
+    for e in move bad {
+        let list: Vec<Edit> = Vec.new()
+        list.push(move e)
+        let refused = try {
+            let _ = Plan.new(64, 48, 25, 1, m, list)?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+    for (w, h) in [(0u64, 5u64), (5, 0), (MOST_SIDE + 1, 1), (MOST_SIDE, MOST_SIDE), (std.u64.MAX, std.u64.MAX)] {
+        let refused = try {
+            let _ = Plan.new(w, h, 25, 1, m, [])?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+}
+
+/// Whether a chain of so many logos of 4096x2048 pixels is accepted.
+fn takes_logos(n: u64) -> bool fails { Bad } {
+    let list: Vec<Edit> = Vec.new()
+    for _ in 0..n { list.push(.Logo { image: Image { w: 4096, h: 2048, rgba: Vec.zeroed_u8(4096 * 2048 * 4) }, x: 0, y: 0, opacity: 1.0, window: Window { from: 0.0, to: 1.0 } }) }
+    let m = Matrix.named("auto", false, 4096, 2048)?
+    (try Plan.new(4096, 2048, 25, 1, m, list)) is .Ok(_)
+}
+
+test "plan: the logos of a chain have a limit together" {
+    assert takes_logos(2)?
+    assert !takes_logos(3)?
+}
+
+test "colour: the corners of the matrices" {
+    let hd = Matrix.named("auto", false, 1280, 10)?
+    let sd = Matrix.named("auto", false, 1279, 719)?
+    assert hd.samples((255, 255, 255)) == [235, 128, 128] && hd.samples((0, 0, 0)) == [16, 128, 128]
+    // Red: BT.709 gives 62.6, 102.3, 240; BT.601 gives 81.5, 90.2, 240.
+    assert hd.samples((255, 0, 0)) == [63, 102, 240] && sd.samples((255, 0, 0)) == [81, 90, 240]
+    let full = Matrix.named("bt601", true, 1, 1)?
+    assert full.samples((255, 255, 255)) == [255, 128, 128] && full.samples((0, 0, 255)) == [29, 255, 107]
+    assert parse_colour("#0aF1c3")? == (10, 241, 195) && parse_colour("0xffffff")? == parse_colour("white")?
+    for s in ["", "#12345", "#1234567", "#12345g", "reddish", "0x", "123456"] {
+        let refused = try {
+            let _ = parse_colour(s)?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+}
+
+fn push_chunk(mut b: Vec<u8>, name: [u8], d: [u8]) {
+    for i in 0..4u64 { b.push(((d.len() >> (24 - i * 8)) & 255).to_u8()) }
+    let from = b.len()
+    b.push_bytes(name)
+    b.push_bytes(d)
+    let c = std.hash.crc32(b.view_of()[from..b.len()])
+    for i in 0..4u32 { b.push(((c >> (24 - i * 8)) & 255).to_u8()) }
+}
+
+/// A PNG file from rows that have their filter bytes already.
+fn png_file(w: u8, h: u8, depth: u8, kind: u8, palette: [u8], clear: [u8], rows: [u8], text: bool = true) -> Vec<u8> {
+    let b: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+    push_chunk(mut b, b"IHDR", [0, 0, 0, w, 0, 0, 0, h, depth, kind, 0, 0, 0])
+    if palette.len() > 0 { push_chunk(mut b, b"PLTE", palette) }
+    if clear.len() > 0 { push_chunk(mut b, b"tRNS", clear) }
+    if text { push_chunk(mut b, b"tEXt", b"a\x00b") }
+    let z = std.compress.deflate.deflate_zlib(rows)
+    push_chunk(mut b, b"IDAT", z.view_of()[0..5])
+    push_chunk(mut b, b"IDAT", z.view_of()[5..z.len()])
+    push_chunk(mut b, b"IEND", [])
+    b
+}
+
+test "png: every kind of pixel" {
+    assert Image.from_png(png_file(2, 1, 8, 6, [], [], [0, 1, 2, 3, 4, 5, 6, 7, 8]))?.rgba == [1, 2, 3, 4, 5, 6, 7, 8]
+    assert Image.from_png(png_file(2, 1, 8, 2, [], [0, 4, 0, 5, 0, 6], [0, 1, 2, 3, 4, 5, 6]))?.rgba == [1, 2, 3, 255, 4, 5, 6, 0]
+    assert Image.from_png(png_file(1, 1, 16, 2, [], [], [0, 255, 255, 128, 128, 0, 0]))?.rgba == [255, 128, 0, 255]
+    assert Image.from_png(png_file(2, 1, 8, 4, [], [], [0, 9, 8, 7, 6]))?.rgba == [9, 9, 9, 8, 7, 7, 7, 6]
+    assert Image.from_png(png_file(3, 1, 1, 0, [], [0, 1], [0, 0b1010_0000]))?.rgba == [255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 0]
+    assert Image.from_png(png_file(4, 1, 2, 3, [1, 2, 3, 4, 5, 6, 7, 8, 9], [50], [0, 0b0001_1000]))?.rgba == [1, 2, 3, 50, 4, 5, 6, 255, 7, 8, 9, 255, 1, 2, 3, 50]
+}
+
+test "png: the five filters" {
+    let rows: Vec<u8> = [1, 10, 5, 5, 2, 1, 1, 1, 3, 10, 10, 10, 4, 1, 1, 1, 0, 9, 9, 9]
+    let g = Image.from_png(png_file(3, 5, 8, 0, [], [], rows))?
+    let grey: Vec<u8> = []
+    for i in 0..15 { grey.push(g.rgba[i * 4]) }
+    // By hand: 10 15 20; 11 16 21; 5+10, (15+16)/2+10, (25+21)/2+10; Paeth takes 15, 25, 33; then plain.
+    assert grey == [10, 15, 20, 11, 16, 21, 15, 25, 33, 16, 26, 34, 9, 9, 9]
+}
+
+test "png: damage is found and nothing traps" {
+    let good = png_file(3, 5, 8, 0, [], [], Vec.zeroed_u8(20))
+    let r = Dice { state: 5 }
+    for n in 0..good.len() { assert (try Image.from_png(good.view_of()[0..n])) is .Err(_) }
+    for _ in 0..3000 {
+        let b = good.clone()
+        for _ in 0..r.from(1, 4) { b[r.from(0, b.len() - 1)] = (r.next() & 255).to_u8() }
+        let _ = try Image.from_png(b)
+    }
+    // Sizes that lie: too many pixels, too few bytes, a zero side, interlacing, kinds that do not exist.
+    for (at, v) in [(16u64, 255u8), (17, 1), (19, 0), (23, 0), (23, 6), (28, 1), (24, 3), (25, 5), (26, 1)] {
+        let b = good.clone()
+        b[at] = v
+        let c = std.hash.crc32(b.view_of()[12..29])
+        for i in 0..4u32 { b[29 + i.to_u64()] = ((c >> (24 - i * 8)) & 255).to_u8() }
+        assert (try Image.from_png(b)) is .Err(_)
+    }
+}
+
+test "y4m: the header there and back" {
+    let k = Header.parse("YUV4MPEG2 W640 H480 F30000:1001 Ip A4:3 C420mpeg2 XCOLORRANGE=FULL")?
+    assert k.w == 640 && k.h == 480 && k.rate == 30000 && k.per == 1001 && k.full
+    assert k.line(480, 640, true) == "YUV4MPEG2 W480 H640 F30000:1001 A3:4 Ip C420mpeg2 XCOLORRANGE=FULL\n"
+    for s in ["", "RIFF", "YUV4MPEG2", "YUV4MPEG2 W5", "YUV4MPEG2 W5 H0", "YUV4MPEG2 W5 H-1", "YUV4MPEG2 W99999999999999999999 H5", "YUV4MPEG2 W4294967295 H4294967295", "YUV4MPEG2 W5 H5 C444", "YUV4MPEG2 W5 H5 C420p10", "YUV4MPEG2 W5 H5 F25", "YUV4MPEG2 W5 H5 A1:2:3"] {
+        assert (try Header.parse(s)) is .Err(_)
+    }
+}
+
+test "flags: what is given arrives, nonsense is refused" {
+    let q = read_flags("--size 640x360 --fps 30000/1001 --flip h --crop 10x10+2+4 --range full --threads 2 - -o a.yuv".split(" "), 4)?
+    assert q.size == .Some((640, 360)) && q.fps == .Some((30000, 1001)) && q.edits.len() == 2 && q.edits[1].1 == "10x10+2+4" && q.full == .Some(true) && q.threads == 2
+    for line in ["", "-", "- -o", "- - -o x", "--size 5 - -o x", "--size 5x5+1+1 - -o x", "--size 0x5 - -o x", "--size 5x5 --fps 0 - -o x", "--size 5x5 --fps 1/0 - -o x", "--what 5 - -o x", "--threads 0 - -o x", "--range tv - -o x"] {
+        assert (try read_flags(line.split(" "), 4)) is .Err(_)
+    }
+    provide { std.sys.Host } {
+        let c = Clock { rate: 30, per: 1 }
+        for (f, v) in [("--crop", "10x10"), ("--crop", "10x10+1"), ("--crop", "x+1+1"), ("--rotate", "45"), ("--flip", "x"), ("--pad", "10x10"), ("--pad", "10x10:none"), ("--pad", "10x10+5:red"),
+            ("--logo", "a.png"), ("--logo", "a.png:1"), ("--logo", "/no/such/file.png:1:1"), ("--logo", ":1:1"), ("--logo", "a.png:1:1:2"), ("--logo", "a.png:1:1:1:1"), ("--logo", "a.png:1:x"),
+            ("--fade", "in"), ("--fade", "up:0:1"), ("--fade", "in:0:0"), ("--fade", "in:-1:1"), ("--fade", "in:0:1e5"), ("--fade", "in:0:nan"), ("--fade", "in::1"), ("--fade", "in:0:99999999999")]
+        { assert (try edit_of(f, v, c)) is .Err(_) }
+        assert (try edit_of("--fade", "in:0:1", Clock { rate: 0, per: 1 })) is .Err(_)
+        if edit_of("--fade", "out:45f:1.5", c)? is .Fade { out, start, length } { assert out && start == 1.5 && length == 1.5 } else { assert false }
+    }
+}
+
+test "RGB PNG rows with Paeth, sparse differences and short tails" {
+    let r = Dice { state: 135 }
+    for w in 1..48u64 {
+        let rgb: Vec<u8> = []
+        let bytes: Vec<u8> = []
+        for y in 0..6u64 {
+            bytes.push(if y == 0 { 0 } else { 4 })
+            for i in 0..w * 3 {
+                let up = if y > 0 { rgb[(y - 1) * w * 3 + i] } else { 0u8 }
+                let left = if i >= 3 { rgb[rgb.len() - 3] } else { 0u8 }
+                let corner = if y > 0 && i >= 3 { rgb[(y - 1) * w * 3 + i - 3] } else { 0u8 }
+                let p = left.to_i32() + up.to_i32() - corner.to_i32()
+                let (a, b, c) = ((p - left.to_i32()).abs(), (p - up.to_i32()).abs(), (p - corner.to_i32()).abs())
+                let guess = if y == 0 { 0u8 } else if a <= b && a <= c { left } else if b <= c { up } else { corner }
+                let x = if y % 2 == 1 && i % 53 < 51 { up } else { r.from(0, 255).to_u8() }
+                rgb.push(x)
+                bytes.push(((256 + x.to_u32() - guess.to_u32()) & 255).to_u8())
+            }
+        }
+        let (width, height, decoded) = rgb_png(png_file(w.to_u8(), 6, 8, 2, [], [], bytes, false))?
+        assert width == w && height == 6 && decoded == rgb
+    }
+}

@@ -1,0 +1,76 @@
+/// What the film encoders write before the first frame. Only inspect the extra
+/// stream and container metadata when the log level includes it.
+namespace dropin
+
+struct FilmReport {
+    format: str
+    codec: str
+    writer: str
+    mark: str = ""
+    bitrate: u64 = 0
+    w: u64
+    h: u64
+    pixel: [u64; 2]
+    rate: Rate
+    /// No goal with a selected audio stream means a packet copy.
+    sound: Option<Goal> = .None
+}
+
+priv fn FilmReport.video(r: FilmReport, seen: Looks, from: Line, overlay: bool) -> Line fails { Hand } {
+    let tag = match r.codec {
+        "h264" => tag_name("avc1"),
+        "hevc" => tag_name(if r.mark == "hvc1" { "hvc1" } else { "hev1" }),
+        "prores" => tag_name("apch"),
+        _ => "",
+    }
+    let units = if r.format == "webm" { 1000 } else { movie_ticks(r.rate).0 }
+    let samples = if r.codec == "prores" { "yuv422p10le" } else { "yuv420p" }
+    let shape = shape_text(r.w, r.h, r.pixel[0], r.pixel[1], " [", "]")
+    // The encoder makes a definite range choice even for unmarked input.
+    let colours = Looks { full: .Some(seen.full ?? false), primaries: seen.primaries, transfer: seen.transfer, matrix: seen.matrix }
+    let looks = "$samples${colours.marks()?}, ${r.w}x${r.h}$shape"
+    let line = Line { kind: .Video, codec: r.codec.clone(), tag, looks, mean: r.rate, units: Rate { n: units }, rate: r.bitrate }
+    if r.codec == "prores" { line.codec = "prores (HQ)" }
+    // The unlabelled output of a complex graph has no source stream metadata.
+    if !overlay {
+        line.language = from.language.clone()
+        line.main = from.main
+        line.tags = from.tags.clone()
+    }
+    line.tags = stream_tags_for(line.tags, r.writer)
+    line
+}
+
+/// Both encoders accept one video and at most one audio stream, in that order.
+/// Keep their original input numbers even when -map changes the order.
+fn FilmReport.speech(r: FilmReport, c: Command, f: Film, size: u64, picks: Vec<Stream>, ready: Option<Page> = .None, logo: Option<Page> = .None) -> Speech needs { std.sys.Fs } fails { Hand } {
+    let input = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, f.movie, size)? }
+    let output = Page { format: r.format.clone(), name: c.outputs[0].name.clone(), tags: tags_for(input.tags, r.format) }
+    let number = picks[0].number
+    let from = input.lines[number]
+    output.lines.push(r.video(f.looks, from, logo is .Some(_))?)
+    let map: Vec<str> = []
+    let last = ""
+    if logo is .Some(p) {
+        map.push("#0:$number (${split_at(from.codec, " ").0}) -> overlay")
+        map.push("#1:0 (${p.lines[0].codec}) -> overlay")
+        last = "  overlay:default -> Stream #0:0 (${r.writer})\n"
+    } else {
+        map.push(turned_line(0, number, from.codec, r.codec))
+    }
+    if picks.len() == 2 {
+        let k = picks[1].number
+        let audio = input.lines[k]
+        let mapping = "#0:$k -> #0:1 (copy)"
+        if r.sound is .Some(g) {
+            let line = sound_line(audio, g, true, false)
+            if g.coding == .Wav { line.tag = tag_name("sowt") }
+            mapping = turned_line(0, k, audio.codec, split_at(line.codec, " ").0, 1)
+            output.lines.push(move line)
+        } else { output.lines.push(audio.clone()) }
+        if last == "" { map.push(mapping) } else { last.push("  Stream $mapping\n") }
+    }
+    let inputs: Vec<Page> = [move input]
+    if logo is .Some(p) { inputs.push(p.clone()) }
+    Speech { inputs: move inputs, output: move output, map: move map, last }
+}

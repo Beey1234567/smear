@@ -1,0 +1,164 @@
+/// From YUV 4:2:0 to RGB, a row at a time. Each pair of rows and
+/// each pair of columns shares one chroma sample. The rounding depends
+/// on which unscaled RGB24 conversion ffmpeg uses on the host.
+namespace frames
+
+/// Coefficients in units of 1/65536, before rounding for a particular path.
+@derive(Copy, Eq)
+pub struct Matrix { luma: i32, black: i32, red: i32, blue: i32, green_u: i32, green_v: i32 }
+
+/// The matrix for names as ffprobe prints them. These are the integer
+/// video-range coefficients for the three supported colour spaces.
+pub fn Matrix.named(space: str, range: str) -> Option<Matrix> {
+    let (r, b, gu, gv): (i32, i32, i32, i32) = match space {
+        "bt709" => (117489, 138438, -13975, -34925),
+        "bt470bg" | "smpte170m" | "unknown" => (104597, 132201, -25675, -53279),
+        "bt2020nc" => (110013, 140363, -12277, -42626),
+        _ => return .None,
+    }
+    if range == "pc" {
+        return .Some(Matrix { luma: 65536, black: 0, red: r * 224 / 255, blue: b * 224 / 255,
+                              green_u: gu * 224 / 255, green_v: gv * 224 / 255 })
+    }
+    if range != "tv" && range != "unknown" { return .None }
+    .Some(Matrix { luma: 65536 * 255 / 219, black: 16, red: r, blue: b, green_u: gu, green_v: gv })
+}
+
+/// Bytes of a picture in the 4:2:0 layout: all luma, then a quarter of each colour difference, rounded up.
+pub fn planar_bytes(w: u64, h: u64) -> u64 { w * h + (w + 1) / 2 * ((h + 1) / 2) * 2 }
+
+/// Packed x86 conversion truncates each product. AArch64 NEON keeps
+/// one fractional bit to round the sum. Other widths on AArch64 use
+/// chroma offsets into a table of scaled and clipped luma.
+@derive(Copy, Eq)
+enum Rounding { Whole, Half, Table }
+
+pub struct Mixer {
+    priv rounding: Rounding
+    priv r: Vec<i16>, priv g: Vec<i16>, priv b: Vec<i16>, priv luma: Vec<i16>
+    priv red: Vec<u8>, priv green: Vec<u8>, priv blue: Vec<u8>
+}
+
+pub fn Mixer.new(w: u64) -> Mixer {
+    let n = w + 32
+    let rounding = if std.os.host_cpu() is .Aarch64 { if w % 16 == 0 { Rounding.Half } else { Rounding.Table } } else { Rounding.Whole }
+    Mixer { rounding, r: Vec.filled(n, 0), g: Vec.filled(n, 0), b: Vec.filled(n, 0), luma: Vec.filled(n, 0),
+            red: Vec.filled(n, 0), green: Vec.filled(n, 0), blue: Vec.filled(n, 0) }
+}
+
+/// The table path measures chroma in luma steps. The packed paths
+/// round coefficients to 13 fractional bits before multiplication.
+priv fn factor(x: i32, k: Matrix, rounding: Rounding) -> i32 {
+    match rounding {
+        .Table => ((x.to_i64() * 65536 + 32768) / k.luma.to_i64()).to_i32(),
+        .Half => ((x + 4) >> 3) * 2,
+        .Whole => (x + 4) >> 3,
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn part(x: i32, factor: i32, table: bool) -> i16 {
+    if table { ((x * factor >> 16) - (factor >> 9)).to_i16() }
+    else { (((x - 128) * factor) >> 13).to_i16() }
+}
+
+/// Takes the colour samples for the next two rows.
+@overflow(wrap)
+pub fn Mixer.colour(mut m: Mixer, k: Matrix, u: [u8], v: [u8], w: u64) {
+    let n = (w + 1) / 2
+    let table = m.rounding == .Table
+    let (rv, bu) = (factor(k.red, k, m.rounding), factor(k.blue, k, m.rounding))
+    let (gu, gv) = (factor(k.green_u, k, m.rounding), factor(k.green_v, k, m.rounding))
+    let r: [i16] = m.r.slice_mut(0, 2 * n)
+    let g: [i16] = m.g.slice_mut(0, 2 * n)
+    let b: [i16] = m.b.slice_mut(0, 2 * n)
+    let us = u[0..n]
+    let vs = v[0..n]
+    for i in 0..n {
+        let du = us[i].to_i32()
+        let dv = vs[i].to_i32()
+        let red = part(dv, rv, table)
+        let green = part(du, gu, table) + part(dv, gv, table)
+        let blue = part(du, bu, table)
+        r[2 * i] = red
+        r[2 * i + 1] = red
+        g[2 * i] = green
+        g[2 * i + 1] = green
+        b[2 * i] = blue
+        b[2 * i + 1] = blue
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn limited(s: i16) -> u8 { (if s < 0 { 0i16 } else if s > 255 { 255i16 } else { s }).to_u8() }
+
+/// Writes one row of RGB. `out` has at least three bytes per pixel.
+@overflow(wrap)
+pub fn Mixer.row(mut m: Mixer, k: Matrix, y: [u8], mut out: [u8]) {
+    let w = y.len()
+    let luma: [i16] = m.luma.slice_mut(0, w)
+    if m.rounding == .Table {
+        for i in 0..w { luma[i] = y[i].to_i16() }
+    } else {
+        let scale = factor(k.luma, k, m.rounding)
+        for i in 0..w { luma[i] = (((y[i].to_i32() - k.black) * scale) >> 13).to_i16() }
+    }
+    mix(luma, m.r.view_of()[0..w], k, m.rounding, mut m.red.slice_mut(0, w))
+    mix(luma, m.g.view_of()[0..w], k, m.rounding, mut m.green.slice_mut(0, w))
+    mix(luma, m.b.view_of()[0..w], k, m.rounding, mut m.blue.slice_mut(0, w))
+    weave(m.red, m.green, m.blue, w, mut out)
+}
+
+@overflow(wrap)
+priv fn mix(a: [i16], b: [i16], k: Matrix, rounding: Rounding, mut out: [u8]) {
+    let n = out.len()
+    let x = a[0..n]
+    let y = b[0..n]
+    match rounding {
+        .Whole => { for i in 0..n { out[i] = limited(x[i] + y[i]) } }
+        .Half => { for i in 0..n { out[i] = limited((x[i] + y[i] + 1) >> 1) } }
+        .Table => {
+            // The neutral sample is at entry 326 for limited range,
+            // 384 for full. Evaluate the table directly, once per pixel.
+            let bias = if k.black == 0 { 32768 } else { 326 * k.luma - (384 + k.black) * 65536 + 32768 }
+            for i in 0..n {
+                out[i] = limited((((x[i] + y[i]).to_i32() * k.luma + bias) >> 16).to_i16())
+            }
+        }
+    }
+}
+
+/// Indices that spread 16 bytes of one colour over three vectors; 128 and more give 0.
+priv fn spread(colour: u64, nth: u64) -> simd<u8, 16> {
+    let a: [u8; 16] = [128u8; 16]
+    for i in 0..16u64 {
+        let at = nth * 16 + i
+        if at % 3 == colour { a[i] = (at / 3).to_u8() }
+    }
+    std.simd.u8x16.from_array(a)
+}
+
+/// Three rows of single colours to one of pixels.
+priv fn weave(r: [u8], g: [u8], b: [u8], w: u64, mut out: [u8]) {
+    let (r0, r1, r2) = (spread(0, 0), spread(0, 1), spread(0, 2))
+    let (g0, g1, g2) = (spread(1, 0), spread(1, 1), spread(1, 2))
+    let (b0, b1, b2) = (spread(2, 0), spread(2, 1), spread(2, 2))
+    let i: u64 = 0
+    while i + 16 <= w {
+        let x = std.simd.u8x16.load_slice(r, i)
+        let y = std.simd.u8x16.load_slice(g, i)
+        let z = std.simd.u8x16.load_slice(b, i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(x, r0) | std.simd.u8x16.swizzle(y, g0) | std.simd.u8x16.swizzle(z, b0), mut out, 3 * i)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(x, r1) | std.simd.u8x16.swizzle(y, g1) | std.simd.u8x16.swizzle(z, b1), mut out, 3 * i + 16)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(x, r2) | std.simd.u8x16.swizzle(y, g2) | std.simd.u8x16.swizzle(z, b2), mut out, 3 * i + 32)
+        i += 16
+    }
+    while i < w {
+        out[3 * i] = r[i]
+        out[3 * i + 1] = g[i]
+        out[3 * i + 2] = b[i]
+        i += 1
+    }
+}

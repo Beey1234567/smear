@@ -1,0 +1,7 @@
+/// FFV1 version 3 on all cores: raw frames to Matroska and back, without loss.
+Package {
+    name: "ffv1"
+    version: "0.1.0"
+    entry: "ffv1.main"
+    deps: [Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] }, Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }]
+}

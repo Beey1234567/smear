@@ -1,0 +1,168 @@
+/// The two kinds of numbers the converter works with: f32 for output in 16 bit, f64 for all other output.
+namespace resample
+
+pub trait Real {
+    fn of(x: f64) -> Self
+    /// The number itself. The compiler takes a plain copy of a `T` for something that may still belong to its source.
+    fn value(x: Self) -> Self from {}
+    fn wide(x: Self) -> f64
+    /// a * b + c, rounded once.
+    fn fma(a: Self, b: Self, c: Self) -> Self from {}
+    /// Sample at byte `at`; full scale is 1.
+    fn sample(kind: Kind, b: [u8], at: u64) -> Self from {}
+    /// The nearest 16-bit sample.
+    fn to_s16(x: Self) -> u16
+    /// The same for a whole row.
+    fn row_s16(x: [Self], mut out: [u8])
+}
+
+/// A vector of `T`.
+pub trait Wide<T> {
+    fn lanes() -> u64
+    fn splat(x: T) -> Self from {}
+    fn load(xs: [T], at: u64) -> Self from {}
+    fn store(v: Self, mut xs: [T], at: u64)
+    fn plus(a: Self, b: Self) -> Self from {}
+    /// Every second number of `a` and `b` in a row, from the first and from the second one on.
+    fn split(a: Self, b: Self) -> (Self, Self) from {}
+    fn fma(a: Self, b: Self, c: Self) -> Self from {}
+    /// All lanes together, always added in the same order.
+    fn total(v: Self) -> T from {}
+}
+
+@derive(Copy)
+pub struct F8 { v: simd<f32, 8> }
+
+@derive(Copy)
+pub struct D4 { v: simd<f64, 4> }
+
+/// Louder than this (180 dB over full scale) is no sound, and what is not a number is none either: both become silence.
+const HIGHEST: f32 = 1.0e9
+
+@inline(always)
+priv fn load_f32(b: [u8], at: u64) -> f32 {
+    let x = std.f32.from_bits(std.bytes.load_u32_le(b, at))
+    if x.abs() <= HIGHEST { x } else { 0.0 }
+}
+
+@inline(always)
+priv fn load_s24(b: [u8], at: u64) -> i32 { (std.bytes.load_u24_le(b, at) << 8).to_i32() >> 8 }
+
+impl Real for f32 {
+    @inline(always)
+    fn of(x: f64) -> f32 { x.to_f32() }
+    @inline(always)
+    fn value(x: f32) -> f32 { x }
+    @inline(always)
+    fn wide(x: f32) -> f64 { x.to_f64() }
+    @inline(always)
+    fn fma(a: f32, b: f32, c: f32) -> f32 { std.f32.fma(a, b, c) }
+    @inline(always)
+    fn sample(kind: Kind, b: [u8], at: u64) -> f32 {
+        match kind {
+            .S16 => std.bytes.load_u16_le(b, at).to_i16().to_f32() * 0.000030517578125
+            .S24 => load_s24(b, at).to_f32() * 0.00000011920928955078125
+            .S32 => std.bytes.load_u32_le(b, at).to_i32().to_f32() * 0.0000000004656612873077392578125
+            .F32 => load_f32(b, at)
+        }
+    }
+    @inline(always)
+    fn to_s16(x: f32) -> u16 { std.f32.min(std.f32.max(std.f32.floor(x * 32768.0 + 0.5), -32768.0), 32767.0).to_i32().to_u16() }
+    fn row_s16(x: [f32], mut out: [u8]) {
+        let i: u64 = 0
+        while i + 8 <= x.len() {
+            let v = eight_s16(std.simd.f32x8.load_slice(x, i))
+            let to = [v[0].to_i16(), v[1].to_i16(), v[2].to_i16(), v[3].to_i16(), v[4].to_i16(), v[5].to_i16(), v[6].to_i16(), v[7].to_i16()]
+            std.simd.i16x8.store(std.simd.i16x8.from_array(to), mut out, i * 2)
+            i += 8
+        }
+        while i < x.len() {
+            std.bytes.store_u16_le_slice(mut out, i * 2, Real.to_s16<f32>(x[i]))
+            i += 1
+        }
+    }
+}
+
+/// Eight samples as `to_s16` gives them. A vector has no way to round down, so what was rounded up is lowered by one.
+@inline(always)
+priv fn eight_s16(v: simd<f32, 8>) -> [i32; 8] {
+    let x = (v * std.simd.f32x8.splat(32768.0) + std.simd.f32x8.splat(0.5)).max(std.simd.f32x8.splat(-32768.0)).min(std.simd.f32x8.splat(32767.0))
+    let n = x.to_i32()
+    let up = n.to_f32() > x
+    std.simd.i32x8.select(up, n.wrapping_sub(std.simd.i32x8.splat(1)), n).to_array()
+}
+
+impl Real for f64 {
+    @inline(always)
+    fn of(x: f64) -> f64 { x }
+    @inline(always)
+    fn value(x: f64) -> f64 { x }
+    @inline(always)
+    fn wide(x: f64) -> f64 { x }
+    @inline(always)
+    fn fma(a: f64, b: f64, c: f64) -> f64 { std.f64.fma(a, b, c) }
+    @inline(always)
+    fn sample(kind: Kind, b: [u8], at: u64) -> f64 {
+        match kind {
+            .S16 => std.bytes.load_u16_le(b, at).to_i16().to_f64() * 0.000030517578125
+            .S24 => load_s24(b, at).to_f64() * 0.00000011920928955078125
+            .S32 => std.bytes.load_u32_le(b, at).to_i32().to_f64() * 0.0000000004656612873077392578125
+            .F32 => load_f32(b, at).to_f64()
+        }
+    }
+    @inline(always)
+    fn to_s16(x: f64) -> u16 { std.f64.min(std.f64.max(std.f64.floor(x * 32768.0 + 0.5), -32768.0), 32767.0).to_i32().to_u16() }
+    fn row_s16(x: [f64], mut out: [u8]) { for i in 0..x.len() { std.bytes.store_u16_le_slice(mut out, i * 2, Real.to_s16<f64>(x[i])) } }
+}
+
+impl Wide<f32> for F8 {
+    @inline(always)
+    fn lanes() -> u64 { 8 }
+    @inline(always)
+    fn splat(x: f32) -> F8 { F8 { v: std.simd.f32x8.splat(x) } }
+    @inline(always)
+    fn load(xs: [f32], at: u64) -> F8 { F8 { v: std.simd.f32x8.load_slice(xs, at) } }
+    @inline(always)
+    fn store(v: F8, mut xs: [f32], at: u64) { v.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn plus(a: F8, b: F8) -> F8 { F8 { v: a.v + b.v } }
+    @inline(always)
+    fn split(a: F8, b: F8) -> (F8, F8) {
+        let x = a.v.to_array()
+        let y = b.v.to_array()
+        (F8 { v: std.simd.f32x8.from_array([x[0], x[2], x[4], x[6], y[0], y[2], y[4], y[6]]) }, F8 { v: std.simd.f32x8.from_array([x[1], x[3], x[5], x[7], y[1], y[3], y[5], y[7]]) })
+    }
+    @inline(always)
+    fn fma(a: F8, b: F8, c: F8) -> F8 { F8 { v: std.simd.f32x8.fma(a.v, b.v, c.v) } }
+    @inline(always)
+    fn total(v: F8) -> f32 {
+        let a = v.v.to_array()
+        ((a[0] + a[4]) + (a[2] + a[6])) + ((a[1] + a[5]) + (a[3] + a[7]))
+    }
+}
+
+impl Wide<f64> for D4 {
+    @inline(always)
+    fn lanes() -> u64 { 4 }
+    @inline(always)
+    fn splat(x: f64) -> D4 { D4 { v: std.simd.f64x4.splat(x) } }
+    @inline(always)
+    fn load(xs: [f64], at: u64) -> D4 { D4 { v: std.simd.f64x4.load_slice(xs, at) } }
+    @inline(always)
+    fn store(v: D4, mut xs: [f64], at: u64) { v.v.store_slice(mut xs, at) }
+    @inline(always)
+    fn plus(a: D4, b: D4) -> D4 { D4 { v: a.v + b.v } }
+    @inline(always)
+    fn split(a: D4, b: D4) -> (D4, D4) {
+        let x = a.v.to_array()
+        let y = b.v.to_array()
+        (D4 { v: std.simd.f64x4.from_array([x[0], x[2], y[0], y[2]]) }, D4 { v: std.simd.f64x4.from_array([x[1], x[3], y[1], y[3]]) })
+    }
+    @inline(always)
+    fn fma(a: D4, b: D4, c: D4) -> D4 { D4 { v: std.simd.f64x4.fma(a.v, b.v, c.v) } }
+    @inline(always)
+    fn total(v: D4) -> f64 {
+        let a = v.v.to_array()
+        (a[0] + a[2]) + (a[1] + a[3])
+    }
+}

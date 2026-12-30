@@ -1,0 +1,99 @@
+namespace hls
+
+/// Sample rates by number (ISO/IEC 14496-3).
+pub const RATES: [u64; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350]
+/// Speakers by channel configuration; zero is not known here.
+priv const SPEAKERS: [u64; 8] = [0, 1, 2, 3, 4, 5, 6, 8]
+/// Samples of one channel in a frame.
+priv const FRAME: u64 = 1024
+
+/// The kind of AAC that an ADTS header can name: object type minus one, rate and channels by number.
+@derive(Copy, Eq)
+pub struct Voice {
+    pub profile: u64
+    pub rate: u64
+    pub channels: u64
+}
+
+/// The frame that starts with an ADTS header at `at`.
+@derive(Copy)
+priv struct Adts {
+    voice: Voice
+    /// The size of the header, and of header and sound together.
+    head: u64
+    size: u64
+    /// Blocks of 1024 samples in the frame.
+    blocks: u64
+}
+
+/// Reads an ADTS header. Nothing if there is none at this place.
+priv fn read_adts(d: [u8], at: u64) -> Option<Adts> {
+    if d.len() < 7 || at > d.len() - 7 { return .None }
+    // Twelve set bits, one for the version, and two zeros for the layer.
+    if d[at] != 0xFF || d[at + 1] & 0xF6 != 0xF0 { return .None }
+    let x = std.bytes.load_u32_be(d, at + 2).to_u64()
+    let voice = Voice { profile: x >> 30, rate: (x >> 26) & 15, channels: (x >> 22) & 7 }
+    let size = (x >> 5) & 0x1FFF
+    let head: u64 = if d[at + 1] & 1 == 1 { 7 } else { 9 }
+    if voice.rate > 12 || size < head { return .None }
+    .Some(Adts { voice, head, size, blocks: (d[at + 6] & 3).to_u64() + 1 })
+}
+
+/// The ADTS header for a frame with `size` bytes of sound.
+pub fn put_adts(mut out: std.bytes.Bytes, v: Voice, size: u64) {
+    let whole = size + 7
+    out.push_byte(0xFF)
+    out.push_byte(0xF1)
+    out.push_byte((v.profile << 6 | v.rate << 2 | v.channels >> 2).to_u8())
+    out.push_byte(((v.channels & 3) << 6 | whole >> 11).to_u8())
+    out.push_byte(((whole >> 3) & 255).to_u8())
+    // The level of the bit reservoir is not known: all bits set.
+    out.push_byte(((whole & 7) << 5 | 31).to_u8())
+    out.push_byte(0xFC)
+}
+
+/// The largest frame that an ADTS header can describe.
+pub const ADTS_LIMIT: u64 = 8191
+
+/// The AudioSpecificConfig (ISO/IEC 14496-3, 1.6.2.1) for a voice.
+priv fn config_of(v: Voice) -> Vec<u8> {
+    let o = BitsOut {}
+    put_bits(mut o, v.profile + 1, 5)
+    put_bits(mut o, v.rate, 4)
+    put_bits(mut o, v.channels, 4)
+    put_bits(mut o, 0, 3)
+    std.mem.take(mut o.bytes)
+}
+
+/// The voice of an AudioSpecificConfig, or why ADTS cannot carry this sound.
+pub fn voice_of(setup: [u8]) -> Voice fails { mp4.Bad } {
+    let at: u64 = 0
+    let object = object_type(setup, mut at)
+    let rate = rate_number(setup, mut at)
+    let channels = bits(setup, mut at, 4)
+    if object == 5 || object == 29 {
+        // The sound inside high efficiency AAC; its decoder finds the rest in the data.
+        let _ = rate_number(setup, mut at)
+        object = object_type(setup, mut at)
+    }
+    if setup.len() < 2 || object == 0 || object > 4 { fail mp4.Bad { why: "the sound is not plain AAC, which transport streams need; --fmp4 can hold it" } }
+    let .Some(r) = rate else { fail mp4.Bad { why: "the sound has a sample rate that transport streams cannot name; --fmp4 can hold it" } }
+    if channels == 0 || channels > 7 { fail mp4.Bad { why: "the sound has an unusual order of channels that transport streams cannot name; --fmp4 can hold it" } }
+    if bits(setup, mut at, 1) == 1 { fail mp4.Bad { why: "the sound has frames of 960 samples, which transport streams cannot hold; --fmp4 can" } }
+    Voice { profile: object - 1, rate: r, channels }
+}
+
+priv fn object_type(d: [u8], mut at: u64) -> u64 {
+    let x = bits(d, mut at, 5)
+    if x == 31 { 32 + bits(d, mut at, 6) } else { x }
+}
+
+priv fn rate_number(d: [u8], mut at: u64) -> Option<u64> {
+    let x = bits(d, mut at, 4)
+    if x < 13 { return .Some(x) }
+    if x == 15 {
+        let rate = bits(d, mut at, 24)
+        for i in 0..13 { if RATES[i] == rate { return .Some(i) } }
+    }
+    .None
+}

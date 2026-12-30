@@ -1,0 +1,915 @@
+/// Pictures: how one is changed and written as a file, for pictures out of films and for picture files alike.
+///
+/// To add a kind of file: a case in [[Paper]], and what makes it in [[Press.make]].
+namespace dropin
+
+/// What a picture file is.
+@derive(Copy, Eq)
+pub enum Paper {
+    Png, Jpeg, Webp,
+    /// Pixels as they are, three bytes each, for another step.
+    Raw,
+    /// Samples as they are or in one of the kinds of [[Pixels]], for a file or a pipe.
+    Plain,
+}
+
+/// Kinds of samples for [[Paper.Plain]]. `Own` is what the film has.
+@derive(Copy, Eq)
+pub enum Pixels { Own, Rgb, Bgr, Rgba, Bgra, Gray }
+
+pub fn Pixels.named(s: str) -> Option<Pixels> { match s { "rgb24" => .Some(.Rgb), "bgr24" => .Some(.Bgr), "rgba" => .Some(.Rgba), "bgra" => .Some(.Bgra), "gray" => .Some(.Gray), _ => .None } }
+
+/// How samples lie in memory: 4:2:0 in three planes, or bytes for each pixel.
+@derive(Copy, Eq)
+pub enum Grain { Planar, Rgb, Rgba, Gray }
+
+/// A picture in memory, or the kind of all pictures of a film.
+pub struct Sheet {
+    pub w: u64
+    pub h: u64
+    pub grain: Grain
+    /// For planes: the matrix as ffprobe names it (`unknown` when nothing is told), and whether samples use the full range.
+    pub space: str = "unknown"
+    pub full: bool = false
+    /// For planes: bits of a sample (with more than 8 each takes two bytes, the low one first), and whether colour has as many rows as light (4:2:2).
+    pub depth: u64 = 8
+    pub tall: bool = false
+    /// The shape of a pixel as the source tells it, or zeros.
+    pub pixel: [u64; 2] = [0; 2]
+}
+
+/// Neither 8 bits nor 4:2:0: such pictures go through [[Press.deepen]].
+pub fn Sheet.rare(s: Sheet) -> bool { s.grain == .Planar && (s.depth > 8 || s.tall) }
+
+pub fn Sheet.bytes(s: Sheet) -> u64 { match s.grain { .Planar => if s.tall { 2 * s.w * s.h } else { frames.planar_bytes(s.w, s.h) } * (if s.depth > 8 { 2 } else { 1 }), .Rgb => s.w * s.h * 3, .Rgba => s.w * s.h * 4, .Gray => s.w * s.h } }
+
+/// What is done with every picture.
+pub struct Finish {
+    pub paper: Paper
+    /// The new size.
+    pub w: u64
+    pub h: u64
+    pub filter: scale.Filter = .Bicubic
+    /// The quantiser of JPEG as ffmpeg counts it, from 2 to 31; for WebP the quality, and none for lossless.
+    pub q: u64 = 2
+    pub lossless: bool = false
+    pub webp_level: webp.Level = .Fast
+    /// For plain samples: their kind, and whether each picture has a line in front as in YUV4MPEG2.
+    pub pixels: Pixels = .Own
+    pub framed: bool = false
+    /// The shape of a pixel that PNG and JPEG files tell, or zeros.
+    pub pixel: [u64; 2] = [0; 2]
+}
+
+/// The shape of a pixel after a picture of the size `w`, `h` was made `x` by `y`: the shape of the picture stays, so that of a pixel changes.
+pub fn new_pixel(pixel: [u64; 2], w: u64, h: u64, x: u64, y: u64) -> [u64; 2] {
+    // Sides are below 2^14; shapes in files can have 32 bits.
+    let (a, b) = (std.num.min(pixel[0], 1 << 32) * w * y, std.num.min(pixel[1], 1 << 32) * h * x)
+    if a == 0 || b == 0 { return [0; 2] }
+    let g = mp4.gcd(a, b)
+    [a / g, b / g]
+}
+
+/// The nearest fraction whose two numbers are at most `most`, by continued fractions.
+pub fn near_fraction(x: (u64, u64), most: u64) -> (u64, u64) {
+    let g = mp4.gcd(x.0, x.1)
+    if g == 0 { return (0, 0) }
+    let (n, d) = (x.0 / g, x.1 / g)
+    if n <= most && d <= most { return (n, d) }
+    let (a, b): ((u64, u64), (u64, u64)) = ((0, 1), (1, 0))
+    while d > 0 {
+        let k = n / d
+        let next = (k.saturating_mul(b.0).saturating_add(a.0), k.saturating_mul(b.1).saturating_add(a.1))
+        if next.0 > most || next.1 > most {
+            // Part of the last step may still fit, and is nearer when it is more than half of it.
+            let part = std.num.min(if b.0 > 0 { (most - a.0) / b.0 } else { std.u64.MAX }, if b.1 > 0 { (most - a.1) / b.1 } else { std.u64.MAX })
+            if d.to_f64() * (2 * part * b.1 + a.1).to_f64() > n.to_f64() * b.1.to_f64() { return (part * b.0 + a.0, part * b.1 + a.1) }
+            return b
+        }
+        a = b
+        b = next
+        let rest = n % d
+        n = d
+        d = rest
+    }
+    b
+}
+
+/// The bytes of one picture with plain samples, for a film of this kind.
+pub fn Finish.each(f: Finish, s: Sheet) -> u64 {
+    let n = f.w * f.h
+    let size: u64 = if s.depth > 8 { 2 } else { 1 }
+    let all = match f.pixels { .Own => if s.tall { 2 * n * size } else { n * size + n / 2 * size }, .Rgb | .Bgr => 3 * n, .Rgba | .Bgra => 4 * n, .Gray => n }
+    all + (if f.framed { FRAME.len() } else { 0 })
+}
+
+/// Stands in front of every picture of YUV4MPEG2.
+pub const FRAME: str = "FRAME\n"
+
+/// The intra matrix of ISO/IEC 13818-2, 6.3.11, in rows. The tables in JPEG files of ffmpeg are this one times the quantiser, divided by 8 and rounded
+/// down, with 8 for the mean of a block; that was read out of its files for all quantisers from 2 to 31.
+priv const INTRA: [u8; 64] = [
+    8, 16, 19, 22, 26, 27, 29, 34, 16, 16, 22, 24, 27, 29, 34, 37, 19, 22, 26, 27, 29, 34, 34, 38, 22, 22, 26, 27, 29, 34, 37, 40,
+    22, 26, 27, 29, 32, 35, 40, 48, 26, 27, 29, 32, 35, 40, 48, 58, 26, 27, 29, 34, 38, 46, 56, 69, 27, 29, 35, 38, 46, 56, 69, 83,
+]
+
+pub fn jpeg_steps(q: u64) -> [u8; 64] {
+    let out: [u8; 64] = [8; 64]
+    for i in 1..64u64 { out[i] = std.num.clamp(INTRA[i].to_u64() * q / 8, 1, 255).to_u8() }
+    out
+}
+
+/// The quantiser for a single JPEG file when none is asked for. ffmpeg derives one from a bit rate, by rules of its own; this is the finest that it chose for
+/// pictures of about this size and content among 140 out of two films (docs/dropin.md, "JPEG without a quality"), so the file is at least as good.
+/// `spent` are the bits for 256 pixels at the quantiser 2.
+priv fn usual_quantiser(w: u64, h: u64, spent: u64) -> u64 {
+    let n = w * h
+    if n >= 1_500_000 { return if spent < 90 { 2 } else if spent < 240 { 4 } else if spent < 320 { 5 } else { 7 } }
+    if n >= 600_000 { return if spent < 100 { 2 } else if spent < 240 { 3 } else if spent < 256 { 4 } else if spent < 400 { 5 } else { 6 } }
+    if n >= 150_000 { return if spent < 200 { 2 } else if spent < 340 { 3 } else { 4 } }
+    if spent < 350 { 2 } else if spent < 700 { 3 } else { 4 }
+}
+
+/// Makes files out of pictures of one kind; one for each thread.
+pub struct Press {
+    from: Sheet
+    to: Finish
+    scalers: Vec<scale.Scaler>
+    desks: Vec<scale.Desk>
+    png: Vec<frames.Maker>
+    jpeg: Vec<jpeg.Maker>
+    webp: Vec<webp.Maker>
+    /// Pictures between two steps.
+    one: Vec<u8> = []
+    two: Vec<u8> = []
+    three: Vec<u8> = []
+    /// Two pixels beside each other share one colour, as in the pictures that ffmpeg makes smaller. A GIF gets a colour for each, because its table is another one anyway.
+    pairs: bool = false
+    /// Tables from the narrow range to the full one.
+    luma: [u8; 256] = [0; 256]
+    tint: [u8; 256] = [0; 256]
+    /// The same for samples of 10 bits.
+    deep_luma: Vec<u8> = []
+    deep_tint: Vec<u8> = []
+}
+
+/// Whether a picture of this kind can become such a file.
+pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
+    let p = Press { from: Sheet { ..from.clone() }, to: Finish { ..to }, scalers: [], desks: [], png: [], jpeg: [], webp: [] }
+    let resized = to.w != from.w || to.h != from.h
+    if to.w == 0 || to.h == 0 || to.w > 16383 || to.h > 16383 { fail hand("pictures of ${to.w}x${to.h}") }
+    try {
+        if from.grain == .Planar {
+            if from.w % 2 != 0 || from.h % 2 != 0 { fail hand("pictures of an odd size") }
+            for i in 0..256u64 {
+                let v = i.to_f64()
+                p.luma[i] = if from.full { i.to_u8() } else { std.f64.clamp(((v - 16.0) * 255.0 / 219.0).round(), 0.0, 255.0).to_u8() }
+                p.tint[i] = if from.full { i.to_u8() } else { std.f64.clamp(((v - 128.0) * 255.0 / 224.0).round() + 128.0, 0.0, 255.0).to_u8() }
+            }
+            if from.depth > 8 {
+                if from.depth != 10 || from.full { fail hand("samples of ${from.depth} bits, or of 10 in the full range") }
+                for i in 0..1024u64 {
+                    let v = i.to_f64()
+                    p.deep_luma.push(std.f64.clamp(((v - 64.0) * 255.0 / 876.0).round(), 0.0, 255.0).to_u8())
+                    p.deep_tint.push(std.f64.clamp(((v - 512.0) * 255.0 / 896.0).round() + 128.0, 0.0, 255.0).to_u8())
+                }
+            }
+            if to.paper == .Jpeg || (to.paper == .Plain && to.pixels == .Own) {
+                if to.w % 2 != 0 || to.h % 2 != 0 { fail hand("a JPEG file of an odd size") }
+                let kind: scale.Format = if from.depth > 8 { if from.tall { .Yuv422p10le } else { .Yuv420p10le } } else if from.tall { .Yuv422p } else { .Yuv420p }
+                if resized { p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Centre)?) }
+            } else if to.paper == .Plain && to.pixels == .Gray {
+                if resized { p.scalers.push(scale.Scaler.new(if from.depth > 8 { .Gray10le } else { .Gray }, (from.w, from.h), (to.w, to.h), to.filter, .Left)?) }
+            } else if from.rare() {
+                // Two pixels share a colour unless a GIF is made smaller. Rows of colour that are missing are made by the filter: so does ffmpeg with 10 bits.
+                p.pairs = to.paper == .Png || to.paper == .Plain || !resized
+                let kind: scale.Format = if from.depth > 8 { .Gray10le } else { .Gray }
+                p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
+                p.scalers.push(scale.Scaler.new(kind, (from.w / 2, if from.tall { from.h } else { from.h / 2 }), (if p.pairs { (to.w + 1) / 2 } else { to.w }, to.h), to.filter, .Left)?)
+            } else if resized {
+                // Colour goes to the size of the pixels in one step.
+                p.scalers.push(scale.Scaler.new(.Gray, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
+                p.pairs = to.paper == .Png || to.paper == .Plain
+                p.scalers.push(scale.Scaler.new(.Gray, (from.w / 2, from.h / 2), (if p.pairs { (to.w + 1) / 2 } else { to.w }, to.h), to.filter, .Left)?)
+            }
+        } else if resized {
+            if from.grain != .Rgb { fail hand("a picture with transparency or in gray is made larger or smaller") }
+            p.scalers.push(scale.Scaler.new(.Rgb24, (from.w, from.h), (to.w, to.h), to.filter, .Left)?)
+        }
+    } catch {
+        scale.Bad { why } => fail hand(why)
+        _ => ?
+    }
+    for s in p.scalers { p.desks.push(s.desk()) }
+    match to.paper {
+        .Png => {
+            let format: frames.Format = match from.grain { .Gray => .Gray, .Rgba => .Rgba, _ => if from.depth > 8 { .Rgb16 } else { .Rgb } }
+            p.png.push(frames.Maker.new(frames.Shape { w: to.w, h: to.h, format }, .Fast))
+        }
+        .Jpeg => {
+            let (format, sub): (jpeg.Format, jpeg.Subsampling) = match from.grain { .Planar => if from.tall { (.Yuv422, .S422) } else { (.Yuv420, .S420) }, .Rgb => (.Rgb24, .S444), _ => fail hand("a picture with transparency or in gray becomes a JPEG file") }
+            // Without a quality there is one for each that [[usual_quantiser]] can answer.
+            for q in 2..(if to.q == 0 { 8u64 } else { 3 }) {
+                let o = jpeg.Options { shape: jpeg.Shape { w: to.w, h: to.h, format }, subsampling: sub, steps: .Some(jpeg_steps(if to.q == 0 { q } else { to.q })) }
+                o.check() catch { jpeg.Bad { why } => fail hand(why) }
+                p.jpeg.push(jpeg.Maker.new(o))
+            }
+        }
+        .Webp => {
+            if from.grain == .Gray { fail hand("a picture in gray becomes a WebP file") }
+            p.webp.push(webp.Maker.new())
+        }
+        .Raw | .Plain => if from.grain != .Planar { fail hand("pixels are only made of films") }
+    }
+    p
+}
+
+/// Resizes `src`, if that is asked for, into `one`. Planes become full pixels unless the file keeps them.
+priv fn Press.resize(mut p: Press, src: [u8]) fails { Hand } {
+    let (w, h) = (p.to.w, p.to.h)
+    let across = if p.pairs { (w + 1) / 2 } else { w }
+    try {
+        if p.scalers.len() == 1 {
+            sized(mut p.one, p.scalers[0].bytes_out())
+            p.scalers[0].picture(src, mut p.one, mut p.desks[0])?
+            return
+        }
+        // Luma, then both planes of colour, each as large as the picture.
+        let (n, c) = (p.from.w * p.from.h, p.from.w / 2 * (p.from.h / 2))
+        let m = across * h
+        sized(mut p.two, w * h + 2 * m)
+        p.scalers[0].picture(src[..n], mut p.two[0..w * h], mut p.desks[0])?
+        p.scalers[1].picture(src[n..n + c], mut p.two[w * h..w * h + m], mut p.desks[1])?
+        p.scalers[1].picture(src[n + c..n + 2 * c], mut p.two[w * h + m..w * h + 2 * m], mut p.desks[1])?
+    } catch { scale.Bad { why } => fail hand(why) }
+    let k = Mix.of(p.from)?
+    sized(mut p.one, 3 * w * h)
+    let m = across * h
+    let (u, v) = (p.two[w * h..w * h + m], p.two[w * h + m..w * h + 2 * m])
+    if !p.pairs {
+        k.pixels(p.two[..w * h], u, v, mut p.one)
+        return
+    }
+    // One row after the other, with each colour written twice.
+    let (a, b): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(2 * across), Vec.zeroed_u8(2 * across))
+    for y in 0..h {
+        for x in 0..across {
+            let (i, j) = (u[y * across + x], v[y * across + x])
+            a[2 * x] = i
+            a[2 * x + 1] = i
+            b[2 * x] = j
+            b[2 * x + 1] = j
+        }
+        k.pixels(p.two[y * w..(y + 1) * w], a[..w], b[..w], mut p.one[3 * y * w..3 * (y + 1) * w])
+    }
+}
+
+/// Makes `one` out of planes with 10 bits or 4:2:2: pixels of three bytes, or of six for PNG from 10 bits.
+priv fn Press.deepen(mut p: Press, src: [u8]) fails { Hand } {
+    let (w, h, from) = (p.to.w, p.to.h, (p.from.w, p.from.h))
+    let size: u64 = if p.from.depth > 8 { 2 } else { 1 }
+    let across = if p.pairs { (w + 1) / 2 } else { w }
+    let rows = if p.from.tall { from.1 } else { from.1 / 2 }
+    let (n, c) = (from.0 * from.1 * size, from.0 / 2 * rows * size)
+    let (big, m) = (w * h * size, across * h * size)
+    let same = (w, h) == from
+    sized(mut p.two, big + 2 * m)
+    try {
+        if same { let _ = std.slice.copy_bytes(mut p.two.slice_mut(0, big), src[..n]) } else { p.scalers[0].picture(src[..n], mut p.two[0..big], mut p.desks[0])? }
+        for k in 0..2u64 {
+            let part = src[n + k * c..n + (k + 1) * c]
+            if same && p.from.tall { let _ = std.slice.copy_bytes(mut p.two.slice_mut(big + k * m, big + (k + 1) * m), part) } else { p.scalers[1].picture(part, mut p.two[big + k * m..big + (k + 1) * m], mut p.desks[1])? }
+        }
+    } catch { scale.Bad { why } => fail hand(why) }
+    let wide: u64 = if p.from.depth > 8 && p.to.paper == .Png { 6 } else { 3 }
+    sized(mut p.one, wide * w * h)
+    let (a, b): (Vec<u8>, Vec<u8>) = (Vec.zeroed_u8(w + 2), Vec.zeroed_u8(w + 2))
+    if size == 1 {
+        let k = Mix.of(p.from)?
+        for y in 0..h {
+            let (u, v) = (p.two[big + y * across..big + (y + 1) * across], p.two[big + m + y * across..big + m + (y + 1) * across])
+            if p.pairs { for x in 0..across {
+                a[2 * x] = u[x]
+                a[2 * x + 1] = u[x]
+                b[2 * x] = v[x]
+                b[2 * x + 1] = v[x]
+            } } else {
+                let _ = std.slice.copy_bytes(mut a, u)
+                let _ = std.slice.copy_bytes(mut b, v)
+            }
+            k.pixels(p.two[y * w..(y + 1) * w], a[..w], b[..w], mut p.one[3 * y * w..3 * (y + 1) * w])
+        }
+        return
+    }
+    let k = Mix.deep(p.from, wide == 6)?
+    let apart: u64 = if p.pairs { 2 } else { 1 }
+    for y in 0..h {
+        let (l, u, v) = (p.two[2 * y * w..2 * (y + 1) * w], p.two[big + 2 * y * across..big + 2 * (y + 1) * across], p.two[big + m + 2 * y * across..big + m + 2 * (y + 1) * across])
+        if wide == 6 { k.deep_row(l, u, v, apart, mut p.one[6 * y * w..6 * (y + 1) * w]) } else { k.flat_row(l, u, v, apart, mut p.one[3 * y * w..3 * (y + 1) * w]) }
+    }
+}
+
+/// The bytes of the file for one picture.
+pub fn Press.make(mut p: Press, src: [u8], mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Hand } {
+    p.make_plain(src, mut out)?
+    p.tell_pixel(mut out)
+}
+
+/// Writes the shape of a pixel where the kind of file has a place for it. PNG has a part of its own behind the first one (ISO/IEC 15948, 11.3.5.3), with zeros as nothing told; JPEG has the
+/// first part of JFIF, which ffmpeg leaves out when nothing is told.
+priv fn Press.tell_pixel(p: Press, mut out: std.bytes.Bytes) {
+    let (across, down) = (p.to.pixel[0], p.to.pixel[1])
+    if p.to.paper == .Png && out.len() > PNG_HEAD {
+        let rest = out.view_range(PNG_HEAD, out.len()).to_vec()
+        out.truncate(PNG_HEAD)
+        let part = std.bytes.Bytes.new()
+        part.push_bytes(b"pHYs")
+        part.push_u32_be(across.to_u32())
+        part.push_u32_be((if across == 0 { 1 } else { down }).to_u32())
+        part.push_byte(0)
+        out.push_u32_be(9)
+        out.push_bytes(part)
+        out.push_u32_be(std.hash.crc32(part.view_of()))
+        out.push_bytes(rest)
+    }
+    if p.to.paper == .Jpeg && out.len() > JFIF_END {
+        if across == 0 {
+            let rest = out.view_range(JFIF_END, out.len()).to_vec()
+            out.truncate(2)
+            out.push_bytes(rest)
+            return
+        }
+        let (a, b) = near_fraction((across, down), 65535)
+        for (i, x) in [(14u64, a >> 8), (15, a & 255), (16, b >> 8), (17, b & 255)] { out.set(i, x.to_u8()) }
+    }
+}
+
+/// Where the first part of a PNG file ends, and where that of JFIF does.
+priv const PNG_HEAD: u64 = 33
+priv const JFIF_END: u64 = 20
+
+priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Hand } {
+    out.clear()
+    let resized = !p.scalers.is_empty()
+    if p.to.paper == .Plain && (p.to.pixels == .Own || p.to.pixels == .Gray) {
+        if p.to.framed { out.push_str(FRAME) }
+        let n = p.from.w * p.from.h * (if p.from.depth > 8 { 2 } else { 1 })
+        let part = if p.to.pixels == .Own { src } else { src[..n] }
+        if resized { p.resize(part)? }
+        let from = if resized { p.one.view_of() } else { part }
+        if p.to.pixels == .Own {
+            out.push_bytes(from)
+            return
+        }
+        sized(mut p.two, p.to.w * p.to.h)
+        if p.from.depth > 8 { turn_pairs(p.deep_luma, from, mut p.two) } else { turn_bytes(p.luma, from, mut p.two) }
+        out.push_bytes(p.two)
+        return
+    }
+    if resized { if p.from.rare() && p.to.paper != .Jpeg { p.deepen(src)? } else { p.resize(src)? } }
+    match p.to.paper {
+        .Png => {
+            if p.from.grain == .Planar && !resized {
+                let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
+                out.push_bytes(p.png[0].make_planar(src, k))
+            } else { out.push_bytes(p.png[0].make(if resized { p.one.view_of() } else { src })) }
+        }
+        .Raw | .Plain => {
+            if resized { out.push_bytes(p.one) } else {
+                let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
+                let (w, h) = (p.from.w, p.from.h)
+                let m = frames.Mixer.new(w)
+                sized(mut p.two, 3 * w * h)
+                let (n, c) = (w * h, w / 2 * (h / 2))
+                for y in 0..h {
+                    if y % 2 == 0 { m.colour(k, src[n + y / 2 * (w / 2)..n + c], src[n + c + y / 2 * (w / 2)..n + 2 * c], w) }
+                    m.row(k, src[y * w..(y + 1) * w], mut p.two[3 * w * y..3 * w * (y + 1)])
+                }
+                out.push_bytes(p.two)
+            }
+            if p.to.paper == .Plain && p.to.pixels != .Rgb {
+                // Three bytes in the order red, green, blue become another order, or four.
+                sized(mut p.three, p.to.w * p.to.h * (if p.to.pixels == .Bgr { 3 } else { 4 }))
+                mix_up(p.to.pixels, out.view_of(), mut p.three)
+                out.clear()
+                out.push_bytes(p.three)
+            }
+        }
+        .Jpeg => {
+            if p.from.depth > 8 {
+                let from = if resized { p.one.view_of() } else { src }
+                sized(mut p.two, from.len() / 2)
+                let n = p.to.w * p.to.h
+                turn_pairs(p.deep_luma, from[..2 * n], mut p.two[0..n])
+                turn_pairs(p.deep_tint, from[2 * n..], mut p.two[n..from.len() / 2])
+                out.push_bytes(p.jpeg[0].make(p.two))
+            } else if p.from.grain == .Planar && !p.from.full {
+                let from = if resized { p.one.view_of() } else { src }
+                sized(mut p.two, from.len())
+                let n = p.to.w * p.to.h
+                turn_bytes(p.luma, from[..n], mut p.two[0..n])
+                turn_bytes(p.tint, from[n..], mut p.two[n..from.len()])
+                out.push_bytes(p.jpeg[0].make(p.two))
+            } else { out.push_bytes(p.jpeg[0].make(if resized { p.one.view_of() } else { src })) }
+            if p.jpeg.len() > 1 {
+                let (w, h) = (p.to.w, p.to.h)
+                let q = usual_quantiser(w, h, out.len() * 8 * 256 / (w * h))
+                if q != 2 {
+                    out.clear()
+                    let planes = p.from.grain == .Planar && !p.from.full
+                    out.push_bytes(p.jpeg[q - 2].make(if planes { p.two.view_of() } else if resized { p.one.view_of() } else { src }))
+                }
+            }
+        }
+        .Webp => {
+            let format: webp.Format = if p.from.grain == .Rgba { .Rgba } else { .Rgb }
+            if p.from.grain == .Planar && !resized { fail hand("a picture of a film becomes a WebP file") }
+            let from: [u8] = if resized { p.one.view_of() } else { src }
+            // A picture that is nowhere transparent says so in its head, as with ffmpeg.
+            let solid = Vec<u8>.new()
+            if p.from.grain == .Rgba {
+                let clear = false
+                for i in 0..from.len() / 4 { if from[4 * i + 3] != 255 { clear = true; break } }
+                if !clear {
+                    solid = Vec.zeroed_u8(from.len() / 4 * 3)
+                    for i in 0..from.len() / 4 { for k in 0..3 { solid[3 * i + k] = from[4 * i + k] } }
+                    format = .Rgb
+                }
+            }
+            let q = webp.Wish { w: p.to.w, h: p.to.h, format, lossless: p.to.lossless, quality: p.to.q, level: p.to.webp_level }
+            try {
+                let c = p.webp[0].code(if solid.is_empty() { from } else { solid.view_of() }, q, std.tasks.Tasks.width())?
+                webp.still(mut out, c, p.to.w, p.to.h)?
+            } catch { webp.Bad { why } => fail hand(why) }
+        }
+    }
+}
+
+priv fn mix_up(k: Pixels, from: [u8], mut to: [u8]) {
+    let n = from.len() / 3
+    if k == .Bgr {
+        for i in 0..n {
+            to[3 * i] = from[3 * i + 2]
+            to[3 * i + 1] = from[3 * i + 1]
+            to[3 * i + 2] = from[3 * i]
+        }
+        return
+    }
+    let (r, b): (u64, u64) = if k == .Rgba { (0, 2) } else { (2, 0) }
+    for i in 0..n {
+        to[4 * i + r] = from[3 * i]
+        to[4 * i + 1] = from[3 * i + 1]
+        to[4 * i + b] = from[3 * i + 2]
+        to[4 * i + 3] = 255
+    }
+}
+
+/// Gives a buffer exactly so many bytes. It keeps its memory, and nearly always it has the size already.
+priv fn sized(mut b: Vec<u8>, n: u64) { if b.len() != n { b = Vec.zeroed_u8(n) } }
+
+priv fn turn_bytes(t: [u8; 256], from: [u8], mut to: [u8]) requires to.len() >= from.len() { for i in 0..from.len() { to[i] = t[from[i].to_u64()] } }
+
+/// The same for samples of two bytes. Table entries for more than 10 bits do not exist, and no decoder gives such samples.
+priv fn turn_pairs(t: Vec<u8>, from: [u8], mut to: [u8]) requires 2 * to.len() >= from.len() && t.len() == 1024 { for i in 0..from.len() / 2 { to[i] = t[sample(from, i) & 1023] } }
+
+@inline(always)
+priv fn sample(d: [u8], i: u64) -> u64 { std.bytes.load_u16_le(d, 2 * i).to_u64() }
+
+priv fn whole(x: f64) -> i32 { (x * 8192.0).round().to_i32() }
+
+/// From planes of full size to pixels: the matrix of the standard with factors times 8192.
+@derive(Copy)
+struct Mix { luma: i32, black: i32, red: i32, blue: i32, green_u: i32, green_v: i32 }
+
+/// Red's and blue's share of light.
+priv fn shares_of(space: str) -> (f64, f64) fails { Hand } {
+    match space {
+        "bt709" => (0.2126, 0.0722),
+        "bt470bg" | "smpte170m" | "unknown" => (0.299, 0.114),
+        "bt2020nc" => (0.2627, 0.0593),
+        _ => fail hand("colours of the kind $space"),
+    }
+}
+
+fn Mix.of(s: Sheet) -> Mix fails { Hand } {
+    let (kr, kb) = shares_of(s.space)?
+    let kg = 1.0 - kr - kb
+    let (y, c): (f64, f64) = if s.full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) }
+    Mix {
+        luma: whole(y), black: if s.full { 0 } else { 16 }, red: whole(2.0 * (1.0 - kr) * c), blue: whole(2.0 * (1.0 - kb) * c),
+        green_u: whole(2.0 * (1.0 - kb) * kb / kg * c), green_v: whole(2.0 * (1.0 - kr) * kr / kg * c),
+    }
+}
+
+/// The factors for samples of 10 bits: times 4096 for pixels of 16 bits, and times 2^20 for 8 bits. Both have the same size, so one limit holds: samples are below
+/// 2^10 and factors below 2 * 0.95 * 65535 / 896 * 4096 < 2^20, so a sum of three products stays below 2^31.
+fn Mix.deep(s: Sheet, fine: bool) -> Mix fails { Hand } {
+    let (kr, kb) = shares_of(s.space)?
+    let kg = 1.0 - kr - kb
+    let unit: f64 = if fine { 65535.0 * 4096.0 } else { 255.0 * 1048576.0 }
+    let (y, c): (f64, f64) = (unit / 876.0, unit / 896.0)
+    Mix {
+        luma: y.round().to_i32(), black: 64, red: (2.0 * (1.0 - kr) * c).round().to_i32(), blue: (2.0 * (1.0 - kb) * c).round().to_i32(),
+        green_u: (2.0 * (1.0 - kb) * kb / kg * c).round().to_i32(), green_v: (2.0 * (1.0 - kr) * kr / kg * c).round().to_i32(),
+    }
+}
+
+/// One row to pixels of 16 bits, the high byte first. `apart` pixels share a colour.
+@overflow(wrap)
+fn Mix.deep_row(k: Mix, y: [u8], u: [u8], v: [u8], apart: u64, mut out: [u8]) {
+    for i in 0..y.len() / 2 {
+        let l = (sample(y, i).to_i32() - k.black) * k.luma + 2048
+        let (du, dv) = (sample(u, i / apart).to_i32() - 512, sample(v, i / apart).to_i32() - 512)
+        let (r, g, b) = (std.num.clamp((l + dv * k.red) >> 12, 0, 65535), std.num.clamp((l - du * k.green_u - dv * k.green_v) >> 12, 0, 65535), std.num.clamp((l + du * k.blue) >> 12, 0, 65535))
+        out[6 * i] = (r >> 8).to_u8()
+        out[6 * i + 1] = (r & 255).to_u8()
+        out[6 * i + 2] = (g >> 8).to_u8()
+        out[6 * i + 3] = (g & 255).to_u8()
+        out[6 * i + 4] = (b >> 8).to_u8()
+        out[6 * i + 5] = (b & 255).to_u8()
+    }
+}
+
+/// The same to pixels of 8 bits.
+@overflow(wrap)
+fn Mix.flat_row(k: Mix, y: [u8], u: [u8], v: [u8], apart: u64, mut out: [u8]) {
+    for i in 0..y.len() / 2 {
+        let l = (sample(y, i).to_i32() - k.black) * k.luma + 524288
+        let (du, dv) = (sample(u, i / apart).to_i32() - 512, sample(v, i / apart).to_i32() - 512)
+        out[3 * i] = byte_of((l + dv * k.red) >> 20)
+        out[3 * i + 1] = byte_of((l - du * k.green_u - dv * k.green_v) >> 20)
+        out[3 * i + 2] = byte_of((l + du * k.blue) >> 20)
+    }
+}
+
+@inline(always)
+priv fn byte_of(x: i32) -> u8 { std.num.clamp(x, 0, 255).to_u8() }
+
+/// Without overflow checks: samples are below 256 and factors below 2.2 * 8192, so a product is below 2^23 and a sum of three with the rounding below 2^25.
+@overflow(wrap)
+fn Mix.pixels(k: Mix, y: [u8], u: [u8], v: [u8], mut out: [u8]) requires out.len() >= 3 * y.len() && u.len() >= y.len() && v.len() >= y.len() {
+    let n = y.len()
+    let (us, vs) = (u[0..n], v[0..n])
+        for i in 0..n {
+        let l = (y[i].to_i32() - k.black) * k.luma + 4096
+        let du = us[i].to_i32() - 128
+        let dv = vs[i].to_i32() - 128
+        out[3 * i] = byte_of((l + dv * k.red) >> 13)
+        out[3 * i + 1] = byte_of((l - du * k.green_u - dv * k.green_v) >> 13)
+        out[3 * i + 2] = byte_of((l + du * k.blue) >> 13)
+    }
+}
+
+/// The largest picture file that is read.
+priv const MOST_FILE: u64 = 200_000_000
+
+/// Reads a picture file: its first bytes tell what it is.
+pub fn read_picture(path: str) -> (Sheet, Vec<u8>) needs { std.sys.Fs } fails { Hand } {
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if input.size < 32 || input.size > MOST_FILE { fail hand("$path is very small or very large") }
+    let b = piece(fd, 0, input.size)?
+    let d = b.view_of()
+    if std.bytes.eq(d[0..4], b"\x89PNG") { return read_png(path, d)? }
+    if d[0] == 0xFF && d[1] == 0xD8 { return read_jpeg(path, d)? }
+    if std.bytes.eq(d[0..4], b"RIFF") && std.bytes.eq(d[8..12], b"WEBP") { return read_webp(path, d)? }
+    fail hand("$path is of a kind that is not read here")
+}
+
+/// PNG with 8 bits, in colour, gray or with transparency. Chunks that change what the samples mean are left to ffmpeg.
+priv fn read_png(path: str, d: [u8]) -> (Sheet, Vec<u8>) fails { Hand } {
+    if d.len() < 57 || d[24] != 8 || (d[25] != 0 && d[25] != 2 && d[25] != 6) { fail hand("$path is a PNG file with a palette or another depth than 8 bits") }
+    let pixel: [u64; 2] = [0; 2]
+    let at: u64 = 8
+    while at + 12 <= d.len() {
+        let n = std.bytes.load_u32_be(d, at).to_u64()
+        let name = std.text.from_utf8_lossy(d[at + 4..at + 8])
+        if n > d.len() - at - 12 { fail hand("$path is damaged") }
+        if name == "pHYs" {
+            if n != 9 || std.bytes.load_u32_be(d, at + 8) != std.bytes.load_u32_be(d, at + 12) { fail hand("the pixels of $path are not square") }
+            pixel = [std.bytes.load_u32_be(d, at + 8).to_u64(); 2]
+        }
+        if name != "IHDR" && name != "IDAT" && name != "IEND" && name != "pHYs" && name != "tIME" { fail hand("$path has a part '$name'") }
+        at += 12 + n
+    }
+    if d[25] == 2 {
+        let (w, h, rgb) = edit.rgb_png(d) catch { edit.Bad { why } => fail hand("$path: $why") }
+        return (Sheet { w, h, grain: .Rgb, pixel }, move rgb)
+    }
+    let x = edit.Image.from_png(d) catch { edit.Bad { why } => fail hand("$path: $why") }
+    let n = x.w * x.h
+    if d[25] == 6 { return (Sheet { w: x.w, h: x.h, grain: .Rgba, pixel }, std.mem.take(mut x.rgba)) }
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    for i in 0..n { out[i] = x.rgba[i * 4] }
+    (Sheet { w: x.w, h: x.h, grain: .Gray, pixel }, move out)
+}
+
+/// JPEG in colour with halved colour planes, as most cameras write it.
+priv fn read_jpeg(path: str, d: [u8]) -> (Sheet, Vec<u8>) fails { Hand } {
+    try {
+        let p = jpeg.Picture.open(d, true)?
+        let h = p.h.clone()
+        if h.orientation != 1 { fail hand("$path is to be turned") }
+        if h.parts.len() != 3 || h.colours != .Ycc { fail hand("$path is in gray or has other colours") }
+        if h.parts[0].x != 2 || h.parts[0].y != 2 || h.parts[1].x != 1 || h.parts[1].y != 1 || h.parts[2].x != 1 || h.parts[2].y != 1 { fail hand("the colour planes of $path are not halved both ways") }
+        if h.w % 2 != 0 || h.h % 2 != 0 { fail hand("$path has an odd size") }
+        for x in ["ICC_PROFILE", "Adobe", "Exif"] { if std.bytes.find(d, 0, std.num.min(d.len(), 65536), x) < std.num.min(d.len(), 65536) { fail hand("$path has more in it than a picture ($x)") } }
+        let out = jpeg.Output.new()
+        for k in 0..3u64 {
+            let row: u64 = 0
+            while row < h.parts[k].down {
+                p.plane(k, row, row + 8, mut out)
+                row += 8
+            }
+        }
+        if out.used != h.w * h.h / 2 * 3 { fail hand("the planes of $path have an unusual size") }
+        let pixel: [u64; 2] = if std.bytes.eq(d[6..11], b"JFIF\0") { [std.bytes.load_u16_be(d, 14).to_u64(), std.bytes.load_u16_be(d, 16).to_u64()] } else { [0; 2] }
+        (Sheet { w: h.w, h: h.h, grain: .Planar, space: "bt470bg", full: true, pixel }, out.view().to_vec())
+    } catch {
+        jpeg.Bad { why } => fail hand("$path: $why")
+        _ => ?
+    }
+}
+
+priv fn read_webp(path: str, d: [u8]) -> (Sheet, Vec<u8>) fails { Hand } {
+    try {
+        let f = webp.File.parse(d)?
+        if f.animated || f.pieces.len() != 1 { fail hand("$path moves") }
+        for x in ["ICCP", "EXIF", "XMP "] { if std.bytes.find(d, 0, d.len(), x) < d.len() { fail hand("$path has more in it than a picture") } }
+        if f.pieces[0].alpha { fail hand("$path has transparency") }
+        match webp.decode_piece(d, f.pieces[0])? {
+            .Argb { px } => {
+                let out: Vec<u8> = Vec.zeroed_u8(px.len() * 4)
+                for i in 0..px.len() {
+                    out[4 * i] = (px[i] >> 16).to_u8()
+                    out[4 * i + 1] = (px[i] >> 8).to_u8()
+                    out[4 * i + 2] = px[i].to_u8()
+                    out[4 * i + 3] = (px[i] >> 24).to_u8()
+                }
+                (Sheet { w: f.w, h: f.h, grain: .Rgba }, move out)
+            }
+            .Lossy { planes, .. } => {
+                if f.w % 2 != 0 || f.h % 2 != 0 { fail hand("$path has an odd size") }
+                let out = std.bytes.Bytes.new()
+                planes.push_plane(f.w, f.h, mut out)
+                (Sheet { w: f.w, h: f.h, grain: .Planar, space: "unknown", full: false }, out.into_vec())
+            }
+        }
+    } catch {
+        webp.Bad { why } => fail hand("$path: $why")
+        _ => ?
+    }
+}
+
+/// The filters that a picture goes through, as far as they are ours: `fps` and `scale`, one of each at most.
+pub struct Filters {
+    pub rate: Option<(u64, u64)> = .None
+    /// The new size as it was written; -1 and -2 follow the other side.
+    pub size: Option<(i64, i64)> = .None
+    pub filter: scale.Filter = .Bicubic
+}
+
+/// A number as in `30`, `30000/1001`, `1/10`, `0.5` or `23.976`.
+pub fn fraction_of(s: str) -> (u64, u64) fails { Hand } {
+    let (a, b) = split_at(s, "/")
+    if b != "" {
+        let (x, y) = (whole_of(a, "the rate")?, whole_of(b, "the rate")?)
+        if x == 0 || y == 0 || x > 1_000_000 || y > 1_000_000 { fail hand("the rate is $s") }
+        return (x, y)
+    }
+    let (w, part) = split_at(s, ".")
+    if part.len() > 3 { fail hand("the rate is $s") }
+    // Numbers near the rates of television mean those in ffmpeg.
+    if s.starts_with("23.9") || s.starts_with("29.9") || s.starts_with("59.9") || s.starts_with("119.") { fail hand("the rate is $s") }
+    let by: u64 = match part.len() { 0 => 1, 1 => 10, 2 => 100, _ => 1000 }
+    let n = whole_of(w, "the rate")? * by + (if part == "" { 0 } else { whole_of(part, "the rate")? })
+    if n == 0 || n > 1_000_000 { fail hand("the rate is $s") }
+    (n, by)
+}
+
+priv fn side_of(s: str) -> i64 fails { Hand } {
+    if s == "-1" { return -1 }
+    if s == "-2" { return -2 }
+    let n = whole_of(s, "a side of the new size")?
+    if n == 0 || n > 16383 { fail hand("a side of the new size is $s") }
+    n.to_i64()
+}
+
+/// Reads `fps=1,scale=320:-1:flags=lanczos` and the like.
+pub fn Filters.read(s: str) -> Filters fails { Hand } {
+    let f = Filters {}
+    let b: [u8] = s
+    for x in b { if x == '\\' || x == '\'' || x == '[' || x == ';' || x == ' ' || x == '@' { fail hand("the filters '$s' are not ours") } }
+    for one in s.split(",") {
+        let (name, given) = split_at(one, "=")
+        if name == "fps" {
+            if f.rate is .Some(_) { fail hand("the filter fps is given twice") }
+            let v = if given.starts_with("fps=") { given[4..].clone() } else { given.clone() }
+            f.rate = .Some(fraction_of(v)?)
+        } else if name == "scale" {
+            if f.size is .Some(_) { fail hand("the filter scale is given twice") }
+            let (w, h): (Option<i64>, Option<i64>) = (.None, .None)
+            let place: u64 = 0
+            for word in given.split(":") {
+                let (key, value) = split_at(word, "=")
+                if value == "" {
+                    if place == 0 { w = .Some(side_of(key)?) } else if place == 1 { h = .Some(side_of(key)?) } else { fail hand("the filter '$one'") }
+                    place += 1
+                } else if key == "w" || key == "width" { w = .Some(side_of(value)?) } else if key == "h" || key == "height" { h = .Some(side_of(value)?) } else if key == "flags" {
+                    f.filter = match value { "bicubic" => .Bicubic, "lanczos" => .Lanczos, _ => fail hand("the scaler $value") }
+                } else { fail hand("the filter '$one'") }
+            }
+            let (.Some(x), .Some(y)) = (w, h) else { fail hand("the filter '$one'") }
+            if x < 0 && y < 0 { fail hand("the filter '$one'") }
+            f.size = .Some((x, y))
+        } else { fail hand("the filter '$one' is not one of ours") }
+    }
+    f
+}
+
+priv fn follow(new: u64, old: u64, other: u64, even: bool) -> u64 { if even { std.num.max((new * other + old) / (2 * old), 1) * 2 } else { std.num.max((2 * new * other + old) / (2 * old), 1) } }
+
+/// The new size for a picture. A side that follows is rounded to the nearest number, or the nearest even one.
+pub fn Filters.size_for(f: Filters, w: u64, h: u64) -> (u64, u64) {
+    let .Some((x, y)) = f.size else { return (w, h) }
+    // Sides are below 2^14.
+    if x < 0 { return (follow(y.to_u64(), h, w, x == -2), y.to_u64()) }
+    if y < 0 { return (x.to_u64(), follow(x.to_u64(), w, h, y == -2)) }
+    (x.to_u64(), y.to_u64())
+}
+
+/// The measured WebP profile is for colour graphics with large flat regions and detailed
+/// edges. In each full macroblock sample a 4x4 grid. At least half must be flat, and at
+/// least one in 32 must contain four or more colours even at two bits per component.
+priv fn graphic(s: Sheet, rgb: [u8]) -> bool {
+    let blocks = (s.w / 16) * (s.h / 16)
+    if s.grain != .Rgb || blocks < 256 { return false }
+    let (flat, detailed) = (0u64, 0u64)
+    for y in 0..s.h / 16 {
+        for x in 0..s.w / 16 {
+            let at = (y * 16 * s.w + x * 16) * 3
+            let same = true
+            let palette: u64 = 0
+            for j in 0..4u64 {
+                for i in 0..4u64 {
+                    let p = at + (j * s.w + i) * 5 * 3
+                    let (r, g, b) = (rgb[p], rgb[p + 1], rgb[p + 2])
+                    if r != rgb[at] || g != rgb[at + 1] || b != rgb[at + 2] { same = false }
+                    palette |= 1 << ((r >> 6) | ((g >> 6) << 2) | ((b >> 6) << 4)).to_u64()
+                }
+            }
+            if same { flat += 1 }
+            if palette.popcount() >= 4 { detailed += 1 }
+        }
+    }
+    flat * 2 >= blocks && detailed * 32 >= blocks
+}
+
+/// One picture file, or many, out of a film or out of another picture.
+pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch: Option<Batch>, mut pulse: Pulse) -> Told needs { std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    if c.inputs.len() != 1 { fail hand("pictures are made from one input only") }
+    let name = c.outputs[0].name.clone()
+    let paper: Paper = match ending_of(name) { "png" => .Png, "jpg" | "jpeg" => .Jpeg, "webp" => .Webp, _ => fail hand("the output $name is of an unknown kind") }
+    let usual = match paper { .Png => "png", .Jpeg => "mjpeg", _ => "libwebp" }
+    let named = false
+    if c.outputs[0].take_for("c", "v") is .Some(x) {
+        named = true
+        if x != usual { fail hand("the codec $x for pictures") }
+    }
+    let many = name.contains("%")
+    if many && numbered(split_path(name).1, 1) is .None { fail hand("the pictures are called $name") }
+    let first = whole_of(c.outputs[0].take("start_number", "") ?? "1", "the first number")?
+    let updated = c.outputs[0].has("update")
+    if c.outputs[0].take("update", "") is .Some(u) { if u != "1" || many { fail hand("-update $u") } }
+    for k in ["an", "sn", "dn"] { let _ = c.outputs[0].take(k, "") }
+    let maps = c.outputs[0].take_all("map")
+    if maps.len() > 1 || (maps.len() == 1 && maps[0] != "0:v" && maps[0] != "0:v:0") { fail hand("-map ${maps[0]} for pictures") }
+    let most: Option<u64> = if c.outputs[0].take_for("frames", "v") is .Some(n) { .Some(whole_of(n, "the number of pictures")?) } else { .None }
+    if most == .Some(0) || (!many && (most ?? 1) != 1) { fail hand("several pictures go into one file") }
+    let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
+    let q = c.outputs[0].take_for("q", "v")
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    let to = Finish { paper, w: 0, h: 0, filter: f.filter }
+    if q is .Some(v) {
+        if paper == .Png { fail hand("-q:v for PNG") }
+        to.q = whole_of(v, "the quality")?
+        if paper == .Jpeg && (to.q == 0 || to.q > 31) { fail hand("-q:v $v") }
+        // The coarsest and the finest table are both that of 2 in ffmpeg.
+        if paper == .Jpeg { to.q = std.num.max(to.q, 2) }
+        if paper == .Webp && to.q > 100 { fail hand("-q:v $v") }
+    } else if paper == .Webp { to.q = 75 }
+    if paper == .Webp && c.outputs[0].take("lossless", "") is .Some(v) {
+        if v != "0" && v != "1" { fail hand("-lossless $v") }
+        to.lossless = v == "1"
+    }
+    let b = Batch.new(place)?
+    let told = Told { format: "image2" }
+    let r = try {
+        let n: u64 = 1
+        let grabbed = c.inputs[0].asks("f") == "x11grab"
+        let kind: Container = if grabbed { .Other } else { container_of(c.inputs[0].name)? }
+        if kind == .Movie || kind == .Matroska {
+            if paper == .Webp { fail hand("a picture of a film becomes a WebP file") }
+            if !many && most is .None { fail hand("a whole film goes into one picture") }
+            if paper == .Jpeg && q is .None && many { fail hand("the quality of many JPEG files follows from a bit rate") }
+            let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: if paper == .Png { "png" } else { "jpeg" }, most }))?
+            if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
+            if paper == .Jpeg && q is .None { to.q = 0 }
+            if c.leftover() is .Some(z) { fail hand("$z is not used for pictures here") }
+            what = "film to ${usual}"
+            let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
+            // Without a rate ffmpeg keeps the usual distance between pictures, and may repeat or leave out some.
+            if f.rate is .None && film.step is .None && most != .Some(1) { fail hand("the pictures of the film come at uneven times") }
+            let (x, y) = f.size_for(film.sheet.w, film.sheet.h)
+            to.w = x
+            to.h = y
+            let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most }
+            film.check_part(part, mut wanted, false)?
+            to.pixel = new_pixel(film.sheet.pixel, film.sheet.w, film.sheet.h, x, y)
+            if pulse.m.info {
+                let page = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, film.movie, input.size)? }
+                let from = page.lines[number].clone()
+                let rate = if f.rate is .Some((a, z)) { Rate { n: a, per: z } } else { from.usual }
+                let output = picture_page(from, page.tags, film.sheet, x, y, rate, usual, if paper == .Png { if film.sheet.depth > 8 { "rgb48be" } else { "rgb24" } } else if film.sheet.tall { "yuvj422p" } else { "yuvj420p" }, name)?
+                let map: Vec<str> = [turned_line(0, number, from.codec, usual)]
+                pulse.opening = Speech { inputs: [move page], output: move output, map: move map }.text(pulse.m)
+            }
+            n = film.make(input, wanted, to, b.folder, "", .None, mut pulse)?
+            if wanted.twice { told.twice = 1 }
+            told.until = if f.rate is .Some((a, z)) { .Some(wanted.behind(n) * 1_000_000 * z / a) } else { .Some(wanted.behind(n) * 1_000_000 * (film.step ?? (1, 25)).0 / (film.step ?? (1, 25)).1) }
+        } else {
+            if part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_) || f.rate is .Some(_) { fail hand("times are given for a picture") }
+            let spot = Spot { name: "" }
+            let taken = std.sys.Clock.wall().ns.to_u64() / 1000
+            if grabbed {
+                if many || most != .Some(1) || paper == .Webp { fail hand("a recording of the screen lasts as long as it lasts, and is ffmpeg's") }
+                let _ = c.inputs[0].take("f", "")
+                spot = Spot.take(mut c.inputs[0])?
+                ask(w, "screenshot")?
+            }
+            let (sheet, px) = if grabbed { shoot(spot)? } else { read_picture(c.inputs[0].name)? }
+            let (x, y) = f.size_for(sheet.w, sheet.h)
+            to.w = x
+            to.h = y
+            if paper == .Jpeg && q is .None { to.q = 0 }
+            if c.leftover() is .Some(z) { fail hand("$z is not used for pictures here") }
+            what = "picture to ${usual}"
+            let job = match paper {
+                .Png => "picture to png",
+                .Jpeg => "picture to jpeg",
+                _ => if to.lossless { "picture to webp, lossless" } else if !many && q is .None && f.size is .None && graphic(sheet, px) {
+                    if w != .Ours && find_other(Setting.read()) is .Some(o) {
+                        if !has_encoder(o, "libwebp") { fail hand("the installed ffmpeg has no libwebp") }
+                    }
+                    to.webp_level = .Graphics
+                    "graphics to webp"
+                } else { "picture to webp" },
+            }
+            ask(w, job)?
+            // Without a scaler in between the shape goes along as the file tells it, such as 300:300.
+            let same = x == sheet.w && y == sheet.h && (if paper == .Jpeg { sheet.space == "bt470bg" } else { sheet.grain != .Planar })
+            to.pixel = if same { sheet.pixel } else { new_pixel(sheet.pixel, sheet.w, sheet.h, x, y) }
+            let press = Press.new(sheet, to)?
+            let out = std.bytes.Bytes.new()
+            press.make(px, mut out)?
+            if grabbed && pulse.m.warnings && !pulse.m.info { std.sys.Stdio.write_err_bytes(page_of_screen(c.inputs[0].name, spot, sheet.w, sheet.h, taken).1) ?? () }
+            if pulse.m.info {
+                let (page, front) = if grabbed { page_of_screen(c.inputs[0].name, spot, sheet.w, sheet.h, taken) } else { (page_of_picture(c.inputs[0].name, sheet)?, "") }
+                let from = page.lines[0].clone()
+                let form = match paper {
+                    .Png => match sheet.grain { .Rgba => "rgba", .Gray => "gray", _ => "rgb24" },
+                    .Webp => "bgra",
+                    _ => if sheet.grain == .Planar { "yuvj420p" } else { "yuvj444p" },
+                }
+                let output = picture_page(from, [], sheet, x, y, if grabbed { spot.rate } else { Rate { n: 25 } }, if paper == .Webp { "webp" } else { usual }, form, name)?
+                // The usual encoder can move pictures; the one with the plain name has to be asked for.
+                if named && paper == .Webp { output.lines[0].tags = stream_tags_for([], "libwebp") }
+                let map: Vec<str> = [turned_line(0, 0, from.codec, if named && paper == .Webp { "webp0" } else { split_at(output.lines[0].codec, " ").0 })]
+                Speech { inputs: [move page], output: move output, map: move map, front }.say(pulse.m)
+            }
+            stage_picture("${b.folder}/0", out.view_of()) catch { _ => fail hand("the output cannot be written") }
+            // WebP has its own muxer. Its single image lasts one frame at 25 fps.
+            told.until = .Some(if paper == .Webp { 1_000_000 / 25 } else { 0 })
+        }
+        let (folder, leaf) = split_path(name)
+        for i in 0..n {
+            let as = if many { numbered(leaf, first + i) ?? leaf.clone() } else { leaf.clone() }
+            if !grabbed { check_apart(c.inputs[0].name, "$folder$as")? }
+            b.add("$i", "$folder$as")?
+            if pulse.m.info { told.video += size_of_new("${b.folder}/$i")? ?? 0 }
+        }
+        if paper == .Webp {
+            // This one is a format of its own.
+            told.format = "webp"
+            told.size = .Some(told.video)
+        }
+        b.only = true
+        let shown = if c.outputs[0].filed { "file:$name" } else { name.clone() }
+        if !many && !updated && paper != .Webp && pulse.m.warnings { if pulse.m.info { told.more = plain_name_remark(shown) } else { std.sys.Stdio.write_err_bytes(plain_name_remark(shown)) ?? () } }
+        told.frames = .Some(n)
+    }
+    if r is .Err(_) { b.forget() }
+    r?
+    batch = .Some(move b)
+    told
+}

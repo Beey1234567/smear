@@ -1,0 +1,169 @@
+/// The options that this program understands. Any other word that looks like an option sends the whole command to ffprobe. Written from the manual, ffprobe(1), and by trying.
+namespace probe
+
+/// What a command asks for.
+pub struct Ask {
+    pub input: str = ""
+    /// The name that is shown for it, when that is another one.
+    pub named: Option<str> = .None
+    pub wants: Wants = Wants {}
+    pub style: Style = Style {}
+    pub look: Look = Look {}
+    pub pick: str = ""
+    pub count: bool = false
+    /// The text about the input is wanted on standard error, and with it the lines about the program.
+    pub info: bool = true
+    pub banner: bool = true
+    /// Warnings are wanted, and errors.
+    pub warnings: bool = true
+    pub errors: bool = true
+}
+
+/// A name of a plain local file, with nothing that ffprobe takes for a protocol.
+priv fn is_plain(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b[0] == '-' { return false }
+    for x in b {
+        if x == ':' { return false }
+        if x == '/' || x == '.' { break }
+    }
+    true
+}
+
+/// A number of bytes or millionths of a second such as 5000000, 50M or 100k.
+priv fn amount(s: str) -> u64 fails { Hand } {
+    let (digits, by): (str, u64) = if s.ends_with("M") { (s[..s.len() - 1].clone(), 1_000_000) } else if s.ends_with("k") || s.ends_with("K") { (s[..s.len() - 1].clone(), 1000) } else if s.ends_with("G") { (s[..s.len() - 1].clone(), 1_000_000_000) } else { (s.clone(), 1) }
+    if digits.len() == 0 || digits.len() > 9 { fail hand("the number $s") }
+    let b: [u8] = digits
+    for x in b { if x < '0' || x > '9' { fail hand("the number $s") } }
+    (std.num.parse_u64(digits) ?? 0) * by
+}
+
+pub fn Ask.read(args: Vec<str>) -> Ask fails { Hand } {
+    let a = Ask {}
+    let i: u64 = 0
+    let form: Option<str> = .None
+    while i < args.len() {
+        let w = args[i].clone()
+        i += 1
+        if !w.starts_with("-") {
+            if a.input != "" { fail hand("there is more than one input") }
+            a.input = w
+            continue
+        }
+        match w {
+            "-show_format" => {
+                a.wants.whole("format")
+                continue
+            }
+            "-show_streams" => {
+                a.wants.whole("stream")
+                continue
+            }
+            "-show_packets" => {
+                a.wants.whole("packet")
+                continue
+            }
+            "-show_chapters" => {
+                a.wants.whole("chapter")
+                continue
+            }
+            "-show_programs" => {
+                a.wants.programs = true
+                continue
+            }
+            // Errors are ffprobe's: a file that is read here has none.
+            "-show_error" => continue,
+            "-count_packets" => {
+                a.count = true
+                continue
+            }
+            "-hide_banner" => {
+                a.banner = false
+                continue
+            }
+            "-unit" => {
+                a.look.unit = true
+                continue
+            }
+            "-prefix" => {
+                a.look.prefix = true
+                continue
+            }
+            "-byte_binary_prefix" => {
+                a.look.binary = true
+                continue
+            }
+            "-sexagesimal" => {
+                a.look.clock = true
+                continue
+            }
+            "-pretty" => {
+                a.look = Look { unit: true, prefix: true, binary: true, clock: true }
+                continue
+            }
+            "-i" | "-v" | "-loglevel" | "-of" | "-print_format" | "-output_format" | "-show_entries" | "-select_streams" | "-print_filename" | "-analyzeduration" | "-probesize" | "-threads" => {}
+            _ => fail hand("the option $w is not known here"),
+        }
+        if i == args.len() { fail hand("the option $w has no value behind it") }
+        let v = args[i].clone()
+        i += 1
+        match w {
+            "-i" => {
+                if a.input != "" { fail hand("there is more than one input") }
+                a.input = v
+            }
+            "-v" | "-loglevel" => {
+                a.info = match v {
+                    "info" | "32" => true,
+                    "quiet" | "panic" | "fatal" | "error" | "warning" | "-8" | "0" | "8" | "16" | "24" => false,
+                    _ => fail hand("the log level $v asks for more than is told here"),
+                }
+                a.warnings = a.info || v == "warning" || v == "24"
+                a.errors = a.warnings || v == "error" || v == "16"
+            }
+            "-of" | "-print_format" | "-output_format" => form = .Some(v),
+            "-show_entries" => a.wants.read(v)?,
+            "-select_streams" => a.pick = v,
+            "-print_filename" => a.named = .Some(v),
+            // How much of the file is looked at to learn about its streams. The headers are enough here, and more changes nothing.
+            "-analyzeduration" | "-probesize" => if amount(v)? < 5_000_000 { fail hand("$w $v is less than usual") }
+            _ => {
+                if amount(v)? > 64 { fail hand("$w $v") }
+            }
+        }
+    }
+    if a.input == "" { fail hand("there is no input") }
+    if !is_plain(if a.input.starts_with("file:") { a.input[5..].clone() } else { a.input.clone() }) { fail hand("${a.input} is not a plain local file") }
+    if form is .Some(f) { a.style = Style.read(f)? }
+    a
+}
+
+/// The streams that -select_streams names: a number, or a kind with or without a number.
+pub fn Ask.pick(a: Ask, r: Report) -> Vec<u64> fails { Hand } {
+    let all: Vec<u64> = [i for i in 0..r.streams.len()]
+    if a.pick == "" { return all }
+    let (kind, rest) = try {
+        let at = a.pick.find(":")?
+        (a.pick[..at].clone(), a.pick[at + 1..].clone())
+    } catch { std.NotFound {} => (a.pick.clone(), "") }
+    let odd = hand("-select_streams ${a.pick}")
+    if a.pick.ends_with(":") { fail odd }
+    let of: Option<Kind> = match kind { "v" | "V" => .Some(.Video), "a" => .Some(.Audio), "s" => .Some(.Text), "d" => .Some(.Data), _ => .None }
+    let .Some(k) = of else {
+        let n = plain_number(kind) ?? fail odd
+        if rest != "" { fail odd }
+        return [i for i in all if i == n]
+    }
+    let some = [i for i in all if r.streams[i].kind == k && !(kind == "V" && r.streams[i].cover)]
+    if rest == "" { return some }
+    let n = plain_number(rest) ?? fail odd
+    if n < some.len() { [some[n]] } else { [] }
+}
+
+priv fn plain_number(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 4 { return .None }
+    for x in b { if x < '0' || x > '9' { return .None } }
+    .Some(std.num.parse_u64(s) ?? 0)
+}

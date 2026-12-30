@@ -1,0 +1,319 @@
+/// Prediction from other pictures (7.11.3): the regular filter for whole blocks, for one reference or the mean of two.
+///
+/// Every tap of the regular filter is even, so all of them are halved here. Their positive ones add up to at most 92 then, and sums of eight products with samples
+/// stay below 2^15. Nothing is checked for overflow because of that; every access to memory is.
+namespace av1enc
+
+/// The taps for a fraction of 1/16, halved. Blocks of up to 4 samples on that side have filters of their own.
+@inline(always)
+@overflow(wrap)
+priv fn taps_of(part: u64, n: u64) -> [i16; 8] {
+    let k = (if n > 4 { 0u64 } else { 512 }) + part * 8
+    let t = av1.SUBPEL[k..k + 8]
+    [t[0] >> 1, t[1] >> 1, t[2] >> 1, t[3] >> 1, t[4] >> 1, t[5] >> 1, t[6] >> 1, t[7] >> 1]
+}
+
+/// Sixteen samples filtered across, times 64, with four bits more than samples have; `d` begins two samples before the first one. The outermost of the eight taps are 0 in this
+/// filter.
+@inline(always)
+@overflow(wrap)
+priv fn across(d: [u8], at: u64, t: [i16; 8]) -> simd<i16, 16> {
+    let s = wide(std.simd.u8x16.load(d, at)) * all(t[1]) + wide(std.simd.u8x16.load(d, at + 1)) * all(t[2]) + wide(std.simd.u8x16.load(d, at + 2)) * all(t[3])
+        + wide(std.simd.u8x16.load(d, at + 3)) * all(t[4]) + wide(std.simd.u8x16.load(d, at + 4)) * all(t[5]) + wide(std.simd.u8x16.load(d, at + 5)) * all(t[6])
+    (s + all(2)) >> all(2)
+}
+
+/// Where a prediction goes: finished samples, or numbers with four more bits, as those of pairs are kept until they are added up. Each is rounded only once at the end, so
+/// that each way through the filters has a function of its own.
+pub trait Target {
+    /// Samples that nothing was done to.
+    fn put(mut t: Self, at: u64, v: simd<u8, 16>);
+    /// Numbers that [[across]] gives.
+    fn put_across(mut t: Self, at: u64, v: simd<i16, 16>);
+    /// Samples times 64.
+    fn put_down(mut t: Self, at: u64, v: simd<i16, 16>);
+    /// Samples times 1024, the low halves and the high ones.
+    fn put_both(mut t: Self, at: u64, l: simd<i32, 8>, h: simd<i32, 8>);
+}
+
+impl Target for Sheet {
+    @inline(always)
+    fn put(mut t: Sheet, at: u64, v: simd<u8, 16>) { v.store(mut t.d, at & 4095) }
+    @inline(always)
+    @overflow(wrap)
+    fn put_across(mut t: Sheet, at: u64, v: simd<i16, 16>) { pack_16((v + all(8)) >> all(4)).store(mut t.d, at & 4095) }
+    @inline(always)
+    @overflow(wrap)
+    fn put_down(mut t: Sheet, at: u64, v: simd<i16, 16>) { pack_16((v + all(32)) >> all(6)).store(mut t.d, at & 4095) }
+    @inline(always)
+    @overflow(wrap)
+    fn put_both(mut t: Sheet, at: u64, l: simd<i32, 8>, h: simd<i32, 8>) { pack_16(unweave((l + words(512)) >> words(10), (h + words(512)) >> words(10))).store(mut t.d, at & 4095) }
+}
+
+impl Target for Rough {
+    @inline(always)
+    fn put(mut t: Rough, at: u64, v: simd<u8, 16>) { (wide(v) << all(4)).store_slice(mut t.d, at & 4095) }
+    @inline(always)
+    fn put_across(mut t: Rough, at: u64, v: simd<i16, 16>) { v.store_slice(mut t.d, at & 4095) }
+    @inline(always)
+    @overflow(wrap)
+    fn put_down(mut t: Rough, at: u64, v: simd<i16, 16>) { ((v + all(2)) >> all(2)).store_slice(mut t.d, at & 4095) }
+    @inline(always)
+    @overflow(wrap)
+    fn put_both(mut t: Rough, at: u64, l: simd<i32, 8>, h: simd<i32, 8>) { unweave((l + words(32)) >> words(6), (h + words(32)) >> words(6)).store_slice(mut t.d, at & 4095) }
+}
+
+// Each of these predicts `n` rows, 4 or 8, of sixteen samples, from the place `at` of a picture whose rows are `line` long. Everything here has a known size, so that one check for
+// the rows of the picture is enough. Up to fifteen samples that nobody asked for are written behind each row.
+
+@inline(always)
+@overflow(wrap)
+priv fn rows_whole<T: Target>(d: [u8], at: u64, line: u64, n: u64, mut out: T, to: u64) {
+    let s = d[at..at + (n - 1) * line + 16]
+    for y in 0..n { out.put(to + y * 64, std.simd.u8x16.load(s, y * line)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rows_across<T: Target>(d: [u8], at: u64, line: u64, n: u64, c: [i16; 8], mut out: T, to: u64) {
+    let s = d[at - 2..at + (n - 1) * line + 19]
+    for y in 0..n { out.put_across(to + y * 64, across(s, y * line, c)) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn rows_down<T: Target>(d: [u8], at: u64, line: u64, n: u64, t: [i16; 8], mut out: T, to: u64) {
+    let s = d[at - 2 * line..at + (n + 2) * line + 16]
+    let v = [all(0); 13]
+    for y in 0..n + 5 { v[y] = wide(std.simd.u8x16.load(s, y * line)) }
+    for y in 0..n { out.put_down(to + y * 64, v[y] * all(t[1]) + v[y + 1] * all(t[2]) + v[y + 2] * all(t[3]) + v[y + 3] * all(t[4]) + v[y + 4] * all(t[5]) + v[y + 5] * all(t[6])) }
+}
+
+/// First across, then down with products of 32 bits. Each pair of rows is used three times.
+@inline(always)
+@overflow(wrap)
+priv fn rows_both<T: Target>(d: [u8], at: u64, line: u64, n: u64, c: [i16; 8], t: [i16; 8], mut out: T, to: u64) {
+    let s = d[at - 2 * line - 2..at + (n + 2) * line + 19]
+    let v = [all(0); 13]
+    for y in 0..n + 5 { v[y] = across(s, y * line, c) }
+    let (p, q, r) = (pair(t[1], t[2]), pair(t[3], t[4]), pair(t[5], t[6]))
+    let (l, h) = ([all(0); 12], [all(0); 12])
+    for y in 0..n + 4 {
+        l[y] = low_1(v[y], v[y + 1])
+        h[y] = high_1(v[y], v[y + 1])
+    }
+    for y in 0..n {
+        out.put_both(
+            to + y * 64, std.simd.i16x16.madd(l[y], p) + std.simd.i16x16.madd(l[y + 2], q) + std.simd.i16x16.madd(l[y + 4], r),
+            std.simd.i16x16.madd(h[y], p) + std.simd.i16x16.madd(h[y + 2], q) + std.simd.i16x16.madd(h[y + 4], r),
+        )
+    }
+}
+
+/// The low halves of numbers that came from [[low_1]] and [[high_1]], in their old order.
+@inline(always)
+pub fn unweave(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let p = std.simd.u8x32.from_array([0, 1, 4, 5, 8, 9, 12, 13, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, 0, 1, 4, 5, 8, 9, 12, 13, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE])
+    let q = std.simd.u8x32.from_array([NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, 0, 1, 4, 5, 8, 9, 12, 13, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, 0, 1, 4, 5, 8, 9, 12, 13])
+    shorts_of_bytes(bytes_of(shorts_of(a)).swizzle(p) | bytes_of(shorts_of(b)).swizzle(q))
+}
+
+priv const NONE: u8 = 128
+
+// Whole blocks, for one length of rows.
+
+@inline(always)
+@overflow(wrap)
+priv fn whole_block<T: Target>(d: [u8], at: u64, line: u64, w: u64, h: u64, mut out: T, to: u64) {
+    let x: u64 = 0
+    while x < w {
+        if h == 4 {
+            rows_whole(d, at + x, line, 4, mut out, to + x)
+        } else {
+            let y: u64 = 0
+            while y < h {
+                rows_whole(d, at + x + y * line, line, 8, mut out, to + x + y * 64)
+                y += 8
+            }
+        }
+        x += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn across_block<T: Target>(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], mut out: T, to: u64) {
+    let x: u64 = 0
+    while x < w {
+        if h == 4 {
+            rows_across(d, at + x, line, 4, c, mut out, to + x)
+        } else {
+            let y: u64 = 0
+            while y < h {
+                rows_across(d, at + x + y * line, line, 8, c, mut out, to + x + y * 64)
+                y += 8
+            }
+        }
+        x += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn down_block<T: Target>(d: [u8], at: u64, line: u64, w: u64, h: u64, t: [i16; 8], mut out: T, to: u64) {
+    let x: u64 = 0
+    while x < w {
+        if h == 4 {
+            rows_down(d, at + x, line, 4, t, mut out, to + x)
+        } else {
+            let y: u64 = 0
+            while y < h {
+                rows_down(d, at + x + y * line, line, 8, t, mut out, to + x + y * 64)
+                y += 8
+            }
+        }
+        x += 16
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn both_block<T: Target>(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], t: [i16; 8], mut out: T, to: u64) {
+    let x: u64 = 0
+    while x < w {
+        if h == 4 {
+            rows_both(d, at + x, line, 4, c, t, mut out, to + x)
+        } else {
+            let y: u64 = 0
+            while y < h {
+                rows_both(d, at + x + y * line, line, 8, c, t, mut out, to + x + y * 64)
+                y += 8
+            }
+        }
+        x += 16
+    }
+}
+
+// And for each of [[LINES]], as functions of their own: when a function gets too large, the compiler stops to put even the smallest others into it.
+
+@inline(never)
+priv fn whole_sheet(d: [u8], at: u64, line: u64, w: u64, h: u64, mut out: Sheet, to: u64) {
+    if line == 1472 { whole_block(d, at, 1472, w, h, mut out, to) } else if line == 2304 { whole_block(d, at, 2304, w, h, mut out, to) } else { whole_block(d, at, 4288, w, h, mut out, to) }
+}
+
+@inline(never)
+priv fn across_sheet(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], mut out: Sheet, to: u64) {
+    if line == 1472 { across_block(d, at, 1472, w, h, c, mut out, to) } else if line == 2304 { across_block(d, at, 2304, w, h, c, mut out, to) } else { across_block(d, at, 4288, w, h, c, mut out, to) }
+}
+
+@inline(never)
+priv fn down_sheet(d: [u8], at: u64, line: u64, w: u64, h: u64, t: [i16; 8], mut out: Sheet, to: u64) {
+    if line == 1472 { down_block(d, at, 1472, w, h, t, mut out, to) } else if line == 2304 { down_block(d, at, 2304, w, h, t, mut out, to) } else { down_block(d, at, 4288, w, h, t, mut out, to) }
+}
+
+@inline(never)
+priv fn both_sheet(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], t: [i16; 8], mut out: Sheet, to: u64) {
+    if line == 1472 { both_block(d, at, 1472, w, h, c, t, mut out, to) } else if line == 2304 { both_block(d, at, 2304, w, h, c, t, mut out, to) } else { both_block(d, at, 4288, w, h, c, t, mut out, to) }
+}
+
+@inline(never)
+priv fn whole_rough(d: [u8], at: u64, line: u64, w: u64, h: u64, mut out: Rough, to: u64) {
+    if line == 1472 { whole_block(d, at, 1472, w, h, mut out, to) } else if line == 2304 { whole_block(d, at, 2304, w, h, mut out, to) } else { whole_block(d, at, 4288, w, h, mut out, to) }
+}
+
+@inline(never)
+priv fn across_rough(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], mut out: Rough, to: u64) {
+    if line == 1472 { across_block(d, at, 1472, w, h, c, mut out, to) } else if line == 2304 { across_block(d, at, 2304, w, h, c, mut out, to) } else { across_block(d, at, 4288, w, h, c, mut out, to) }
+}
+
+@inline(never)
+priv fn down_rough(d: [u8], at: u64, line: u64, w: u64, h: u64, t: [i16; 8], mut out: Rough, to: u64) {
+    if line == 1472 { down_block(d, at, 1472, w, h, t, mut out, to) } else if line == 2304 { down_block(d, at, 2304, w, h, t, mut out, to) } else { down_block(d, at, 4288, w, h, t, mut out, to) }
+}
+
+@inline(never)
+priv fn both_rough(d: [u8], at: u64, line: u64, w: u64, h: u64, c: [i16; 8], t: [i16; 8], mut out: Rough, to: u64) {
+    if line == 1472 { both_block(d, at, 1472, w, h, c, t, mut out, to) } else if line == 2304 { both_block(d, at, 2304, w, h, c, t, mut out, to) } else { both_block(d, at, 4288, w, h, c, t, mut out, to) }
+}
+
+/// Predicts `w` x `h` samples from the place `at` of a picture whose rows are `line` long, one of [[LINES]]; `(fx, fy)` is what the place is beyond a whole sample, in 1/16. The
+/// result goes to place `to` and has rows of 64.
+@inline
+pub fn predict(d: [u8], at: u64, line: u64, w: u64, h: u64, fx: u64, fy: u64, mut out: Sheet, to: u64) {
+    if fx | fy == 0 {
+        whole_sheet(d, at, line, w, h, mut out, to)
+    } else if fy == 0 {
+        across_sheet(d, at, line, w, h, taps_of(fx, w), mut out, to)
+    } else if fx == 0 {
+        down_sheet(d, at, line, w, h, taps_of(fy, h), mut out, to)
+    } else {
+        both_sheet(d, at, line, w, h, taps_of(fx, w), taps_of(fy, h), mut out, to)
+    }
+}
+
+/// The same with four more bits for each number.
+@inline
+pub fn predict_raw(d: [u8], at: u64, line: u64, w: u64, h: u64, fx: u64, fy: u64, mut out: Rough) {
+    if fx | fy == 0 {
+        whole_rough(d, at, line, w, h, mut out, 0)
+    } else if fy == 0 {
+        across_rough(d, at, line, w, h, taps_of(fx, w), mut out, 0)
+    } else if fx == 0 {
+        down_rough(d, at, line, w, h, taps_of(fy, h), mut out, 0)
+    } else {
+        both_rough(d, at, line, w, h, taps_of(fx, w), taps_of(fy, h), mut out, 0)
+    }
+}
+
+/// The same for rows of any length.
+@inline(never)
+pub fn predict_any(d: [u8], at: u64, line: u64, w: u64, h: u64, fx: u64, fy: u64, mut out: Sheet) {
+    if fx | fy == 0 {
+        whole_block(d, at, line, w, h, mut out, 0)
+    } else if fy == 0 {
+        across_block(d, at, line, w, h, taps_of(fx, w), mut out, 0)
+    } else if fx == 0 {
+        down_block(d, at, line, w, h, taps_of(fy, h), mut out, 0)
+    } else {
+        both_block(d, at, line, w, h, taps_of(fx, w), taps_of(fy, h), mut out, 0)
+    }
+}
+
+/// The mean of two predictions of [[predict_raw]].
+@inline(never)
+@overflow(wrap)
+pub fn add_up(a: Rough, b: Rough, w: u64, h: u64, mut out: Sheet) {
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let k = y * 64 + x
+            pack_16((std.simd.i16x16.load_slice(a.d, k) + std.simd.i16x16.load_slice(b.d, k) + all(16)) >> all(5)).store(mut out.d, k)
+            x += 16
+        }
+    }
+}
+
+/// The mean of two finished predictions at place `at`, rounded up: nearly the same, and enough to choose by.
+@inline(never)
+@overflow(wrap)
+pub fn blend(a: Sheet, b: Sheet, at: u64, w: u64, h: u64, mut out: Sheet) {
+    if w <= 16 {
+        for y in 0..h / 2 {
+            let k = at + y * 128
+            let v = mean(both(std.simd.u8x16.load(a.d, k), std.simd.u8x16.load(a.d, k + 64)), both(std.simd.u8x16.load(b.d, k), std.simd.u8x16.load(b.d, k + 64)))
+            let t: [u8; 32] = [0; 32]
+            v.store(mut t, 0)
+            std.simd.u8x16.load(t, 0).store(mut out.d, k)
+            std.simd.u8x16.load(t, 16).store(mut out.d, k + 64)
+        }
+        return
+    }
+    for y in 0..h {
+        let x: u64 = 0
+        while x < w {
+            let k = at + y * 64 + x
+            mean(std.simd.u8x32.load(a.d, k), std.simd.u8x32.load(b.d, k)).store(mut out.d, k)
+            x += 32
+        }
+    }
+}

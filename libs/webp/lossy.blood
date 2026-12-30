@@ -1,0 +1,338 @@
+/// Reading lossy pictures: key frames of VP8 (RFC 6386).
+///
+/// The sections of the RFC do not say how the steps of the Y2 and chroma blocks are scaled and how the filter level is adjusted; they
+/// refer to `dixie.c` and `dixie_loopfilter.c` in section 20 for that. Those two rules (in [[steps_of]] and
+/// [[Header.level]]) follow that code, see docs/webp.md.
+namespace webp
+
+/// Steps of one segment: Y, Y2 and chroma, each for the first coefficient and the others.
+@derive(Copy)
+pub struct Steps { y_dc: i32, y_ac: i32, flat_dc: i32, flat_ac: i32, c_dc: i32, c_ac: i32 }
+
+@overflow(wrap)
+priv fn step(table: [u16; 128], i: i64) -> i32 { table[std.num.clamp(i, 0, 127).to_u64()].to_i32() }
+
+/// The steps for an index; `more` are the differences for Y DC, Y2 DC, Y2 AC, chroma DC and chroma AC.
+@overflow(wrap)
+pub fn steps_of(q: i64, more: [i64; 5]) -> Steps {
+    Steps {
+        y_dc: step(DC_STEPS, q + more[0]), y_ac: step(AC_STEPS, q),
+        flat_dc: step(DC_STEPS, q + more[1]) * 2, flat_ac: std.num.max(step(AC_STEPS, q + more[2]) * 155 / 100, 8),
+        c_dc: std.num.min(step(DC_STEPS, q + more[3]), 132), c_ac: step(AC_STEPS, q + more[4]),
+    }
+}
+
+/// What the frame header says (section 9), as far as it matters for a single picture.
+priv struct Header {
+    segments: bool = false
+    /// Whether macroblocks name their segment.
+    mapped: bool = false
+    absolute: bool = false
+    segment_q: [i64; 4] = [0; 4]
+    segment_level: [i64; 4] = [0; 4]
+    segment_probs: [u8; 3] = [255; 3]
+    simple: bool = false
+    level: i64 = 0
+    sharpness: i64 = 0
+    /// Differences of the filter level: for any picture that needs no other, and for blocks of 4x4.
+    adjusted: bool = false
+    for_key: i64 = 0
+    for_small: i64 = 0
+    steps: [Steps; 4] = [Steps { y_dc: 0, y_ac: 0, flat_dc: 0, flat_ac: 0, c_dc: 0, c_ac: 0 }; 4]
+    probs: [u8; 1056] = START_PROBS
+    /// Whether macroblocks without coefficients are marked, and the probability of the others.
+    skips: bool = false
+    skip_prob: u8 = 0
+}
+
+priv fn Header.read(mut b: Bools, d: [u8]) -> (Header, u64) {
+    let h = Header {}
+    // Colour space and clamping: neither changes what is decoded.
+    let _ = b.literal(d, 2)
+    h.segments = b.flag(d)
+    if h.segments {
+        h.mapped = b.flag(d)
+        if b.flag(d) {
+            h.absolute = b.flag(d)
+            for i in 0..4 { h.segment_q[i] = b.maybe(d, 7) }
+            for i in 0..4 { h.segment_level[i] = b.maybe(d, 6) }
+        }
+        if h.mapped { for i in 0..3 { h.segment_probs[i] = if b.flag(d) { b.literal(d, 8).to_u8() } else { 255 } } }
+    }
+    h.simple = b.flag(d)
+    h.level = b.literal(d, 6).to_i64()
+    h.sharpness = b.literal(d, 3).to_i64()
+    h.adjusted = b.flag(d)
+    if h.adjusted && b.flag(d) {
+        let v: [i64; 8] = [0; 8]
+        for i in 0..8 { v[i] = b.maybe(d, 6) }
+        h.for_key = v[0]
+        h.for_small = v[4]
+    }
+    let parts = b.literal(d, 2)
+    let q = b.literal(d, 7).to_i64()
+    let more: [i64; 5] = [0; 5]
+    for i in 0..5 { more[i] = b.maybe(d, 4) }
+    for i in 0..4 {
+        h.steps[i] = steps_of(if !h.segments { q } else if h.absolute { h.segment_q[i] } else { q + h.segment_q[i] }, more)
+    }
+    // Whether the probabilities are kept for later frames.
+    let _ = b.flag(d)
+    for i in 0..1056u64 { if b.bit(d, UPDATE_PROBS[i]) { h.probs[i] = b.literal(d, 8).to_u8() } }
+    h.skips = b.flag(d)
+    if h.skips { h.skip_prob = b.literal(d, 8).to_u8() }
+    (h, 1 << parts)
+}
+
+/// The filter level of a macroblock.
+@overflow(wrap)
+priv fn Header.level_of(h: Header, segment: u64, small: bool) -> i64 {
+    let v = h.level
+    if h.segments { v = std.num.clamp(if h.absolute { h.segment_level[segment] } else { v + h.segment_level[segment] }, 0, 63) }
+    if h.adjusted {
+        v += h.for_key
+        if small { v += h.for_small }
+        v = std.num.clamp(v, 0, 63)
+    }
+    v
+}
+
+/// How a macroblock is predicted.
+@derive(Copy)
+priv struct Kind { segment: u8, empty: bool, small: bool, luma: u8, chroma: u8, modes: [u8; 16] }
+
+/// What is remembered from the row above and from the left.
+priv struct Around {
+    modes: Vec<u8>, left_modes: [u8; 4],
+    /// Whether blocks had coefficients: four of luma, two of Cb, two of Cr, Y2.
+    full: Vec<u8>, left_full: [u8; 9],
+    /// The last rows of the macroblocks above before the filter: luma, then 16 more bytes, Cb, Cr.
+    y: Vec<u8>, u: Vec<u8>, v: Vec<u8>,
+}
+
+/// Section 11.2.
+priv fn read_mode(mut b: Bools, d: [u8], above: u8, left: u8) -> u8 {
+    let p = above.to_u64() * 90 + left.to_u64() * 9
+    if !b.bit(d, MODE_PROBS[p]) { return 0 }
+    if !b.bit(d, MODE_PROBS[p + 1]) { return 1 }
+    if !b.bit(d, MODE_PROBS[p + 2]) { return 2 }
+    if !b.bit(d, MODE_PROBS[p + 3]) {
+        if !b.bit(d, MODE_PROBS[p + 4]) { return 3 }
+        return if b.bit(d, MODE_PROBS[p + 5]) { 6 } else { 5 }
+    }
+    if !b.bit(d, MODE_PROBS[p + 6]) { return 4 }
+    if !b.bit(d, MODE_PROBS[p + 7]) { return 7 }
+    if b.bit(d, MODE_PROBS[p + 8]) { 9 } else { 8 }
+}
+
+priv fn read_kind(h: Header, mut b: Bools, d: [u8], mut a: Around, mx: u64) -> Kind {
+    let k = Kind { segment: 0, empty: false, small: false, luma: 0, chroma: 0, modes: [0; 16] }
+    if h.mapped {
+        k.segment = if b.bit(d, h.segment_probs[0]) { if b.bit(d, h.segment_probs[2]) { 3 } else { 2 } } else { if b.bit(d, h.segment_probs[1]) { 1 } else { 0 } }
+    }
+    if h.skips { k.empty = b.bit(d, h.skip_prob) }
+    if !b.bit(d, 145) {
+        k.small = true
+        for i in 0..16u64 {
+            let (x, y) = (i & 3, i >> 2)
+            let m = read_mode(mut b, d, a.modes[mx * 4 + x], a.left_modes[y])
+            a.modes[mx * 4 + x] = m
+            a.left_modes[y] = m
+            k.modes[i] = m
+        }
+    } else {
+        k.luma = if b.bit(d, 156) { if b.bit(d, 128) { TM } else { HE } } else { if b.bit(d, 163) { VE } else { DC } }
+        for i in 0..4u64 {
+            a.modes[mx * 4 + i] = k.luma
+            a.left_modes[i] = k.luma
+        }
+    }
+    k.chroma = if !b.bit(d, 142) { DC } else if !b.bit(d, 114) { VE } else if b.bit(d, 183) { TM } else { HE }
+    k
+}
+
+/// The coefficients of a macroblock: sixteen blocks of luma, four of Cb, four of Cr, Y2. `ends` are the places behind the last
+/// coefficient of each block.
+priv struct Coefficients { levels: [i16; 400], ends: [u8; 24] }
+
+/// Reads the coefficients (section 13). Returns whether there is any.
+@overflow(wrap)
+priv fn Coefficients.read(mut c: Coefficients, h: Header, k: Kind, mut b: Bools, d: [u8], mut a: Around, mx: u64) -> bool {
+    let s = h.steps[(k.segment & 3).to_u64()]
+    let above: [u8] = a.full.slice_mut(mx * 9, mx * 9 + 9)
+    let any: u64 = 0
+    let (kind, first) = if k.small { (3u64, 0u64) } else { (0u64, 1u64) }
+    if !k.small {
+        let flat: [i16; 16] = [0; 16]
+        let n = b.block(d, h.probs, 1, (above[8] + a.left_full[8]).to_u64(), 0, s.flat_dc, s.flat_ac, mut flat, 0)
+        let full: u8 = if n > 0 { 1 } else { 0 }
+        above[8] = full
+        a.left_full[8] = full
+        any |= n
+        if n > 0 {
+            let first = walsh_back(flat)
+            for i in 0..16u64 { c.levels[i * 16] = first[i] }
+        }
+    }
+    for i in 0..16u64 {
+        let (x, y) = (i & 3, i >> 2)
+        let n = b.block(d, h.probs, kind, (above[x] + a.left_full[y]).to_u64(), first, s.y_dc, s.y_ac, mut c.levels, i * 16)
+        let full: u8 = if n > first { 1 } else { 0 }
+        above[x] = full
+        a.left_full[y] = full
+        c.ends[i] = (if n > first { n } else { 0 }).to_u8()
+        any |= c.ends[i].to_u64()
+    }
+    for i in 0..8u64 {
+        let (x, y) = (4 + (i >> 2) * 2 + (i & 1), 4 + (i >> 2) * 2 + ((i >> 1) & 1))
+        let n = b.block(d, h.probs, 2, (above[x] + a.left_full[y]).to_u64(), 0, s.c_dc, s.c_ac, mut c.levels, 256 + i * 16)
+        let full: u8 = if n > 0 { 1 } else { 0 }
+        above[x] = full
+        a.left_full[y] = full
+        c.ends[16 + i] = n.to_u8()
+        any |= n
+    }
+    any > 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_block(c: Coefficients, i: u64, mut cell: [u8; 1024], at: u64) {
+    if c.ends[i] > 1 { cosine_back(c.levels, i * 16, mut cell, at) } else if c.levels[i * 16] != 0 { cosine_flat(c.levels[i * 16], mut cell, at) }
+}
+
+/// Puts the rows above into the cell. `left` is already there.
+@overflow(wrap)
+priv fn load_above(mut c: [u8; 1024], a: Around, mx: u64, top: bool, last: bool) {
+    if top {
+        for i in 0..20u64 { c[LUMA - LINE + i] = 127 }
+        for i in 0..8u64 {
+            c[CB - LINE + i] = 127
+            c[CR - LINE + i] = 127
+        }
+        return
+    }
+    std.simd.u8x16.load(a.y, mx * 16).store(mut c, LUMA - LINE)
+    // On the right end of the picture the last sample is repeated.
+    let more = if last { a.y[mx * 16 + 15].to_u32() * 0x01010101 } else { std.bytes.load_u32_le(a.y, mx * 16 + 16) }
+    std.bytes.store_u32_le_slice(mut c, LUMA - LINE + 16, more)
+    std.bytes.store_u64_le_slice(mut c, CB - LINE, std.bytes.load_u64_le(a.u, mx * 8))
+    std.bytes.store_u64_le_slice(mut c, CR - LINE, std.bytes.load_u64_le(a.v, mx * 8))
+}
+
+/// Predicts a macroblock and adds what was read.
+@overflow(wrap)
+priv fn build(mut c: [u8; 1024], k: Kind, v: Coefficients, any: bool, mx: u64, my: u64) {
+    if k.small {
+        // The blocks below on the right end use the same samples of the row above.
+        let more = std.bytes.load_u32_le(c, LUMA - LINE + 16)
+        for i in 1..4u64 { std.bytes.store_u32_le_slice(mut c, LUMA - LINE + 16 + i * 128, more) }
+        for i in 0..16u64 {
+            let at = small_at(i)
+            put_small(mut c, at, predict_small(edges(c, at), k.modes[i]))
+            if any { add_block(v, i, mut c, at) }
+        }
+    } else {
+        predict_square(mut c, LUMA, 16, k.luma, mx > 0, my > 0)
+        if any { for y in 0..4u64 {
+            let i = y * 4
+            if v.ends[i] | v.ends[i + 1] | v.ends[i + 2] | v.ends[i + 3] > 1 {
+                cosine_four(v.levels, [i * 16, i * 16 + 16, i * 16 + 32, i * 16 + 48], mut c, small_at(i), small_at(i) + 8)
+            } else { for x in 0..4u64 { add_block(v, i + x, mut c, small_at(i + x)) } }
+        } }
+    }
+    predict_square(mut c, CB, 8, k.chroma, mx > 0, my > 0)
+    predict_square(mut c, CR, 8, k.chroma, mx > 0, my > 0)
+    if any {
+        for y in 0..2u64 {
+            let i = 16 + y * 2
+            if v.ends[i] | v.ends[i + 1] | v.ends[i + 4] | v.ends[i + 5] > 1 {
+                cosine_four(v.levels, [i * 16, i * 16 + 16, i * 16 + 64, i * 16 + 80], mut c, CB + y * 128, CR + y * 128)
+            } else { for k in 0..4u64 { add_block(v, i + (k >> 1) * 4 + (k & 1), mut c, CB + (k >> 1) * 16 + y * 128 + (k & 1) * 4) } }
+        }
+    }
+}
+
+/// Copies the finished macroblock to the planes, and its last rows to where the next row of macroblocks finds them.
+@overflow(wrap)
+pub fn Planes.put_cell(mut p: Planes, c: [u8; 1024], mx: u64, my: u64) {
+    let ys = p.across * 16
+    let cs = p.across * 8
+    let at = my * 16 * ys + mx * 16
+    for y in 0..16u64 { std.simd.u8x16.load(c, LUMA + y * LINE).store(mut p.y, at + y * ys) }
+    let at = my * 8 * cs + mx * 8
+    for y in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut p.u, at + y * cs, std.bytes.load_u64_le(c, CB + y * LINE))
+        std.bytes.store_u64_le_slice(mut p.v, at + y * cs, std.bytes.load_u64_le(c, CR + y * LINE))
+    }
+}
+
+@overflow(wrap)
+priv fn keep_below(c: [u8; 1024], mut a: Around, mx: u64) {
+    std.simd.u8x16.load(c, LUMA + 15 * LINE).store(mut a.y, mx * 16)
+    std.bytes.store_u64_le_slice(mut a.u, mx * 8, std.bytes.load_u64_le(c, CB + 7 * LINE))
+    std.bytes.store_u64_le_slice(mut a.v, mx * 8, std.bytes.load_u64_le(c, CR + 7 * LINE))
+}
+
+/// Decodes the data of a VP8 chunk. The planes are in whole macroblocks.
+pub fn read_lossy(d: [u8]) -> Planes fails { Bad } {
+    let (w, h) = lossy_size(d)?
+    let first = (std.bytes.load_u24_le(d, 0) >> 5).to_u64()
+    if first > d.len() - 10 { fail Bad { why: "a lossy picture is cut off in its first part" } }
+    let start = 10 + first
+    let modes = Bools.new(10, start)
+    let (head, count) = Header.read(mut modes, d)
+    if modes.over() { fail Bad { why: "a lossy picture is cut off in its header" } }
+    if (count - 1) * 3 > d.len() - start { fail Bad { why: "a lossy picture is cut off before its coefficients" } }
+    let parts: Vec<Bools> = []
+    let at = start + (count - 1) * 3
+    for i in 0..count {
+        let size = if i + 1 < count { std.bytes.load_u24_le(d, start + i * 3).to_u64() } else { d.len() - at }
+        if size > d.len() - at { fail Bad { why: "a lossy picture is cut off in its coefficients" } }
+        parts.push(Bools.new(at, at + size))
+        at += size
+    }
+    let p = Planes.new((w + 15) / 16, (h + 15) / 16)
+    let a = Around {
+        modes: Vec.filled(p.across * 4, 0), left_modes: [0; 4], full: Vec.filled(p.across * 9, 0), left_full: [0; 9],
+        y: Vec.zeroed_u8(p.across * 16 + 16), u: Vec.zeroed_u8(p.across * 8 + 8), v: Vec.zeroed_u8(p.across * 8 + 8),
+    }
+    let trims: Vec<Trim> = Vec.filled(p.across, Trim {})
+    let c = Coefficients { levels: [0; 400], ends: [0; 24] }
+    let cell: [u8; 1024] = [0; 1024]
+    for my in 0..p.down {
+        a.left_modes = [0; 4]
+        a.left_full = [0; 9]
+        left_edge(mut cell, my == 0)
+        let b = parts[my & (count - 1)]
+        for mx in 0..p.across {
+            let k = read_kind(head, mut modes, d, mut a, mx)
+            let any = false
+            if k.empty {
+                // Y2 keeps what was said last if this macroblock has none.
+                for i in 0..8u64 {
+                    a.full[mx * 9 + i] = 0
+                    a.left_full[i] = 0
+                }
+                if !k.small {
+                    a.full[mx * 9 + 8] = 0
+                    a.left_full[8] = 0
+                }
+            } else {
+                any = c.read(head, k, mut b, d, mut a, mx)
+            }
+            if mx > 0 { step_right(mut cell) }
+            load_above(mut cell, a, mx, my == 0, mx + 1 == p.across)
+            build(mut cell, k, c, any, mx, my)
+            if any { c.levels = [0; 400] }
+            p.put_cell(cell, mx, my)
+            keep_below(cell, mut a, mx)
+            trims[mx] = Trim.of(head.level_of(k.segment.to_u64(), k.small), head.sharpness, !k.small && !any)
+        }
+        parts[my & (count - 1)] = b
+        if b.over() || modes.over() { fail Bad { why: "a lossy picture is cut off" } }
+        // Without a level in the header nothing is filtered, whatever the segments say.
+        if head.level > 0 { p.trim_row(my, trims, head.simple) }
+    }
+    p
+}

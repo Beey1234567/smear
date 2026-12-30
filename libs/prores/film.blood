@@ -1,0 +1,278 @@
+/// Many frames on many threads. One thread hands in work and takes finished frames out, in the same order, while others decode or encode:
+///
+///     let none: Option<std.os.Fd> = .None
+///     let crew = prores.Crew.new()
+///     let line = prores.Line.new(threads)
+///     scope {
+///         ... fork { crew.work(none, none) } as often as `threads` says, unless that is 1 ...
+///         for each frame {
+///             line.push(crew, prores.Work.Encode(style), .Own(move samples))
+///             while line.pull(crew, false, none, none) is .Some(d) { ... d.fault, d.bytes, d.size ...; crew.give_back(move d) }
+///         }
+///         while line.pull(crew, true, none, none) is .Some(d) { ... }
+///         crew.stop()
+///     }
+///     crew.close()
+///
+/// In place of `none` a file can be given from which the threads read by themselves ([[Source.At]]), and one to which they write ([[Work.DecodeTo]]).
+/// prores.cli shows it in full. With one thread nobody has to be started: [[Line.pull]] does the work itself. What comes out never depends on the
+/// number of threads, because no frame needs another one.
+namespace prores
+
+/// What is to be done with a frame.
+@derive(Copy)
+pub enum Work {
+    /// A compressed frame becomes samples that lie as the layout says.
+    Decode(Layout)
+    /// The same, but the samples go straight to this byte of the file that all threads write to, and `Done.bytes` stays empty.
+    DecodeTo(Layout, u64)
+    /// Samples become a compressed frame.
+    Encode(Style)
+    /// Progressive planar 8-bit 4:2:0 becomes ProRes 422.
+    Encode420(Style)
+}
+
+/// Where the bytes of a frame are.
+pub enum Source {
+    /// In the file that all threads read: the first byte and how many.
+    At(u64, u64)
+    Own(Vec<u8>)
+}
+
+pub struct Job {
+    priv id: u64
+    priv work: Work
+    priv source: Source
+    /// Memory for the result, used or new.
+    priv out: Vec<u8>
+}
+
+/// A finished frame.
+pub struct Done {
+    pub id: u64
+    /// The first `size` bytes are the result.
+    pub bytes: Vec<u8>
+    pub size: u64
+    /// Why there is none.
+    pub fault: Option<str>
+    priv source: Source
+}
+
+/// Return an owned input buffer to a producer that maintains its own pool.
+pub fn Done.samples(mut d: Done) -> Vec<u8> {
+    let source = std.mem.replace(mut d.source, .At(0, 0))
+    if move source is .Own(v) { return move v }
+    []
+}
+
+/// What the threads share.
+pub struct Crew {
+    priv jobs: std.sync.Channel<Job>
+    priv done: std.sync.Channel<Done>
+    /// Memory to use again.
+    priv spare: std.sync.Mutex<Vec<Vec<u8>>>
+}
+
+/// The memory of one thread.
+pub struct Worker {
+    priv decoder: Option<Decoder> = .None
+    priv encoder: Option<Encoder> = .None
+    /// A frame from the file.
+    priv input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// One row of macroblocks on its way to a file.
+    priv band: Vec<u8> = []
+}
+
+pub struct Line {
+    priv threads: u64
+    /// Used when there are no other threads.
+    priv worker: Worker = Worker {}
+    priv waiting: Vec<Job> = []
+    /// Frames that are done, but wait for one before them.
+    priv ready: Vec<Done> = []
+    priv begun: u64 = 0
+    priv given: u64 = 0
+}
+
+pub fn Crew.new() -> Crew {
+    Crew { jobs: std.sync.Channel.unbounded(), done: std.sync.Channel.unbounded(), spare: std.sync.Mutex.new([]) }
+}
+
+/// Works until [[Crew.stop]]; for a thread of its own. `file` is where [[Source.At]] reads, `target` where [[Work.DecodeTo]] writes.
+pub fn Crew.work(c: Crew, file: Option<std.os.Fd>, target: Option<std.os.Fd>) needs { std.sys.Fs } {
+    let w = Worker {}
+    while (try c.jobs.recv()).ok() is .Some(j) {
+        let _ = c.done.send(w.run(move j, file, target))
+    }
+}
+
+/// Ends all threads that run [[Crew.work]] as soon as they are done with what was handed in.
+pub fn Crew.stop(c: Crew) { c.jobs.close() }
+
+/// Memory of an old frame, or an empty one.
+pub fn Crew.memory(c: Crew) -> Vec<u8> { c.spare.with { mut l => (try l.pop()).ok() } ?? [] }
+
+/// Lets others use the memory of a finished frame again.
+pub fn Crew.give_back(c: Crew, move d: Done) {
+    let Done { bytes, source, .. } = move d
+    c.spare.with { mut l =>
+        if bytes.len() > 0 && l.len() < 32 { l.push(move bytes) }
+        match move source {
+            .Own(v) => if v.len() > 0 && l.len() < 32 { l.push(move v) }
+            .At(_, _) => ()
+        }
+    }
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { jobs, done, spare } = move c
+    jobs.release()
+    done.release()
+    let _ = std.sync.Mutex.into_inner(move spare)
+}
+
+/// `threads` is how many run [[Crew.work]]; with 1 none does.
+pub fn Line.new(threads: u64) -> Line { Line { threads: std.num.clamp(threads, 1, 64) } }
+
+/// Hands in the next frame.
+pub fn Line.push(mut l: Line, c: Crew, work: Work, move source: Source) {
+    let j = Job { id: l.begun, work, source: move source, out: if work is .DecodeTo(_, _) { [] } else { c.memory() } }
+    l.begun += 1
+    if l.threads == 1 { l.waiting.push(move j) } else { let _ = c.jobs.send(move j) }
+}
+
+/// How many frames may be in work or wait, so that memory stays bounded.
+priv fn Line.most(l: Line) -> u64 { if l.threads == 1 { 1 } else { l.threads + 2 } }
+
+/// The next finished frame, in the order in which they were handed in. Waits for it when enough are in work, or when `all` says that no
+/// more come. `file` and `target` are used with one thread only.
+pub fn Line.pull(mut l: Line, c: Crew, all: bool, file: Option<std.os.Fd>, target: Option<std.os.Fd>) -> Option<Done> needs { std.sys.Fs } {
+    if l.threads == 1 {
+        let next = (try l.waiting.pop()).ok()
+        if move next is .Some(j) { return .Some(l.worker.run(move j, file, target)) }
+        return .None
+    }
+    loop {
+        while c.done.try_recv().ok() is .Some(d) { l.ready.push(move d) }
+        let next = l.given
+        if l.ready.find_index({ d => d.id == next }) is .Some(i) {
+            l.given += 1
+            return (try l.ready.swap_remove(i)).ok()
+        }
+        if l.given == l.begun || (!all && l.begun - l.given < l.most()) { return .None }
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { l.ready.push(move d) } else { return .None }
+    }
+}
+
+/// Does one job.
+priv fn Worker.run(mut w: Worker, move j: Job, file: Option<std.os.Fd>, target: Option<std.os.Fd>) -> Done needs { std.sys.Fs } {
+    let Job { id, work, source, out } = move j
+    let r = try w.do(work, source, mut out, file, target)
+    match r {
+        .Ok(size) => Done { id, bytes: move out, size, fault: .None, source: move source }
+        .Err(Bad { why }) => Done { id, bytes: move out, size: 0, fault: .Some(why.clone()), source: move source }
+    }
+}
+
+priv fn Worker.do(mut w: Worker, work: Work, source: Source, mut out: Vec<u8>, file: Option<std.os.Fd>, target: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { Bad } {
+    match source {
+        .Own(_) => ()
+        .At(at, size) => {
+            let .Some(fd) = file else { fail Bad { why: "there is no file to read from" } }
+            w.input.clear()
+            // The caller has checked that the bytes are inside of the file, so this asks for no more memory than that.
+            let got = std.sys.Fs.read_at(fd, at, size, mut w.input) catch { e => fail said(e) }
+            if got != size { fail Bad { why: "the file became shorter while it was read" } }
+        }
+    }
+    let input = std.mem.take(mut w.input)
+    let r = if source is .Own(v) { try w.convert(work, v, mut out, target) } else { try w.convert(work, input, mut out, target) }
+    w.input = move input
+    r?
+}
+
+priv fn Worker.convert(mut w: Worker, work: Work, d: [u8], mut out: Vec<u8>, target: Option<std.os.Fd>) -> u64 needs { std.sys.Fs } fails { Bad } {
+    match work {
+        .Encode(s) | .Encode420(s) => {
+            let e = std.mem.replace(mut w.encoder, .None) ?? Encoder.new()
+            e.out = std.mem.take(mut out)
+            let r = if work is .Encode420(_) {
+                expand420(d, s, mut w.band)?
+                try e.frame(w.band, s)
+            } else { try e.frame(d, s) }
+            out = std.mem.take(mut e.out)
+            let size = e.used
+            w.encoder = .Some(move e)
+            r?
+            size
+        }
+        .Decode(l) => {
+            let f = Frame.read(d)?
+            f.fits(l)?
+            if out.len() != l.size() { out = Vec.zeroed_u8(l.size()) }
+            let x = std.mem.replace(mut w.decoder, .None) ?? Decoder.new()
+            let r = try x.frame(d, f, l, mut out)
+            w.decoder = .Some(move x)
+            if r? is .Some(j) { fail Bad { why: "slice $j is damaged" } }
+            l.size()
+        }
+        .DecodeTo(l, at) => {
+            let f = Frame.read(d)?
+            f.fits(l)?
+            let .Some(fd) = target else { fail Bad { why: "there is no file to write to" } }
+            let x = std.mem.replace(mut w.decoder, .None) ?? Decoder.new()
+            let r = if f.interlace == 0 { try x.frame_to(d, f, l, fd, at, mut w.band) } else { try x.fields_to(d, f, l, fd, at, mut w.band) }
+            w.decoder = .Some(move x)
+            r?
+            0
+        }
+    }
+}
+
+/// Fails when a frame has not the size and kind of the others.
+priv fn Frame.fits(f: Frame, l: Layout) fails { Bad } {
+    if f.width != l.width || f.height != l.height || f.full != l.full || (l.planes == 4 && f.alpha == 0) {
+        fail Bad { why: "the frame is ${f.width}x${f.height}${if f.full { " 4:4:4" } else { " 4:2:2" }}, not like the first one" }
+    }
+}
+
+/// How the raw frames of a video with this first frame look.
+pub fn Frame.shape(f: Frame, bits: u64, clear: bool) -> Layout {
+    Layout { width: f.width, height: f.height, full: f.full, planes: if f.alpha > 0 && clear { 4 } else { 3 }, bits }
+}
+
+/// Decodes a progressive frame to a place in a file, one row of macroblocks after the other, so that the samples never leave the cache before
+/// the system has copied them.
+priv fn Decoder.frame_to(mut w: Decoder, d: [u8], f: Frame, l: Layout, fd: std.os.Fd, at: u64, mut band: Vec<u8>) needs { std.sys.Fs } fails { Bad } {
+    let p = f.layout(d)?[0]
+    let b = Layout { height: 16, ..l }
+    if band.len() != b.size() { band = Vec.zeroed_u8(b.size()) }
+    let t = Target { at: [0; 4], stride: [0; 4] }
+    for k in 0..l.planes {
+        t.at[k] = b.start(k)
+        t.stride[k] = l.across(k) * 2
+    }
+    let from = p.slices
+    for r in 0..p.high {
+        if w.row(d, f, p, r, mut from, l, t, mut band) is .Some(j) { fail Bad { why: "slice ${r * p.across + j} is damaged" } }
+        let rows = std.num.min(l.height - r * 16, 16)
+        for k in 0..l.planes {
+            let n = rows * t.stride[k]
+            put_at(fd, at + l.start(k) + r * 16 * t.stride[k], band.view_of()[t.at[k]..t.at[k] + n])?
+        }
+    }
+}
+
+priv fn Decoder.fields_to(mut w: Decoder, d: [u8], f: Frame, l: Layout, fd: std.os.Fd, at: u64, mut band: Vec<u8>) needs { std.sys.Fs } fails { Bad } {
+    if band.len() != l.size() { band = Vec.zeroed_u8(l.size()) }
+    if w.frame(d, f, l, mut band)? is .Some(j) { fail Bad { why: "slice $j is damaged" } }
+    put_at(fd, at, band)?
+}
+
+priv fn put_at(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { Bad } {
+    mp4.write_whole(fd, at, d) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+}

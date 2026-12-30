@@ -1,0 +1,250 @@
+/// How the bits of a frame are shared between the bands (RFC 6716, section 4.3.3).
+///
+/// Decoder and encoder must come to the same result to the last bit, so this follows the source listing (rate.c; copyright
+/// notice in tables.blood). The two differ only in who decides the flags; they are asked for in between:
+/// [[Share.asks]], then [[Share.skip]] unless the flag says that the band stays, and at the end [[Share.finish]].
+///
+/// The functions run without overflow checks: a frame has at most 81600 eighths of a bit, tables have 8 bits, a band 176 lines,
+/// and all products of these stay below 2^31.
+namespace opus
+
+const BANDS: u64 = 21
+/// More than this many bits for the fine energy of a band are of no use.
+const MOST_FINE: i32 = 8
+
+@inline(always)
+@overflow(wrap)
+fn width(i: u64) -> i32 { (BAND_EDGES[i + 1] - BAND_EDGES[i]).to_i32() }
+
+/// The most eighths of a bit that a band can use.
+@overflow(wrap)
+fn read_caps(log: u64, channels: u64, mut cap: [i32; 21]) {
+    for i in 0..BANDS { cap[i] = ((CACHE_CAPS[BANDS * (2 * log + channels - 1) + i].to_i32() + 64) * channels.to_i32() * (width(i) << log.to_i32())) >> 2 }
+}
+
+struct Share {
+    start: u64
+    end: u64
+    c: i32
+    log: i32
+    /// The lowest band that must not be skipped.
+    floor: u64 = 0
+    total: i32
+    sum: i32 = 0
+    stop_cost: i32 = 0
+    /// Bits set aside for the band where intensity stereo starts, and for the flag of dual stereo.
+    pub intensity_cost: i32 = 0
+    pub dual_cost: i32 = 0
+    /// Bands that are coded.
+    pub coded: u64 = 0
+    asked: i32 = 0
+    /// Eighths of a bit for the shape of each band, and bits for its fine energy.
+    pub bits: [i32; 21] = [0; 21]
+    pub fine: [i32; 21] = [0; 21]
+    /// Bands that get a bit that is left over only after the others.
+    pub later: [bool; 21] = [false; 21]
+    least: [i32; 21] = [0; 21]
+    pub balance: i32 = 0
+}
+
+/// The first division, up to the flags. `boost` are the extra bits of each band, `total` all that are left.
+@overflow(wrap)
+fn Share.new(start: u64, end: u64, boost: [i32; 21], cap: [i32; 21], trim: i32, total: i32, channels: u64, log: u64) -> Share {
+    let c = channels.to_i32()
+    let l = log.to_i32()
+    let s = Share { start, end, c, log: l, total: std.num.max(total, 0), floor: start }
+    s.stop_cost = if s.total >= 8 { 8 } else { 0 }
+    s.total -= s.stop_cost
+    if channels == 2 {
+        s.intensity_cost = LOG2_FRAC[end - start]
+        if s.intensity_cost > s.total {
+            s.intensity_cost = 0
+        } else {
+            s.total -= s.intensity_cost
+            s.dual_cost = if s.total >= 8 { 8 } else { 0 }
+            s.total -= s.dual_cost
+        }
+    }
+    let tilt: [i32; 21] = [0; 21]
+    for j in start..end {
+        let n = width(j)
+        s.least[j] = std.num.max(8 * c, (3 * ((n << l) << 3)) >> 4)
+        tilt[j] = (c * n * (trim - 5 - l) * (end - j - 1).to_i32() * (1i32 << (l + 3))) >> 6
+        if n << l == 1 { tilt[j] -= 8 * c }
+    }
+    let lo: u64 = 1
+    let hi: u64 = 10
+    while lo <= hi {
+        let mid = (lo + hi) >> 1
+        let sum: i32 = 0
+        let done = false
+        let j = end
+        while j > start {
+            j -= 1
+            let x = ((c * width(j) * ALLOCATION[mid * BANDS + j]) << l) >> 2
+            if x > 0 { x = std.num.max(0, x + tilt[j]) }
+            x += boost[j]
+            if x >= s.least[j] || done {
+                done = true
+                sum += std.num.min(x, cap[j])
+            } else if x >= 8 * c {
+                sum += 8 * c
+            }
+        }
+        if sum > s.total { hi = mid - 1 } else { lo = mid + 1 }
+    }
+    hi = lo
+    lo -= 1
+    let low: [i32; 21] = [0; 21]
+    let more: [i32; 21] = [0; 21]
+    for j in start..end {
+        let a = ((c * width(j) * ALLOCATION[lo * BANDS + j]) << l) >> 2
+        let b = if hi >= 11 { cap[j] } else { ((c * width(j) * ALLOCATION[hi * BANDS + j]) << l) >> 2 }
+        if a > 0 { a = std.num.max(0, a + tilt[j]) }
+        if b > 0 { b = std.num.max(0, b + tilt[j]) }
+        if lo > 0 { a += boost[j] }
+        b += boost[j]
+        if boost[j] > 0 { s.floor = j }
+        low[j] = a
+        more[j] = std.num.max(0, b - a)
+    }
+    // Between the two, in steps of 1/64.
+    let from: i32 = 0
+    let to: i32 = 64
+    for _ in 0..6 {
+        let mid = (from + to) >> 1
+        let sum: i32 = 0
+        let done = false
+        let j = end
+        while j > start {
+            j -= 1
+            let x = low[j] + ((mid * more[j]) >> 6)
+            if x >= s.least[j] || done {
+                done = true
+                sum += std.num.min(x, cap[j])
+            } else if x >= 8 * c {
+                sum += 8 * c
+            }
+        }
+        if sum > s.total { to = mid } else { from = mid }
+    }
+    let done = false
+    let j = end
+    while j > start {
+        j -= 1
+        let x = low[j] + ((from * more[j]) >> 6)
+        if x < s.least[j] && !done { x = if x >= 8 * c { 8 * c } else { 0 } } else { done = true }
+        s.bits[j] = std.num.min(x, cap[j])
+        s.sum += s.bits[j]
+    }
+    s.coded = end
+    s
+}
+
+/// Drops bands from the top that get too little, until one needs a flag: true then. False when no more flags come.
+@overflow(wrap)
+fn Share.asks(mut s: Share) -> bool {
+    loop {
+        let j = s.coded - 1
+        if j <= s.floor {
+            s.total += s.stop_cost
+            return false
+        }
+        let from = BAND_EDGES[s.start].to_i32()
+        let span = BAND_EDGES[s.coded].to_i32() - from
+        let left = s.total - s.sum
+        let each = left / span
+        left -= span * each
+        let rest = std.num.max(left - (BAND_EDGES[j].to_i32() - from), 0)
+        s.asked = s.bits[j] + each * width(j) + rest
+        if s.asked >= std.num.max(s.least[j], 8 * s.c + 8) { return true }
+        s.drop()
+    }
+}
+
+/// The highest band is not coded.
+@overflow(wrap)
+fn Share.skip(mut s: Share) {
+    s.sum += 8
+    s.asked -= 8
+    s.drop()
+}
+
+@overflow(wrap)
+priv fn Share.drop(mut s: Share) {
+    let j = s.coded - 1
+    s.sum -= s.bits[j] + s.intensity_cost
+    if s.intensity_cost > 0 { s.intensity_cost = LOG2_FRAC[j - s.start] }
+    s.sum += s.intensity_cost
+    if s.asked >= 8 * s.c {
+        s.sum += 8 * s.c
+        s.bits[j] = 8 * s.c
+    } else {
+        s.bits[j] = 0
+    }
+    s.coded -= 1
+}
+
+/// Shares what is left, and splits the bits of each band between shape and fine energy. `intensity` is the first band with
+/// intensity stereo.
+@overflow(wrap)
+fn Share.finish(mut s: Share, cap: [i32; 21], intensity: u64, dual: bool) {
+    let start = s.start
+    let coded = s.coded
+    let left = s.total - s.sum
+    let span = (BAND_EDGES[coded] - BAND_EDGES[start]).to_i32()
+    let each = left / span
+    left -= span * each
+    for j in start..coded { s.bits[j] += each * width(j) }
+    for j in start..coded {
+        let x = std.num.min(left, width(j))
+        s.bits[j] += x
+        left -= x
+    }
+    let c = s.c
+    let stereo: i32 = c - 1
+    let balance: i32 = 0
+    for j in start..coded {
+        let n = width(j) << s.log
+        s.bits[j] += balance
+        let over: i32 = 0
+        if n > 1 {
+            over = std.num.max(s.bits[j] - cap[j], 0)
+            s.bits[j] -= over
+            let den = c * n + (if c == 2 && n > 2 && !dual && j < intensity { 1 } else { 0 })
+            let logs = den * (BAND_LOG[j] + 8 * s.log)
+            let offset = (logs >> 1) - den * 21
+            if n == 2 { offset += (den << 3) >> 2 }
+            if s.bits[j] + offset < den * 16 {
+                offset += logs >> 2
+            } else if s.bits[j] + offset < den * 24 {
+                offset += logs >> 3
+            }
+            let f = std.num.max(0, (s.bits[j] + offset + (den << 2)) / (den << 3))
+            if c * f > s.bits[j] >> 3 { f = (s.bits[j] >> stereo) >> 3 }
+            f = std.num.min(f, MOST_FINE)
+            s.later[j] = f * (den << 3) >= s.bits[j] + offset
+            s.fine[j] = f
+            s.bits[j] -= (c * f) << 3
+        } else {
+            over = std.num.max(0, s.bits[j] - 8 * c)
+            s.bits[j] -= over
+            s.fine[j] = 0
+            s.later[j] = true
+        }
+        if over > 0 {
+            let extra = std.num.min(over >> (stereo + 3), MOST_FINE - s.fine[j])
+            s.fine[j] += extra
+            let used = (extra * c) << 3
+            s.later[j] = used >= over - balance
+            over -= used
+        }
+        balance = over
+    }
+    s.balance = balance
+    for j in coded..s.end {
+        s.fine[j] = (s.bits[j] >> stereo) >> 3
+        s.bits[j] = 0
+        s.later[j] = s.fine[j] < 1
+    }
+}

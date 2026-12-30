@@ -1,0 +1,500 @@
+/// Scaling one row across.
+///
+/// The row is first laid out in `line`, with its ends repeated as far as the filter reaches. Then there are three ways,
+/// and all give the same sums:
+///
+/// - Streams, if the ratio is simple, such as 2:1, 3:1 or 3:2. The line is dealt out like cards to as many streams as
+///   input pixels go into one round of the pattern. Then a whole vector of outputs has the same weights.
+/// - Picks, if sixteen bytes always hold what eight outputs need for one tap: a table picks them.
+/// - Sums for the rest: one output at a time, as a sum of products over neighbours.
+///
+/// Values are 16 bits, little endian, in byte buffers. A sample becomes (x - middle) shifted to the full range, -32768
+/// to 32767; for bytes the shift is a part of the dealing and picking. A weight is 32768 for 1.0.
+/// Products lose 16 bits, so a scaled row has half the scale: at most 32768 * 1.7 / 2 = 27853 (see SPREAD in
+/// weights.blood), which also bounds every
+/// partial sum. So the functions that wrap cannot overflow.
+namespace scale
+
+@derive(Copy)
+priv enum Way { Streams, Picks, Sums }
+
+/// Everything for scaling rows of one plane across, made once and only read afterwards. `gap` is the number of samples
+/// per pixel, `size` the number of bytes per sample, `bits` the depth of a sample.
+pub struct Across {
+    axis: Axis
+    gap: u64
+    size: u64
+    bits: u64
+    /// Sums with 32 bits instead of `high`.
+    exact: bool
+    way: Way
+    /// Pixels before the picture in `line`, and samples of `line`.
+    pad: u64
+    long: u64
+    /// Streams that the line is dealt to, bytes from one to the next, and the tables for it.
+    deal: u64
+    apart: u64
+    parts: u64
+    dealing: Vec<u8>
+    /// For streams: where the taps of every output of a round begin. For picks: where the two halves of every group of
+    /// sixteen begin, and the table and weights of every group.
+    places: Vec<u64>
+    picks: Vec<u8>
+    shares: Vec<i16>
+    /// What has to be added to every output, because products are rounded down.
+    losses: Vec<i16>
+    /// Streams that a scaled row consists of, bytes from one to the next, and the tables that weave their samples together.
+    weave: u64
+    broad: u64
+    weaving: Vec<u8>
+}
+
+/// Memory for one row.
+pub struct Strip { line: Vec<u8>, streams: Vec<u8> }
+
+priv fn round_up(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+/// Streams and tables beyond this many are not worth it.
+priv const MOST_DEAL: u64 = 16
+
+/// With more taps than this, or samples of more than 8 bits, everything is added up with 32 bits. `high` drops up to one
+/// unit per tap. The average is put back, but it is too much where the values are 0, as in grey areas: half a unit per
+/// tap, together 40 / 2 / 128 across and 40 / 2 / 64 down in steps of the output, so 0.47 at most. Even areas stay even.
+pub const MOST_QUICK: u64 = 40
+
+/// Bytes past the end of every buffer that vectors may touch.
+priv const SPARE: u64 = 64
+
+/// Tables that pick every `n`th sample out of 8 * n, for each of n streams. Sixteen bits come out: a byte goes to the upper half.
+priv fn dealing_table(n: u64, size: u64) -> Vec<u8> {
+    let parts = round_up(8 * n * size, 16) / 16
+    let t: Vec<u8> = Vec.filled(n * parts * 32, 255)
+    for m in 0..n {
+        for i in 0..8 {
+            for b in 0..size {
+                let from = (i * n + m) * size + b
+                let to = (m * parts + from / 16) * 32 + i * 2 + (2 - size) + b
+                t[to] = (from % 16).to_u8()
+                t[to + 16] = (from % 16).to_u8()
+            }
+        }
+    }
+    move t
+}
+
+/// Tables that put samples of n streams in turn: sixteen bytes of each make n times sixteen.
+priv fn weaving_table(n: u64, size: u64) -> Vec<u8> {
+    let t: Vec<u8> = Vec.filled(n * n * 16, 255)
+    let lane = 16 / size
+    for i in 0..lane * n {
+        for b in 0..size { t[(i / lane * n + i % n) * 16 + i % lane * size + b] = (i / n * size + b).to_u8() }
+    }
+    move t
+}
+
+pub fn Across.new(move axis: Axis, gap: u64, bits: u64) -> Across fails { Bad } {
+    if gap == 0 || gap > 4 || bits < 8 || bits > 16 { fail Bad { why: "samples of $bits bits, $gap per pixel, are not supported" } }
+    let size = if bits > 8 { 2u64 } else { 1u64 }
+    let exact = bits > 8 || axis.taps > MOST_QUICK
+    let a = Across { axis: move axis, gap, size, bits, exact, way: .Sums, pad: 0, long: 0, deal: gap, apart: 0, parts: 0, dealing: [], places: [], picks: [], shares: [], losses: [], weave: gap, broad: 0, weaving: [] }
+    let n = a.axis.taps
+    a.losses = if a.exact { Vec.filled(a.axis.to, 0) } else { a.axis.losses(16 - bits) }
+    // Whole vectors are read from it.
+    while a.losses.len() % 16 != 0 { a.losses.push(0) }
+    let simple = a.axis.every * gap <= 6 && a.axis.every <= 2 && a.axis.skip * gap <= MOST_DEAL
+    a.pad = a.axis.before
+    if simple {
+        a.way = .Streams
+        a.deal = a.axis.skip * gap
+        a.weave = a.axis.every * gap
+        // So that every round begins with stream 0.
+        a.pad = round_up(a.axis.before, a.axis.skip)
+    } else if a.plan_picks() {
+        a.way = .Picks
+        if gap == 1 { a.deal = 0 }
+    }
+    a.long = (a.pad + a.axis.from + a.axis.after) * gap
+    if a.deal > 0 {
+        a.parts = round_up(8 * a.deal * size, 16) / 16
+        a.dealing = dealing_table(a.deal, size)
+        a.apart = round_up(a.long / a.deal * 2, 32) + SPARE
+    }
+    a.broad = round_up(round_up(a.axis.to * gap, a.weave) / a.weave * 2, 32) + SPARE
+    if a.weave > 2 { a.weaving = weaving_table(a.weave, size) }
+    if a.way is .Streams {
+        for f in 0..a.axis.every {
+            for g in 0..gap {
+                for k in 0..n {
+                    // Pictures with fewer outputs than a round has leave the rest of the round out.
+                    let at = if f < a.axis.to { (a.axis.start[f] + (a.pad + k).to_i64()).to_u64() } else { 0 }
+                    a.places.push((at % a.axis.skip * gap + g) * a.apart + at / a.axis.skip * 2)
+                }
+            }
+        }
+    }
+    move a
+}
+
+/// Makes the tables for picking, if sixteen bytes are always enough. With several samples per pixel the picks are made
+/// from streams of one kind of sample, which have 16 bits.
+priv fn Across.plan_picks(mut a: Across) -> bool {
+    let x = a.axis
+    let n = x.taps
+    let size = if a.gap > 1 { 2u64 } else { a.size }
+    let j: u64 = 0
+    while j < x.to {
+        let end = std.num.min(j + 7, x.to - 1)
+        if ((x.start[end] - x.start[j]).to_u64() + 1) * size > 16 { return false }
+        j += 8
+    }
+    let groups = round_up(x.to, 16) / 16
+    a.picks = Vec.filled(groups * 32, 255)
+    a.shares = Vec.filled(groups * n * 16, 0)
+    a.places = Vec.filled(groups * 2, 0)
+    for j in 0..x.to {
+        let half = j / 8
+        let first = x.start[half * 8]
+        a.places[half] = (first + a.pad.to_i64()).to_u64() * size
+        let from = (x.start[j] - first).to_u64() * size
+        for b in 0..size { a.picks[j * 2 + (2 - size) + b] = (from + b).to_u8() }
+        for k in 0..n { a.shares[(j / 16 * n + k) * 16 + j % 16] = x.weight[j * n + k] }
+    }
+    true
+}
+
+pub fn Across.strip(a: Across) -> Strip {
+    Strip {
+        line: Vec.filled(a.long * a.size + SPARE, 0),
+        streams: Vec.filled(a.deal * a.apart + SPARE, 0),
+    }
+}
+
+/// The memory that strip() takes, in bytes.
+pub fn Across.strip_bytes(a: Across) -> u64 { a.long * a.size + a.deal * a.apart + 2 * SPARE }
+
+/// Bytes that a scaled row takes: `weave` streams, `broad` bytes apart.
+pub fn Across.row_bytes(a: Across) -> u64 { a.weave * a.broad }
+
+/// Samples in each stream of a scaled row, as whole vectors.
+pub fn Across.each(a: Across) -> u64 { round_up(round_up(a.axis.to * a.gap, a.weave) / a.weave, 32) }
+
+/// Puts a row of samples into `line`, with its ends repeated. Bytes that are dealt out are read from the row itself, so
+/// that only what is near the ends is needed here.
+@inline(never)
+@overflow(wrap)
+priv fn Across.lay(a: Across, src: [u8], mut line: [u8]) {
+    let n = a.axis.from * a.gap * a.size
+    let at = a.pad * a.gap * a.size
+    let x: u64 = 0
+    if a.size == 1 {
+        let whole = a.deal == 0
+        // The longest block that deal_out reads at once.
+        let near = std.num.max(8 * a.deal + a.parts * 16, 128)
+        // For the picks the middle is taken off here.
+        let flip: u8 = if whole { 128 } else { 0 }
+        let top = std.simd.u8x32.splat(flip)
+        while x + 32 <= n {
+            if !whole && x >= near && x + near + 32 <= n {
+                x = (n - near) / 32 * 32
+                continue
+            }
+            (std.simd.u8x32.load(src, x) ^ top).store(mut line, at + x)
+            x += 32
+        }
+        while x < n {
+            line[at + x] = src[x] ^ flip
+            x += 1
+        }
+    } else {
+        // Values above the depth are damaged input; they count as the highest value.
+        let most = ((1u32 << a.bits.to_u32()) - 1).to_u16()
+        let up = (16 - a.bits).to_u16()
+        while x + 32 <= n {
+            let v = std.simd.u16x16.load(src, x)
+            let low = std.simd.u16x16.select(v > std.simd.u16x16.splat(most), std.simd.u16x16.splat(most), v)
+            ((low << std.simd.u16x16.splat(up)) ^ std.simd.u16x16.splat(32768)).store(mut line, at + x)
+            x += 32
+        }
+        while x < n {
+            let v = std.num.min(src[x].to_u16() | (src[x + 1].to_u16() << 8), most)
+            let y = (v << up) ^ 32768
+            line[at + x] = y.to_u8()
+            line[at + x + 1] = (y >> 8).to_u8()
+            x += 2
+        }
+    }
+    let pixel = a.gap * a.size
+    for i in 0..at { line[at - 1 - i] = line[at - 1 - i + pixel] }
+    for i in at + n..a.long * a.size { line[i] = line[i - pixel] }
+}
+
+/// Deals the samples of a row out to the streams: from `src` itself, and near its ends from `line`.
+@inline(never)
+@overflow(wrap)
+priv fn Across.deal_out(a: Across, src: [u8], line: [u8], mut streams: [u8]) {
+    if a.deal == 2 && a.size == 1 {
+        let bytes = a.long
+        let at = a.pad * a.gap
+        let x: u64 = 0
+        // Two bytes are one value; one of them has to go up, the other is there already. Turning the top bit takes 128 off.
+        let (upper, top) = (values(-256), values(-32768))
+        while x + 128 <= bytes {
+            let r: [u8] = if x >= at && x + 128 <= at + src.len { src[x - at..x - at + 128] } else { line[x..x + 128] }
+            for i in 0..4 {
+                let v = std.simd.i16x16.load(r, i * 32)
+                ((v << values(8)) ^ top).store(mut streams, x + i * 32)
+                ((v & upper) ^ top).store(mut streams, a.apart + x + i * 32)
+            }
+            x += 128
+        }
+        while x < bytes {
+            let v = std.simd.i16x16.load(line, x)
+            ((v << values(8)) ^ top).store(mut streams, x)
+            ((v & upper) ^ top).store(mut streams, a.apart + x)
+            x += 32
+        }
+        return
+    }
+    // The usual numbers as constants, so that the compiler unrolls the loops.
+    match (a.parts, a.deal, a.size) {
+        (1, 1, 1) => a.deal_blocks(1, 1, 1, src, line, mut streams)
+        (2, 3, 1) => a.deal_blocks(2, 3, 1, src, line, mut streams)
+        (2, 4, 1) => a.deal_blocks(2, 4, 1, src, line, mut streams)
+        (3, 6, 1) => a.deal_blocks(3, 6, 1, src, line, mut streams)
+        (1, 1, 2) => a.deal_blocks(1, 1, 2, src, line, mut streams)
+        (2, 2, 2) => a.deal_blocks(2, 2, 2, src, line, mut streams)
+        (3, 3, 2) => a.deal_blocks(3, 3, 2, src, line, mut streams)
+        _ => a.deal_blocks(std.num.min(a.parts, 16), a.deal, a.size, src, line, mut streams)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Across.deal_blocks(a: Across, parts: u64, deal: u64, size: u64, src: [u8], line: [u8], mut streams: [u8]) {
+    let bytes = a.long * size
+    let half = 8 * deal * size
+    // At most 8 * 16 * 2 + 16 * 16 = 512 bytes.
+    let need = half + parts * 16
+    let at = a.pad * a.gap * size
+    let top = std.simd.u8x32.splat(0)
+    if size == 1 { top = std.simd.u8x32.from_array([0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128, 0, 128]) }
+    let block: [simd<u8, 32>; 16] = [std.simd.u8x32.splat(0); 16]
+    let table: [simd<u8, 32>; 16] = [std.simd.u8x32.splat(0); 16]
+    // Small tables are read once; of the constants above only (3, 6) does not fit.
+    let few = deal * parts <= 16
+    if few { for i in 0..deal * parts { table[i & 15] = std.simd.u8x32.load(a.dealing, i * 32) } }
+    let last: [u8; 512] = [0; 512]
+    let x: u64 = 0
+    let out: u64 = 0
+    while x < bytes {
+        let r: [u8] = if size == 1 && x >= at && x + need <= at + src.len { src[x - at..x - at + need] } else if x + need <= line.len { line[x..x + need] } else {
+            // The last block can be shorter than the picking reads.
+            for i in 0..std.num.min(bytes - x, 512) { last[i] = line[x + i] }
+            last[0..need]
+        }
+        for p in 0..parts { block[p & 15] = load_two(r, p * 16, half + p * 16) }
+        for m in 0..deal {
+            let v = top
+            for p in 0..parts {
+                let i = m * parts + p
+                let t = if few { table[i & 15] } else { std.simd.u8x32.load(a.dealing, i * 32) }
+                v = v ^ block[p & 15].swizzle(t)
+            }
+            v.store(mut streams, m * a.apart + out)
+        }
+        x += 2 * half
+        out += 32
+    }
+}
+
+/// Adds rows of values, each times its weight: `n` values from out[at] on, rounded up to whole vectors.
+@inline(always)
+@overflow(wrap)
+priv fn add_up(weights: [i16], places: [u64], loss: i16, rows: [u8], n: u64, mut out: [u8], at: u64) {
+    let first = values(loss)
+    let taps = std.num.min(weights.len, places.len)
+    let x: u64 = 0
+    while x + 256 <= n * 2 {
+        let s: [simd<i16, 16>; 8] = [first; 8]
+        for k in 0..taps {
+            let c = values(weights[k])
+            let r = rows[places[k] + x..places[k] + x + 256]
+            for i in 0..8 { s[i] = s[i] + high(std.simd.i16x16.load(r, i * 32), c) }
+        }
+        for i in 0..8 { s[i].store(mut out, at + x + i * 32) }
+        x += 256
+    }
+    while x < n * 2 {
+        let s = first
+        for k in 0..taps { s = s + high(std.simd.i16x16.load(rows, places[k] + x), values(weights[k])) }
+        s.store(mut out, at + x)
+        x += 32
+    }
+}
+
+/// The same with sums of 32 bits. They stay below 32768 * 32768 * 1.7, which is 0.85 of the largest number.
+@inline(always)
+@overflow(wrap)
+priv fn add_up_exact(weights: [i16], places: [u64], rows: [u8], n: u64, mut out: [u8], at: u64) {
+    let taps = std.num.min(weights.len, places.len)
+    let (half, down) = (std.simd.i32x8.splat(32768), std.simd.i32x8.splat(16))
+    let x: u64 = 0
+    while x < n * 2 {
+        let (s, t) = (half, half)
+        let k: u64 = 0
+        while k + 1 < taps {
+            let (a, b) = (std.simd.i16x16.load(rows, places[k] + x), std.simd.i16x16.load(rows, places[k + 1] + x))
+            let c = zip_low(values(weights[k]), values(weights[k + 1]))
+            s = s + std.simd.i16x16.madd(zip_low(a, b), c)
+            t = t + std.simd.i16x16.madd(zip_high(a, b), c)
+            k += 2
+        }
+        if k < taps {
+            let (a, c) = (std.simd.i16x16.load(rows, places[k] + x), values(weights[k]))
+            s = s + std.simd.i16x16.madd(zip_low(a, values(0)), c)
+            t = t + std.simd.i16x16.madd(zip_high(a, values(0)), c)
+        }
+        narrow(s >> down, t >> down).store(mut out, at + x)
+        x += 32
+    }
+}
+
+@inline(never)
+priv fn Across.by_streams(a: Across, streams: [u8], mut out: [u8], at: u64) {
+    let n = a.axis.taps
+    let each = round_up(a.axis.to, a.axis.every) / a.axis.every
+    for i in 0..a.weave {
+        let f = i / a.gap
+        if f >= a.axis.to { continue }
+        if a.exact { add_up_exact(a.axis.weight.view_of()[f * n..f * n + n], a.places.view_of()[i * n..i * n + n], streams, each, mut out, at + i * a.broad) } else { add_up(a.axis.weight.view_of()[f * n..f * n + n], a.places.view_of()[i * n..i * n + n], a.losses[f], streams, each, mut out, at + i * a.broad) }
+    }
+}
+
+@inline(never)
+priv fn Across.by_picks(a: Across, from: [u8], step: u64, mut out: [u8], at: u64) {
+    let n = a.axis.taps
+    if a.exact { return a.picks_exact(from, step, mut out, at) }
+    // The usual numbers as constants, so that the compiler unrolls the loops.
+    match (n, step) {
+        (2, 1) => a.picks_quick(2, 1, from, mut out, at)
+        (4, 1) => a.picks_quick(4, 1, from, mut out, at)
+        (6, 1) => a.picks_quick(6, 1, from, mut out, at)
+        _ => a.picks_quick(n, step, from, mut out, at)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Across.picks_quick(a: Across, n: u64, step: u64, from: [u8], mut out: [u8], at: u64) {
+    let (shares, losses, picks): ([i16], [i16], [u8]) = (a.shares, a.losses, a.picks)
+    let places: [u64] = a.places
+    let long = (n - 1) * step + 16
+    for i in 0..places.len / 2 {
+        let pick = std.simd.u8x32.load(picks, i * 32)
+        let low = from[places[i * 2]..places[i * 2] + long]
+        let up = from[places[i * 2 + 1]..places[i * 2 + 1] + long]
+        let w = shares[i * n * 16..i * n * 16 + n * 16]
+        let s = std.simd.i16x16.load_slice(losses, i * 16)
+        for k in 0..n { s = s + high(as_values(join(std.simd.u8x16.load(low, k * step), std.simd.u8x16.load(up, k * step)).swizzle(pick)), std.simd.i16x16.load_slice(w, k * 16)) }
+        s.store(mut out, at + i * 32)
+    }
+}
+
+@overflow(wrap)
+priv fn Across.picks_exact(a: Across, from: [u8], step: u64, mut out: [u8], at: u64) {
+    let n = a.axis.taps
+    let (half, down) = (std.simd.i32x8.splat(32768), std.simd.i32x8.splat(16))
+    let (shares, picks, places): ([i16], [u8], [u64]) = (a.shares, a.picks, a.places)
+    for i in 0..places.len / 2 {
+        let pick = std.simd.u8x32.load(picks, i * 32)
+        let (low, up) = (places[i * 2], places[i * 2 + 1])
+        let w = shares[i * n * 16..(i + 1) * n * 16]
+        let (s, t) = (half, half)
+        let k: u64 = 0
+        while k < n {
+            let v = as_values(load_two(from, low + k * step, up + k * step).swizzle(pick))
+            let c = std.simd.i16x16.load_slice(w, k * 16)
+            let more = k + 1 < n
+            let v2 = if more { as_values(load_two(from, low + (k + 1) * step, up + (k + 1) * step).swizzle(pick)) } else { values(0) }
+            let c2 = if more { std.simd.i16x16.load_slice(w, (k + 1) * 16) } else { values(0) }
+            s = s + std.simd.i16x16.madd(zip_low(v, v2), zip_low(c, c2))
+            t = t + std.simd.i16x16.madd(zip_high(v, v2), zip_high(c, c2))
+            k += 2
+        }
+        narrow(s >> down, t >> down).store(mut out, at + i * 32)
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Across.by_sums(a: Across, stream: [u8], mut out: [u8], at: u64) {
+    let n = a.axis.taps
+    let weights: [i16] = a.axis.weight
+    for j in 0..a.axis.to {
+        let from = (a.axis.start[j] + a.pad.to_i64()).to_u64() * 2
+        let w = weights[j * n..j * n + n]
+        let s = std.simd.i32x8.splat(0)
+        let k: u64 = 0
+        while k + 16 <= n {
+            s = s + std.simd.i16x16.madd(std.simd.i16x16.load(stream, from + k * 2), std.simd.i16x16.load_slice(w, k))
+            k += 16
+        }
+        let sum = s.reduce_add()
+        while k < n {
+            let v = (stream[from + k * 2].to_u16() | (stream[from + k * 2 + 1].to_u16() << 8)).to_i16()
+            sum = sum + v.to_i32() * w[k].to_i32()
+            k += 1
+        }
+        let r = (sum + 32768) >> 16
+        out[at + j * 2] = r.to_u8()
+        out[at + j * 2 + 1] = (r >> 8).to_u8()
+    }
+}
+
+/// Weaves streams of finished samples together to a row. They are `apart` bytes from one another in `flat`.
+@inline(never)
+@overflow(wrap)
+pub fn Across.weave_in(a: Across, flat: [u8], apart: u64, mut out: [u8]) {
+    let n = a.weave
+    let x: u64 = 0
+    if n == 2 {
+        while x + 64 <= out.len {
+            let (p, q) = if a.size == 1 { zip_bytes(std.simd.u8x32.load(flat, x / 2), std.simd.u8x32.load(flat, apart + x / 2)) } else { zip_pairs(std.simd.u8x32.load(flat, x / 2), std.simd.u8x32.load(flat, apart + x / 2)) }
+            p.store(mut out, x)
+            q.store(mut out, x + 32)
+            x += 64
+        }
+        while x < out.len {
+            let i = x / a.size
+            out[x] = flat[i % 2 * apart + i / 2 * a.size + x % a.size]
+            x += 1
+        }
+        return
+    }
+    let table: [u8] = a.weaving
+    let from: u64 = 0
+    while x < out.len {
+        for h in 0..n {
+            let v = std.simd.u8x16.splat(0)
+            for m in 0..n { v = v | std.simd.u8x16.load(flat, m * apart + from).swizzle(std.simd.u8x16.load(table, (h * n + m) * 16)) }
+            if x + 16 <= out.len { v.store(mut out, x) } else if x < out.len {
+                let last = v.to_array()
+                for i in 0..out.len - x { out[x + i] = last[i & 15] }
+            }
+            x += 16
+        }
+        from += 16
+    }
+}
+
+/// Scales one row: `src` holds exactly its samples, the streams go to `out` from `at` on. `out` needs row_bytes() there.
+pub fn Across.row(a: Across, src: [u8], mut s: Strip, mut out: [u8], at: u64) {
+    a.lay(src, mut s.line)
+    if a.deal > 0 { a.deal_out(src, s.line, mut s.streams) }
+    if a.way is .Streams { return a.by_streams(s.streams, mut out, at) }
+    if a.deal == 0 { return a.by_picks(s.line, a.size, mut out, at) }
+    for g in 0..a.gap {
+        let one = s.streams.view_of()[g * a.apart..(g + 1) * a.apart]
+        if a.way is .Picks { a.by_picks(one, 2, mut out, at + g * a.broad) } else { a.by_sums(one, mut out, at + g * a.broad) }
+    }
+}

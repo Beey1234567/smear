@@ -1,0 +1,215 @@
+/// Further channels: the centre surround of XCH (clause 6.4) and those of XXCH (clause 6.5), coded like the channels of the core.
+namespace dts
+
+const XCH_SYNC: u32 = 0x5A5A5A5A
+const XXCH_SYNC: u32 = 0x47004A03
+const X96_SYNC: u32 = 0x1D95F262
+
+/// Where the further channels stand among the voices.
+pub const BASE: u64 = 5
+
+/// How further channels were mixed into those of the core, to be undone.
+pub struct Mixed {
+    pub on: bool = false
+    /// The factor of all channels that took part.
+    pub scale: f32 = 1.0
+    /// For each further channel and each channel of the core how much of it is to be taken away.
+    pub less: [f32; 15] = [0.0; 15]
+}
+
+/// What the extension of a frame says about its channels.
+pub struct More {
+    pub channels: u64 = 0
+    /// Loudspeakers of table 6-22: those of the core, and the further ones.
+    pub core: u64 = 0
+    pub speakers: u64 = 0
+    pub mixed: Mixed = Mixed {}
+}
+
+/// Finds the extension with this number (EXT_AUDIO_ID) in frame `b`, from bit `behind` on. Its place is a multiple of four bytes, and
+/// its size must fit to the end of the frame or its check word must be right, because the samples can contain the same bytes.
+pub fn find_extension(b: [u8], size: u64, behind: u64, id: u64) -> Option<u64> {
+    let at = (behind + 31) / 32 * 4
+    while at + 16 <= size {
+        let w = std.bytes.load_u32_be(b, at)
+        let v = std.bytes.load_u32_be(b, at + 4).to_u64()
+        let left = size - at
+        if id == 0 && w == XCH_SYNC && (v >> 22 == left || (v >> 22) + 1 == left) { return .Some(at) }
+        if id == 2 && w == X96_SYNC && (v >> 20) + 1 == left { return .Some(at) }
+        if id == 6 && w == XXCH_SYNC && (v >> 26) + 1 >= 12 && (v >> 26) + 1 <= left && check_word(b[at + 4..at + (v >> 26) + 1]) == 0 { return .Some(at) }
+        at += 4
+    }
+    .None
+}
+
+/// Reads the head of an XCH extension that begins at byte `at`.
+fn Decoder.xch_head(mut d: Decoder, h: Head, b: [u8], at: u64, mut r: Reader) -> More fails { Bad } {
+    r = Reader { at: at * 8 + 46, end: h.size * 8 }
+    d.sets[1].channels = take(b, mut r, 3) + 1
+    if d.sets[1].channels != 1 || h.mode < 8 { fail wrong("a centre surround channel that does not fit the core") }
+    d.sets[1].read(b, mut r, h.crc)?
+    let m = More { channels: 1, core: 0, speakers: 0x40 }
+    // The channel is a part of both surround channels, 3 dB lower. This is so when the header says that the source was made this way.
+    if h.surround {
+        m.mixed.on = true
+        m.mixed.less[h.channels - 2] = 0.7071067811865476
+        m.mixed.less[h.channels - 1] = 0.7071067811865476
+    }
+    m
+}
+
+/// Reads the heads of an XXCH extension of `size` bytes at byte `at`. The channels of its first set are supported.
+fn Decoder.xxch_head(mut d: Decoder, h: Head, b: [u8], at: u64, size: u64, mut r: Reader) -> More fails { Bad } {
+    if size < 20 { fail wrong("the extension with further channels is cut off") }
+    r = Reader { at: at * 8 + 32, end: (at + size) * 8 }
+    let head = take(b, mut r, 6) + 1
+    if std.bytes.load_u32_be(b, at) != XXCH_SYNC || head < 12 || head > size || check_word(b[at + 4..at + head]) != 0 { fail wrong("the header of the further channels is damaged") }
+    let checked = take(b, mut r, 1) == 1
+    let bits = take(b, mut r, 5) + 1
+    let sets = take(b, mut r, 2) + 1
+    if sets > 1 || bits < 7 { fail wrong("more than one set of further channels, which is not supported") }
+    let len = take(b, mut r, 14) + 1
+    let m = More { core: take(b, mut r, bits) }
+    if head + len > size { fail wrong("the extension with further channels is cut off") }
+    r = Reader { at: (at + head) * 8, end: (at + head + len) * 8 }
+    let own = take(b, mut r, 7) + 1
+    if own > len || (checked && check_word(b[at + head..at + head + own]) != 0) { fail wrong("the header of the further channels is damaged") }
+    m.channels = take(b, mut r, 3) + 1
+    m.speakers = take(b, mut r, bits - 6) << 6
+    if m.channels > VOICES - BASE { fail wrong("${m.channels} further channels, which are not supported") }
+    if m.speakers.popcount() != m.channels || (m.speakers & m.core) != 0 { fail wrong("loudspeakers that do not fit the further channels") }
+    if take(b, mut r, 1) == 1 {
+        let mixed = take(b, mut r, 1) == 1
+        let code = take(b, mut r, 6)
+        let place = 4 * code - std.num.min(4, 4 * code)
+        if code == 0 || place < 40 || place > 240 { fail wrong("a mix with a factor that does not exist") }
+        let scale = UNMIX[place].to_f32() / 65536.0
+        let masks: [u64; 3] = [0; 3]
+        for c in 0..m.channels { masks[c] = take(b, mut r, bits) }
+        m.mixed.on = mixed
+        m.mixed.scale = scale
+        let core = core_speakers(h.mode, m.core)
+        for c in 0..m.channels {
+            for s in 0..bits {
+                if (masks[c] >> s.to_u32() & 1) == 0 { continue }
+                let v = take(b, mut r, 7)
+                let k = v & 63
+                if k > 61 { fail wrong("a mix with a factor that does not exist") }
+                if k == 0 { continue }
+                let f = MIX[4 * (k - 1)].to_f32() / 32768.0 * scale
+                for i in 0..h.channels { if core[i] == s { m.mixed.less[5 * c + i] = if v > 63 { f } else { -f } } }
+            }
+            if r.over() { fail wrong("the header of the further channels ends too early") }
+        }
+    }
+    d.sets[1].channels = m.channels
+    d.sets[1].read(b, mut r, false)?
+    // The document does not say whether the channels of the core count when the source is named, and ffmpeg fits to neither.
+    for c in 0..m.channels { if d.sets[1].joint[c] != 0 { fail wrong("joint coding among the further channels, which the document leaves open") } }
+    if r.at > (at + head + own) * 8 { fail wrong("the header of the further channels ends too early") }
+    r.at = (at + head + own) * 8
+    m
+}
+
+/// The numbers of table 6-22 for the channels of the core. The surround channels are Ls and Rs, or Lss and Rss if the mask says so.
+pub fn core_speakers(mode: u64, mask: u64) -> [u64; 5] {
+    let side: u64 = if (mask & 0x600) == 0x600 && (mask & 0x18) == 0 { 9 } else { 3 }
+    match mode {
+        0 => [0, 99, 99, 99, 99]
+        1 | 2 | 3 | 4 => [1, 2, 99, 99, 99]
+        5 => [0, 1, 2, 99, 99]
+        6 => [1, 2, 6, 99, 99]
+        7 => [0, 1, 2, 6, 99]
+        8 => [1, 2, side, side + 1, 99]
+        _ => [0, 1, 2, side, side + 1]
+    }
+}
+
+/// Reads the samples of the further channels, whose head was read. Their subframes are those of the core. `crc` says whether check
+/// words stand behind the side information.
+fn Decoder.more_channels(mut d: Decoder, t: Tables, h: Head, b: [u8], mut r: Reader, crc: bool) fails { Bad } {
+    d.recall(h, BASE, d.sets[1].channels)
+    let at: u64 = 0
+    for k in 0..d.subframes {
+        let parts = d.parts[k]
+        d.sets[1].side(t, b, mut r, parts)?
+        if crc { r.at += 16 }
+        d.vectors(1, BASE, t, b, mut r, parts, at)
+        if r.over() { fail wrong("the frame ends inside a subframe") }
+        d.sets[1].samples(t, b, mut r, h, parts, at, BASE, mut d.voices, mut d.tainted)?
+        d.join(1, BASE, parts, at)
+        at += 8 * parts
+    }
+}
+
+/// Finds and decodes the further channels of a frame, whose core ends at bit `behind`.
+fn Decoder.extend(mut d: Decoder, t: Tables, h: Head, b: [u8], sub: [u8], behind: u64) -> More fails { Bad } {
+    let r = Reader { at: 0, end: 0 }
+    if d.layer == .Xch {
+        if !h.extended || h.extension != 0 { fail wrong("a frame without the centre surround channel") }
+        let .Some(at) = find_extension(b, h.size, behind, 0) else { fail wrong("a frame without the centre surround channel") }
+        let m = d.xch_head(h, b, at, mut r)?
+        d.more_channels(t, h, b, mut r, h.crc)?
+        return m
+    }
+    if h.extended && h.extension == 6 {
+        let .Some(at) = find_extension(b, h.size, behind, 6) else { fail wrong("a frame without the further channels") }
+        let m = d.xxch_head(h, b, at, h.size - at, mut r)?
+        if m.channels != d.more { fail wrong("another number of further channels") }
+        d.more_channels(t, h, b, mut r, false)?
+        return m
+    }
+    if sub.is_empty() { fail wrong("a frame without the further channels") }
+    let a = read_asset(sub, sub.len() - SLACK)?
+    if (a.parts & PART_XXCH) == 0 { fail wrong("a frame without the further channels") }
+    let m = d.xxch_head(h, sub, a.more_at, a.more_size, mut r)?
+    if m.channels != d.more { fail wrong("another number of further channels") }
+    d.more_channels(t, h, sub, mut r, false)?
+    m
+}
+
+/// Silence in the further channels.
+fn Decoder.no_more(mut d: Decoder) {
+    for c in BASE..BASE + d.more {
+        d.voices[c].x = [0.0; 4352]
+        d.voices[c].unknown = 0
+    }
+}
+
+/// Takes the further channels out of those of the core again.
+@overflow(wrap)
+fn Decoder.unmix(mut d: Decoder, h: Head, m: Mixed, more: u64) {
+    if !m.on { return }
+    let n = h.steps * 32
+    for i in 0..h.channels {
+        let k: u64 = 0
+        while k < n {
+            let v = vec(d.voices[i].out, k) * all(m.scale)
+            for c in 0..more { if m.less[5 * c + i] != 0.0 { v = v - vec(d.voices[BASE + c].out, k) * all(m.less[5 * c + i]) } }
+            v.store_slice(mut d.voices[i].out, k)
+            k += 8
+        }
+    }
+    if h.low > 0 && m.scale != 1.0 { for k in 0..n { d.low_out[k] = d.low_out[k] * m.scale } }
+}
+
+/// The bit of WAVE_FORMAT_EXTENSIBLE for a loudspeaker of table 6-22; `.None` for one that WAV files do not know.
+pub fn wav_speaker(n: u64) -> Option<u32> {
+    match n {
+        0 => .Some(0x4)
+        1 => .Some(0x1)
+        2 => .Some(0x2)
+        3 | 9 => .Some(0x200)
+        4 | 10 => .Some(0x400)
+        5 => .Some(0x8)
+        6 => .Some(0x100)
+        7 => .Some(0x10)
+        8 => .Some(0x20)
+        11 => .Some(0x40)
+        12 => .Some(0x80)
+        13 => .Some(0x1000)
+        14 => .Some(0x2000)
+        15 => .Some(0x4000)
+        _ => .None
+    }
+}

@@ -1,0 +1,14 @@
+From the round of speed.py with the build before packets counted in the decoder's memory (commit "no memory for frames
+whose packets cannot be right"). Its other rows gave the same picture as speed.txt. Output of speed.py and report.py:
+
+decode ffmpeg's default file, 192 frames crowd_run_10_422: 1.45 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       6.103 s (5.805 to 7.030), cpu 16.20 s, 960 MB
+  ffmpeg -threads 5                            8.951 s (8.486 to 9.635), cpu 32.57 s, 120 MB
+  ffmpeg -threads 8                            8.823 s (8.647 to 9.518), cpu 32.52 s, 166 MB
+  ffmpeg -threads 4 -thread_type slice         9.062 s (8.802 to 9.671), cpu 32.95 s, 77 MB
+
+decode ffmpeg's default file old_town_cross_8_420: 3.16 times as fast as [ffmpeg -threads 8]
+  bbffv1                                       0.438 s (0.399 to 0.466), cpu 1.56 s, 439 MB
+  ffmpeg -threads 5                            1.454 s (1.365 to 1.553), cpu 4.74 s, 84 MB
+  ffmpeg -threads 8                            1.386 s (1.323 to 1.504), cpu 4.65 s, 101 MB
+  ffmpeg -threads 4 -thread_type slice         1.451 s (1.393 to 1.558), cpu 4.72 s, 65 MB

@@ -1,0 +1,381 @@
+/// Transport streams over UDP: seven packets in a datagram, or the same behind a header of RTP (RFC 2250 and 3550).
+///
+/// UDP has no connection, no order and no second try. What is lost on the way stays lost; it is counted and said.
+namespace net
+
+pub struct Spot { pub host: str, pub port: u16 }
+
+pub fn is_spot(s: str) -> bool { s.starts_with("udp://") }
+
+/// Reads udp://address:port. An @ in front of the address, as other programs write it, is allowed.
+pub fn Spot.parse(s: str) -> Spot fails { Bad } {
+    let wrong = Bad { why: "a UDP address looks like udp://239.1.2.3:5000" }
+    if !is_spot(s) || s.len() > ADDRESS_LIMIT { fail wrong }
+    let rest = s[6..s.len()].clone()
+    if rest.starts_with("@") { rest = rest[1..rest.len()].clone() }
+    for c in ["/", "?", "@", "#"] { if rest.contains(c) { fail wrong } }
+    let u = std.url.parse("http://$rest/") catch { _ => fail wrong }
+    let port = u.port ?? if rest.ends_with(":80") { 80 } else { 0 }
+    if u.host.is_empty() || port == 0 { fail wrong }
+    Spot { host: u.host.clone(), port }
+}
+
+/// Packets in one datagram, so that it fits into an Ethernet frame.
+priv const GROUP: u64 = 7
+/// Asks the kernel to keep more for a socket until it is read.
+pub shareable service Tune { fn room(fd: std.os.Fd, bytes: u64) }
+pub layer Tune.No: Tune { fn room(_fd: std.os.Fd, _bytes: u64) {} }
+
+/// How much is asked for. A key picture can come much faster than the rest of a stream.
+priv const SOCKET_ROOM: u64 = 8_388_608
+/// The largest datagram.
+priv const DATAGRAM: u64 = 65_536
+/// So far ahead the stream is read for the next clock value.
+priv const CLOCK_WITHIN: u64 = 16_777_216
+
+/// What came in datagrams.
+struct Intake {
+    /// The only address that is listened to: that of the first sender.
+    from: Option<std.sys.SocketAddr> = .None
+    others: u64 = 0
+    odd: u64 = 0
+    rtp: bool = false
+    last: u64 = 65_536
+    missing: u64 = 0
+}
+
+/// The transport packets in a datagram. Nothing if it has none.
+fn Intake.open(mut x: Intake, d: [u8]) -> (u64, u64) {
+    if d.len() >= hls.PACKET && d[0] == 0x47 { return (0, d.len() / hls.PACKET * hls.PACKET) }
+    // Version 2 of RTP: twelve bytes, more senders, and maybe an extension.
+    if d.len() < 12 || d[0] >> 6 != 2 { return (0, 0) }
+    let at: u64 = 12 + 4 * (d[0] & 15).to_u64()
+    if d[0] & 0x10 != 0 {
+        if d.len() < at + 4 { return (0, 0) }
+        at += 4 + 4 * std.bytes.load_u16_be(d, at + 2).to_u64()
+    }
+    if at + hls.PACKET > d.len() || d[at] != 0x47 { return (0, 0) }
+    let number: u64 = std.bytes.load_u16_be(d, 2).to_u64()
+    if x.last < 65_536 {
+        let gap = (number + 65_536 - x.last) & 0xFFFF
+        // Late ones and copies are left out: the stream is written as it comes.
+        if gap == 0 || gap > 32_768 { return (0, 0) }
+        x.missing += gap - 1
+    }
+    x.rtp = true
+    x.last = number
+    (at, (d.len() - at) / hls.PACKET * hls.PACKET)
+}
+
+/// Receives at an address of this machine or in a multicast group until nothing comes any more.
+pub fn receive_udp(s: Spot, out: str, w: Window, most: u64, first: u64, length: Option<u64>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, Stop, Machine, Rules, Tune } fails { Bad, std.sys.IoError } {
+    let address = own_address(s.host, s.port)?
+    let sink = Sink.open(out, w, most)?
+    // Receiving and writing have a thread each: what does not fit into the kernel's buffer while a disk is slow is lost.
+    let queue: std.sync.Channel<std.bytes.Bytes> = std.sync.Channel.new(BLOCKS)
+    let room = sink.most
+    let (x, fault) = scope {
+        let reader = fork { hear(address, queue, room, first, length) }
+        let why = write_blocks(queue, mut sink)
+        let (x, heard) = reader.join_ok()
+        (x, if why.is_empty() { heard } else { why })
+    }
+    std.sync.Channel.release(move queue)
+    if x.from is .None {
+        let _ = try { sink.close()? } catch { _ => [] }
+        fail Bad { why: if fault.is_empty() { "no transport stream came within ${first / SECOND} s" } else { fault } }
+    }
+    let notes = sink.close()?
+    if !fault.is_empty() { notes.push("warning: $fault") }
+    if x.missing > 0 { notes.push("warning: ${x.missing} datagrams are missing or came too late") }
+    if x.others > 0 { notes.push("${x.others} datagrams from other senders were left out") }
+    if x.odd > 0 { notes.push("${x.odd} datagrams had no transport packets") }
+    move notes
+}
+
+/// A socket at the address, or in the group if it is one.
+priv fn open_group(a: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(a)?
+    if a is .V4 { ip, .. } {
+        if ip.octets()[0] >= 224 && ip.octets()[0] < 240 {
+            std.sys.Net.join_multicast_v4(fd, ip, std.sys.Ipv4Addr.UNSPECIFIED) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+        }
+    }
+    fd
+}
+
+/// Datagrams go to the disk in blocks of this size, and so many blocks can wait: together 64 MiB.
+priv const BLOCK_BYTES: u64 = 131_072
+priv const BLOCKS: u64 = 512
+
+/// Receives until the stream is over, and closes the queue and the socket. Returns what came and what went wrong.
+priv fn hear(address: std.sys.SocketAddr, queue: std.sync.Channel<std.bytes.Bytes>, room: u64, first: u64, length: Option<u64>) -> (Intake, str) needs { Machine, Rules, Tune } {
+    defer std.sync.Channel.close(queue)
+    let x = Intake {}
+    let fd = open_group(address) catch { std.sys.IoError { kind, .. } => return (move x, "cannot receive at this address: ${kind.message()}") }
+    Tune.room(fd, SOCKET_ROOM)
+    let w = Wire.of(move fd, Rules.limits().patience) catch { Broken { why } => return (move x, why) }
+    let why = w.listen_to(mut x, queue, room, first, length) catch { Broken { why } => why }
+    w.close()
+    (move x, why)
+}
+
+/// Writes blocks until the queue is closed and empty. Returns what went wrong; then the queue is closed too. When the
+/// program should stop, the queue is closed as well, and the receiver sees that.
+priv fn write_blocks(queue: std.sync.Channel<std.bytes.Bytes>, mut sink: Sink) -> str needs { std.sys.Fs, Stop } {
+    loop {
+        if Stop.asked() { std.sync.Channel.close(queue) }
+        let got = queue.recv_timeout(SHORT_NAP)
+        if got is .Err(.Timeout) { continue }
+        let .Some(b) = got.ok() else { return "" }
+        let why = try {
+            sink.put(b)?
+            ""
+        } catch {
+            Bad { why } => why
+            std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+        }
+        if !why.is_empty() {
+            std.sync.Channel.close(queue)
+            return why
+        }
+    }
+}
+
+/// Receives until nothing comes any more, a limit is reached, or nobody takes the blocks.
+fn Wire.listen_to(mut w: Wire, mut x: Intake, queue: std.sync.Channel<std.bytes.Bytes>, room: u64, first: u64, length: Option<u64>) -> str needs { Machine } fails { Broken } {
+    let b = std.bytes.Bytes.with_capacity(DATAGRAM)
+    let block = std.bytes.Bytes.with_capacity(BLOCK_BYTES + DATAGRAM)
+    let last = std.sys.Clock.now()
+    let started = last
+    let taken: u64 = 0
+    while !queue.is_closed() && taken < room {
+        let now = std.sys.Clock.now()
+        if length is .Some(ms) { if x.from.is_some() && now - started >= ms * 1_000_000 { break } }
+        if now - last > (if x.from.is_some() { w.patience.silence } else { first }) { break }
+        b.clear()
+        let info = std.sys.Net.recv_from(w.fd, mut b, DATAGRAM) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                // A quiet moment is a good one to pass on what is there.
+                if !block.is_empty() { if !pass_on(queue, mut block)? { break } }
+                let _ = w.wait(false, now + SHORT_NAP)?
+                continue
+            }
+            std.sys.IoError { kind, .. } => fail Broken { why: "receiving failed: ${kind.message()}" }
+        }
+        if x.from is .Some(a) {
+            if a != info.addr {
+                x.others += 1
+                continue
+            }
+        }
+        let (at, n) = x.open(b)
+        if n == 0 {
+            x.odd += 1
+            continue
+        }
+        if x.from is .None {
+            x.from = .Some(info.addr)
+            started = now
+        }
+        last = now
+        taken += n
+        block.push_bytes(b.view_range(at, at + n))
+        if block.len() >= BLOCK_BYTES { if !pass_on(queue, mut block)? { return "" } }
+    }
+    if !block.is_empty() { let _ = pass_on(queue, mut block)? }
+    ""
+}
+
+/// Gives a block to the writer. Returns false if it has stopped.
+priv fn pass_on(queue: std.sync.Channel<std.bytes.Bytes>, mut block: std.bytes.Bytes) -> bool fails { Broken } {
+    let full = std.mem.replace(mut block, std.bytes.Bytes.with_capacity(BLOCK_BYTES + DATAGRAM))
+    match move queue.try_send(move full) {
+        .Ok(_) => true
+        .Err(.Closed { .. }) => false
+        .Err(.Full { .. }) => fail Broken { why: "the disk is too slow for this stream: ${BLOCKS * BLOCK_BYTES / 1048576} MiB wait to be written" }
+    }
+}
+
+/// The clock in a packet, in 27 MHz.
+priv fn packet_clock(p: [u8]) -> Option<u64> {
+    if p[3] & 0x20 == 0 || p[4] < 7 || p[5] & 0x10 == 0 { return .None }
+    let base = std.bytes.load_u32_be(p, 6).to_u64() << 1 | (p[10] >> 7).to_u64()
+    .Some(base * 300 + ((p[10] & 1).to_u64() << 8 | p[11].to_u64()))
+}
+
+/// The socket for sending, and where to.
+priv fn open_way(s: Spot) -> (Wire, std.sys.SocketAddr) needs { Machine, Rules } fails { Bad } {
+    let ips = look_up(Target { host: s.host.clone(), port: s.port }) catch { Bad { why } => fail Bad { why }, Broken { why } => fail Bad { why } }
+    let to = match ips[0] { .V4(v) => std.sys.SocketAddr.v4(v, s.port), .V6(v) => std.sys.SocketAddr.v6(v, s.port) }
+    let fd = std.sys.Net.socket(if to is .V4 { .. } { .V4 } else { .V6 }, .Datagram) catch { std.sys.IoError { kind, .. } => fail Bad { why: "no socket: ${kind.message()}" } }
+    let w = Wire.of(move fd, Rules.limits().patience) catch { Broken { why } => fail Bad { why } }
+    (move w, to)
+}
+
+/// Sends whole transport packets.
+priv fn send_group(mut w: Wire, to: std.sys.SocketAddr, d: [u8]) needs { Machine } fails { Broken } {
+    loop {
+        let _ = std.sys.Net.send_to(w.fd, to, d) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if !w.wait(true, std.sys.Clock.now() + w.patience.silence)? { fail Broken { why: "the network takes no data" } }
+                continue
+            }
+            // Nobody listens there now. UDP goes on; somebody may come later.
+            std.sys.IoError { kind: .Other { code }, .. } => {
+                if code == std.os.ECONNREFUSED { return }
+                fail Broken { why: "sending failed: error $code" }
+            }
+            std.sys.IoError { kind, .. } => fail Broken { why: "sending failed: ${kind.message()}" }
+        }
+        return
+    }
+}
+
+priv fn sleep_until(t: u64) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if t > now { std.sys.Clock.sleep(std.time.Duration { ns: (t - now).to_i64() }) }
+}
+
+/// Sends a transport stream at the pace of its own clock, or an MP4 file with H.264 and AAC.
+pub fn send_udp(input: str, s: Spot) -> Sent needs { std.sys.Fs, Stop, Machine, Rules } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 1024, mut head)?
+    let stream = is_stream(head)
+    let sent = Sent {}
+    let (w, to) = open_way(s)?
+    let fault = try { if stream { stream_out(fd, mut w, to)? } else { film_out(fd, mut w, to, mut sent)? } } catch {
+        Bad { why } => why
+        Broken { why } => why
+        std.sys.IoError { kind, path } => "$path: ${kind.message()}"
+    }
+    sent.notes.push("${w.went / hls.PACKET} transport packets")
+    w.close()
+    if !fault.is_empty() { fail Bad { why: fault } }
+    move sent
+}
+
+priv fn film_out(fd: std.os.Fd, mut w: Wire, to: std.sys.SocketAddr, mut sent: Sent) -> str needs { std.sys.Fs, Stop, Machine } fails { Bad, Broken, std.sys.IoError } {
+    let p = Player.open(fd, mut sent.notes)?
+    let weave = Weave {}
+    if p.plant.video is .Some(v) { weave.picture_setup(settings_of(p, v, 1)?)? }
+    if p.plant.audio is .Some(a) { weave.sound_setup(settings_of(p, a, 1)?)? }
+    let entries: (u64, u64) = (1, 1)
+    let start = std.sys.Clock.now()
+    let out = std.bytes.Bytes.new()
+    // Without both kinds nothing needs to be held back.
+    while !Stop.asked() {
+        let .Some(s) = p.next()? else { break }
+        if s.video && s.entry != entries.0 {
+            weave.picture_setup(settings_of(p, p.plant.video ?? 0, s.entry)?)?
+            entries.0 = s.entry
+        }
+        if !s.video && s.entry != entries.1 {
+            weave.sound_setup(settings_of(p, p.plant.audio ?? 0, s.entry)?)?
+            entries.1 = s.entry
+        }
+        let body = std.bytes.Bytes.new()
+        read_shot(fd, s, mut body)?
+        weave.put(Frame { video: s.video, key: s.key, pts: s.pts * 90, dts: s.dts * 90, body: move body }, mut out)?
+        // A large picture is spread over a part of the time until the next one, so that no buffer overflows.
+        let due = start + std.num.max(s.dts, 0).to_u64() * 1_000_000
+        while !Stop.asked() && std.sys.Clock.now() + SHORT_NAP < due { std.sys.Clock.sleep(std.time.Duration { ns: SHORT_NAP.to_i64() }) }
+        if Stop.asked() { break }
+        paced_out(mut w, to, mut out, due, 20_000_000)?
+        if s.video { sent.pictures += 1 } else { sent.sounds += 1 }
+    }
+    weave.release(mut out)?
+    paced_out(mut w, to, mut out, 0, 20_000_000)?
+    if !out.is_empty() {
+        send_group(mut w, to, out)?
+        w.went += out.len()
+    }
+    ""
+}
+
+/// Sends all full groups in `out`, the first at the time `due` and the last at most `span` later.
+priv fn paced_out(mut w: Wire, to: std.sys.SocketAddr, mut out: std.bytes.Bytes, due: u64, span: u64) needs { Machine } fails { Broken } {
+    let size = GROUP * hls.PACKET
+    let count = out.len() / size
+    if count == 0 { return }
+    sleep_until(due)
+    let begin = std.sys.Clock.now()
+    for i in 0..count {
+        // Sleeping for less than this costs more than it helps.
+        if i % 16 == 0 && i > 0 { sleep_until(begin + span * i / count) }
+        send_group(mut w, to, out.view_range(i * size, (i + 1) * size))?
+    }
+    w.went += count * size
+    out.consume(count * size)
+}
+
+/// Sends a transport stream as it is. The packets between two values of its clock are spread over that time.
+priv fn stream_out(fd: std.os.Fd, mut w: Wire, to: std.sys.SocketAddr) -> str needs { std.sys.Fs, Stop, Machine } fails { Bad, Broken, std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // The packets that carry the clock.
+    let owner: u64 = hls.NO_PID
+    let last: Option<u64> = .None
+    let due = std.sys.Clock.now()
+    let seen: u64 = 0
+    let ended = false
+    while !Stop.asked() {
+        // The next clock value behind what is known.
+        let found: Option<u64> = .None
+        loop {
+            while b.len() - seen >= hls.PACKET && found is .None {
+                let p = b.view_range(seen, seen + hls.PACKET)
+                if p[0] != 0x47 { fail Bad { why: "the stream has a fault near byte ${at - b.len() + seen}: a packet does not start with 0x47" } }
+                let pid = std.bytes.load_u16_be(p, 1).to_u64() & 0x1FFF
+                if owner == hls.NO_PID || pid == owner {
+                    if packet_clock(p) is .Some(t) {
+                        owner = pid
+                        if seen > 0 || last is .None { found = .Some(t) }
+                    }
+                }
+                if found is .None { seen += hls.PACKET }
+            }
+            if found.is_some() || ended { break }
+            if b.len() > CLOCK_WITHIN { fail Bad { why: "the stream has no clock for ${CLOCK_WITHIN / 1048576} MiB, so its pace is not known" } }
+            let n = std.sys.Fs.read_at(fd, at, 262_144, mut b)?
+            at += n
+            if n == 0 { ended = true }
+        }
+        // Everything in front of that packet goes out until its time.
+        let n = if found.is_some() { seen } else { b.len() / hls.PACKET * hls.PACKET }
+        let span: u64 = 0
+        if last is .Some(a) {
+            if found is .Some(t) {
+                let wrap = hls.WRAP * 300
+                let d = (t + wrap - a) % wrap
+                // A jump is no time to wait for. H.222.0 wants a value every 0.1 s.
+                if d < 27_000_000 { span = d * 1000 / 27 }
+            }
+        }
+        let size = GROUP * hls.PACKET
+        let k: u64 = 0
+        while k < n {
+            let part = std.num.min(size, n - k)
+            if k / size % 8 == 0 { sleep_until(due + span * (k / hls.PACKET) / std.num.max(n / hls.PACKET, 1)) }
+            send_group(mut w, to, b.view_range(k, k + part))?
+            w.went += part
+            k += part
+        }
+        due += span
+        // After a long stop of this machine the pace starts anew, instead of sending everything at once.
+        let now = std.sys.Clock.now()
+        if now > due + SECOND { due = now }
+        b.consume(n)
+        seen = 0
+        if found is .None { return "" }
+        last = found
+    }
+    ""
+}

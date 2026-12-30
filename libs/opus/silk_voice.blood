@@ -1,0 +1,289 @@
+/// One channel of the SILK decoder: from symbols to samples at 8, 12 or 16 kHz (RFC 6716, sections 4.2.7.4, 4.2.7.6 and 4.2.7.9).
+///
+/// Fixed by the RFC to the last bit; follows its source listing (decode_frame.c, decode_parameters.c, decode_core.c,
+/// decode_pitch.c, decoder_set_fs.c, gain_quant.c, log2lin.c, LPC_analysis_filter.c; copyright notice in tables.blood).
+///
+/// The functions run without overflow checks because the listing counts on arithmetic modulo 2^32 for damaged frames. Places in
+/// memory depend only on the rate, the length and the pitch lag, and the lag is clamped to 2 to 18 ms where it is read.
+namespace opus
+
+struct Voice {
+    /// Thousands of samples in a second: 8, 12 or 16; 0 before the first frame.
+    rate: u64 = 0
+    order: u64 = 10
+    /// Samples in a quarter of 20 ms, how many of these a frame has, and samples in a frame.
+    part: u64 = 0
+    parts: u64 = 4
+    len: u64 = 0
+    /// The last 20 ms of sound, with room for half a frame more.
+    past: [i32; 480] = [0; 480]
+    /// The last sixteen numbers in the filter.
+    tail: [i32; 16] = [0; 16]
+    /// What went into the filter in the last frame.
+    drive: [i32; 320] = [0; 320]
+    gain_step: i32 = 10
+    last_gain: i32 = 65536
+    lag: i32 = 100
+    kind: Kind = .Quiet
+    /// Nothing was decoded since the start.
+    fresh: bool = true
+    lsf: [i32; 16] = [0; 16]
+    /// Frames lost in a row.
+    lost: u64 = 0
+    hide: Hide = Hide {}
+    noise: Noise = Noise {}
+}
+
+/// The numbers a frame is made with.
+struct Plan {
+    /// The filters of the first and of the second half.
+    a: [i32; 16] = [0; 16]
+    b: [i32; 16] = [0; 16]
+    gain: [i32; 4] = [0; 4]
+    lag: [i32; 4] = [0; 4]
+    taps: [i32; 20] = [0; 20]
+    scale: i32 = 0
+    /// The halves differ.
+    blend: bool = false
+}
+
+/// Prepares for frames of `parts` times 5 ms at `rate` kHz.
+@overflow(wrap)
+fn Voice.set(mut v: Voice, rate: u64, parts: u64) {
+    v.parts = parts
+    v.part = 5 * rate
+    v.len = parts * v.part
+    if v.rate == rate { return }
+    v.rate = rate
+    v.order = if rate == 16 { 16 } else { 10 }
+    v.fresh = true
+    v.lag = 100
+    v.gain_step = 10
+    v.kind = .Quiet
+    v.past = [0; 480]
+    v.tail = [0; 16]
+}
+
+/// The state for the first frame of the second channel after frames without it.
+fn Voice.wake(mut v: Voice) {
+    v.past = [0; 480]
+    v.tail = [0; 16]
+    v.lag = 100
+    v.gain_step = 10
+    v.kind = .Quiet
+    v.fresh = true
+}
+
+/// 2^(x / 128), roughly.
+@overflow(wrap)
+fn power(x: i32) -> i32 {
+    if x < 0 { return 0 }
+    let out = 1i32 << (x >> 7)
+    let f = x & 127
+    let g = f + mul_wb(mul_bb(f, 128 - f), -174)
+    if x < 2048 { out + ((out * g) >> 7) } else { out + (out >> 7) * g }
+}
+
+/// Lags of the quarters of a frame.
+@overflow(wrap)
+fn read_lags(rate: u64, parts: u64, lag: i32, contour: u64, mut out: [i32; 4]) {
+    let least = (2 * rate).to_i32()
+    let most = (18 * rate).to_i32()
+    for k in 0..parts {
+        let d = if rate == 8 {
+            if parts == 4 { CONTOUR_N[k * 11 + contour] } else { CONTOUR_N_10[k * 3 + contour] }
+        } else {
+            if parts == 4 { CONTOUR[k * 34 + contour] } else { CONTOUR_10[k * 12 + contour] }
+        }
+        out[k] = std.num.min(std.num.max(least + lag + d, least), most)
+    }
+}
+
+/// The filter of the first half of a frame, whose frequencies lie between the last ones and the new ones.
+@overflow(wrap)
+fn between(last: [i32; 16], f: [i32; 16], blend: i32, order: u64, mut out: [i32; 16]) {
+    let g: [i32; 16] = [0; 16]
+    for i in 0..order { g[i] = last[i] + ((blend * (f[i] - last[i])) >> 2) }
+    filter_of(g, order, mut out)
+}
+
+/// From the symbols to filters, gains and lags.
+@overflow(wrap)
+priv fn Voice.plan(mut v: Voice, q: Recipe) -> Plan {
+    let p = Plan {}
+    for k in 0..v.parts {
+        if k == 0 && q.tie != .AfterLast {
+            v.gain_step = std.num.max(q.n.gain[0], v.gain_step - 16)
+        } else {
+            let d = q.n.gain[k] - 4
+            let twice = 8 + v.gain_step
+            v.gain_step += if d > twice { 2 * d - twice } else { d }
+        }
+        v.gain_step = std.num.min(std.num.max(v.gain_step, 0), 63)
+        // 1907825 / 65536 steps of 1/128 octave for each level, from 2 dB on.
+        p.gain[k] = power(std.num.min(mul_wb(1907825, v.gain_step) + 2090, 3967))
+    }
+    p.b = q.b
+    p.blend = !v.fresh && q.n.blend < 4
+    if !p.blend {
+        p.a = p.b
+    } else {
+        let same = true
+        for i in 0..v.order { same = same && q.from[i] == v.lsf[i] }
+        if same { p.a = q.a } else { between(v.lsf, q.f, q.n.blend, v.order, mut p.a) }
+    }
+    v.lsf = q.f
+    if v.lost > 0 {
+        widen(mut p.a, v.order, 63570)
+        widen(mut p.b, v.order, 63570)
+    }
+    if q.n.kind == .Voiced {
+        read_lags(v.rate, v.parts, q.n.lag, q.n.contour, mut p.lag)
+        for k in 0..v.parts {
+            for i in 0..5u64 { p.taps[5 * k + i] = LTP_TAPS[5 * ((8 << q.n.period) - 8 + q.n.taps[k]) + i] << 7 }
+        }
+        p.scale = LTP_SCALE[q.n.scale]
+    }
+    p
+}
+
+/// What is left of samples when their prediction is taken away: out[i] for `from` + `order` <= i < `end`.
+@inline(never)
+@overflow(wrap)
+fn whiten(x: [i32], f: [i32; 16], order: u64, from: u64, end: u64, shift: u64, mut out: [i32]) {
+    for i in from..from + order { out[i] = 0 }
+    for i in from + order..end {
+        let s: i32 = 0
+        for k in 0..order { s += x[shift + i - 1 - k] * f[k] }
+        out[i] = clip16(shift_round((x[shift + i] << 12) - s, 12))
+    }
+}
+
+/// The short-term filter over one quarter: `s` starts with the last sixteen numbers, the new ones follow.
+@inline(always)
+@overflow(wrap)
+fn short_filter(order: u64, f: [i32; 16], drive: [i32], from: u64, len: u64, mut s: [i32; 96]) {
+    let c: [i64; 16] = [0; 16]
+    for k in 0..16u64 { c[k] = f[15 - k].to_i64() }
+    for i in 0..len {
+        let x: i32 = if order == 16 { 8 } else { 5 }
+        for k in 16 - order..16 { x += ((s[i + k].to_i64() * c[k]) >> 16).to_i32() }
+        s[i + 16] = add_16(drive[from + i], x)
+    }
+}
+
+@inline(never)
+fn short_filter16(f: [i32; 16], drive: [i32], from: u64, len: u64, mut s: [i32; 96]) { short_filter(16, f, drive, from, len, mut s) }
+
+@inline(never)
+fn short_filter10(f: [i32; 16], drive: [i32], from: u64, len: u64, mut s: [i32; 96]) { short_filter(10, f, drive, from, len, mut s) }
+
+/// The samples of a frame from its pulses.
+@overflow(wrap)
+priv fn Voice.make(mut v: Voice, n: Notes, mut p: Plan, pulses: [i16], mut out: [i32; 322]) {
+    let offset = QUANT_OFFSET[(if n.kind == .Voiced { 2u64 } else { 0 }) + n.high] << 4
+    let dice = n.seed
+    for i in 0..v.len {
+        dice = 907633515 + dice * 196314165
+        let q = pulses[i].to_i32()
+        let e = (q << 14) + offset + (if q > 0 { -1280 } else if q < 0 { 1280 } else { 0 })
+        v.drive[i] = if dice < 0 { 0 - e } else { e }
+        dice += q
+    }
+    let memory = 20 * v.rate
+    // Samples of the past without their short-term prediction, then the new ones.
+    let long: [i32; 640] = [0; 640]
+    let white: [i32; 320] = [0; 320]
+    let at = memory
+    let s: [i32; 96] = [0; 96]
+    for i in 0..16u64 { s[i] = v.tail[i] }
+    let mixed: [i32; 80] = [0; 80]
+    for k in 0..v.parts {
+        let start = k * v.part
+        let gain = p.gain[k]
+        let back = inverse(gain, 47)
+        let change: i32 = 65536
+        if gain != v.last_gain {
+            change = divide(v.last_gain, gain, 16)
+            for i in 0..16u64 { s[i] = mul_ww(change, s[i]) }
+            v.last_gain = gain
+        }
+        let voiced = n.kind == .Voiced
+        if v.lost > 0 && v.kind == .Voiced && !voiced && k < 2 {
+            // No sudden end of a voice that went on through the gap.
+            for i in 0..5u64 { p.taps[5 * k + i] = if i == 2 { 4096 } else { 0 } }
+            p.lag[k] = v.lag
+            voiced = true
+        }
+        if voiced {
+            let lag: u64 = std.num.min(std.num.max(p.lag[k], 16), 288).to_u64()
+            if k == 0 || (k == 2 && p.blend) {
+                let from = memory - lag - v.order - 2
+                if k == 2 { for i in 0..2 * v.part { v.past[memory + i] = out[2 + i] } }
+                whiten(v.past, if k == 0 { p.a } else { p.b }, v.order, from, memory, start, mut white)
+                if k == 0 { back = mul_wb(back, p.scale) << 2 }
+                for i in 0..lag + 2 { long[at - 1 - i] = mul_wb(back, white[memory - 1 - i]) }
+            } else if change != 65536 {
+                for i in 0..lag + 2 { long[at - 1 - i] = mul_ww(change, long[at - 1 - i]) }
+            }
+            let t0: i64 = p.taps[5 * k].to_i64()
+            let t1: i64 = p.taps[5 * k + 1].to_i64()
+            let t2: i64 = p.taps[5 * k + 2].to_i64()
+            let t3: i64 = p.taps[5 * k + 3].to_i64()
+            let t4: i64 = p.taps[5 * k + 4].to_i64()
+            let from = at - lag - 2
+            for i in 0..v.part {
+                let x: i32 = 2
+                x += ((long[from + i + 4].to_i64() * t0) >> 16).to_i32()
+                x += ((long[from + i + 3].to_i64() * t1) >> 16).to_i32()
+                x += ((long[from + i + 2].to_i64() * t2) >> 16).to_i32()
+                x += ((long[from + i + 1].to_i64() * t3) >> 16).to_i32()
+                x += ((long[from + i].to_i64() * t4) >> 16).to_i32()
+                let e = v.drive[start + i] + (x << 1)
+                mixed[i] = e
+                long[at + i] = e << 1
+            }
+            at += v.part
+        }
+        let f = if k < 2 { p.a } else { p.b }
+        if v.order == 16 {
+            if voiced { short_filter16(f, mixed, 0, v.part, mut s) } else { short_filter16(f, v.drive, start, v.part, mut s) }
+        } else {
+            if voiced { short_filter10(f, mixed, 0, v.part, mut s) } else { short_filter10(f, v.drive, start, v.part, mut s) }
+        }
+        let g = gain >> 6
+        for i in 0..v.part { out[2 + start + i] = clip16(shift_round(mul_ww(s[16 + i], g), 8)) }
+        for i in 0..16u64 { s[i] = s[v.part + i] }
+    }
+    for i in 0..16u64 { v.tail[i] = s[i] }
+}
+
+/// Makes the next frame in out[2..] from what was read.
+fn Voice.frame(mut v: Voice, q: Recipe, pulses: [i16], mut out: [i32; 322]) {
+    let p = v.plan(q)
+    v.make(q.n, mut p, pulses, mut out)
+    v.kind = q.n.kind
+    v.learn(p)
+    v.lost = 0
+    v.fresh = false
+    v.keep(p, mut out)
+}
+
+/// Makes a frame up.
+fn Voice.invent(mut v: Voice, mut out: [i32; 322]) {
+    let p = Plan {}
+    v.conceal(mut p, mut out)
+    v.lost += 1
+    v.keep(p, mut out)
+}
+
+/// Remembers the samples for the next frames, and smooths the joint to frames that were made up.
+@overflow(wrap)
+priv fn Voice.keep(mut v: Voice, p: Plan, mut out: [i32; 322]) {
+    let kept = 20 * v.rate - v.len
+    for i in 0..kept { v.past[i] = v.past[i + v.len] }
+    for i in 0..v.len { v.past[kept + i] = out[2 + i] }
+    v.comfort(p, mut out)
+    v.join(mut out)
+    v.lag = p.lag[v.parts - 1]
+}

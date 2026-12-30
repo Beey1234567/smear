@@ -1,0 +1,331 @@
+{
+"files": [
+{
+"clip": "piano",
+"rate": 48000,
+"channels": 2,
+"kbit": 128,
+"way": "iTunSMPB only",
+"source": 960000,
+"length": 960000,
+"ffmpeg": 960512,
+"after_source": 0,
+"rms": 0.0164,
+"highest": 1.0
+},
+{
+"clip": "piano",
+"rate": 48000,
+"channels": 2,
+"kbit": 128,
+"way": "edit list only",
+"source": 960000,
+"length": 960000,
+"ffmpeg": 960512,
+"after_source": 0,
+"rms": 0.0164,
+"highest": 1.0
+},
+{
+"clip": "piano",
+"rate": 48000,
+"channels": 2,
+"kbit": 128,
+"way": "both",
+"source": 960000,
+"length": 960000,
+"ffmpeg": 960512,
+"after_source": 0,
+"rms": 0.0164,
+"highest": 1.0
+},
+{
+"clip": "speech_two",
+"rate": 44100,
+"channels": 2,
+"kbit": 128,
+"way": "iTunSMPB only",
+"source": 798200,
+"length": 798200,
+"ffmpeg": 798720,
+"after_source": 0,
+"rms": 0.0125,
+"highest": 1.0
+},
+{
+"clip": "speech_two",
+"rate": 44100,
+"channels": 2,
+"kbit": 128,
+"way": "edit list only",
+"source": 798200,
+"length": 798200,
+"ffmpeg": 798720,
+"after_source": 0,
+"rms": 0.0125,
+"highest": 1.0
+},
+{
+"clip": "speech_two",
+"rate": 44100,
+"channels": 2,
+"kbit": 128,
+"way": "both",
+"source": 798200,
+"length": 798200,
+"ffmpeg": 798720,
+"after_source": 0,
+"rms": 0.0125,
+"highest": 1.0
+},
+{
+"clip": "trumpet",
+"rate": 44100,
+"channels": 1,
+"kbit": 96,
+"way": "iTunSMPB only",
+"source": 882000,
+"length": 882000,
+"ffmpeg": 882688,
+"after_source": 0,
+"rms": 0.0181,
+"highest": 1.0
+},
+{
+"clip": "trumpet",
+"rate": 44100,
+"channels": 1,
+"kbit": 96,
+"way": "edit list only",
+"source": 882000,
+"length": 882000,
+"ffmpeg": 882688,
+"after_source": 0,
+"rms": 0.0181,
+"highest": 1.0
+},
+{
+"clip": "trumpet",
+"rate": 44100,
+"channels": 1,
+"kbit": 96,
+"way": "both",
+"source": 882000,
+"length": 882000,
+"ffmpeg": 882688,
+"after_source": 0,
+"rms": 0.0181,
+"highest": 1.0
+},
+{
+"clip": "castanets",
+"rate": 32000,
+"channels": 2,
+"kbit": 128,
+"way": "iTunSMPB only",
+"source": 464000,
+"length": 464000,
+"ffmpeg": 464896,
+"after_source": 0,
+"rms": 0.0148,
+"highest": 1.0
+},
+{
+"clip": "castanets",
+"rate": 32000,
+"channels": 2,
+"kbit": 128,
+"way": "edit list only",
+"source": 464000,
+"length": 464000,
+"ffmpeg": 464896,
+"after_source": 0,
+"rms": 0.0148,
+"highest": 1.0
+},
+{
+"clip": "castanets",
+"rate": 32000,
+"channels": 2,
+"kbit": 128,
+"way": "both",
+"source": 464000,
+"length": 464000,
+"ffmpeg": 464896,
+"after_source": 0,
+"rms": 0.0148,
+"highest": 1.0
+},
+{
+"clip": "guitar",
+"rate": 24000,
+"channels": 2,
+"kbit": 128,
+"way": "iTunSMPB only",
+"source": 480000,
+"length": 480000,
+"ffmpeg": 480256,
+"after_source": 0,
+"rms": 0.0183,
+"highest": 1.0
+},
+{
+"clip": "guitar",
+"rate": 24000,
+"channels": 2,
+"kbit": 128,
+"way": "edit list only",
+"source": 480000,
+"length": 480000,
+"ffmpeg": 480256,
+"after_source": 0,
+"rms": 0.0183,
+"highest": 1.0
+},
+{
+"clip": "guitar",
+"rate": 24000,
+"channels": 2,
+"kbit": 128,
+"way": "both",
+"source": 480000,
+"length": 480000,
+"ffmpeg": 480256,
+"after_source": 0,
+"rms": 0.0183,
+"highest": 1.0
+},
+{
+"clip": "bells",
+"rate": 16000,
+"channels": 1,
+"kbit": 64,
+"way": "iTunSMPB only",
+"source": 320000,
+"length": 320000,
+"ffmpeg": 320512,
+"after_source": 0,
+"rms": 0.0047,
+"highest": 1.0
+},
+{
+"clip": "bells",
+"rate": 16000,
+"channels": 1,
+"kbit": 64,
+"way": "edit list only",
+"source": 320000,
+"length": 320000,
+"ffmpeg": 320512,
+"after_source": 0,
+"rms": 0.0047,
+"highest": 1.0
+},
+{
+"clip": "bells",
+"rate": 16000,
+"channels": 1,
+"kbit": 64,
+"way": "both",
+"source": 320000,
+"length": 320000,
+"ffmpeg": 320512,
+"after_source": 0,
+"rms": 0.0047,
+"highest": 1.0
+}
+],
+"by_hand": [
+{
+"case": "item 2048 + 960000 + 512",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "the same, and edit list 2048 + 960000",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item, padding 0",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item, length 2^63",
+"starts": 2048,
+"length": 960512,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item, length 0",
+"starts": 2048,
+"length": 960512,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item, delay 526336",
+"starts": 0,
+"length": 962560,
+"ffmpeg_starts": 0,
+"ffmpeg_length": 962560
+},
+{
+"case": "item, delay 2^32 - 1",
+"starts": 0,
+"length": 962560,
+"ffmpeg_starts": 0,
+"ffmpeg_length": 962560
+},
+{
+"case": "item with letters",
+"starts": 0,
+"length": 962560,
+"ffmpeg_starts": 0,
+"ffmpeg_length": 962560
+},
+{
+"case": "item 1024, edit list 2048",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item 2048, edit list 1024",
+"starts": 1024,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 959488
+},
+{
+"case": "item 2048, edit list from 0 to 960000",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 958464
+},
+{
+"case": "item 2048, edit list from 0 to the end",
+"starts": 2048,
+"length": 960000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 960512
+},
+{
+"case": "item 2048, edit list from 0 to 192000",
+"starts": 0,
+"length": 192000,
+"ffmpeg_starts": 2048,
+"ffmpeg_length": 190464
+}
+]
+}

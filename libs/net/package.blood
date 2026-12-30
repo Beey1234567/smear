@@ -1,0 +1,10 @@
+/// Reads files over HTTP and HTTPS, follows and writes live HLS, sends and receives RTMP and MPEG-TS over UDP.
+Package {
+    name: "net"
+    entry: "net.fuzz.main"
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "hls", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler]
+}

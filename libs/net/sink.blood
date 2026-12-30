@@ -1,0 +1,154 @@
+/// Where a live stream goes: a transport stream, an MP4 file, or a live playlist.
+namespace net
+
+/// How the bytes are kept while they come.
+priv enum Kind { Plain, Film, List }
+
+pub linear struct Sink {
+    kind: Kind
+    out: str
+    path: str
+    file: Option<std.os.Fd>
+    cutter: Option<Cutter>
+    buf: std.bytes.Bytes
+    pub bytes: u64 = 0
+    most: u64
+}
+
+/// Opens the target `out`, whose ending says what it is: .ts, .mp4 or .m3u8. At most `most` bytes are taken.
+pub fn Sink.open(out: str, w: Window, most: u64) -> Sink needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    if out.ends_with(".m3u8") {
+        return Sink { kind: .List, out: out.clone(), path: "", file: .None, cutter: .Some(Cutter.open(out, w)?), buf: move buf, most }
+    }
+    if !out.ends_with(".ts") && !out.ends_with(".mp4") { fail Bad { why: "the name after -o must end with .ts, .mp4 or .m3u8" } }
+    let plain = out.ends_with(".ts")
+    let path = if plain { "$out.part" } else { "$out.live" }
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    Sink { kind: if plain { .Plain } else { .Film }, out: out.clone(), path, file: .Some(move fd), cutter: .None, buf: move buf, most }
+}
+
+pub fn Sink.full(s: Sink) -> bool { s.kind is .Plain | .Film && s.bytes >= s.most }
+
+/// Takes the next bytes of a transport stream.
+pub fn Sink.put(mut s: Sink, d: [u8]) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    s.bytes += d.len()
+    if s.kind is .List { return feed_cutter(mut s.cutter, d)? }
+    s.buf.push_bytes(d)
+    if s.buf.len() >= POUR { s.pour()? }
+}
+
+priv fn feed_cutter(mut c: Option<Cutter>, d: [u8]) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    match move std.mem.replace(mut c, .None) {
+        .None => {}
+        .Some(x) => {
+            let y = move x
+            let r = try { y.put(d)? } catch {
+                Bad { why } => {
+                    let _ = y.close() ?? 0
+                    fail Bad { why }
+                }
+                std.sys.IoError { kind, path } => {
+                    let _ = y.close() ?? 0
+                    fail std.sys.IoError { kind, path }
+                }
+            }
+            match move std.mem.replace(mut c, .Some(move y)) { .Some(old) => { let _ = old.close() ?? 0 }, .None => {} }
+            r
+        }
+    }
+}
+
+/// Writes out what is in memory, so that a crash loses little.
+pub fn Sink.pour(mut s: Sink) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.file is .Some(fd) { std.sys.Fs.write_all(fd, s.buf)? }
+    s.buf.clear()
+}
+
+/// Ends the target. Returns sentences about it.
+pub fn Sink.close(move s: Sink) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let poured = try { s.pour()? }
+    let Sink { kind, out, path, file, cutter, bytes, .. } = move s
+    match move file { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+    let notes: Vec<str> = []
+    match move cutter {
+        .Some(c) => {
+            if c.jumps > 0 { notes.push("the clock was set anew ${c.jumps} times; the playlist says so there") }
+            if c.holes > 0 { notes.push("warning: packets are missing at ${c.holes} places") }
+            if c.skipped > 0 { notes.push("warning: ${c.skipped} bytes are no transport packets and were skipped") }
+            let n = c.close()?
+            notes.push("$n parts")
+        }
+        .None => {}
+    }
+    if poured is .Err(e) { fail e.clone() }
+    if kind is .List { return move notes }
+    if bytes == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        fail Bad { why: "nothing came that could be recorded" }
+    }
+    if kind is .Plain {
+        std.sys.Fs.rename(path, out)?
+        return move notes
+    }
+    let r = hls.record([hls.Piece { path: path.clone(), len: bytes }], out) catch {
+        mp4.Bad { why } => fail Bad { why: "no MP4 file could be made: $why; the stream as it came is in $path" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    std.sys.Fs.remove(path) ?? ()
+    notes.append_cloned(r.notes)
+    notes.push("${seconds(r.length)} s")
+    move notes
+}
+
+/// Turns a transport stream that is still being written, or that comes through standard input, into the target.
+pub fn relay(input: str, out: str, w: Window, most: u64) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.sys.Clock, Stop, Rules } fails { Bad, std.sys.IoError } {
+    let s = Sink.open(out, w, most)?
+    try { if input == "-" { pump_input(mut s)? } else { pump_file(input, mut s)? } } catch {
+        Bad { why } => {
+            let _ = try { s.close()? } catch { _ => [] }
+            fail Bad { why }
+        }
+        std.sys.IoError { kind, path } => {
+            let _ = try { s.close()? } catch { _ => [] }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    s.close()?
+}
+
+/// How much is read at once, and how long the program waits for a file to grow.
+priv const CHUNK: u64 = 1_048_576
+priv const GROWTH_NAP: i64 = 50_000_000
+
+priv fn pump_input(mut s: Sink) needs { std.sys.Fs, std.sys.Stdio, Stop } fails { Bad, std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(CHUNK)
+    while !Stop.asked() && !s.full() {
+        b.clear()
+        b.reserve(65536)
+        if std.sys.Stdio.read_in(mut b)? == 0 { return }
+        s.put(b)?
+    }
+}
+
+priv fn pump_file(path: str, mut s: Sink) needs { std.sys.Fs, std.sys.Clock, Stop, Rules } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.with_capacity(CHUNK)
+    let at: u64 = 0
+    let grown = std.sys.Clock.now()
+    let wait = Rules.limits().patience.silence
+    while !Stop.asked() && !s.full() {
+        b.clear()
+        let n = std.sys.Fs.read_at(fd, at, CHUNK, mut b)?
+        at += n
+        if n > 0 {
+            s.put(b)?
+            grown = std.sys.Clock.now()
+            continue
+        }
+        if std.sys.Fs.size(fd)? < at { fail Bad { why: "$path became shorter while it was read" } }
+        if std.sys.Clock.now() - grown > wait { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: GROWTH_NAP })
+    }
+}

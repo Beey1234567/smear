@@ -1,0 +1,131 @@
+/// The bbh264 command.
+namespace h264.cli
+
+priv const USAGE: str = """
+    bbh264 decode FILE [--frames N] [--keyframes] [--threads N] -o OUT
+        FILE is an MP4 file or H.264 with start codes; OUT gets raw frames, - is the standard output: planar 4:2:0 or 4:2:2 as in
+        the video, with two bytes for a sample, the low one first, when it has more than 8 bits.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or damaged, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        h264.Bad { why } => {
+            std.sys.Stdio.eprintln("bbh264: $why")
+            1
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbh264: $path: $kind")
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    std.num.parse_u64(s) catch { _ => fail Usage {} }
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, h264.Bad, std.sys.IoError } {
+    if args.len() < 4 || args[0] != "decode" { fail Usage {} }
+    let file: Option<u64> = .None
+    let out: Option<u64> = .None
+    let most: u64 = 0xFFFF_FFFF_FFFF
+    // Twice as many as there are processors: a picture often has to wait for another one, and then the next can go on.
+    let width = std.tasks.Tasks.width()
+    let o = h264.Options { threads: if width == 1 { 1 } else { 2 * width }, all_forms: true }
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--keyframes" {
+            o.keys_only = true
+        } else if args[i] == "-o" || args[i] == "--frames" || args[i] == "--threads" {
+            if i + 1 == args.len() { fail Usage {} }
+            if args[i] == "-o" { out = .Some(i + 1) }
+            if args[i] == "--frames" { most = number(args[i + 1])? }
+            if args[i] == "--threads" { o.threads = number(args[i + 1])? }
+            i += 1
+        } else if !args[i].starts_with("-") && file is .None {
+            file = .Some(i)
+        } else {
+            fail Usage {}
+        }
+        i += 1
+    }
+    let .Some(f) = file else { fail Usage {} }
+    let .Some(to) = out else { fail Usage {} }
+    if same_file(args[f], args[to]) { fail h264.Bad { why: "input and output are the same file" } }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(args[f]))?
+    defer std.ReadMap.close(move map) ?? ()
+    decode(map.view_of(), args[f], args[to], o, most)?
+}
+
+/// Whether two names lead to one file, whatever they look like. Writing would destroy the video while it is read.
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(a)) catch { _ => return false }
+    let y = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(b)) catch { _ => return false }
+    x.inode == y.inode && x.dev == y.dev
+}
+
+priv fn decode(d: [u8], path: str, to: str, o: h264.Options, most: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { h264.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let units = h264.Units.open(d, fd, o.keys_only)?
+    let crew = h264.Crew.new()
+    let threads = o.threads
+    let v = h264.Video.new(move units, o)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+        let r = try put_out(mut v, crew, d, to, most)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    v.close(crew)
+    crew.close()
+    if r? is .Some(why) { fail h264.Bad { why } }
+}
+
+/// Writes up to `most` pictures. Returns what is wrong with the video.
+priv fn put_out(mut v: h264.Video, crew: h264.Crew, d: [u8], to: str, most: u64) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let file: Option<std.os.Fd> = if to == "-" { .None } else { .Some(std.sys.Fs.open(to, .ReadWriteCreateTrunc)?) }
+    defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    for _ in 0..most {
+        match try v.next(crew, d) {
+            .Ok(.Some(f)) => {
+                let r = try write_frame(f, file, mut bytes)
+                crew.give_back(move f)
+                r?
+            }
+            .Ok(.None) => break
+            .Err(h264.Bad { why }) => return .Some(why.clone())
+        }
+    }
+    .None
+}
+
+/// Writes a picture in parts that fit into the cache.
+priv fn write_frame(f: h264.Frame, file: Option<std.os.Fd>, mut bytes: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let n = f.pieces()
+    for i in 0..n {
+        f.write_piece(i, mut bytes)
+        if bytes.len() < 262_144 && i + 1 < n { continue }
+        if file is .Some(fd) { std.sys.Fs.write_all(fd, bytes)? } else { std.sys.Stdio.write_out(bytes)? }
+        bytes.clear()
+    }
+}

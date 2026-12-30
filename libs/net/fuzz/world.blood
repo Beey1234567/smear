@@ -1,0 +1,347 @@
+/// A network that exists only in memory, with its own clock: for tests, and for hostile input in large amounts. Nothing
+/// waits for real, so an hour of silence takes no time.
+namespace net.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+pub struct Dice { pub state: u64 }
+
+@overflow(wrap)
+pub fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+pub fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// What the other side of all connections is.
+pub enum Role {
+    /// A web server with the files of the world.
+    Web
+    /// Says `script` whatever it hears, and then closes, or keeps silent.
+    Script { silent: bool }
+}
+
+/// One connection, as the other side sees it.
+priv struct Line { heard: std.bytes.Bytes, say: Vec<u8> = [], at: u64 = 0, over: bool = false, gone: bool = false }
+
+pub struct World {
+    pub now: u64 = 1_000_000_000
+    pub dice: Dice
+    pub role: Role
+    pub files: Vec<(str, Vec<u8>)> = []
+    pub script: Vec<u8> = []
+    pub datagrams: Vec<Vec<u8>> = []
+    /// Paths that lead to other addresses.
+    pub moves: Vec<(str, str)> = []
+    /// Paths whose first questions get no answer at all, and how many.
+    pub silent: Vec<(str, u64)> = []
+    /// Out of 100 answers so many are damaged.
+    pub harm: u64 = 0
+    /// Names of parts for a playlist that grows by one every second, and how many it shows.
+    pub live: Vec<str> = []
+    pub shows: u64 = 5
+    lines: Vec<Line> = []
+    /// How many callers came to our listener, and how many may.
+    pub callers: u64 = 0
+    pub questions: u64 = 0
+}
+
+priv const FIRST_FD: i32 = 1000
+
+priv fn blocked() -> std.sys.IoError { std.sys.IoError { kind: .WouldBlock, path: "" } }
+priv fn nothing() -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: "" } }
+
+priv fn World.line(mut w: World) -> i32 {
+    let l = Line { heard: std.bytes.Bytes.new() }
+    if w.role is .Script { silent } {
+        l.say = w.script.clone()
+        l.over = !silent
+    }
+    w.lines.push(move l)
+    FIRST_FD + (w.lines.len() - 1).to_i32()
+}
+
+priv fn World.hear(mut w: World, fd: i32, d: [u8]) -> u64 fails { std.sys.IoError } {
+    w.now += 50_000
+    let i = (fd - FIRST_FD).to_u64()
+    if i >= w.lines.len() { fail nothing() }
+    if w.lines[i].gone { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+    // Sometimes a socket takes less than everything.
+    let n = if w.dice.below(4) == 0 { 1 + w.dice.below(d.len()) } else { d.len() }
+    if w.role is .Web {
+        w.lines[i].heard.push_bytes(d[0..n])
+        let all = w.lines[i].heard.clone()
+        let end = std.bytes.find(all, 0, all.len(), b"\r\n\r\n")
+        if end < all.len() {
+            w.lines[i].heard.clear()
+            w.reply(i, std.text.from_utf8_lossy(all.view_range(0, end)))
+        }
+    }
+    n
+}
+
+priv fn World.tell(mut w: World, fd: i32, mut into: std.bytes.Bytes, most: u64) -> u64 fails { std.sys.IoError } {
+    w.now += 50_000
+    let i = (fd - FIRST_FD).to_u64()
+    if i >= w.lines.len() { fail nothing() }
+    let left = w.lines[i].say.len() - w.lines[i].at
+    if left == 0 {
+        if w.lines[i].over { return 0 }
+        fail blocked()
+    }
+    let n = std.num.min(left, most)
+    if w.dice.below(3) == 0 { n = 1 + w.dice.below(n) }
+    let at = w.lines[i].at
+    into.push_bytes(w.lines[i].say.view_of()[at..at + n])
+    w.lines[i].at += n
+    n
+}
+
+/// Header lines that a server should not send, or not there.
+priv const HEADERS: [str; 28] = [
+    "Content-Length: 0", "Content-Length: 18446744073709551616", "Content-Length: 999999999999999999", "Content-Length: -1", "Content-Length: ", "Content-Length: 5, 5",
+    "Transfer-Encoding: chunked", "Transfer-Encoding: gzip, chunked", "Transfer-Encoding: identity", "Content-Range: bytes 0-0/1", "Content-Range: bytes */0", "Content-Range: bytes 5-2/9",
+    "Content-Range: bytes 0-999999999999999999/999999999999999999", "Content-Range: bytes 0-9/*", "Content-Range: x", "Location: /", "Location: http://[::1", "Location: ftp://a/b",
+    "Location: live.m3u8", "Connection: close", "Connection: keep-alive", "ETag: \"b\"", "Last-Modified: now", "Content-Encoding: br", "Retry-After: 99999999999", ": x", " folded", "no colon",
+]
+priv const STATUS: [str; 14] = ["100 Continue", "101 Switching", "200 OK", "204 No", "206 Part", "301 Moved", "302 Found", "304 Same", "307 Moved", "401 No", "404 No", "416 No", "503 Busy", "999 What"]
+
+/// Answers a question as a web server does, or almost.
+priv fn World.reply(mut w: World, i: u64, question: str) {
+    w.questions += 1
+    let words = question.split(" ")
+    let path = if words.len() > 1 { words[1].clone() } else { "/" }
+    let name = path[1..path.find("?") ?? path.len()].clone()
+    let body: Option<Vec<u8>> = .None
+    for f in w.files { if f.0 == name { body = .Some(f.1.clone()) } }
+    if name == "live.m3u8" && !w.live.is_empty() { body = .Some(std.bytes.of_str(w.playlist())) }
+    let out = std.bytes.Bytes.new()
+    for k in 0..w.silent.len() {
+        if w.silent[k].0 == name && w.silent[k].1 > 0 {
+            w.silent[k].1 -= 1
+            return
+        }
+    }
+    for x in w.moves {
+        if x.0 == name {
+            w.lines[i].say.push_bytes("HTTP/1.1 302 Found\r\nContent-Length: 0\r\nLocation: ${x.1}\r\n\r\n")
+            return
+        }
+    }
+    let .Some(b) = body else {
+        out.push_str("HTTP/1.1 404 No\r\nContent-Length: 2\r\n\r\nno")
+        w.lines[i].say.push_bytes(out)
+        return
+    }
+    let harm = w.dice.below(100) < w.harm
+    let kind = if harm { w.dice.below(12) } else { 99 }
+    let (from, to, part) = asked_range(question, b.len())
+    let data = b.view_of()[from..to].to_vec()
+    if harm && w.dice.below(2) == 0 { damage(mut data, mut w.dice, name.ends_with(".m3u8")) }
+    let status = if kind == 0 { STATUS[w.dice.below(14)].clone() } else if part { "206 Partial Content" } else { "200 OK" }
+    out.push_str("HTTP/1.1 $status\r\n")
+    if kind == 1 { for _ in 0..1 + w.dice.below(4) { out.push_str("${HEADERS[w.dice.below(28)]}\r\n") } }
+    if part && kind != 2 { out.push_str("Content-Range: bytes $from-${std.num.max(to, 1) - 1}/${b.len()}\r\n") }
+    let pieces = w.dice.below(6) == 0
+    if pieces { out.push_str("Transfer-Encoding: chunked\r\n") } else if kind != 3 { out.push_str("Content-Length: ${data.len() + (if kind == 4 { w.dice.below(9) } else { 0 })}\r\n") }
+    out.push_str("ETag: \"a\"\r\n\r\n")
+    if pieces {
+        let at: u64 = 0
+        while at < data.len() {
+            let n = std.num.min(1 + w.dice.below(5000), data.len() - at)
+            out.push_hex(n, 1 + w.dice.below(4), .Lower)
+            out.push_str("\r\n")
+            out.push_bytes(data.view_of()[at..at + n])
+            out.push_str("\r\n")
+            at += n
+        }
+        out.push_str("0\r\n\r\n")
+    } else { out.push_bytes(data) }
+    if kind == 5 { out.truncate(w.dice.below(out.len() + 1)) }
+    if kind == 6 { for _ in 0..1 + w.dice.below(5) { out.set(w.dice.below(std.num.min(out.len(), 300)), w.dice.below(256).to_u8()) } }
+    if kind == 5 || kind == 3 || w.dice.below(20) == 0 { w.lines[i].over = true }
+    w.lines[i].say.push_bytes(out)
+    // What was read already is not needed any more.
+    let at = w.lines[i].at
+    if at > 0 {
+        w.lines[i].say = w.lines[i].say.view_of()[at..w.lines[i].say.len()].to_vec()
+        w.lines[i].at = 0
+    }
+}
+
+/// The range in a question, as places in a file of `size` bytes.
+priv fn asked_range(question: str, size: u64) -> (u64, u64, bool) {
+    let at = question.find("Range: bytes=") catch { _ => return (0, size, false) }
+    let rest = question[at + 13..question.len()].clone()
+    let dash = rest.find("-") ?? 0
+    let end = rest.find("\r") ?? rest.len()
+    let from = std.num.parse_u64(rest[0..dash]) ?? 0
+    let last = std.num.parse_u64(rest[dash + 1..end]) ?? 0
+    if from >= size { return (0, size, false) }
+    (from, std.num.min(last + 1, size), true)
+}
+
+/// The playlist at this moment.
+priv fn World.playlist(w: World) -> str {
+    let there = std.num.min(3 + w.now / 1_000_000_000, w.live.len())
+    let first = there.saturating_sub(w.shows)
+    let s = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-MEDIA-SEQUENCE:$first\n"
+    for i in first..there {
+        // A name with a space brings a line of its own in front.
+        let p = w.live[i].split(" ")
+        if p.len() > 1 { s.push("${p[1]}\n") }
+        s.push("#EXTINF:1.0,\n${p[0]}\n")
+    }
+    if there == w.live.len() { s.push("#EXT-X-ENDLIST\n") }
+    s
+}
+
+/// Lines for playlists that should not be there.
+priv const LINES: [str; 30] = [
+    "file:///etc/passwd", "../../x", "http://a/b.ts", "https://a/b.ts", "//b/c.ts", "", "%", "#EXTINF:", "#EXTINF:-1,", "#EXTINF:nan,", "#EXTINF:1e300,", "#EXT-X-DISCONTINUITY",
+    "#EXT-X-GAP", "#EXT-X-ENDLIST", "#EXT-X-BYTERANGE:188@0", "#EXT-X-BYTERANGE:18446744073709551615@1", "#EXT-X-BYTERANGE:1", "#EXT-X-BYTERANGE:0@0", "#EXT-X-MAP:URI=\"init.mp4\"", "#EXT-X-MAP:URI=",
+    "#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"99@3\"", "#EXT-X-KEY:METHOD=NONE", "#EXT-X-KEY:METHOD=AES-128", "#EXT-X-MEDIA-SEQUENCE:18446744073709551615", "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-TARGETDURATION:0",
+    "#EXT-X-TARGETDURATION:99999999999", "#EXT-X-STREAM-INF:BANDWIDTH=1,AUDIO=\"a\"", "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",URI=\"live.m3u8\"", "#EXTM3U",
+]
+priv const EDGES: [u64; 16] = [0, 1, 2, 7, 8, 127, 128, 255, 65535, 65536, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0xFFFF_FFFF_FFFF_FFFF]
+
+/// Damages bytes in one to six places.
+pub fn damage(mut b: Vec<u8>, mut r: Dice, text: bool) {
+    for _ in 0..1 + r.below(6) {
+        if b.is_empty() { return }
+        let at = if r.below(3) == 0 { r.below(std.num.min(b.len(), 400)) } else { r.below(b.len()) }
+        let what = r.below(12)
+        if text && what < 8 {
+            // Another line at the start of a line.
+            let place = std.bytes.find_byte(b, at, b.len(), 10)
+            let tail = b.view_of()[std.num.min(place + 1, b.len())..b.len()].to_vec()
+            b.truncate(std.num.min(place + 1, b.len()))
+            b.push_bytes(LINES[r.below(30)])
+            b.push(10)
+            b.push_bytes(tail)
+        } else if what < 5 {
+            std.bytes.set_byte(mut b, at, b[at] ^ (1u8 << r.below(8).to_u8()))
+        } else if what < 8 {
+            let x = EDGES[r.below(16)]
+            let width = 1 + r.below(8)
+            for i in 0..width { if at + i < b.len() { std.bytes.set_byte(mut b, at + i, ((x >> (8 * (width - 1 - i))) & 255).to_u8()) } }
+        } else if what < 9 {
+            b.truncate(at)
+        } else if what < 10 {
+            // A piece twice, or left out.
+            let n = std.num.min(1 + r.below(400), b.len() - at)
+            let tail = b.view_of()[(if r.below(2) == 0 { at } else { at + n })..b.len()].to_vec()
+            b.truncate(at + (if r.below(2) == 0 { n } else { 0 }))
+            b.push_bytes(tail)
+        } else {
+            for i in 0..std.num.min(1 + r.below(40), b.len() - at) { std.bytes.set_byte(mut b, at + i, (r.next() & 255).to_u8()) }
+        }
+    }
+}
+
+pub fn let_go(move s: std.sync.Shared<std.sync.Mutex<World>>) { std.sync.Shared.release_mutex(move s) }
+
+/// The world behind every service of the network but [[Ready]].
+pub layer Inside(move s: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Net, std.sys.Clock, std.sys.Dns {
+    defer let_go(move s)
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(s, |mut w: World| {
+            w.now += 1000
+            w.now
+        })
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) { std.sync.Shared.with_mutex(s, |mut w: World| { w.now += std.num.max(d.ns, 1).to_u64() }) }
+    /// Names that start with "public" are outside of the local network.
+    fn resolve(host: str) -> Vec<str> fails { std.sys.DnsError } { if host.starts_with("public") { ["93.184.216.34"] } else { ["10.0.0.1"] } }
+
+    fn socket(_family: std.sys.IpFamily, _kind: std.sys.SockKind) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(std.sync.Shared.with_mutex(s, |mut w: World| { w.line() })) }
+    fn listen(_addr: std.sys.SocketAddr, _options: std.sys.ListenOptions) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(1) }
+    fn accept(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } { fail blocked() }
+    fn accept_nonblocking(_listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sync.Shared.with_mutex(s, |mut w: World| {
+            if w.callers == 0 { 0 } else {
+                w.callers -= 1
+                w.line()
+            }
+        })
+        if fd == 0 { fail blocked() }
+        std.os.from_raw(fd)
+    }
+    fn connect(_addr: std.sys.SocketAddr, _timeout: Option<std.os.Timespec>) -> std.os.Fd fails { std.sys.IoError } { fail nothing() }
+    fn connect_start(_addr: std.sys.SocketAddr) -> std.os.TcpConnectStart fails { std.sys.IoError } {
+        let fd = std.sync.Shared.with_mutex(s, |mut w: World| { w.line() })
+        if fd % 2 == 0 { .Connected { fd: std.os.from_raw(fd) } } else { .InProgress { fd: std.os.from_raw(fd) } }
+    }
+    fn connect_finish(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn set_nonblocking(_fd: std.os.Fd, _on: bool) fails { std.sys.IoError } {}
+    fn local_port(_fd: std.os.Fd) -> u16 fails { std.sys.IoError } { 1 }
+    fn send(_fd: std.os.Fd, _bytes: [u8]) fails { std.sys.IoError } { fail nothing() }
+    fn send_from(fd: std.os.Fd, tx: std.bytes.Bytes, from: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(s, |mut w: World| { w.hear(raw, tx.view_range(from, tx.len()))? })
+    }
+    fn send_vectored2(_fd: std.os.Fd, _a: [u8], _b: [u8]) -> u64 fails { std.sys.IoError } { fail nothing() }
+    fn try_sendfile_os(_fd: std.os.Fd, _file: std.sys.NativeFileFd, _offset: u64, _len: u64) -> Option<u64> fails { std.sys.IoError } { .None }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(s, |mut w: World| { w.tell(raw, mut into, max_bytes)? })
+    }
+    fn readable(_fd: std.os.Fd) -> u64 fails { std.sys.IoError } { 0 }
+    fn shutdown_write(_fd: std.os.Fd) fails { std.sys.IoError } {}
+    fn bind(_fd: std.os.Fd, _addr: std.sys.SocketAddr) fails { std.sys.IoError } {}
+    fn send_to(_fd: std.os.Fd, _addr: std.sys.SocketAddr, bytes: [u8]) -> u64 fails { std.sys.IoError } { bytes.len() }
+    fn recv_from(_fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> std.sys.DatagramInfo fails { std.sys.IoError } {
+        let got = std.sync.Shared.with_mutex(s, |mut w: World| {
+            w.now += 50_000
+            let d: Option<Vec<u8>> = .None
+            if w.datagrams.len() > 0 { d = .Some(w.datagrams.pop() ?? []) }
+            d
+        })
+        let .Some(d) = got else { fail blocked() }
+        if d.len() > max { fail nothing() }
+        into.push_bytes(d)
+        std.sys.DatagramInfo { addr: std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 9), len: d.len() }
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = std.os.into_raw(move fd)
+        std.sync.Shared.with_mutex(s, |mut w: World| {
+            let i = (raw - FIRST_FD).to_u64()
+            if raw >= FIRST_FD && i < w.lines.len() {
+                w.lines[i].gone = true
+                w.lines[i].say = []
+                w.lines[i].at = 0
+                w.lines[i].over = true
+            }
+        })
+    }
+}
+
+/// Tells when something can be read or written there.
+pub layer Ready(move s: std.sync.Shared<std.sync.Mutex<World>>): std.sys.Poll {
+    defer let_go(move s)
+    fn open() -> std.sys.Poller fails { std.sys.IoError } { std.sys.test_poller() }
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn modify(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {}
+    fn deregister(mut _p: std.sys.Poller, _fd: i32) fails { std.sys.IoError } {}
+    /// Says at random whether there is something, and lets the time pass if not.
+    fn wait(mut _p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        out.clear()
+        let ready = std.sync.Shared.with_mutex(s, |mut w: World| {
+            let r = w.dice.below(4) != 0
+            // A long silence only where faults are wanted.
+            let long = w.harm > 0 && w.dice.below(6) == 0
+            w.now += if r { 100_000 } else { std.num.min(timeout_ns ?? 1_000_000, if long { 1 << 50 } else { 1_000_000 }) + 1 }
+            r
+        })
+        if ready { out.push(std.sys.PollEvent { token: std.sys.Token { raw: 1 }, readable: true, writable: true, hangup: false, error: false }) }
+        out.len()
+    }
+    fn close(mut _p: std.sys.Poller) fails { std.sys.IoError } {}
+}

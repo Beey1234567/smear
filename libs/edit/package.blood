@@ -1,0 +1,8 @@
+/// Everyday edits of video pictures in 8 bit 4:2:0, on all cores: crop, rotate, flip, pad, logo and fade.
+Package {
+    name: "edit"
+    version: "0.1.0"
+    entry: "edit.main"
+    // Four functions of the C library, see view.blood. There is no C code in this package.
+    ffi: Ffi { symbols: ["mmap", "munmap", "madvise", "memcpy"] }
+}

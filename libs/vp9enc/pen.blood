@@ -1,0 +1,95 @@
+/// Writing bits: single ones in the first header, and the arithmetic coder for everything else. It is the counterpart of libs/vp9/bits.blood.
+namespace vp9enc
+
+/// Why something was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// Single bits, the highest first.
+pub struct Bits {
+    pub out: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv word: u64 = 0
+    priv used: u64 = 0
+}
+
+/// Writes the lowest `n` bits of `v`, at most 32.
+pub fn Bits.put(mut b: Bits, v: u64, n: u64) {
+    for i in 0..n {
+        b.word = (b.word << 1) | ((v >> (n - 1 - i)) & 1)
+        b.used += 1
+        if b.used == 8 {
+            b.out.push_byte(b.word.to_u8())
+            b.word = 0
+            b.used = 0
+        }
+    }
+}
+
+pub fn Bits.flag(mut b: Bits, v: bool) { b.put(if v { 1 } else { 0 }, 1) }
+
+/// Fills up the last byte.
+pub fn Bits.finish(mut b: Bits) { while b.used > 0 { b.put(0, 1) } }
+
+/// The arithmetic coder. `low` has 8 + `n` bits and maybe a carry above them; the bytes before `at` are written, but a carry can still change them.
+/// Loops work on a copy, which then stays in registers.
+@derive(Copy)
+pub struct Pen { low: u64 = 0, range: u64 = 255, n: u64 = 0, at: u64 = 0 }
+
+/// Starts at byte `at` and writes the marker, which is 0.
+pub fn Pen.new(mut out: Vec<u8>, at: u64) -> Pen {
+    let p = Pen { at }
+    p.put(mut out, false, 128)
+    p
+}
+
+/// Writes one decision whose probability to be false is `prob` in 256. `out` needs room for eight more bytes.
+@inline(always)
+@overflow(wrap)
+pub fn Pen.put(mut p: Pen, mut out: [u8], bit: bool, prob: u64) {
+    // The range is from 128 to 255 and the probability from 1 to 255, so the split is from 1 to the range.
+    let split = 1 + (((p.range - 1) * prob) >> 8)
+    let low = if bit { p.low + split } else { p.low }
+    let r = if bit { p.range - split } else { split }
+    let s = std.u64.leading_zeros(r) - 56
+    p.range = r << s
+    p.low = low << s
+    p.n += s
+    // Up to 7 bits come at once, so there are never more than 8 + 47 and a carry.
+    if p.n >= 40 { p.pour(mut out) }
+}
+
+/// Writes the whole bytes that are there.
+@inline(never)
+@overflow(wrap)
+pub fn Pen.pour(mut p: Pen, mut out: [u8]) {
+    let k = p.n >> 3
+    let rest = 8 + p.n - 8 * k
+    let v = p.low >> rest
+    if (v >> (8 * k)) & 1 == 1 {
+        let i = p.at
+        while i > 0 {
+            i -= 1
+            out[i] = out[i] + 1
+            if out[i] != 0 { break }
+        }
+    }
+    for i in 0..k { out[p.at + i] = (v >> (8 * (k - 1 - i))).to_u8() }
+    p.at += k
+    p.low &= (1u64 << rest) - 1
+    p.n -= 8 * k
+}
+
+/// Writes what is left and returns where the data ends. Behind the end a decoder reads zeros.
+pub fn Pen.finish(mut p: Pen, mut out: [u8]) -> u64 {
+    // All 8 bits of `low` that count, and zeros up to a whole byte.
+    p.low <<= 8
+    p.n += 8
+    let more = (8 - (p.n & 7)) & 7
+    p.low <<= more
+    p.n += more
+    p.pour(mut out)
+    p.at
+}
+
+/// A number of `n` bits.
+pub fn Pen.literal(mut p: Pen, mut out: [u8], v: u64, n: u64) { for i in 0..n { p.put(mut out, (v >> (n - 1 - i)) & 1 == 1, 128) } }

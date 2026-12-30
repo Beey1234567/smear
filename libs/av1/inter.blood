@@ -1,0 +1,787 @@
+/// Prediction from other pictures (7.11.3), written into the window.
+namespace av1
+
+/// Predictions that will be combined are kept with this subtracted, so that those of 10 bit video fit into 16 bits: they reach from
+/// -20,600 to 37,000.
+priv const BIAS: i32 = 8192
+/// The length of rows in the buffers for predictions and masks.
+priv const SIDE: u64 = 128
+/// The length of rows in the buffer for samples of other pictures: 128, seven for the filter, and room to read whole vectors.
+priv const FETCH: u64 = 160
+
+/// Makes sure that this thread has a share of band `k` of the picture in place `slot`. False when there is none.
+@inline
+@overflow(wrap)
+pub fn Worker.reach(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, slot: u64, k: u64) -> bool {
+    let at = slot * MOST_BANDS + k
+    if w.near_bands[at] is .Some(_) { return true }
+    if slot >= refs.len() { return false }
+    let there = if refs[slot] is .Some(h) { h.with { p => k >= p.bands.len() || p.is_there(k) } } else { true }
+    // Another thread can work while this one waits.
+    if !there { w.leave() }
+    let got: Option<std.sync.Shared<Band>> = if refs[slot] is .Some(h) { h.with { p => if k < p.bands.len() { p.share(k) } else { .None } } } else { .None }
+    if !there { w.enter() }
+    let old = std.mem.replace(mut w.near_bands[at], move got)
+    if move old is .Some(h) { h.release() }
+    w.near_bands[at] is .Some(_)
+}
+
+/// More than any picture has: the highest has 8704 rows.
+priv const MOST_BANDS: u64 = 140
+
+/// Takes the buffer out that a prediction goes to: one of those for pairs, the one that is put aside, or the window.
+@inline
+priv fn Worker.lend(mut w: Worker, c: u64, pair: u64) -> Vec<i16> {
+    if pair < 2 { std.mem.take(mut w.pairs[pair]) } else if pair == ASIDE { std.mem.take(mut w.blend) } else { std.mem.take(mut w.image[c]) }
+}
+
+@inline
+priv fn Worker.take_back(mut w: Worker, c: u64, pair: u64, move v: Vec<i16>) {
+    if pair < 2 { w.pairs[pair] = move v } else if pair == ASIDE { w.blend = move v } else { w.image[c] = move v }
+}
+
+/// Copies `wide` samples of each of `high` rows of a picture from (x, y) on to `w.fetched`.
+@overflow(wrap)
+pub fn Worker.fetch(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, slot: u64, c: u64, x: i64, y: i64, wide: u64, high: u64) {
+    // The buffer is taken out for a moment, because the bands belong to `w`, too.
+    let out = std.mem.take(mut w.fetched)
+    w.copy_to(refs, slot, c, x, y, wide, high, mut out, 0, FETCH, false)
+    w.fetched = move out
+}
+
+/// Copies `wide` samples of each of `high` rows of a picture from (x, y) on to place `to` of a buffer with rows of `step`; with `raw` as predictions
+/// for pairs are kept. Outside the picture its outermost samples are repeated.
+@overflow(wrap)
+priv fn Worker.copy_to(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, slot: u64, c: u64, x: i64, y: i64, wide: u64, high: u64, mut out: Vec<i16>, to: u64, step: u64, raw: bool) {
+    let s = w.shapes[slot]
+    let (across, down) = s.plane(c)
+    let (line, start) = (s.line(c), s.start(c))
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let (lift, log) = (LIFT >> less, 6 - less)
+    let last = down.to_i64() - 1
+    let edge = EDGE.to_i64()
+    let inside_x = x >= 0 - edge && x + wide.to_i64() + 32 <= across.to_i64() + edge
+    let i: u64 = 0
+    while i < high {
+        let row = std.num.clamp(y + i.to_i64(), 0, last).to_u64()
+        let k = (row + lift) >> log
+        // Rows of this band, or one row again and again above and below the picture.
+        let inside = y + i.to_i64() >= 0 && y + i.to_i64() <= last
+        let count = if inside { std.num.min(std.num.min(high - i, down - row), (1u64 << log) - ((row + lift) & ((1u64 << log) - 1))) } else { 1 }
+        if !w.reach(refs, slot, k) {
+            w.fault = true
+            return
+        }
+        let from = start + ((row + lift) & ((1u64 << log) - 1)) * line
+        if w.near_bands[slot * MOST_BANDS + k] is .Some(h) {
+            h.with { b =>
+                let n = out.len()
+                if inside_x {
+                    // Usually all is inside the picture and its edges.
+                    let first = (x + edge).to_u64()
+                    copy_block(b.bytes, from + if s.deep { 2 * first } else { first }, line, s.deep, wide, count, mut out.slice_mut(0, n), to + i * step, step, raw)
+                } else {
+                    for j in 0..count { fetch_row(b.bytes, from + j * line, s.deep, x, across, wide, mut out.slice_mut(0, n), to + (i + j) * step, raw) }
+                }
+            }
+        }
+        i += count
+    }
+}
+
+/// Copies a block of samples; whole vectors, so that up to fifteen more, or up to 31 when the block is wider than 16, are written in each row.
+@inline(never)
+@overflow(wrap)
+priv fn copy_block(d: [u8], at: u64, line: u64, deep: bool, wide: u64, high: u64, mut out: [i16], to: u64, step: u64, raw: bool) {
+    let (up, bias) = (all(if raw { 4 } else { 0 }), all(if raw { BIAS } else { 0 }))
+    if deep {
+        for i in 0..high {
+            let j: u64 = 0
+            while j < wide {
+                ((std.simd.i16x16.load(d, at + i * line + 2 * j) << up) - bias).store_slice(mut out, to + i * step + j)
+                j += 16
+            }
+        }
+        return
+    }
+    if wide <= 16 {
+        for i in 0..high { ((std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at + i * line)) << up) - bias).store_slice(mut out, to + i * step) }
+        return
+    }
+    for i in 0..high {
+        let j: u64 = 0
+        while j < wide {
+            ((std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at + i * line + j)) << up) - bias).store_slice(mut out, to + i * step + j)
+            j += 16
+        }
+    }
+}
+
+/// One row whose samples lie outside the picture in part; `at` is where it begins with its edge.
+@overflow(wrap)
+priv fn fetch_row(d: [u8], at: u64, deep: bool, x: i64, across: u64, wide: u64, mut out: [i16], to: u64, raw: bool) {
+    for i in 0..wide {
+        let k = std.num.clamp(x + i.to_i64(), 0, across.to_i64() - 1).to_u64() + EDGE
+        let v = if deep { std.bytes.load_i16_le(d, at + k * 2) } else { d[at + k].to_i16() }
+        out[to + i] = if raw { (v << 4) - BIAS.to_i16() } else { v }
+    }
+}
+
+/// Copies samples of this picture, for intra block copy: from the window, or from the rows above it, which are kept as they are.
+@overflow(wrap)
+pub fn Worker.fetch_own(mut w: Worker, c: u64, x: i64, y: i64, wide: u64, high: u64) {
+    let (across, down) = (w.wide4[c].to_i64() * 4, w.high4[c].to_i64() * 4)
+    let line = w.line[c]
+    // The filter looks at rows below the block that count nothing and can lie below the window.
+    let last = std.num.min(down, w.base[c].to_i64() + (w.side >> if c == 0 { 0u64 } else { 1 }).to_i64()) - 1
+    for i in 0..high {
+        let row = std.num.clamp(y + i.to_i64(), 0, last).to_u64()
+        for j in 0..wide {
+            let k = std.num.clamp(x + j.to_i64(), 0, across - 1).to_u64()
+            w.fetched[i * FETCH + j] = if row < w.base[c] { w.whole[c][row * line + PAD + k] } else { w.image[c][w.place(c, k, row)] }
+        }
+    }
+}
+
+/// The place of this picture among the references of a job.
+priv const OWN: u64 = 7
+
+/// Instead of a buffer for pairs: the prediction goes to `w.blend`, as it would otherwise go to the window.
+priv const ASIDE: u64 = 3
+
+/// The filter for a block of this width or height (interpFilter): small ones have filters of their own.
+@inline(always)
+priv fn filter_for(filter: u8, n: u64) -> u64 { if n > 4 || filter == 3 { filter.to_u64() } else if filter == 1 { 5 } else { 4 } }
+
+/// Predicts `wide` x `high` samples at (x, y) of plane `c` from reference `r`, counted from 0, or from this picture when it is [[OWN]]: the motion
+/// vector scaling process and the block inter prediction process. The result goes to the window, or with `pair` below 2 to that buffer.
+@overflow(wrap)
+pub fn Worker.predict_block(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, h: Header, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, m: Mv, filter_y: u8, filter_x: u8, pair: u64) {
+    let less: i64 = if c == 0 { 0 } else { 1 }
+    let (fx, fy) = (filter_for(filter_x, wide), filter_for(filter_y, high))
+    if r != OWN && w.scaled[r] {
+        w.predict_scaled(refs, h, r, c, x, y, wide, high, m, fy, fx, pair)
+        return
+    }
+    // Without scaling the place is exact in 1/16 samples.
+    let (px, py) = ((x.to_i64() << 4) + ((2 * m.x().to_i64()) >> less), (y.to_i64() << 4) + ((2 * m.y().to_i64()) >> less))
+    let (ax, ay) = ((px & 15).to_u64(), (py & 15).to_u64())
+    // Only what the filters look at: three samples before and four behind, but nothing where the place is a whole one.
+    let (dx, dy) = (if ax == 0 { 0u64 } else { 7 }, if ay == 0 { 0u64 } else { 7 })
+    let (left, top) = ((px >> 4) - if ax == 0 { 0 } else { 3 }, (py >> 4) - if ay == 0 { 0 } else { 3 })
+    if r == OWN {
+        w.fetch_own(c, left, top, wide + dx, high + dy)
+    } else if ax | ay == 0 {
+        // Nothing to filter: the samples go where they are wanted at once.
+        let out = w.lend(c, pair)
+        w.copy_to(refs, r, c, left, top, wide, high, mut out, if pair == 2 { w.place(c, x, y) } else { 0 }, if pair == 2 { w.line[c] } else { SIDE }, pair < 2)
+        w.take_back(c, pair, move out)
+    } else {
+        w.fetch(refs, r, c, left, top, wide + dx, high + dy)
+    }
+    if w.fault { return }
+    let to = w.place(c, x, y)
+    let n = w.image[c].len()
+    let most = ((1i32 << w.depth.to_i32()) - 1).to_i16()
+    if ax | ay == 0 && r != OWN { return }
+    if pair < 2 {
+        interpolate(w.fetched, mut w.between.slice_mut(0, 34_816), mut w.pairs[pair].slice_mut(0, 16_384), 0, SIDE, wide, high, fx * 128 + ax * 8, fy * 128 + ay * 8, true, most)
+    } else if pair == ASIDE {
+        interpolate(w.fetched, mut w.between.slice_mut(0, 34_816), mut w.blend.slice_mut(0, 16_384), 0, SIDE, wide, high, fx * 128 + ax * 8, fy * 128 + ay * 8, false, most)
+    } else {
+        interpolate(w.fetched, mut w.between.slice_mut(0, 34_816), mut w.image[c].slice_mut(0, n), to, w.line[c], wide, high, fx * 128 + ax * 8, fy * 128 + ay * 8, false, most)
+    }
+}
+
+/// The block inter prediction process: filters `s`, whose rows are [[FETCH]] long, first across and then down. `across` and `down` are places in
+/// [[SUBPEL]]; a multiple of 128 there is a whole sample. Up to fifteen samples behind each row of the result are written, too: whatever is
+/// there belongs to blocks that come later. `raw` leaves four more bits and subtracts [[BIAS]].
+///
+/// The filters add up to 128, and the sum of their positive numbers is at most 184. So what goes across is below 24,000 for 10 bits.
+@overflow(wrap)
+priv fn interpolate(s: [i16], mut between: [i16], mut out: [i16], to: u64, line: u64, wide: u64, high: u64, across: u64, down: u64, raw: bool, most: i16) {
+    let top = std.simd.i16x16.splat(most)
+    let bias = std.simd.i16x16.splat(BIAS.to_i16())
+    let (x_whole, y_whole) = (across & 127 == 0, down & 127 == 0)
+    if x_whole && y_whole {
+        for i in 0..high {
+            let j: u64 = 0
+            while j < wide {
+                let v = std.simd.i16x16.load_slice(s, i * FETCH + j)
+                (if raw { (v << all(4)) - bias } else { v }).store_slice(mut out, to + i * line + j)
+                j += 16
+            }
+        }
+        return
+    }
+    if y_whole {
+        let (c, n) = taps_of(across)
+        match n {
+            1 => across_only(s, c, 1, mut out, to, line, wide, high, raw, top, bias),
+            2 => across_only(s, c, 2, mut out, to, line, wide, high, raw, top, bias),
+            3 => across_only(s, c, 3, mut out, to, line, wide, high, raw, top, bias),
+            _ => across_only(s, c, 4, mut out, to, line, wide, high, raw, top, bias),
+        }
+        return
+    }
+    let (d, m) = taps_of(down)
+    if x_whole {
+        let shift: i32 = if raw { 3 } else { 7 }
+        match m {
+            1 => down_only(s, FETCH, d, 1, mut out, to, line, wide, high, raw, shift, top, bias),
+            2 => down_only(s, FETCH, d, 2, mut out, to, line, wide, high, raw, shift, top, bias),
+            3 => down_only(s, FETCH, d, 3, mut out, to, line, wide, high, raw, shift, top, bias),
+            _ => down_only(s, FETCH, d, 4, mut out, to, line, wide, high, raw, shift, top, bias),
+        }
+        return
+    }
+    let (c, n) = taps_of(across)
+    // Only the rows that the filter down looks at.
+    let (first, rows) = (4 - m, high + 2 * m - 1)
+    match n {
+        1 => across_all(s, c, 1, mut between, first, rows, wide),
+        2 => across_all(s, c, 2, mut between, first, rows, wide),
+        3 => across_all(s, c, 3, mut between, first, rows, wide),
+        _ => across_all(s, c, 4, mut between, first, rows, wide),
+    }
+    let shift: i32 = if raw { 7 } else { 11 }
+    match m {
+        1 => down_only(between, SIDE, d, 1, mut out, to, line, wide, high, raw, shift, top, bias),
+        2 => down_only(between, SIDE, d, 2, mut out, to, line, wide, high, raw, shift, top, bias),
+        3 => down_only(between, SIDE, d, 3, mut out, to, line, wide, high, raw, shift, top, bias),
+        _ => down_only(between, SIDE, d, 4, mut out, to, line, wide, high, raw, shift, top, bias),
+    }
+}
+
+/// The taps at `k` in [[SUBPEL]] in pairs, and how many pairs around the middle are not 0.
+@inline
+@overflow(wrap)
+priv fn taps_of(k: u64) -> ([simd<i16, 16>; 4], u64) {
+    let t = SUBPEL[k..k + 8]
+    let n: u64 = if t[0] | t[7] != 0 { 4 } else if t[1] | t[6] != 0 { 3 } else if t[2] | t[5] != 0 { 2 } else { 1 }
+    let c: [simd<i16, 16>; 4] = [all(0); 4]
+    for j in 0..n { c[j] = pair_of(t[4 - n + 2 * j].to_i32(), t[5 - n + 2 * j].to_i32()) }
+    (c, n)
+}
+
+/// Sixteen samples filtered across, with four bits more than samples have. `at` is three before the first one.
+@inline(always)
+@overflow(wrap)
+priv fn filter_across(s: [i16], at: u64, c: [simd<i16, 16>; 4], n: u64) -> simd<i16, 16> {
+    // One check of the bounds for all loads: the length of `r` is known when this is compiled.
+    let r = s[at + 4 - n..at + 20 + n]
+    let (e, o) = (std.simd.i32x8.splat(4), std.simd.i32x8.splat(4))
+    for j in 0..n {
+        e = e + std.simd.i16x16.madd(std.simd.i16x16.load_slice(r, 2 * j), c[j])
+        o = o + std.simd.i16x16.madd(std.simd.i16x16.load_slice(r, 2 * j + 1), c[j])
+    }
+    let three = std.simd.i32x8.splat(3)
+    join_even_odd(e >> three, o >> three)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn across_only(s: [i16], c: [simd<i16, 16>; 4], n: u64, mut out: [i16], to: u64, line: u64, wide: u64, high: u64, raw: bool, top: simd<i16, 16>, bias: simd<i16, 16>) {
+    for i in 0..high {
+        let j: u64 = 0
+        while j < wide {
+            let v = filter_across(s, i * FETCH + j, c, n)
+            (if raw { v - bias } else { in_range((v + all(8)) >> all(4), top) }).store_slice(mut out, to + i * line + j)
+            j += 16
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn across_all(s: [i16], c: [simd<i16, 16>; 4], n: u64, mut out: [i16], first: u64, rows: u64, wide: u64) {
+    for i in first..first + rows {
+        let j: u64 = 0
+        while j < wide {
+            filter_across(s, i * FETCH + j, c, n).store_slice(mut out, i * SIDE + j)
+            j += 16
+        }
+    }
+}
+
+/// Filters columns: row 0 of `s` is three above the first one of the result. `high` is even.
+@inline(always)
+@overflow(wrap)
+priv fn down_only(s: [i16], step: u64, c: [simd<i16, 16>; 4], n: u64, mut out: [i16], to: u64, line: u64, wide: u64, high: u64, raw: bool, shift: i32, top: simd<i16, 16>, bias: simd<i16, 16>) {
+    let round = std.simd.i32x8.splat(1i32 << (shift - 1))
+    let by = std.simd.i32x8.splat(shift)
+    let j: u64 = 0
+    while j < wide {
+        // Two rows at a time: their pairs of rows are apart by one, and each pair is used again two rows later.
+        let (al, ah, bl, bh) = ([all(0); 4], [all(0); 4], [all(0); 4], [all(0); 4])
+        let at = (4 - n) * step + j
+        let last = std.simd.i16x16.load_slice(s, at)
+        for k in 0..n - 1 {
+            let (u, v) = (std.simd.i16x16.load_slice(s, at + step), std.simd.i16x16.load_slice(s, at + 2 * step))
+            al[k] = weave_low(last, u)
+            ah[k] = weave_high(last, u)
+            bl[k] = weave_low(u, v)
+            bh[k] = weave_high(u, v)
+            last = v
+            at += 2 * step
+        }
+        let p = to + j
+        let i: u64 = 0
+        while i < high {
+            let (u, v) = (std.simd.i16x16.load_slice(s, at + step), std.simd.i16x16.load_slice(s, at + 2 * step))
+            al[n - 1] = weave_low(last, u)
+            ah[n - 1] = weave_high(last, u)
+            bl[n - 1] = weave_low(u, v)
+            bh[n - 1] = weave_high(u, v)
+            last = v
+            at += 2 * step
+            let (e, f, g, h) = (round, round, round, round)
+            for k in 0..n {
+                e = e + std.simd.i16x16.madd(al[k], c[k])
+                f = f + std.simd.i16x16.madd(ah[k], c[k])
+                g = g + std.simd.i16x16.madd(bl[k], c[k])
+                h = h + std.simd.i16x16.madd(bh[k], c[k])
+            }
+            let (x, y) = (unweave(e >> by, f >> by), unweave(g >> by, h >> by))
+            (if raw { x - bias } else { in_range(x, top) }).store_slice(mut out, p)
+            (if raw { y - bias } else { in_range(y, top) }).store_slice(mut out, p + line)
+            p += 2 * line
+            for k in 1..n {
+                al[k - 1] = al[k]
+                ah[k - 1] = ah[k]
+                bl[k - 1] = bl[k]
+                bh[k - 1] = bh[k]
+            }
+            i += 2
+        }
+        j += 16
+    }
+}
+
+/// The same from a picture of another size, where every sample has a filter of its own.
+@overflow(wrap)
+pub fn Worker.predict_scaled(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, h: Header, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, m: Mv, fy: u64, fx: u64, pair: u64) {
+    let less: i64 = if c == 0 { 0 } else { 1 }
+    let (sx, sy) = (h.scale_x(r).to_i64(), h.scale_y(r).to_i64())
+    let ox = (x.to_i64() << 4) + ((2 * m.x().to_i64()) >> less) + 8
+    let oy = (y.to_i64() << 4) + ((2 * m.y().to_i64()) >> less) + 8
+    let from_x = round_signed(ox * sx - (8 << 14), 8) + 32
+    let from_y = round_signed(oy * sy - (8 << 14), 8) + 32
+    let (step_x, step_y) = (round_signed(sx, 4), round_signed(sy, 4))
+    let rows = ((((high.to_i64() - 1) * step_y + 1023) >> 10) + 8).to_u64()
+    let most = (1i32 << w.depth.to_i32()) - 1
+    // References are at most twice as large, so that up to 263 rows of up to 263 samples are needed; they are taken row by row.
+    let last = (((from_x + step_x * (wide.to_i64() - 1)) >> 10) + 5 - ((from_x >> 10) - 3)).to_u64()
+    for i in 0..rows {
+        let j: u64 = 0
+        while j < last {
+            // Pieces of 128 samples, one after the other in the buffer.
+            let n = std.num.min(last - j, 128)
+            w.fetch(refs, r, c, (from_x >> 10) - 3 + j.to_i64(), (from_y >> 10) - 3 + i.to_i64(), n, 1)
+            if w.fault { return }
+            for k in 0..n { w.wide_row[j + k] = w.fetched[k] }
+            j += n
+        }
+        for j in 0..wide {
+            let p = from_x + step_x * j.to_i64()
+            let k = ((p >> 10) - (from_x >> 10)).to_u64()
+            let f = fx * 128 + ((p >> 6) & 15).to_u64() * 8
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[f + t].to_i32() * w.wide_row[k + t].to_i32() }
+            w.between[i * SIDE + j] = ((s + 4) >> 3).to_i16()
+        }
+    }
+    let at = w.place(c, x, y)
+    for i in 0..high {
+        let p = (from_y & 1023) + step_y * i.to_i64()
+        let k = (p >> 10).to_u64()
+        let f = fy * 128 + ((p >> 6) & 15).to_u64() * 8
+        for j in 0..wide {
+            let s: i32 = 0
+            for t in 0..8u64 { s += SUBPEL[f + t].to_i32() * w.between[(k + t) * SIDE + j].to_i32() }
+            if pair < 2 {
+                w.pairs[pair][i * SIDE + j] = (((s + 64) >> 7) - BIAS).to_i16()
+            } else if pair == ASIDE {
+                w.blend[i * SIDE + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            } else {
+                w.image[c][at + i * w.line[c] + j] = std.num.clamp((s + 1024) >> 11, 0, most).to_i16()
+            }
+        }
+    }
+}
+
+/// The block warp process for a whole block, in pieces of 8 x 8 samples.
+@overflow(wrap)
+pub fn Worker.predict_warped(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, r: u64, c: u64, x: u64, y: u64, wide: u64, high: u64, v: Warp, pair: u64) {
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let less_i = less.to_i64()
+    let most = (1i32 << w.depth.to_i32()) - 1
+    let at = w.place(c, x, y)
+    let by: u64 = 0
+    while by < high {
+        let bx: u64 = 0
+        while bx < wide {
+            let sx = ((x + bx + 4) << less).to_i64()
+            let sy = ((y + by + 4) << less).to_i64()
+            let dx = (v.m[2].to_i64() * sx + v.m[3].to_i64() * sy + v.m[0].to_i64()) >> less_i
+            let dy = (v.m[4].to_i64() * sx + v.m[5].to_i64() * sy + v.m[1].to_i64()) >> less_i
+            w.fetch(refs, r, c, (dx >> 16) - 7, (dy >> 16) - 7, 15, 15)
+            if w.fault { return }
+            let (fx, fy) = ((dx & 65535).to_i32(), (dy & 65535).to_i32())
+            // Across: every sample has a filter of its own.
+            let mid: [i16; 128] = [0; 128]
+            for i in 0..15u64 {
+                let p = fx - 4 * v.alpha + v.beta * (i.to_i32() - 7) + 512
+                let r = w.fetched.view_of()[i * FETCH..i * FETCH + 16]
+                let t = warp_sums(r, p, v.alpha)
+                std.simd.i16x8.store_slice(narrow((t + one(4)) >> one(3)), mut mid, i * 8)
+            }
+            // Down: the columns are turned first, so that this is the same again.
+            let turned: [i16; 128] = [0; 128]
+            for j in 0..8u64 { for i in 0..15u64 { turned[j * 16 + i] = mid[i * 8 + j] } }
+            for i in 0..8u64 {
+                let p = fy - 4 * v.gamma + v.delta * (i.to_i32() - 4) + 512
+                // Column j needs the rows i to i + 7, which lie beside each other now.
+                let sums: [i32; 8] = [0; 8]
+                for j in 0..8u64 {
+                    let f = (((p + v.gamma * j.to_i32()) >> 10) + 64).to_u64() * 8
+                    sums[j] = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(turned, j * 16 + i), std.simd.i16x8.load_slice(WARP_TAPS, f)))
+                }
+                let t = std.simd.i32x8.load_slice(sums, 0)
+                if pair < 2 {
+                    narrow(((t + one(64)) >> one(7)) - one(BIAS)).store_slice(mut w.pairs[pair], (by + i) * SIDE + bx)
+                } else {
+                    narrow(hold((t + one(1024)) >> one(11), one(0), one(most))).store_slice(mut w.image[c], at + (by + i) * w.line[c] + bx)
+                }
+            }
+            bx += 8
+        }
+        by += 8
+    }
+}
+
+/// Eight sums of eight samples, the filters `step` apart from each other from `p` on.
+@inline(always)
+@overflow(wrap)
+priv fn warp_sums(r: [i16], p: i32, step: i32) -> simd<i32, 8> {
+    let sums: [i32; 8] = [0; 8]
+    for j in 0..8u64 {
+        let f = (((p + step * j.to_i32()) >> 10) + 64).to_u64() * 8
+        sums[j] = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(std.simd.i16x8.load_slice(r, j), std.simd.i16x8.load_slice(WARP_TAPS, f)))
+    }
+    std.simd.i32x8.load_slice(sums, 0)
+}
+
+/// Combines both predictions: (first * a + second * b) / 2^shift. Like single ones, the results reach up to fifteen samples too far to the right.
+@overflow(wrap)
+pub fn Worker.mix_pair(mut w: Worker, c: u64, x: u64, y: u64, wide: u64, high: u64, a: i32, b: i32, shift: i32) {
+    let most = all((1i32 << w.depth.to_i32()) - 1)
+    let at = w.place(c, x, y)
+    let line = w.line[c]
+    if w.depth == 8 && a == b {
+        // The sum fits into 16 bits: a prediction is between -13,400 and 1,100 here.
+        let round = all(2 * BIAS + 16)
+        for i in 0..high {
+            let (p, q) = (w.pairs[0].view_of()[i * SIDE..i * SIDE + SIDE], w.pairs[1].view_of()[i * SIDE..i * SIDE + SIDE])
+            let out = w.image[c].slice_mut(at + i * line, at + i * line + SIDE)
+            let j: u64 = 0
+            while j < wide && j <= SIDE - 16 {
+                let v = std.simd.i16x16.load_slice(p, j) + std.simd.i16x16.load_slice(q, j)
+                in_range((v + round) >> all(5), most).store_slice(mut out, j)
+                j += 16
+            }
+        }
+        return
+    }
+    let round = std.simd.i32x8.splat((1i32 << (shift - 1)) + (a + b) * BIAS)
+    let (by, k) = (std.simd.i32x8.splat(shift), pair_of(a, b))
+    for i in 0..high {
+        let j: u64 = 0
+        while j < wide {
+            let (p, q) = (std.simd.i16x16.load_slice(w.pairs[0], i * SIDE + j), std.simd.i16x16.load_slice(w.pairs[1], i * SIDE + j))
+            let l = (std.simd.i16x16.madd(weave_low(p, q), k) + round) >> by
+            let h = (std.simd.i16x16.madd(weave_high(p, q), k) + round) >> by
+            in_range(unweave(l, h), most).store_slice(mut w.image[c], at + i * line + j)
+            j += 16
+        }
+    }
+}
+
+/// The distance weights process: how much the first and the second prediction count, in 1/16.
+@overflow(wrap)
+priv fn distance_weights(s: Sequence, h: Header, b: Block) -> (i32, i32) {
+    let d1 = std.num.min(abs(s.apart(h.orders[b.ref0.to_u64()], h.order)), 31)
+    let d0 = std.num.min(abs(s.apart(h.orders[b.ref1.to_u64()], h.order)), 31)
+    let weights: [[i64; 2]; 3] = [[2, 3], [2, 5], [2, 7]]
+    let shares: [[i32; 2]; 4] = [[9, 7], [11, 5], [12, 4], [13, 3]]
+    let order: u64 = if d0 <= d1 { 1 } else { 0 }
+    let i: u64 = 3
+    if d0 != 0 && d1 != 0 {
+        i = 0
+        while i < 3 {
+            let (c0, c1) = (weights[i][order], weights[i][1 - order])
+            if (order == 1 && d0 * c0 > d1 * c1) || (order == 0 && d0 * c0 < d1 * c1) { break }
+            i += 1
+        }
+    }
+    (shares[i][order], shares[i][1 - order])
+}
+
+/// The difference weight mask process.
+@overflow(wrap)
+pub fn Worker.mask_by_difference(mut w: Worker, wide: u64, high: u64, turned: bool) {
+    let shift = w.depth.to_i32() - 4
+    let round = all(1i32 << (shift - 1))
+    for i in 0..high {
+        let j: u64 = 0
+        while j < wide {
+            let k = i * SIDE + j
+            // Differences above 26,624 all give the largest value, so that it does not matter where they are cut off.
+            let v = std.simd.i16x16.sat_sub(std.simd.i16x16.load_slice(w.pairs[0], k), std.simd.i16x16.load_slice(w.pairs[1], k))
+            let d = v.max(std.simd.i16x16.sat_sub(all(0), v)).min(all(32000))
+            let m = (all(38) + (((d + round) >> all(shift)) >> all(4))).min(all(64))
+            put_bytes(if turned { all(64) - m } else { m }, mut w.mask, k)
+            j += 16
+        }
+    }
+}
+
+/// Writes sixteen numbers below 256 as bytes.
+@inline(always)
+@overflow(wrap)
+pub fn put_bytes(v: simd<i16, 16>, mut out: [u8], at: u64) { low_bytes(v).store(mut out, at) }
+
+/// The masks for sixteen samples of plane `c`: those of luma, or the means of four.
+@inline(always)
+@overflow(wrap)
+priv fn masks_at(m: [u8], c: u64, i: u64, j: u64) -> simd<i16, 16> {
+    if c == 0 { return std.simd.i16x16.widen_u8(std.simd.u8x16.load(m, i * SIDE + j)) }
+    let k = i * 2 * SIDE + j * 2
+    // At most 64 + 64 in a byte.
+    let v = shorts_of(std.simd.u8x32.load(m, k) + std.simd.u8x32.load(m, k + SIDE))
+    ((v & all(255)) + ((v >> all(8)) & all(255)) + all(2)) >> all(2)
+}
+
+/// (a * m + b * (64 - m) + round) / 2^shift.
+@inline(always)
+@overflow(wrap)
+priv fn blend_by(a: simd<i16, 16>, b: simd<i16, 16>, m: simd<i16, 16>, round: simd<i32, 8>, shift: i32) -> simd<i16, 16> {
+    let n = all(64) - m
+    let l = std.simd.i16x16.madd(weave_low(a, b), weave_low(m, n)) + round
+    let h = std.simd.i16x16.madd(weave_high(a, b), weave_high(m, n)) + round
+    let by = std.simd.i32x8.splat(shift)
+    unweave(l >> by, h >> by)
+}
+
+/// The mask blend process for two predictions.
+@overflow(wrap)
+pub fn Worker.mix_masked(mut w: Worker, c: u64, x: u64, y: u64, wide: u64, high: u64) {
+    let most = all((1i32 << w.depth.to_i32()) - 1)
+    let at = w.place(c, x, y)
+    let round = std.simd.i32x8.splat(64 * BIAS + 512)
+    for i in 0..high {
+        let j: u64 = 0
+        while j < wide {
+            let (p, q) = (std.simd.i16x16.load_slice(w.pairs[0], i * SIDE + j), std.simd.i16x16.load_slice(w.pairs[1], i * SIDE + j))
+            in_range(blend_by(p, q, masks_at(w.mask, c, i, j), round, 10), most).store_slice(mut w.image[c], at + i * w.line[c] + j)
+            j += 16
+        }
+    }
+}
+
+/// Copies the wedge of a block to the mask.
+@overflow(wrap)
+pub fn Worker.mask_by_wedge(mut w: Worker, b: Block) {
+    let (wide, high) = (WIDE4[b.size.to_u64()].to_u64() * 4, HIGH4[b.size.to_u64()].to_u64() * 4)
+    let from = w.wedges_at[b.size.to_u64()] + (b.sign.to_u64() * 16 + b.wedge.to_u64()) * wide * high
+    for i in 0..high { for j in 0..wide { w.mask[i * SIDE + j] = w.wedges[from + i * wide + j] } }
+}
+
+/// The blend of a block with an intra prediction: that is in `w.blend`, the other one in the window.
+@overflow(wrap)
+pub fn Worker.mix_intra(mut w: Worker, b: Block, c: u64, x: u64, y: u64, wide: u64, high: u64) {
+    let at = w.place(c, x, y)
+    let step = 128 / std.num.max(wide, high)
+    let round = std.simd.i32x8.splat(32)
+    // The weights of a row, when they are not those of a wedge.
+    let row: [i16; 48] = [32; 48]
+    if b.blend_mode >= 2 { for j in 0..std.num.min(wide, 32) { row[j] = BLEND_INTRA[j * step].to_i16() } }
+    for i in 0..high {
+        let here = BLEND_INTRA[i * step].to_i16()
+        let j: u64 = 0
+        while j < wide {
+            let m = if b.blend_wedge {
+                masks_at(w.mask, c, i, j)
+            } else if b.blend_mode == 1 {
+                std.simd.i16x16.splat(here)
+            } else if b.blend_mode == 3 {
+                // The weight of the smaller of both places; weights fall, so that it is the larger one.
+                std.simd.i16x16.load_slice(row, j).max(std.simd.i16x16.splat(here))
+            } else {
+                std.simd.i16x16.load_slice(row, j)
+            }
+            let k = at + i * w.line[c] + j
+            let v = blend_by(std.simd.i16x16.load_slice(w.blend, i * SIDE + j), std.simd.i16x16.load_slice(w.image[c], k), m, round, 6)
+            v.store_slice(mut w.image[c], k)
+            j += 16
+        }
+    }
+}
+
+/// The overlapped motion compensation process for plane `c` of block `b`.
+@overflow(wrap)
+pub fn Worker.overlap(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, f: Frame, b: Block, c: u64) {
+    let h = f.h
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let size = b.size.to_u64()
+    let (wide4, high4) = (WIDE4[size].to_u64(), HIGH4[size].to_u64())
+    let (wide, high) = (wide4 * 4 >> less, high4 * 4 >> less)
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let small = (if c == 0 { b.size } else { CHROMA_SIZE[size] }) < 3
+    for pass in 0..2u64 {
+        if pass == 0 && (row == w.top || small) { continue }
+        if pass == 1 && col == w.left { continue }
+        let (from, all, limit) = if pass == 0 { (col, std.num.min(h.cols, col + wide4), WIDE4_LOG[size]) } else { (row, std.num.min(h.rows, row + high4), HIGH4_LOG[size]) }
+        let most = std.num.min(limit, 4).to_u64()
+        let i = from
+        let count: u64 = 0
+        while count < most && i < all {
+            let q = w.plan.blocks[w.plan.grid[if pass == 0 { (row - 1) * h.cols + (i | 1) } else { (i | 1) * h.cols + col - 1 }].to_u64()]
+            let step = std.num.clamp((if pass == 0 { WIDE4[q.size.to_u64()] } else { HIGH4[q.size.to_u64()] }).to_u64(), 2, 16)
+            if q.ref0 > 0 {
+                count += 1
+                let (n, m) = if pass == 0 { (std.num.min(wide, step * 4 >> less), std.num.min(high >> 1, 32 >> less)) } else { (std.num.min(wide >> 1, 32 >> less), std.num.min(high, step * 4 >> less)) }
+                let (x, y) = if pass == 0 { (i * 4 >> less, row * 4 >> less) } else { (col * 4 >> less, i * 4 >> less) }
+                // The prediction goes to a buffer first, with the rounding of a single one.
+                w.predict_block(refs, h, q.ref0.to_u64() - 1, c, x, y, n, m, q.mv0, q.filter_y, q.filter_x, ASIDE)
+                if w.fault { return }
+                let at = w.place(c, x, y)
+                let round = std.simd.i32x8.splat(32)
+                for r in 0..m {
+                    let s: u64 = 0
+                    while s < n {
+                        let v = if pass == 0 { std.simd.i16x16.splat(OVERLAP[m + r]) } else { weights_from(n, s) }
+                        let k = at + r * w.line[c] + s
+                        let mixed = blend_by(std.simd.i16x16.load_slice(w.image[c], k), std.simd.i16x16.load_slice(w.blend, r * SIDE + s), v, round, 6)
+                        put_some(mixed, mut w.image[c].slice_mut(0, w.image[c].len()), k, n - s)
+                        s += 16
+                    }
+                }
+            }
+            i += step
+        }
+    }
+}
+
+/// The weights of columns `s` and on of an overlap that is `n` wide.
+@inline
+@overflow(wrap)
+priv fn weights_from(n: u64, s: u64) -> simd<i16, 16> {
+    let t: [i16; 16] = [64; 16]
+    for i in 0..std.num.min(n - s, 16) { t[i] = OVERLAP[n + s + i] }
+    std.simd.i16x16.load_slice(t, 0)
+}
+
+/// Whether a block uses the motion of the whole picture as a warp, and which: for list `r`, the number of the reference.
+@inline
+pub fn Worker.global_warp(w: Worker, h: Header, b: Block, r: u64, wide: u64, high: u64) -> bool {
+    wide >= 8 && high >= 8 && !h.whole_mv && (b.mode == GLOBAL || b.mode == GLOBAL_GLOBAL) && h.gm_kind[r] > 1 && !w.scaled[r - 1] && w.globals[r].ok
+}
+
+/// The inter prediction process (7.11.3.1) for plane `c` of block `b`; `(x, y)` is the place in the plane. `q` is the block whose motion is used: `b`,
+/// or a small one beside it that shares its chroma.
+@overflow(wrap)
+pub fn Worker.predict_inter(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, f: Frame, b: Block, q: Block, c: u64, x: u64, y: u64, wide: u64, high: u64) {
+    let h = f.h
+    if b.copy {
+        w.predict_block(refs, h, OWN, c, x, y, wide, high, q.mv0, 3, 3, 2)
+        return
+    }
+    let pair = q.ref1 > 0
+    for list in 0..if pair { 2u64 } else { 1 } {
+        let r = (if list == 0 { q.ref0 } else { q.ref1 }).to_u64()
+        let to = if pair { list } else { 2 }
+        if wide >= 8 && high >= 8 && !h.whole_mv && b.motion == WARPED && w.plan.warps[b.warp.to_u64()].ok {
+            w.predict_warped(refs, r - 1, c, x, y, wide, high, w.plan.warps[b.warp.to_u64()], to)
+        } else if w.global_warp(h, b, r, wide, high) {
+            w.predict_warped(refs, r - 1, c, x, y, wide, high, w.globals[r], to)
+        } else {
+            w.predict_block(refs, h, r - 1, c, x, y, wide, high, if list == 0 { q.mv0 } else { q.mv1 }, q.filter_y, q.filter_x, to)
+        }
+        if w.fault { return }
+    }
+    if pair {
+        match b.pair {
+            0 => {
+                if c == 0 { w.mask_by_wedge(b) }
+                w.mix_masked(c, x, y, wide, high)
+            }
+            1 => {
+                if c == 0 { w.mask_by_difference(wide, high, b.sign == 1) }
+                w.mix_masked(c, x, y, wide, high)
+            }
+            4 => {
+                let (i, j) = distance_weights(f.s, h, q)
+                w.mix_pair(c, x, y, wide, high, i, j, 8)
+            }
+            _ => w.mix_pair(c, x, y, wide, high, 1, 1, 5),
+        }
+    }
+    if b.motion == OVERLAPPED { w.overlap(refs, f, b, c) }
+}
+
+/// Makes all wedges (7.11.3.11): for each block size that has them, both signs and sixteen shapes. Returns where those of each size begin.
+@overflow(wrap)
+pub fn make_wedges(mut out: Vec<u8>) -> [u64; 22] {
+    // Horizontal, vertical, and 27, 63, 117 and 153 degrees.
+    let master: Vec<u8> = Vec.filled(6 * 4096, 0)
+    for x in 0..64u64 {
+        let shift: i64 = 16
+        let y: u64 = 0
+        while y < 64 {
+            master[3 * 4096 + y * 64 + x] = WEDGE_EVEN[std.num.clamp(x.to_i64() - shift, 0, 63).to_u64()]
+            shift -= 1
+            master[3 * 4096 + (y + 1) * 64 + x] = WEDGE_ODD[std.num.clamp(x.to_i64() - shift, 0, 63).to_u64()]
+            master[4096 + y * 64 + x] = WEDGE_UPRIGHT[x]
+            master[4096 + (y + 1) * 64 + x] = WEDGE_UPRIGHT[x]
+            y += 2
+        }
+    }
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let v = master[3 * 4096 + y * 64 + x]
+            master[2 * 4096 + x * 64 + y] = v
+            master[4 * 4096 + y * 64 + 63 - x] = 64 - v
+            master[5 * 4096 + (63 - x) * 64 + y] = 64 - v
+            master[x * 64 + y] = master[4096 + y * 64 + x]
+        }
+    }
+    let starts: [u64; 22] = [0; 22]
+    out.clear()
+    for size in 3..22u64 {
+        if WEDGE_BITS[size] == 0 { continue }
+        starts[size] = out.len()
+        let (wide, high) = (WIDE4[size].to_u64() * 4, HIGH4[size].to_u64() * 4)
+        let shape: u64 = if high > wide { 0 } else if high < wide { 1 } else { 2 }
+        for sign in 0..2u64 {
+            for k in 0..16u64 {
+                let book = (shape * 16 + k) * 3
+                let from = WEDGE_BOOK[book].to_u64() * 4096
+                let x0 = 32 - ((WEDGE_BOOK[book + 1].to_u64() * wide) >> 3)
+                let y0 = 32 - ((WEDGE_BOOK[book + 2].to_u64() * high) >> 3)
+                let sum: u64 = 0
+                for i in 0..wide { sum += master[from + y0 * 64 + x0 + i].to_u64() }
+                for i in 1..high { sum += master[from + (y0 + i) * 64 + x0].to_u64() }
+                let mean = (sum + (wide + high - 1) / 2) / (wide + high - 1)
+                let flip: u64 = if mean < 32 { 1 } else { 0 }
+                for i in 0..high {
+                    for j in 0..wide {
+                        let v = master[from + (y0 + i) * 64 + x0 + j]
+                        out.push(if sign == flip { v } else { 64 - v })
+                    }
+                }
+            }
+        }
+    }
+    starts
+}

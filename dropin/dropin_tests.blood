@@ -1,0 +1,668 @@
+/// Tests of the parts that need no ffmpeg: reading command lines, deciding, names, numbers, tags. Whole commands are compared with ffmpeg by tools/compare.py.
+namespace dropin
+
+priv fn line(s: str) -> Vec<str> { [w.clone() for w in s.split(" ") if w != ""] }
+
+/// The reason why a command line is not understood, or nothing.
+priv fn refusal(s: str) -> str {
+    match try Command.read(line(s)) {
+        .Ok(_) => ""
+        .Err(h) => h.why.clone()
+    }
+}
+
+test "a command line is split into inputs and outputs with their options" {
+    let c = Command.read(line("-y -ss 1 -i a.mp4 -t 2 -i b.mp4 -c:v copy -an -map 0:v -map 1:a out.mp4"))?
+    assert c.inputs.len() == 2
+    assert c.outputs.len() == 1
+    assert c.inputs[0].name == "a.mp4"
+    assert c.inputs[0].take("ss", "") == .Some("1")
+    assert c.inputs[1].take("t", "") == .Some("2")
+    assert c.whole.is_on("y")
+    assert c.outputs[0].take_for("c", "v") == .Some("copy")
+    assert c.outputs[0].take_for("c", "a") is .None
+    assert c.outputs[0].take_all("map") == ["0:v", "1:a"]
+    // The one that was not used is found.
+    assert c.leftover() == .Some("-an")
+    assert c.outputs[0].is_on("an")
+    assert c.leftover() is .None
+}
+
+test "the yt-dlp merger gives literal file names and asks for repeated lines" {
+    let c = Command.read(["-y", "-loglevel", "repeat+info", "-i", "file:a b%20.mp4", "-i", "file:/tmp/音:a.m4a",
+                          "-c", "copy", "-map", "0:v:0", "-map", "1:a:0", "-movflags", "+faststart", "file:./out.temp.mp4"])?
+    let m = Manner.take(mut c)?
+    assert m.info && m.errors && m.warnings && m.stats && m.over == .Some(true)
+    assert c.inputs[0].name == "a b%20.mp4"
+    assert c.inputs[1].name == "/tmp/音:a.m4a"
+    assert c.outputs[0].name == "./out.temp.mp4"
+    assert c.outputs[0].take("c", "") == .Some("copy")
+    assert c.outputs[0].take("movflags", "") == .Some("+faststart")
+    let picks = choose(mut c.outputs[0], [[Kind.Video], [Kind.Audio]])?
+    assert picks == [Stream { input: 0, number: 0 }, Stream { input: 1, number: 0 }]
+    assert c.leftover() is .None
+}
+
+test "a file prefix cannot introduce a pipe or another protocol" {
+    for name in ["file:", "file:-", "file:pipe:0", "file:file:a", "file:http://x/a", "file://host/a"] {
+        assert refusal("-i $name out") != ""
+        assert refusal("-i in $name") != ""
+    }
+    let c = Command.read(line("-loglevel repeat+debug -i v o"))?
+    let r = try Manner.take(mut c)
+    assert r is .Err(_)
+}
+
+test "other names of an option mean the same" {
+    let c = Command.read(line("-i a.mp4 -vcodec copy -ab 128k -vframes 3 -qscale:v 2 -af volume=2 -nostats o.mp4"))?
+    assert c.outputs[0].take_for("c", "v") == .Some("copy")
+    assert c.outputs[0].take_for("b", "a") == .Some("128k")
+    assert c.outputs[0].take_for("frames", "v") == .Some("3")
+    assert c.outputs[0].take_for("q", "v") == .Some("2")
+    assert c.outputs[0].take_for("filter", "a") == .Some("volume=2")
+    assert c.whole.take("stats", "") == .Some("0")
+}
+
+test "the last codec that fits counts" {
+    let c = Command.read(line("-i a.mp4 -c copy -c:a aac o.mp4"))?
+    assert c.outputs[0].copies("v")
+    assert !c.outputs[0].copies("a")
+    assert c.outputs[0].take_for("c", "a") == .Some("aac")
+}
+
+test "what is not understood is never passed over" {
+    assert refusal("-i a.mp4 -nosuch o.mp4") != ""
+    assert refusal("-i a.mp4 -crf 23 o.mp4") == ""
+    assert refusal("-i a.mp4 -crf") != ""
+    assert refusal("-i a.mp4 -ss:v 1 o.mp4") != ""
+    assert refusal("-i a.mp4 o.mp4 -an") != ""
+    assert refusal("-i a.mp4 -t") != ""
+    assert refusal("-i") != ""
+    assert refusal("a.mp4") != ""
+    assert refusal("-i a.mp4") != ""
+    assert refusal("") != ""
+    assert refusal("-i a.mp4 -t 1 -t 2 o.mp4") != ""
+    assert refusal("-i a.mp4 --an o.mp4") != ""
+    assert refusal("-i a.mp4 -an o.mp4") == ""
+}
+
+test "times" {
+    assert micros_of("1")? == 1_000_000
+    assert micros_of("01:02:03.5")? == 3_723_500_000
+    assert micros_of("2:03")? == 123_000_000
+    assert micros_of("0.1234567")? == 123_456
+    assert micros_of("1500ms")? == 1_500_000
+    assert micros_of("20us")? == 20
+    assert micros_of("3s")? == 3_000_000
+    for bad in ["", "-1", "1:2:3:4", "1:60", "x", "1e3", "1:002", "99999999999", ".", "1.x"] {
+        let r = try micros_of(bad)
+        assert r is .Err(_)
+    }
+}
+
+test "numbers" {
+    assert whole_of("0", "it")? == 0
+    assert rate_of("192k")? == 192_000
+    assert rate_of("1M")? == 1_000_000
+    assert rate_of("96000")? == 96_000
+    for bad in ["", "-1", "1.5", "9999999999", "k", "0x10", " 1"] {
+        let r = try whole_of(bad, "it")
+        assert r is .Err(_)
+    }
+    assert fraction_of("30")? == (30, 1)
+    assert fraction_of("30000/1001")? == (30000, 1001)
+    assert fraction_of("0.5")? == (5, 10)
+    for bad in ["0", "1/0", "0/1", "-1", "film", "23.976", "1.2345"] {
+        let r = try fraction_of(bad)
+        assert r is .Err(_)
+    }
+}
+
+priv fn pick(s: str, kinds: Vec<Vec<Kind>>) -> str {
+    let c = Command.read(line("-i a $s o")) catch { _ => return "wrong" }
+    match try choose(mut c.outputs[0], kinds) {
+        .Ok(l) => std.text.join(["${x.input}:${x.number}" for x in l], " ")
+        .Err(_) => "-"
+    }
+}
+
+test "streams are chosen as with ffmpeg, or not at all" {
+    let film: Vec<Vec<Kind>> = [[.Video, .Audio]]
+    assert pick("", film) == "0:0 0:1"
+    assert pick("-vn", film) == "0:1"
+    assert pick("-map a", film) == "0:1"
+    assert pick("-map a:0", film) == "0:1"
+    assert pick("-map a:1", [[.Audio, .Video, .Audio]]) == "0:2"
+    assert pick("-map a", [[.Video], [.Audio]]) == "-"
+    assert pick("-map a:s", film) == "-"
+    assert pick("-map 0:a -map 0:v", film) == "0:1 0:0"
+    assert pick("-map 0", film) == "0:0 0:1"
+    assert pick("-map 0:1", film) == "0:1"
+    assert pick("-map 0:v:0 -map 0:s?", film) == "0:0" || pick("-map 0:v:0 -map 0:s?", film) == "-"
+    assert pick("-map 0:v:1?", film) == "-"
+    assert pick("-map 0:v -map 0:a:3?", film) == "0:0"
+    assert pick("-map 0:v:1", film) == "-"
+    assert pick("-map 1", film) == "-"
+    assert pick("-map -0:a", film) == "-"
+    assert pick("-map 0:v -map 0:v", film) == "-"
+    assert pick("", [[.Video, .Video, .Audio]]) == "-"
+    assert pick("", [[.Video, .Audio, .Other]]) == "-"
+    assert pick("", [[.Video], [.Audio]]) == "0:0 1:0"
+}
+
+test "MP3 rates must be available for this number of channels" {
+    assert mp3_rate(64000, 1)
+    assert !mp3_rate(64000, 2)
+    for rate in [128000u64, 160000, 192000, 224000, 256000, 320000] { assert mp3_rate(rate, 2) }
+    for rate in [0u64, 96000, 192001, 288000, 320001] { assert !mp3_rate(rate, 2) }
+}
+
+test "MP3 quality is stream specific and independent of bitrate" {
+    for (option, q) in [("-q:a 0", 0u64), ("-qscale:a 4", 4), ("-q:a:0 9", 9)] {
+        let c = Command.read(line("-i source.wav $option out.mp3"))?
+        assert mp3_quality(mut c.outputs[0], .None)? == .Some(q)
+        assert c.leftover() is .None
+    }
+    for option in ["-q:a 10", "-q:a -2", "-q:a 0.5", "-q:a bad", "-q:a 3 -b:a 128k"] {
+        let c = Command.read(line("-i source.wav $option out.mp3"))?
+        let bits = c.outputs[0].take_for("b", "a")
+        let quality = try mp3_quality(mut c.outputs[0], bits)
+        assert quality is .Err(_)
+    }
+    let c = Command.read(line("-i source.mp4 -q:v 2 out.mp3"))?
+    assert mp3_quality(mut c.outputs[0], .None)? is .None
+    assert c.leftover() == .Some("-q:v")
+}
+
+test "only older FFmpeg versions request a complete final AAC packet" {
+    assert legacy_aac(b"libavformat.so.60")
+    assert legacy_aac(b"av/bin/libavformat.61.dylib")
+    assert legacy_aac(b"FFmpeg version 6.1.1-static")
+    assert !legacy_aac(b"libavformat.63.dylib")
+    assert !legacy_aac(b"FFmpeg version 9.0.2")
+    assert !legacy_aac(b"")
+    for i in 0..66 {
+        let d = Vec.filled(i, 0u8)
+        d.push_bytes(b"FFmpeg version 9.1 libavformat.so.63")
+        assert !legacy_aac(d)
+        d.push_bytes(b"libavformat.so.61")
+        assert legacy_aac(d)
+        let tail = Vec.filled(i, 0u8)
+        tail.push_bytes(b"FFmpeg version 7.")
+        assert legacy_aac(tail)
+    }
+}
+
+test "filters" {
+    let f = Filters.read("fps=10,scale=320:-1:flags=lanczos")?
+    assert f.rate == .Some((10, 1))
+    assert f.size_for(1920, 1080) == (320, 180)
+    assert Filters.read("scale=-2:101")?.size_for(320, 180) == (180, 101)
+    assert Filters.read("scale=w=100:h=50")?.size_for(320, 180) == (100, 50)
+    for bad in ["", "fps", "scale=iw/2:-1", "scale=1:2:3:4", "scale=0:0", "scale=-1:-1", "hflip", "fps=1,hflip", "fps=1,fps=2", "scale=10:10:flags=nosuch", "fps=1;scale=1:1", "scale=99999:1"] {
+        let r = try Filters.read(bad)
+        assert r is .Err(_)
+    }
+}
+
+test "the colour table of a GIF in one command" {
+    assert read_gif_filters("fps=10,split[a][b];[a]palettegen[p];[b][p]paletteuse")? == ("fps=10", .Diffusion)
+    assert read_gif_filters("[0:v]fps=10,scale=9:9,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse=dither=none")? == ("fps=10,scale=9:9", .Plain)
+    assert read_gif_filters("split[a][b];[b]palettegen[p];[a][p]paletteuse")? == ("", .Diffusion)
+    for bad in ["split[a][b];[a]palettegen[p];[a][p]paletteuse", "split[a][b];[a]palettegen=max_colors=9[p];[b][p]paletteuse", "palettegen", "split[a][b];[a]palettegen[p];[b][q]paletteuse", "split[a][b][c];[a]palettegen[p];[b][p]paletteuse"] {
+        let r = try read_gif_filters(bad)
+        assert r is .Err(_)
+    }
+}
+
+test "names with a number" {
+    assert numbered("a%d.ts", 7) == .Some("a7.ts")
+    assert numbered("a%03d.ts", 7) == .Some("a007.ts")
+    assert numbered("a%03d.ts", 12345) == .Some("a12345.ts")
+    for bad in ["a.ts", "a%s.ts", "a%5d.ts", "a%d%d.ts", "a%", "a%0d.ts", "a%%.ts", "a%012d.ts"] { assert numbered(bad, 1) is .None }
+}
+
+test "names that are no plain files" {
+    for good in ["a.mp4", "./a.mp4", "/x/a b.mp4", "x/y:z.mp4", "a.b:c"] { assert is_plain(good) }
+    for bad in ["", "-", "-a", "http://x/y", "pipe:1", "concat:a|b", "file:a"] { assert !is_plain(bad) }
+    assert ending_of("x.y/a.MP4") == "mp4"
+    assert ending_of("x.y/a") == ""
+    assert split_path("a/b/c.d") == ("a/b/", "c.d")
+}
+
+test "step sizes of JPEG files" {
+    // Read out of files that ffmpeg made, in the order of the file: the first ones for the quantisers 2, 3 and 31.
+    let two = jpeg_steps(2)
+    assert [two[0], two[1], two[8], two[16], two[9], two[2], two[3]] == [8, 4, 4, 4, 4, 4, 5]
+    let three = jpeg_steps(3)
+    assert [three[1], three[16], three[3]] == [6, 7, 8]
+    let last = jpeg_steps(31)
+    assert [last[1], last[16], last[3], last[63]] == [62, 73, 85, 255]
+}
+
+priv fn same(x: Tags) -> bool { x.odd == "" && x.list.len() == 3 && x.list[0].text == "Ein Lied" && x.list[1].text == "3/9" && x.list[2].text == "gut" }
+
+test "tags go into each kind of file and come back" {
+    let t = Tags {}
+    t.add(.Title, "Ein Lied")
+    t.add(.Track, "3/9")
+    t.add(.Comment, "gut")
+    assert same(tags_of_id3(t.for_mp3()))
+    assert same(tags_of_info(t.for_wav()[12..]))
+    let m = mp4.Movie.made([])
+    let user = t.for_movie()
+    m.user = mp4.Span { at: m.head.len(), len: user.len() }
+    m.head.push_bytes(user)
+    assert same(tags_of_movie(m))
+}
+
+test "tags of an unknown kind are told" {
+    let t = Tags {}
+    t.add_named("title", "x")
+    assert t.odd == ""
+    t.add_named("REPLAYGAIN_TRACK_GAIN", "-3 dB")
+    assert t.odd != ""
+    assert tags_of_id3(b"ID3\x04\x00\x40\x00\x00\x00\x01x").odd != ""
+    // Cut off, or no tag at all.
+    assert tags_of_id3(b"ID3").list.is_empty()
+    assert tags_of_id3(b"ID3\x04\x00\x00\x7f\x7f\x7f\x7f").odd != ""
+}
+
+test "every job that is asked for has a rule, and the wish of the user counts" {
+    for r in rules() {
+        assert r.why != ""
+        let good = try ask(.Ours, r.job)
+        assert good is .Ok(_)
+        let usual = try ask(.Best, r.job)
+        assert usual.is_ok() == (r.who == .Ours)
+        let alone = try ask(.Standalone, r.job)
+        assert alone.is_ok() == (r.who == .Ours || r.job == "mp3 write" || r.job == "opus write" || r.job == "picture to webp")
+    }
+    let r = try ask(.Ours, "nosuch")
+    assert r is .Err(_)
+}
+
+test "numbers as ffmpeg writes them" {
+    assert fixed(1.005, 1) == "1.0"
+    assert fixed(-28.16, 1) == "-28.2"
+    assert fixed(2.0, 0) == "2"
+    assert fixed(0.04, 1) == "0.0"
+    assert three(98.34) == "98.3"
+    assert three(398.4) == "398"
+    assert three(1060.0) == "1.06e+03"
+    assert three(1.0) == "1"
+    assert three(0.5) == "0.5"
+    assert clock(3_723_456_789, 2) == "01:02:03.45"
+    assert clock(5, 6) == "00:00:00.000005"
+}
+
+test "places of the filter fps" {
+    // 25 pictures a second, one a second wanted: half a second is rounded up.
+    assert place_of(12, 1, 1, 25) == 0
+    assert place_of(13, 1, 1, 25) == 1
+    assert place_of(0, 1, 1, 25) == 0
+    assert place_of(25 * 3600 * 10, 30000, 1001, 25) == 1_078_921
+}
+
+/// Writes a film of ten pictures, 1/25 s each, in units of 1/1000 s, whose edit list begins at `start`, and opens it again.
+priv fn cut_film(start: i64, pause: u64) -> mp4.Movie needs { std.sys.Fs, std.tasks.Tasks, mp4.Blocks } fails { Hand, mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("raw", Vec.filled<u8>(100, 7))?
+    let entry = mp4.video_entry("avc1", mp4.boxed("avcC", [1u8, 100, 0, 30, 0xFF, 0xE0, 0]), 320, 180, 1, 1)
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: 1000, width: 320, height: 180, entries: [move entry] }])
+    let packets: Vec<mp4.Packet> = []
+    for i in 0..10i64 { packets.push(mp4.Packet { dts: 40 * i, pts: 40 * i, duration: 40, size: 10, pos: 10 * i.to_u64(), key: i % 5 == 0, entry: 1 }) }
+    let edits: Vec<mp4.Edit> = []
+    if pause > 0 { edits.push(mp4.Edit { length: pause, start: -1, rate: 0x10000 }) }
+    edits.push(mp4.Edit { length: (400 - start).to_u64(), start, rate: 0x10000 })
+    let fd = std.sys.Fs.open("raw", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = mp4.Input.of("raw", fd)?
+    mp4.write_file([move input], m, [mp4.Take { track: 0, packets: move packets, edits: move edits }], mp4.Look { timescale: 1000 }, "film.mp4")?
+    open_movie("film.mp4")?.0
+}
+
+test "the first picture that an edit list shows is the beginning" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, mp4.Blocks.No } {
+        // Cut on a picture: nothing changes.
+        let m = cut_film(80, 0)?
+        assert m.tracks[0].edits.len() == 1 && m.timescale == 1000
+        let l = lane_of(m, Stream { input: 0, number: 0 })?
+        assert l.packets[2].pts + l.shift == 0 && l.begin == 0 && !l.more
+        // Cut 17 units behind a picture: the next one moves to the beginning, and the end stays at the same picture.
+        let m = cut_film(97, 0)?
+        let l = lane_of(m, Stream { input: 0, number: 0 })?
+        assert l.packets[3].pts == 120 && l.packets[3].pts + l.shift == 0 && l.packets.len() == 10
+        // The last one takes what the edit list has left: 303 units, less than 280 to its start.
+        assert l.packets[9].duration == 303 - 240
+        // With a pause in front it begins behind that.
+        let m = cut_film(97, 500)?
+        let l = lane_of(m, Stream { input: 0, number: 0 })?
+        assert l.packets[3].pts + l.shift == 500
+        // The clock for -ss runs through the pause: the second key picture, 80 units behind the first one that is shown, begins at 0.58 s.
+        let (from, _, _) = cut_lane(l, Span { seek: .Some(579_000) }, .None)?
+        assert from == 0
+        let (from, _, _) = cut_lane(l, Span { seek: .Some(580_000) }, .None)?
+        assert from == 5
+    }
+}
+
+priv fn digit(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..hex.len() / 2 { out.push(digit(hex.byte(2 * i)) * 16 + digit(hex.byte(2 * i + 1))) }
+    out
+}
+
+test "the settings of pictures say what ffmpeg shows" {
+    // 322x182 pictures at 30000/1001 in a second, by x264.
+    let l = Looks.of_h264(bytes_of("6764000dacd941519e226c04400000fa40003a9803c50a6580"))?
+    assert l.profile == "High" && l.samples == "yuv420p" && l.size_text() == "322x182 [SAR 1:1 DAR 23:13]" && l.marks()? == "(progressive)"
+    let .Some(r) = l.rate else { fail hand("no rate") }
+    assert r.n == 30000 && r.per == 1001
+    // Full range with colours, and pixels that are not square.
+    let l = Looks.of_h264(bytes_of("6764000cacd941013b016e020202800000030080000019078a14cb"))?
+    assert "${l.samples}${l.marks()?}" == "yuvj420p(pc, bt709, progressive)"
+    let .Some(r) = l.rate else { fail hand("no rate") }
+    assert r.n == 25 && r.per == 1
+    let l = Looks.of_h264(bytes_of("6764000dacd94141fb0e1000000300100000030320f1429960"))?
+    assert l.size_text() == "320x240 [SAR 4:3 DAR 16:9]"
+    // 10 bits.
+    let l = Looks.of_h264(bytes_of("676e000ca6cd941419f9f011000003000100000300320f142996"))?
+    assert l.profile == "High 10" && l.samples == "yuv420p10le"
+    let l = Looks.of_hevc(bytes_of("42010101600000030090000003000003003ca00a080c1f3e595952930bc05a020000030002000003003210"))?
+    assert l.profile == "Main" && l.size_text() == "320x180 [SAR 1:1 DAR 16:9]" && l.marks()? == "(tv, progressive)"
+    // Cut off: refused, and nothing is read behind the end.
+    let short = try Looks.of_h264(bytes_of("6764000dacd9"))
+    assert short.is_err()
+}
+
+test "each staged picture has its own file until the batch is published" {
+    provide { std.sys.MemFs } {
+        stage_picture("raw", [])?
+        assert std.sys.Fs.read("raw")?.is_empty()
+        stage_picture("0", b"first")?
+        stage_picture("1", b"second")?
+        let duplicate = try stage_picture("0", b"replacement")
+        assert duplicate.is_err()
+        assert std.sys.Fs.read("0")? == b"first"
+        assert std.sys.Fs.read("1")? == b"second"
+    }
+}
+
+test "video sample entries accept only the progressive QuickTime field order" {
+    for codec in ["avc1", "hvc1", "hev1", "av01", "vp09"] {
+        let tag = mp4.tag(codec)
+        assert progressive_field(tag, b"\x01\x00")
+        for other in ["", "01", "010000", "0000", "0101", "0201", "0206", "0209", "020e"] {
+            assert !progressive_field(tag, bytes_of(other))
+        }
+    }
+    assert !progressive_field(mp4.tag("mp4a"), b"\x01\x00")
+}
+
+test "HEVC completeness flags belong only to the MP4 sample entry" {
+    let head = "010100000000000000000000000000000000000000ff03"
+    let d = bytes_of("${head}a0000100034001a0a1000100034201a1a2000100034401a2")
+    matroska_hevc(mut d)?
+    assert d == bytes_of("${head}20000100034001a021000100034201a122000100034401a2")
+    matroska_hevc(mut d)?
+    for bad in ["", "a00001", "a0000100044001", "a0000100034201a0", "a00000"] {
+        let short = bytes_of("$head$bad")
+        let r = try matroska_hevc(mut short)
+        assert r.is_err()
+    }
+}
+
+test "lines about streams" {
+    assert rate_text(Rate { n: 30000, per: 1001 }) == "29.97"
+    assert rate_text(Rate { n: 25 }) == "25"
+    assert rate_text(Rate { n: 12800 }) == "12800"
+    assert rate_text(Rate { n: 90000 }) == "90k"
+    assert rate_text(Rate { n: 1, per: 1000 }) == "0.0010"
+    assert long_text(.Some(8_021_000), .Some(-7000), .Some(349_500)) == "  Duration: 00:00:08.02, start: -0.007000, bitrate: 349 kb/s\n"
+    assert long_text(.None, .None, .None) == "  Duration: N/A, bitrate: N/A\n"
+    assert date_of(3_797_824_089)? == "2024-05-06T07:08:09.000000Z"
+    assert tag_name("avc1") == "(avc1 / 0x31637661)"
+    // A text that goes away leaves its place to the last one.
+    let t = without([("encoder", "x"), ("artist", "a"), ("title", "t")], "encoder")
+    assert t.len() == 2 && t[0].0 == "title" && t[1].0 == "artist"
+    let w = tags_for([("title", "t"), ("encoder", "x")], "wav")
+    assert w[0].0 == "INAM" && w[1].0 == "ISFT"
+    // Steps of 41 and 42 thousandths are 24 pictures in a second.
+    let r = usual_rate([(1, 42), (2, 41), (1, 42), (2, 42), (1, 41), (1, 42), (1, 40)], 1000)?
+    assert r.n == 24 && r.per == 1
+    let odd = try usual_rate([(3, 40), (1, 333), (2, 71), (1, 40)], 1000)
+    assert odd.is_err()
+    // Halves of a kilobyte go to the even number.
+    assert kilo(512) == 0 && kilo(1536) == 2 && kilo(1537) == 2 && kilo(513) == 1
+}
+
+test "what is said when an output cannot be written" {
+    assert broken_words("s16le", 32).starts_with("[aost#0:0/pcm_s16le @ 0x0] Error submitting a packet to the muxer: Broken pipe\n[out#0/s16le @ 0x0] Error muxing a packet\n")
+}
+
+/// Two runs with a decoder priming packet and a short final packet.
+priv fn dash_sound() -> mp4.Movie {
+    let entry = mp4.aac_entry([0x11u8, 0x90], 48000, 2)
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.AUDIO, timescale: 48000, entries: [move entry] }])
+    m.size = 500
+    m.has_moofs = true
+    m.fragmented = true
+    m.tracks[0].format = mp4.tag("mp4a")
+    m.tracks[0].codec = "aac"
+    m.tracks[0].sample_rate = 48000
+    m.tracks[0].fragment_samples = 4
+    m.tracks[0].edits = [mp4.Edit { length: 0, start: 1024, rate: 0x10000 }]
+    m.runs = [
+        mp4.Run { track: 0, pos: 100, dts: 0, fields: 0, count: 3, at: 0, first_flags: 0, preset: mp4.Preset { size: 20, duration: 1024 } },
+        mp4.Run { track: 0, pos: 200, dts: 3072, fields: 0, count: 1, at: 0, first_flags: 0, preset: mp4.Preset { size: 10, duration: 256 } },
+    ]
+    move m
+}
+
+test "M4A fixup preserves decoder delay and the last fraction of a packet" {
+    let c = Command.read(line("-i file:a.m4a -map 0 -dn -ignore_unknown -c copy -f mp4 -movflags +faststart file:fixed.m4a"))?
+    assert c.whole.is_on("ignore_unknown")
+    let picks = choose(mut c.outputs[0], [[Kind.Audio]])?
+    let movies: Vec<mp4.Movie> = [dash_sound()]
+    assert merge_scale(movies, picks, "mp4")? == 48000
+    let (t, f) = fragmented_track(movies[0], 0, 48000)?
+    assert t.packets.len() == 4 && t.packets[3].duration == 256
+    assert t.edits.len() == 1 && t.edits[0].start == 1024 && t.edits[0].length == 2304
+    assert f.bytes == 70 && f.shown == 2304 && f.ticks == 3328
+    // A fragment remains ineligible for the ordinary movie and cutting paths.
+    let r = try check_movie(movies[0], [0], true)
+    assert r is .Err(_)
+}
+
+test "discontinuous and ambiguous fragments are left to ffmpeg" {
+    let m = dash_sound()
+    for at in [0i64, 3000, 3100] {
+        m.runs[1].dts = at
+        let r = try fragmented_track(m, 0, 48000)
+        assert r is .Err(_)
+    }
+    m.runs[1].dts = 3072
+    m.runs[1].preset.entry = 2
+    let other = try fragmented_track(m, 0, 48000)
+    assert other is .Err(_)
+    m.runs[1].preset.entry = 1
+    m.tracks[0].edits[0].start = 32
+    let cut = try fragmented_track(m, 0, 48000)
+    assert cut is .Err(_)
+    m.tracks[0].edits[0].length = 20
+    let many = try merge_scale([move m], [Stream { input: 0, number: 0 }], "mp4")
+    assert many is .Err(_)
+}
+
+test "fragmented pictures can be reordered but cannot share a display time" {
+    let entry = mp4.video_entry("avc1", [], 192, 108, 1, 1)
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: 30, entries: [move entry] }])
+    m.size = 1000
+    m.tracks[0].format = mp4.tag("avc1")
+    m.tracks[0].fragment_samples = 4
+    m.runs = [mp4.Run { track: 0, pos: 800, dts: 0, fields: 0x800, count: 4, at: m.head.len(), first_flags: 0, preset: mp4.Preset { size: 20, duration: 1 } }]
+    // The two runs have PTS 1,3,2,4 and 1,3,3,4 respectively.
+    for shift in [1u32, 2, 0, 1] { m.head.push_u32_be(shift) }
+    let (t, f) = fragmented_track(m, 0, 30)?
+    assert t.packets[2].pts == 2 && f.shown == 4
+    m.runs[0].at = m.head.len()
+    for shift in [1u32, 2, 1, 1] { m.head.push_u32_be(shift) }
+    let duplicate = try fragmented_track(m, 0, 30)
+    assert duplicate is .Err(_)
+}
+
+test "only known 8- and 10-bit web video configurations in MP4 are described" {
+    let v = mp4.Track { format: mp4.tag("av01"), width: 640, height: 360 }
+    let av1 = web_video(v, bytes_of("81010c000a0c0200000d2627fb3805f00080"))?
+    assert av1.profile == "Main" && av1.samples == "yuv420p" && av1.width == 640
+    let deep = web_video(v, bytes_of("81084c000a0c02000042955dfe1b00000000"))?
+    assert deep.profile == "Main" && deep.samples == "yuv420p10le"
+    for odd in ["", "81010c00", "81016c000a", "81015c000a", "810148000a", "81210c000a", "810110000a"] {
+        let r = try web_video(v, bytes_of(odd))
+        assert r is .Err(_)
+    }
+    v.format = mp4.tag("vp09")
+    let vp9 = web_video(v, bytes_of("010000000015820202020000"))?
+    assert vp9.profile == "Profile 0" && vp9.full == .Some(false)
+    let high = web_video(v, bytes_of("010000000228a30910090000"))?
+    assert high.profile == "Profile 2" && high.samples == "yuv420p10le" && high.full == .Some(true)
+    for odd in ["", "000000000015820202020000", "010000000215820202020000", "010000000015a20202020000", "010000000215c20202020000", "010000000015860202020000"] {
+        let r = try web_video(v, bytes_of(odd))
+        assert r is .Err(_)
+    }
+}
+
+test "the yt-dlp WebM job takes just the two stream copies" {
+    let c = Command.read(line("-y -loglevel repeat+info -i file:clip.fv.mp4 -i file:clip.fa.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:clip.temp.webm"))?
+    let _ = Manner.take(mut c)?
+    assert webm_selection(mut c)? == [Stream { input: 0, number: 0 }, Stream { input: 1, number: 0 }]
+    assert c.leftover() is .None
+    let separate = Command.read(line("-i v -i a -c:v copy -c:a copy out.webm"))?
+    assert webm_selection(mut separate)?.len() == 2
+}
+
+test "Matroska can copy two streams from one MP4 or from separate downloads" {
+    let one = Command.read(line("-i v.mp4 -map 0 -c copy out.mkv"))?
+    assert format_of(mut one.outputs[0])? == "matroska"
+    assert webm_selection(mut one, true)? == [Stream { input: 0, number: 0 }, Stream { input: 0, number: 1 }]
+    let two = Command.read(line("-i v.mp4 -i a.m4a -map 0:v -map 1:a -c copy -f matroska file:o.bin"))?
+    assert format_of(mut two.outputs[0])? == "matroska"
+    assert webm_selection(mut two, true)? == [Stream { input: 0, number: 0 }, Stream { input: 1, number: 0 }]
+    for text in ["-i v.mp4 -map 0:a -c copy out.mkv", "-i v.mp4 -map 0:a -map 0:v -c copy out.mkv", "-i v.mp4 -ss 1 -c copy out.mkv"] {
+        let c = Command.read(line(text))?
+        let r = try webm_selection(mut c, true)
+        assert r is .Err(_)
+    }
+}
+
+test "a WebM merge must not discard a requested conversion, cut or mapping" {
+    for text in [
+        "-i a -c copy out.webm",
+        "-i v -i a -c copy -map 1:a -map 0:v out.webm",
+        "-i v -i a -c copy -map 0:v out.webm",
+        "-i v -i a -c:v copy -c:a libopus out.webm",
+        "-i v -i a -c copy -movflags +frag_keyframe out.webm",
+        "-ss 1 -i v -i a -c copy out.webm",
+        "-i v -i a -c copy -t 1 out.webm",
+    ] {
+        let c = Command.read(line(text))?
+        let r = try webm_selection(mut c)
+        assert r is .Err(_)
+    }
+}
+
+test "WebM copies read range after the depth bit in VP9 profile 2" {
+    let k = looks_of_vp9(bytes_of("8249834250000000"), 640, 360, true)?
+    assert k.full == .Some(true) && k.profile == "Profile 0"
+    let original = try looks_of_vp9(bytes_of("8249834250000000"), 640, 360)
+    let high = looks_of_vp9(bytes_of("9249834258000000"), 640, 360, true)?
+    assert high.full == .Some(true) && high.samples == "yuv420p10le" && high.profile == "Profile 2"
+    let limited = looks_of_vp9(bytes_of("9249834250000000"), 640, 360, true)?
+    assert limited.full == .Some(false)
+    let profile = try looks_of_vp9(bytes_of("9249834250000000"), 640, 360)
+    assert original is .Err(_) && profile is .Err(_)
+    for odd in ["9249834280000000", "9249834260000000", "a249834200000000", "9249834200", "9249834300000000"] {
+        let r = try looks_of_vp9(bytes_of(odd), 640, 360, true)
+        assert r is .Err(_)
+    }
+}
+
+/// A DASH video without DefaultDuration. The ticks come from the blocks alone.
+priv fn timed_blocks(times: Vec<u64>) -> mkv.File needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let e = std.bytes.Bytes.new()
+    mkv.put_number(mut e, 0xD7, 1)
+    mkv.put_number(mut e, 0x73C5, 1)
+    mkv.put_number(mut e, 0x83, 1)
+    mkv.put_data(mut e, 0x86, b"V_VP9")
+    let video = std.bytes.Bytes.new()
+    mkv.put_number(mut video, 0xB0, 640)
+    mkv.put_number(mut video, 0xBA, 360)
+    mkv.put_data(mut e, 0xE0, video)
+    let tracks = std.bytes.Bytes.new()
+    mkv.put_data(mut tracks, 0xAE, e)
+    let m = mkv.WebmMarks {}
+    let c = mkv.Cluster { out: mkv.webm_head(tracks, "test", false, mut m) }
+    c.pack(0)
+    for time in times { c.add(1, time, time == 0, b"picture", 0) }
+    c.seal()?
+    std.sys.Fs.write("clock.webm", c.out.into_vec())?
+    let fd = std.sys.Fs.open("clock.webm", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    mkv.File.read(fd, .Webm)?
+}
+
+test "missing WebM frame duration needs one rate and consistent rounding" {
+    provide { std.sys.MemFs } {
+        for (n, d) in [(24u64, 1u64), (24000, 1001), (25, 1), (30, 1), (30000, 1001), (50, 1), (60, 1), (60000, 1001)] {
+            for bias in [0u64, n / 2] {
+                let times = [(i * 1000 * d + bias) / n for i in 0..65u64]
+                let f = timed_blocks(times)?
+                assert f.tracks[0].step == 0
+                assert webm_step(f.tracks[0].packets)? == 1_000_000_000 * d / n
+            }
+        }
+        let short = timed_blocks([0, 33, 67])?
+        let times = [40 * i for i in 0..51u64]
+        times[17] += 1
+        let changed = timed_blocks(times)?
+        let a = try webm_step(short.tracks[0].packets)
+        let b = try webm_step(changed.tracks[0].packets)
+        assert a is .Err(_) && b is .Err(_)
+    }
+}
+
+test "WebM copy keeps the first Opus interval and does not trim the final MP4 packet" {
+    let track = WebTrack {
+        codec: "A_OPUS", delay: 6_500_000, padding: 13_500_000, end: 61,
+        blocks: [WebBlock { pos: i, time: i, size: 1, key: true } for i in [0u64, 21, 41]],
+    }
+    let take = mp4.Take { track: 1, packets: [mp4.Packet { pos: k.pos, size: 1, dts: 0, pts: 0, duration: 960, entry: 1, key: true } for k in track.blocks] }
+    web_copy_time(mut take, track, 48, 0)?
+    assert take.rate == 48000 && take.edits.len() == 1
+    assert take.edits[0].start == 0 && take.edits[0].length == 61
+    assert take.packets[0].duration == 1008 && take.packets[1].pts == 1008
+    assert take.packets[2].dts == 1968 && take.packets[2].duration == 960
+    web_copy_time(mut take, track, 48, 0, 7)?
+    assert take.edits.len() == 1 && take.edits[0].length == 54 && take.edits[0].start == 336
+    assert take.packets[0].duration == 1008 && take.packets[2].duration == 960
+    let too_short = try web_copy_time(mut take, track, 48, 0, 61)
+    assert too_short is .Err(_)
+    web_copy_time(mut take, track, 16, 7)?
+    assert take.edits.len() == 2 && take.edits[0].start == -1 && take.edits[0].length == 7
+    assert take.rate == 16000 && take.packets[1].pts == 336
+    track.blocks[1].time = 0
+    let bad = try web_copy_time(mut take, track, 48, 0)
+    assert bad is .Err(_)
+}
+
+test "legacy Matroska moves video by one rounded AAC delay, not two" {
+    for (delay, shift) in [(21_333_333u64, 21u64), (23_219_955, 23), (0, 0)] {
+        let video = WebTrack { codec: "V_MPEG4/ISO/AVC", end: 100, blocks: [WebBlock { pos: 0, time: 0, size: 1, key: true }] }
+        let audio = WebTrack { codec: "A_AAC", end: 100 + shift, delay, padding: 10_000_000, blocks: [WebBlock { pos: 1, time: 0, size: 1, key: true }] }
+        legacy_matroska(mut video, mut audio)?
+        assert video.blocks[0].time == shift && video.end == audio.end
+        assert audio.blocks[0].time == 0 && audio.delay == 0 && audio.padding == 0
+    }
+}

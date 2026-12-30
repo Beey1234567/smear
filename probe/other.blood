@@ -1,0 +1,95 @@
+/// The installed ffprobe: where it is, which version, and how a job is handed to it. The rules are those of `dropin/other.blood`.
+namespace probe
+
+/// The same text as in the program of `dropin/`, so that neither takes a copy of the other for ffprobe.
+priv const MARK: str = "smear-dropin-41c7a2"
+
+/// Programs larger than this are not searched.
+priv const LARGEST: u64 = 40_000_000
+
+@derive(Copy, Eq)
+pub enum Wish { Best, Ours, Theirs }
+
+pub struct Setting {
+    pub wish: Wish = .Best
+    pub say: bool = false
+    /// The ffprobe that was named, or nothing.
+    pub named: str = ""
+}
+
+/// Reads SMEAR_USE (`best`, `ours` or `ffmpeg`), SMEAR_SAY and SMEAR_FFPROBE.
+pub fn Setting.read() -> Setting needs { std.sys.Env } {
+    let s = Setting {}
+    let use = std.sys.Env.var("SMEAR_USE") ?? ""
+    if use == "ours" { s.wish = .Ours } else if use == "ffmpeg" { s.wish = .Theirs }
+    let say = std.sys.Env.var("SMEAR_SAY") ?? ""
+    s.say = say != "" && say != "0"
+    s.named = std.sys.Env.var("SMEAR_FFPROBE") ?? ""
+    s
+}
+
+/// Whether one of the texts stands in the file. A file that cannot be read or is very large has none.
+priv fn holds(path: str, texts: Vec<str>) -> Vec<bool> needs { std.sys.Fs } {
+    let none = [false for _ in texts]
+    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return none }
+    if there.len > LARGEST { return none }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return none }
+    let d = map.view_of()
+    let found = [std.bytes.find(d, 0, d.len(), std.bytes.of_str(t).view_of()) < d.len() for t in texts]
+    std.ReadMap.close(move map) ?? ()
+    found
+}
+
+/// Whether an ffprobe is version 6.1: it asks for the library with the number of 6.x, and the text with its version stands in it.
+fn is_six(path: str) -> bool needs { std.sys.Fs } {
+    let f = holds(path, ["libavformat.so.60", " version 6.1"])
+    f[0] && f[1]
+}
+
+/// Whether the file at `path` is this program, or a script that calls it. Calling that would never end.
+priv fn is_own(path: str, own: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    if own is .Some(o) { if o.inode == there.inode && o.inode_hi == there.inode_hi && o.dev == there.dev { return true } }
+    let f = holds(path, ["#!", MARK])
+    if f[1] { return true }
+    if there.len < 100_000 && f[0] {
+        let b = std.sys.Fs.read(path) catch { _ => return false }
+        return b.len() > 2 && b[0] == '#' && b[1] == '!' && std.bytes.find(b, 0, b.len(), "smear") < b.len()
+    }
+    false
+}
+
+priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind == .File && s.mode.to_u32() & 0o111 != 0
+}
+
+/// The ffprobe to use: the one that is named, else the first in the path that is not this program.
+pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let own: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?) } catch { std.sys.IoError { .. } => .None }
+    if s.named != "" { return if can_run(s.named) && !is_own(s.named, own) { .Some(s.named.clone()) } else { .None } }
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for folder in path.split(":") {
+        let name = if folder == "" { "./ffprobe" } else { "$folder/ffprobe" }
+        if can_run(name) && !is_own(name, own) { return .Some(move name) }
+    }
+    .None
+}
+
+/// Lets ffprobe do the job. Only comes back when there is none, with the exit status for that: 127, as a shell has it.
+pub fn hand_over(s: Setting, args: Vec<std.bytes.Bytes>, why: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } {
+    let .Some(path) = find_other(s) else {
+        if s.named != "" {
+            std.sys.Stdio.eprintln("smear: SMEAR_FFPROBE names ${s.named}, which cannot be run or is this program itself")
+        } else {
+            std.sys.Stdio.eprintln("smear: this needs ffprobe, and there is none in the path. smear cannot do it itself: $why")
+        }
+        return 127
+    }
+    if s.say { std.sys.Stdio.eprintln("smear: ffprobe does it ($path): $why") }
+    let all: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(path))]
+    for a in args { all.push(a.clone()) }
+    let e = dropin.system.replace_by(path, all)
+    std.sys.Stdio.eprintln("smear: $path cannot be started: $e")
+    126
+}

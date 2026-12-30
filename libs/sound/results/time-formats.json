@@ -1,0 +1,150 @@
+{
+"commands": {
+"volume s24: bbsound": "/tmp/bbsound volume /dev/shm/m/half-s24.wav --gain -6 -o /dev/shm/m/o.wav",
+"volume s24: ffmpeg": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/half-s24.wav -af volume=-6dB -c:a pcm_s24le /dev/shm/m/o.wav",
+"volume f32: bbsound": "/tmp/bbsound volume /dev/shm/m/half-f32.wav --gain -6 -o /dev/shm/m/o.wav",
+"volume f32: ffmpeg": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/half-f32.wav -af volume=-6dB -c:a pcm_f32le /dev/shm/m/o.wav"
+},
+"runs": [
+{
+"name": "volume s24: bbsound",
+"run": 1,
+"wall": 0.2299,
+"cpu": 0.8922,
+"mb": 12.6
+},
+{
+"name": "volume s24: ffmpeg",
+"run": 1,
+"wall": 0.7816,
+"cpu": 1.1852,
+"mb": 51.6
+},
+{
+"name": "volume f32: bbsound",
+"run": 1,
+"wall": 0.2827,
+"cpu": 1.1011,
+"mb": 12.6
+},
+{
+"name": "volume f32: ffmpeg",
+"run": 1,
+"wall": 0.5861,
+"cpu": 1.0548,
+"mb": 52.2
+},
+{
+"name": "volume s24: bbsound",
+"run": 2,
+"wall": 0.217,
+"cpu": 0.8443,
+"mb": 12.6
+},
+{
+"name": "volume s24: ffmpeg",
+"run": 2,
+"wall": 0.7041,
+"cpu": 1.0401,
+"mb": 51.9
+},
+{
+"name": "volume f32: bbsound",
+"run": 2,
+"wall": 0.2312,
+"cpu": 0.8977,
+"mb": 12.6
+},
+{
+"name": "volume f32: ffmpeg",
+"run": 2,
+"wall": 0.5606,
+"cpu": 0.888,
+"mb": 52.3
+},
+{
+"name": "volume s24: bbsound",
+"run": 3,
+"wall": 0.2212,
+"cpu": 0.8561,
+"mb": 12.6
+},
+{
+"name": "volume s24: ffmpeg",
+"run": 3,
+"wall": 0.5728,
+"cpu": 0.8783,
+"mb": 51.9
+},
+{
+"name": "volume f32: bbsound",
+"run": 3,
+"wall": 0.2086,
+"cpu": 0.8153,
+"mb": 12.6
+},
+{
+"name": "volume f32: ffmpeg",
+"run": 3,
+"wall": 0.4141,
+"cpu": 0.7056,
+"mb": 52.4
+},
+{
+"name": "volume s24: bbsound",
+"run": 4,
+"wall": 0.2137,
+"cpu": 0.834,
+"mb": 12.6
+},
+{
+"name": "volume s24: ffmpeg",
+"run": 4,
+"wall": 0.7324,
+"cpu": 1.1524,
+"mb": 51.5
+},
+{
+"name": "volume f32: bbsound",
+"run": 4,
+"wall": 0.2319,
+"cpu": 0.9037,
+"mb": 12.6
+},
+{
+"name": "volume f32: ffmpeg",
+"run": 4,
+"wall": 0.4918,
+"cpu": 1.0195,
+"mb": 51.5
+},
+{
+"name": "volume s24: bbsound",
+"run": 5,
+"wall": 0.2011,
+"cpu": 0.7799,
+"mb": 12.6
+},
+{
+"name": "volume s24: ffmpeg",
+"run": 5,
+"wall": 0.6877,
+"cpu": 1.0775,
+"mb": 51.9
+},
+{
+"name": "volume f32: bbsound",
+"run": 5,
+"wall": 0.2408,
+"cpu": 0.9385,
+"mb": 12.6
+},
+{
+"name": "volume f32: ffmpeg",
+"run": 5,
+"wall": 0.6733,
+"cpu": 1.1321,
+"mb": 51.9
+}
+]
+}

@@ -1,0 +1,190 @@
+/// Feeds damaged files and packets to the decoder. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT`. With COUNT 1 the input is written to fuzz-input.
+namespace ac3.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that upset size and time arithmetic.
+priv const EDGES: [u64; 20] = [
+    0, 1, 2, 7, 8, 119, 120, 255, 256, 960, 5760, 65535, 65536, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF,
+    0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF,
+]
+
+priv struct Seed {
+    bytes: Vec<u8>
+    /// An elementary stream, and where its frames start.
+    plain: bool
+    marks: Vec<u64>
+}
+
+/// Where chains of frames stand in `b`.
+priv fn find_frames(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + ac3.SHORT_HEAD <= b.len() {
+        if ac3.Start.read(b[at..]) is .Some(s) {
+            if at + s.bytes <= b.len() {
+                out.push(at)
+                at += s.bytes
+                continue
+            }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Damages a copy of the seed in one to six places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    let heads = r.below(3) > 0
+    for _ in 0..1 + r.below(6) {
+        if b.is_empty() { return b }
+        // Half of the time in the headers and the first block of a frame, or in the first boxes of a file.
+        let at = if !heads { r.below(b.len()) } else if s.plain || r.below(2) == 0 { (if s.marks.is_empty() { 0 } else { s.marks[r.below(s.marks.len())] }) + r.below(80) } else { r.below(2000) }
+        if at >= b.len() { continue }
+        let what = r.below(13)
+        if what < 3 {
+            let value = EDGES[r.below(20)]
+            let width = [1u64, 2, 4, 8][r.below(4)]
+            for i in 0..width { if at + i < b.len() { b[at + i] = ((value >> (8 * (width - 1 - i))) & 255).to_u8() } }
+        } else if what < 7 {
+            b[at] ^= 1u8 << r.below(8).to_u8()
+        } else if what < 9 {
+            for i in 0..1 + r.below(8) { if at + i < b.len() { b[at + i] = r.below(256).to_u8() } }
+        } else if what == 9 {
+            b.truncate(at)
+        } else if what == 10 && s.marks.len() > 1 {
+            // A frame comes twice, or one is missing, or they change places.
+            let from = s.marks[r.below(s.marks.len())]
+            if from <= b.len() && at < from {
+                let rest = b.view_of()[from..].to_vec()
+                b.truncate(at)
+                b.push_bytes(rest)
+            }
+        } else {
+            // Some bytes come out or go in.
+            let rest = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            for _ in 0..r.below(9) { b.push(r.below(256).to_u8()) }
+            b.push_bytes(rest.view_of()[std.num.min(r.below(9), rest.len())..])
+        }
+    }
+    b
+}
+
+/// Writes the right check word into every frame, so that damage behind it is looked at.
+priv fn repair(c: ac3.Check, mut b: Vec<u8>) {
+    for at in find_frames(b) {
+        let .Some(s) = ac3.Start.read(b.view_of()[at..]) else { continue }
+        let v = c.of(b.view_of()[at + 2..at + s.bytes - 2])
+        b[at + s.bytes - 2] = (v >> 8).to_u8()
+        b[at + s.bytes - 1] = (v & 255).to_u8()
+    }
+}
+
+/// Runs the tool on a whole file; true when it accepted it.
+priv fn try_file(data: Vec<u8>, mut r: Dice) -> bool needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("in", data)?
+        let channels = ["all", "1", "2", "6"]
+        let forms = ["s16", "s24", "f32"]
+        let mixes = ["loro", "ltrt", "auto"]
+        let ranges = ["on", "off", "heavy"]
+        ac3.run(["decode", "in", "-o", "out", "--threads", if r.below(8) == 0 { "2" } else { "1" }, "--channels", channels[r.below(4)].clone(), "--format", forms[r.below(3)].clone(), "--mix", mixes[r.below(3)].clone(),
+            "--drc", ranges[r.below(3)].clone()], 2) == 0
+    }
+}
+
+priv struct Bench { all: ac3.Decoder, two: ac3.Decoder, frames: u64, silent: u64, odd: u64 }
+
+/// Gives the frames of a damaged stream one after another to decoders that keep their state. Every sample must be a number.
+priv fn try_packets(data: Vec<u8>, mut k: Bench) {
+    let out: Vec<f32> = []
+    for at in find_frames(data) {
+        let .Some(s) = ac3.Start.read(data.view_of()[at..]) else { continue }
+        for mixed in [false, true] {
+            out.clear()
+            let got: (u64, u64) = try {
+                let g = if mixed { k.two.packet(data.view_of()[at..at + s.bytes], mut out)? } else { k.all.packet(data.view_of()[at..at + s.bytes], mut out)? }
+                (g.samples, g.bad)
+            } catch { ac3.Bad { .. } => (0, 0) }
+            k.frames += 1
+            k.silent += got.1
+            for x in out {
+                if !(x.abs() < 1.0e9) {
+                    k.odd += 1
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+                return 2
+            }
+            let first = std.num.parse_u64(args[1])?
+            let count = std.num.parse_u64(args[2])?
+            let seeds: Vec<Seed> = []
+            let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+            names.sort()
+            for name in names {
+                let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+                let marks = find_frames(bytes)
+                seeds.push(Seed { bytes: move bytes, plain: name.ends_with("ac3"), marks: move marks })
+            }
+            let check = ac3.Check.new()
+            let k = Bench { all: ac3.Decoder.new(ac3.Wish {}), two: ac3.Decoder.new(ac3.Wish { channels: 2 }), frames: 0, silent: 0, odd: 0 }
+            let slowest: u64 = 0
+            let accepted: u64 = 0
+            let files: u64 = 0
+            for i in first..first + count {
+                let r = Dice { state: i }
+                let n = r.below(seeds.len())
+                // The state of the decoders must not depend on earlier inputs if a single one is repeated.
+                k.all = ac3.Decoder.new(ac3.Wish {})
+                k.two = ac3.Decoder.new(ac3.Wish { channels: 2 })
+                let data = damage(seeds[n], mut r)
+                if r.below(4) > 0 { repair(check, mut data) }
+                if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+                let start = std.perf.now_ns()
+                if seeds[n].plain && r.below(2) == 0 {
+                    try_packets(data, mut k)
+                } else {
+                    if try_file(data, mut r)? { accepted += 1 }
+                    files += 1
+                }
+                slowest = std.num.max(slowest, std.perf.now_ns() - start)
+                if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                    std.sys.Stdio.write_out("${i + 1} files=$files accepted=$accepted frames=${k.frames} silent=${k.silent} odd=${k.odd} slowest_us=${slowest / 1000}\n")?
+                }
+            }
+            if k.odd > 0 { 3 } else { 0 }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+            std.Malformed { .. } | std.Overflow {} => 2,
+        }
+    }
+}

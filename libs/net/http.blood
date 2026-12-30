@@ -1,0 +1,348 @@
+/// HTTP/1.1 as a client (RFC 9110 and 9112): GET only, with ranges, and with connections that are used again.
+namespace net
+
+/// The most bytes and lines in the head of an answer.
+priv const HEAD_LIMIT: u64 = 65_536
+priv const LINE_LIMIT: u64 = 200
+/// How often a server may send somewhere else before the file comes.
+pub const REDIRECTS: u64 = 5
+/// A body that brings fewer bytes than this in the time of [[Patience.silence]] is given up.
+priv const LEAST: u64 = 4096
+/// The most that is read and thrown away to keep a connection.
+priv const SPARE: u64 = 65_536
+
+/// How far the body of an answer goes.
+@derive(Copy)
+priv enum Body {
+    None
+    Exact { left: u64 }
+    /// Pieces with their sizes in front; `left` counts what is left of the current one.
+    Pieces { left: u64, first: bool }
+    UntilClosed
+}
+
+/// What an answer says before its body.
+pub struct Answer {
+    pub status: u64 = 0
+    /// The size of the body, if it is known.
+    pub length: Option<u64> = .None
+    /// What part of the file this is: first byte, last byte and, if it is known, the size of the file.
+    pub part: Option<(u64, u64)> = .None
+    pub total: Option<u64> = .None
+    pub location: str = ""
+    /// Marks of this version of the file.
+    pub tag: str = ""
+    pub changed: str = ""
+    pub kind: str = ""
+    pub wait: Option<u64> = .None
+    pub keeps: bool = true
+    pub coded: bool = false
+}
+
+/// A connection that speaks HTTP.
+pub linear struct Http {
+    wire: Wire
+    to: Place
+    buf: std.bytes.Bytes
+    at: u64 = 0
+    body: Body = .None
+    keeps: bool = true
+    /// Answers that came complete.
+    done: u64 = 0
+    /// Since when, and with how many bytes, the pace is measured.
+    since: u64 = 0
+    brought: u64 = 0
+}
+
+pub fn Http.open(p: Place, public_only: bool, patience: Patience) -> Http needs { Machine } fails { Bad, Broken } {
+    let w = dial(Target { host: p.host.clone(), port: p.port, secure: p.secure, public_only }, patience)?
+    Http { wire: move w, to: p.clone(), buf: std.bytes.Bytes.new() }
+}
+
+pub fn Http.close(move h: Http) needs { Machine } {
+    let Http { wire, .. } = move h
+    wire.close()
+}
+
+/// Asks for a file, or for the bytes `from` to `last` of it, and reads the head of the answer.
+pub fn Http.ask(mut h: Http, p: Place, range: Option<(u64, u64)>) -> Answer needs { Machine } fails { Bad, Broken } {
+    let q = std.bytes.Bytes.with_capacity(512)
+    q.push_str("GET ${p.path} HTTP/1.1\r\nHost: ${p.server()}\r\nUser-Agent: bbnet\r\nAccept: */*\r\nAccept-Encoding: identity\r\n")
+    if range is .Some((from, last)) { q.push_str("Range: bytes=$from-$last\r\n") }
+    if !p.login.is_empty() { q.push_str("Authorization: ${p.login}\r\n") }
+    q.push_str("\r\n")
+    h.wire.write(q)?
+    let until = std.sys.Clock.now() + h.wire.patience.silence
+    let seen: u64 = 0
+    loop {
+        let a = h.head(until, mut seen)?
+        // Interim answers such as 103 come in front of the real one.
+        if a.status >= 200 {
+            h.since = std.sys.Clock.now()
+            h.brought = 0
+            return a
+        }
+        if a.status == 101 { fail Bad { why: "${p.host} changed to another protocol" } }
+    }
+}
+
+/// The next line without its end, as a range in the buffer.
+priv fn Http.line(mut h: Http, until: u64, mut seen: u64) -> (u64, u64) needs { Machine } fails { Bad, Broken } {
+    let from = h.at
+    let looked = h.at
+    loop {
+        let end = std.bytes.find_byte(h.buf, looked, h.buf.len(), 10)
+        if end < h.buf.len() {
+            h.at = end + 1
+            seen += end + 1 - from
+            if seen > HEAD_LIMIT { fail Bad { why: "${h.to.host} sent more than $HEAD_LIMIT bytes of headers" } }
+            return (from, if end > from && h.buf.byte(end - 1) == 13 { end - 1 } else { end })
+        }
+        looked = end
+        if looked - from + seen > HEAD_LIMIT { fail Bad { why: "${h.to.host} sent more than $HEAD_LIMIT bytes of headers" } }
+        match h.wire.read_until(mut h.buf, 16384, until)? {
+            .Some => {}
+            .End => fail Broken { why: "${h.to.host} closed the connection before its answer was complete" }
+            .Nothing => fail Broken { why: "${h.to.host} did not answer within ${h.wire.patience.silence / SECOND} s" }
+        }
+    }
+}
+
+priv fn Http.head(mut h: Http, until: u64, mut seen: u64) -> Answer needs { Machine } fails { Bad, Broken } {
+    if h.at > 0 {
+        h.buf.consume(h.at)
+        h.at = 0
+    }
+    let host = h.to.host.clone()
+    let (s, e) = h.line(until, mut seen)?
+    let a = Answer {}
+    let d = h.buf.view_of()[s..e]
+    // "HTTP/1.1 206 Partial Content"
+    if d.len() < 12 || d[0..7] != b"HTTP/1." || d[8] != 32 || (d.len() > 12 && d[12] != 32) { fail Bad { why: "$host does not answer as HTTP" } }
+    if d[7] == 48 { a.keeps = false }
+    let status = digits(d[9..12])
+    a.status = status ?? 0
+    if a.status < 100 || a.status > 599 { fail Bad { why: "$host does not answer as HTTP" } }
+    let pieces = false
+    let named = false
+    for i in 0..LINE_LIMIT + 1 {
+        let (s, e) = h.line(until, mut seen)?
+        if s == e { break }
+        if i == LINE_LIMIT { fail Bad { why: "$host sent more than $LINE_LIMIT headers" } }
+        let d = h.buf.view_of()[s..e]
+        let colon = std.bytes.find_byte(d, 0, d.len(), 58)
+        // A line without a name, or one that goes on from the line before, which RFC 9112 forbids.
+        if colon == d.len() || colon == 0 || d[0] == 32 || d[0] == 9 || d[colon - 1] == 32 || d[colon - 1] == 9 { fail Bad { why: "$host sent a header that is not valid" } }
+        let value = std.bytes.trim_ascii(d[colon + 1..d.len()])
+        let name = lower(d[0..colon])
+        if name == "content-length" {
+            let .Some(n) = digits(value) else { fail Bad { why: "$host sent a length that is no number" } }
+            if named && a.length != .Some(n) { fail Bad { why: "$host sent two different lengths" } }
+            named = true
+            a.length = .Some(n)
+        } else if name == "transfer-encoding" {
+            if !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "chunked") || pieces { fail Bad { why: "$host sends in a form that is not supported" } }
+            pieces = true
+        } else if name == "content-range" {
+            read_part(value, mut a) catch { _ => fail Bad { why: "$host sent a range that is not valid" } }
+        } else if name == "connection" {
+            if has_word(value, "close") { a.keeps = false }
+            if has_word(value, "keep-alive") { a.keeps = true }
+        } else if name == "location" {
+            a.location = std.text.from_utf8_lossy(value)
+        } else if name == "etag" {
+            a.tag = std.text.from_utf8_lossy(value)
+        } else if name == "last-modified" {
+            a.changed = std.text.from_utf8_lossy(value)
+        } else if name == "content-type" {
+            a.kind = std.text.from_utf8_lossy(value)
+        } else if name == "content-encoding" {
+            if !std.bytes.eq_ignore_ascii_case(value, 0, value.len(), "identity") { a.coded = true }
+        } else if name == "retry-after" {
+            a.wait = digits(value)
+        }
+    }
+    h.body = .None
+    if a.status >= 200 && a.status != 204 && a.status != 304 {
+        if pieces {
+            // With both, a length is a trap (RFC 9112, 6.3): the pieces count, and the connection is not used again.
+            if named { a.keeps = false }
+            a.length = .None
+            h.body = .Pieces { left: 0, first: true }
+        } else if a.length is .Some(n) { h.body = if n == 0 { .None } else { .Exact { left: n } } } else {
+            h.body = .UntilClosed
+            a.keeps = false
+        }
+    }
+    h.keeps = a.keeps
+    a
+}
+
+/// The name of a header in small letters, or nothing if it is longer than any that counts here.
+priv fn lower(d: [u8]) -> str {
+    if d.len() > 32 { return "" }
+    let out = std.bytes.Bytes.new()
+    for c in d { out.push_byte(if c >= 65 && c <= 90 { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A number of at most 18 digits.
+priv fn digits(d: [u8]) -> Option<u64> {
+    if d.is_empty() || d.len() > 18 { return .None }
+    let x: u64 = 0
+    for c in d {
+        if c < 48 || c > 57 { return .None }
+        x = x * 10 + (c - 48).to_u64()
+    }
+    .Some(x)
+}
+
+/// "bytes 0-99/1234", "bytes 0-99/*" or "bytes */1234".
+priv fn read_part(d: [u8], mut a: Answer) fails { std.Malformed } {
+    if d.len() < 7 || !std.bytes.eq_ignore_ascii_case(d, 0, 6, "bytes ") { fail std.Malformed { at: 0 } }
+    let slash = std.bytes.find_byte(d, 6, d.len(), 47)
+    if slash == d.len() { fail std.Malformed { at: 0 } }
+    let size = d[slash + 1..d.len()]
+    if size != b"*" {
+        let .Some(n) = digits(size) else { fail std.Malformed { at: 0 } }
+        a.total = .Some(n)
+    }
+    let r = d[6..slash]
+    if r == b"*" { return }
+    let dash = std.bytes.find_byte(r, 0, r.len(), 45)
+    if dash == r.len() { fail std.Malformed { at: 0 } }
+    let .Some(from) = digits(r[0..dash]) else { fail std.Malformed { at: 0 } }
+    let .Some(last) = digits(r[dash + 1..r.len()]) else { fail std.Malformed { at: 0 } }
+    if last < from || last >= (a.total ?? std.u64.MAX) { fail std.Malformed { at: 0 } }
+    a.part = .Some((from, last))
+}
+
+priv fn has_word(d: [u8], word: str) -> bool {
+    let at: u64 = 0
+    while at <= d.len() {
+        let end = std.bytes.find_byte(d, at, d.len(), 44)
+        let w = std.bytes.trim_ascii(d[at..end])
+        if std.bytes.eq_ignore_ascii_case(w, 0, w.len(), word) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Whether the body is at its end.
+pub fn Http.ended(h: Http) -> bool { h.body is .None }
+
+/// Appends the next part of the body, at most `most` bytes. Returns false at the end.
+pub fn Http.more(mut h: Http, mut into: std.bytes.Bytes, most: u64) -> bool needs { Machine } fails { Bad, Broken } {
+    if h.body is .None { return false }
+    if most == 0 { return true }
+    match h.body {
+        .None => false
+        .Exact { left } => {
+            let n = h.pull(mut into, std.num.min(left, most))?
+            if n == 0 { fail Broken { why: "${h.to.host} closed the connection $left bytes before the end" } }
+            h.body = if n == left { .None } else { .Exact { left: left - n } }
+            true
+        }
+        .UntilClosed => {
+            if h.pull(mut into, most)? == 0 {
+                h.body = .None
+                return false
+            }
+            true
+        }
+        .Pieces { left, first } => {
+            let rest = left
+            if rest == 0 {
+                rest = h.piece_size(first)?
+                if rest == 0 {
+                    h.body = .None
+                    return false
+                }
+            }
+            let n = h.pull(mut into, std.num.min(rest, most))?
+            if n == 0 { fail Broken { why: "${h.to.host} closed the connection inside a piece" } }
+            h.body = .Pieces { left: rest - n, first: false }
+            true
+        }
+    }
+}
+
+/// Reads the line with the size of the next piece, and behind the last one the lines at the end.
+priv fn Http.piece_size(mut h: Http, first: bool) -> u64 needs { Machine } fails { Bad, Broken } {
+    let until = std.sys.Clock.now() + h.wire.patience.silence
+    if h.at > 0 {
+        h.buf.consume(h.at)
+        h.at = 0
+    }
+    let seen: u64 = 0
+    if !first {
+        let (s, e) = h.line(until, mut seen)?
+        if s != e { fail Bad { why: "${h.to.host} sent a piece with a wrong size" } }
+    }
+    let (s, e) = h.line(until, mut seen)?
+    let d = h.buf.view_of()[s..e]
+    let n: u64 = 0
+    let count: u64 = 0
+    while count < d.len() && std.enc.hex_nibble(d[count]) is .Some(x) {
+        if count == 15 { fail Bad { why: "${h.to.host} sent a piece that is too large" } }
+        n = n * 16 + x.to_u64()
+        count += 1
+    }
+    if count == 0 || (count < d.len() && d[count] != 59 && d[count] != 32) { fail Bad { why: "${h.to.host} sent a piece without a size" } }
+    if n > 0 { return n }
+    for _ in 0..LINE_LIMIT {
+        let (s, e) = h.line(until, mut seen)?
+        if s == e { return 0 }
+    }
+    fail Bad { why: "${h.to.host} sent more than $LINE_LIMIT headers" }
+}
+
+/// Moves up to `most` bytes from the buffer or the network. Returns zero at the end.
+priv fn Http.pull(mut h: Http, mut into: std.bytes.Bytes, most: u64) -> u64 needs { Machine } fails { Broken } {
+    let before = into.len()
+    if h.at < h.buf.len() {
+        let n: u64 = std.num.min(most, h.buf.len() - h.at)
+        into.push_bytes(h.buf.view_range(h.at, h.at + n))
+        h.at += n
+    } else {
+        h.buf.clear()
+        h.at = 0
+        if h.wire.read(mut into, most)? == .End { return 0 }
+    }
+    let n = into.len() - before
+    h.brought += n
+    let now = std.sys.Clock.now()
+    if now - h.since > h.wire.patience.silence {
+        if h.brought < LEAST { fail Broken { why: "${h.to.host} sends too slowly: ${h.brought} bytes in ${h.wire.patience.silence / SECOND} s" } }
+        h.since = now
+        h.brought = 0
+    }
+    n
+}
+
+/// Prepares the connection for the next question. Returns whether it can be used again.
+pub fn Http.rest(mut h: Http) -> bool needs { Machine } {
+    if !h.keeps { return false }
+    if h.body is .None {
+        h.done += 1
+        return true
+    }
+    // Reading a short rest is cheaper than a new connection.
+    if h.body is .Exact { left } {
+        if left > h.buf.len() - h.at || left > SPARE { return false }
+        h.at += left
+        h.body = .None
+        h.done += 1
+        return true
+    }
+    false
+}
+
+/// Whether the server has closed the connection since the last answer, or sent something nobody asked for.
+pub fn Http.is_stale(mut h: Http) -> bool needs { Machine } {
+    if h.at < h.buf.len() { return true }
+    h.buf.clear()
+    h.at = 0
+    let got = h.wire.read_until(mut h.buf, 1, 0) catch { _ => return true }
+    got != .Nothing
+}

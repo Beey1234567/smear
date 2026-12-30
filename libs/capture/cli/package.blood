@@ -1,0 +1,10 @@
+/// The command `bbcapture`. It is a package of its own because it needs devices, threads and the client library for sound.
+Package {
+    name: "capture.cli"
+    entry: "capture.cli.main"
+    deps: [
+        Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "capture.border", caps: [.Fs, .Stdio, .Env, .Scheduler, .Clock], allow_ffi: true }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

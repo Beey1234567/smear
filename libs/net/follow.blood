@@ -1,0 +1,609 @@
+/// Records a live stream: looks at its playlist again and again and keeps every part.
+namespace net
+
+/// Whether the person at the keyboard wants the program to end. What was recorded is kept.
+pub service Stop { fn asked() -> bool }
+pub layer Stop.Never: Stop { fn asked() -> bool { false } }
+
+pub struct Wanted {
+    /// Starts with the oldest part that the playlist has, not with the third from the end.
+    pub all: bool = false
+    /// Ends after this many milliseconds of the stream.
+    pub length: Option<u64> = .None
+    /// The most bytes that are kept.
+    pub most: u64 = 100_000_000_000
+    /// Takes the best version with at most this many bits a second.
+    pub bits: u64 = std.u64.MAX
+    pub threads: u64 = 1
+}
+
+/// The largest part, and the largest initialization segment.
+priv const PART_BYTES: u64 = 134_217_728
+priv const START_BYTES: u64 = 1_048_576
+/// Two looks at the playlist are at least this far apart.
+priv const LEAST_PAUSE: u64 = 500_000_000
+/// So many parts are kept back from the end at the start, as RFC 8216 (6.3.3) asks of players.
+priv const BEHIND: u64 = 3
+/// After so many parts in a row that cannot be loaded nothing better is expected.
+priv const FAILURES: u64 = 10
+/// The shortest silence after which a live part is asked for again.
+priv const QUICK: u64 = 2_000_000_000
+/// How long the program sleeps before it looks whether it should stop.
+priv const SHORT_NAP: u64 = 100_000_000
+
+@derive(std.Default)
+pub struct Told {
+    pub parts: u64 = 0
+    pub lost: u64 = 0
+    pub bytes: u64 = 0
+    /// Milliseconds.
+    pub length: u64 = 0
+    pub notes: Vec<str> = []
+}
+
+/// What has been recorded, one part behind the other in one file.
+priv struct Reel {
+    path: str
+    list: hls.Playlist = hls.Playlist {}
+    at: u64 = 0
+    /// Whether the parts are MP4; not known before the first one.
+    boxed: Option<bool> = .None
+    /// The initialization segment that is in use, and its content.
+    start: Option<Start> = .None
+    start_bytes: Vec<u8> = []
+    start_number: Option<u64> = .None
+}
+
+/// One playlist that is followed.
+struct Feed {
+    place: Place
+    strict: bool = false
+    /// The number of the next part, and the addresses of the last ones.
+    next: Option<u64> = .None
+    recent: Vec<(u64, str)> = []
+    target: u64 = 0
+    /// When something new came last, and when to look again.
+    fresh: u64 = 0
+    due: u64 = 0
+    asked: u64 = 0
+    over: bool = false
+    /// The first copy of the playlist, until it is used.
+    list: Option<Listing> = .None
+    fault: str = ""
+    /// How long the last parts took. A server that is always slow gets more patience from the start.
+    pace: u64 = 0
+    /// How often in a row the playlist did not come.
+    misses: u64 = 0
+    failures: u64 = 0
+    /// Milliseconds that are lost since the last part that was kept.
+    hole: u64 = 0
+    told: Told = Told {}
+    reel: Reel
+}
+
+/// Records the stream at `url` into `out`: a transport stream if the name ends with .ts, otherwise MP4.
+pub fn follow(url: str, out: str, w: Wanted) -> Told needs { std.sys.Fs, std.tasks.Tasks, Stop, Online } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let plain = out.ends_with(".ts")
+    if !plain && !out.ends_with(".mp4") { fail Bad { why: "the name of the recording must end with .ts or .mp4" } }
+    let (place, strict, list) = open_list(Place.parse(url)?, false)?
+    let feeds: Vec<Feed> = []
+    if list.versions.is_empty() { feeds.push(Feed.start(move place, strict, move list, if plain { "$out.part" } else { "$out.live" }, w)) } else {
+        let v = choose(list.versions, w.bits)
+        let (p, s, l) = open_list(place.join(list.versions[v].uri)?, strict)?
+        if !l.versions.is_empty() { fail Bad { why: "the playlist of a version names versions again" } }
+        feeds.push(Feed.start(move p, s, move l, if plain { "$out.part" } else { "$out.live" }, w))
+        // The sound can be a stream of its own.
+        for x in list.sounds {
+            if x.0 != list.versions[v].sound || feeds.len() == 2 { continue }
+            if plain { fail Bad { why: "the sound of this stream has a playlist of its own; give the recording a name that ends with .mp4" } }
+            let (p, s, l) = open_list(place.join(x.1)?, strict)?
+            if !l.versions.is_empty() { fail Bad { why: "the playlist of the sound names versions" } }
+            feeds.push(Feed.start(move p, s, move l, "$out.sound", w))
+        }
+    }
+    try {
+        for f in feeds { std.sys.Fs.close(move std.sys.Fs.open(f.reel.path, .Truncate)?)? }
+        record_feeds(mut feeds, w, plain)?
+    } catch {
+        Bad { why } => {
+            for f in feeds { std.sys.Fs.remove(f.reel.path) ?? () }
+            fail Bad { why }
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    if feeds.len() == 1 {
+        finish_reel(mut feeds[0], out, plain)?
+        return std.mem.take(mut feeds[0].told)
+    }
+    finish_both(mut feeds, out)?
+}
+
+/// Loads a playlist for the first time. Later the address without redirects is asked, because those can change.
+priv fn open_list(p: Place, strict: bool) -> (Place, bool, Listing) needs { Online } fails { Bad } {
+    let b = std.bytes.Bytes.new()
+    let r = load(p, strict, LIST_BYTES, mut b)?
+    let l = Listing.parse(b) catch { Bad { why } => fail Bad { why: "${p.shown()}: $why" } }
+    (r.place.clone(), strict || r.outside, l)
+}
+
+/// The version with the most bits that is allowed, or else the one with the fewest.
+priv fn choose(list: Vec<Version>, most: u64) -> u64 {
+    let best: u64 = 0
+    for i in 1..list.len() {
+        let (a, b) = (list[best].bits, list[i].bits)
+        if if a <= most { b <= most && b > a } else { b < a } { best = i }
+    }
+    best
+}
+
+/// Starts to follow a playlist whose first copy is `first`.
+fn Feed.start(move place: Place, strict: bool, move first: Listing, path: str, w: Wanted) -> Feed needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let f = Feed { place: move place, strict, fresh: now, asked: now, reel: Reel { path: path.clone() } }
+    if !w.all && !first.ended { f.next = .Some(first.first + first.parts.len().saturating_sub(BEHIND)) }
+    f.list = .Some(move first)
+    f
+}
+
+/// Takes turns with the playlists until all are at their end.
+priv fn record_feeds(mut feeds: Vec<Feed>, w: Wanted, plain: bool) needs { std.sys.Fs, std.tasks.Tasks, Stop, Online } fails { Bad, std.sys.IoError } {
+    loop {
+        let due: Option<u64> = .None
+        for f in mut feeds {
+            if f.over { continue }
+            if std.sys.Clock.now() >= f.due { f.turn(w, plain)? }
+            if !f.over { due = .Some(std.num.min(f.due, due ?? f.due)) }
+        }
+        let .Some(t) = due else { return }
+        while std.sys.Clock.now() < t {
+            if Stop.asked() { return }
+            let left = t.saturating_sub(std.sys.Clock.now())
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(left, SHORT_NAP).to_i64() })
+        }
+        if Stop.asked() { return }
+    }
+}
+
+/// Looks at the playlist once, loads what is new, and decides when to look again, or that it is over.
+fn Feed.turn(mut f: Feed, w: Wanted, plain: bool) needs { std.sys.Fs, std.tasks.Tasks, Stop, Online } fails { Bad, std.sys.IoError } {
+    let list = std.mem.replace(mut f.list, .None)
+    if list is .None {
+        f.asked = std.sys.Clock.now()
+        let b = std.bytes.Bytes.new()
+        try {
+            provide { Rules.Of(hurried(Rules.limits(), first_patience(f.target), f.misses)) } { let _ = load_once(f.place, f.strict, LIST_BYTES, mut b)? }
+            list = .Some(Listing.parse(b)?)
+            f.fault = ""
+            f.misses = 0
+        } catch {
+            Bad { why } => f.fault = why
+            Broken { why } => {
+                f.fault = why
+                f.misses += 1
+            }
+        }
+    }
+    if list is .Some(l) {
+        let news = f.take_list(l, w, plain) catch {
+            Bad { why } => {
+                // What is there already is worth keeping.
+                if f.told.parts == 0 { fail Bad { why } }
+                f.told.notes.push("warning: the recording ends here: $why")
+                f.over = true
+                return
+            }
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+        let pace = std.num.max(l.target, 1) * SECOND
+        f.target = l.target
+        f.due = f.asked + std.num.max(if news { pace } else { pace / 2 }, LEAST_PAUSE)
+        if news { f.fresh = std.sys.Clock.now() }
+        if l.ended { f.over = true }
+    } else { f.due = f.asked + std.num.max(std.num.max(f.target, 1) * SECOND / 2, LEAST_PAUSE) }
+    if w.length is .Some(ms) { if f.told.length >= ms { f.over = true } }
+    if f.over { return }
+    if f.told.bytes >= w.most {
+        f.told.notes.push("the recording ends because it has reached ${w.most / 1_000_000} MB")
+        f.over = true
+        return
+    }
+    // A sender that brings nothing new for this long has gone.
+    let patience = 3 * f.target * SECOND + 2 * Rules.limits().patience.silence
+    if std.sys.Clock.now() - f.fresh > patience {
+        let why = if f.fault.is_empty() { "the playlist did not change" } else { f.fault.clone() }
+        f.told.notes.push("warning: the stream stopped without an end mark: nothing new for ${patience / SECOND} s ($why)")
+        f.over = true
+    }
+}
+
+/// How long the first try for a file of a live stream waits in silence: as long as a part lasts. A playlist has three
+/// parts or more (RFC 8216, 6.2.2), so another try still finds what it asks for.
+priv fn first_patience(target: u64) -> u64 { std.num.max(target * SECOND, QUICK) }
+
+/// The limits for try number `n`, from 0 on. Every second one waits twice as long as those before, so that a server that is
+/// slow but not silent is not given up again and again. Nothing waits longer than the caller of the program allows.
+priv fn hurried(l: Limits, first: u64, n: u64) -> Limits {
+    let silence = std.num.min(first << std.num.min(n / 2, 10), l.patience.silence)
+    Limits { patience: Patience { connect: std.num.min(silence, l.patience.connect), silence }, tries: l.tries }
+}
+
+/// One part on its way. `quick` is the patience of the first try, and `time` what all tries together may take.
+priv struct Slot { part: Part, number: u64, quick: u64, time: u64, bytes: std.bytes.Bytes = std.bytes.Bytes.new(), fault: str = "", took: u64 = 0 }
+
+/// Loads what is new in a playlist and adds it to the recording. Returns whether there was anything.
+fn Feed.take_list(mut f: Feed, l: Listing, w: Wanted, plain: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks, Stop, Online } fails { Bad, std.sys.IoError } {
+    if l.parts.is_empty() { return false }
+    let end = l.first + l.parts.len()
+    let next = f.next ?? l.first
+    let restarted = false
+    if !f.recent.is_empty() && f.is_another(l, next) {
+        f.told.notes.push("the stream started anew after part ${next - 1}")
+        f.recent = []
+        next = l.first
+        restarted = true
+        f.hole = 0
+    }
+    if next < l.first {
+        f.told.lost += l.first - next
+        // How long they were is not known any more, only how long at most.
+        f.hole = f.hole.saturating_add((l.first - next).saturating_mul(std.num.max(l.target, 1) * 1000))
+        f.told.notes.push("warning: parts $next to ${l.first - 1} were gone from the playlist before they were loaded")
+        next = l.first
+    }
+    if next >= end { return false }
+    let i = next - l.first
+    // While a part is waited for, others wait too. After two thirds of what the playlist shows, those are in danger. A young
+    // playlist is still short and will show more.
+    let quick = std.num.max(first_patience(l.target), f.pace.saturating_mul(2))
+    // Nothing is known about the server before the first part has come: it may always be slow.
+    if f.told.parts == 0 { quick *= 2 }
+    let shown: u64 = 0
+    for p in l.parts { shown += p.length }
+    let time = std.num.max(shown.saturating_mul(1_000_000) / 3 * 2, 4 * first_patience(l.target))
+    while i < l.parts.len() {
+        if Stop.asked() || f.told.bytes >= w.most { break }
+        let batch: Vec<Slot> = []
+        let planned = f.told.length
+        while i < l.parts.len() && batch.len() < w.threads {
+            if planned >= (w.length ?? std.u64.MAX) { break }
+            planned += l.parts[i].length
+            batch.push(Slot { part: l.parts[i].clone(), number: l.first + i, quick, time })
+            i += 1
+        }
+        if batch.is_empty() { break }
+        let (place, strict) = (f.place.clone(), f.strict)
+        if batch.len() == 1 { load_slot(place, strict, mut batch[0]) } else {
+            std.tasks.par_for_chunks_mut(mut batch, 1) { _, s => load_slot(place, strict, mut s[0]) }
+        }
+        f.pace = 0
+        for s in batch { f.pace = std.num.max(f.pace, s.took) }
+        for s in mut batch {
+            if restarted {
+                s.part.breaks = true
+                restarted = false
+            }
+            f.keep(s, plain)?
+            f.next = .Some(s.number + 1)
+            f.recent.push((s.number, s.part.uri.clone()))
+        }
+        if f.recent.len() > 64 { f.recent = f.recent.slice(f.recent.len() - 32, f.recent.len()) }
+    }
+    true
+}
+
+/// Whether the numbers of this playlist belong to another run of the sender: a number that was seen before stands for
+/// another file now, or all numbers are far below. An older copy of the same playlist, as caches give it out, is none.
+fn Feed.is_another(f: Feed, l: Listing, next: u64) -> bool {
+    let end = l.first + l.parts.len()
+    let known = false
+    for (n, uri) in f.recent {
+        if n >= l.first && n < end {
+            if l.parts[n - l.first].uri != uri { return true }
+            known = true
+        }
+    }
+    !known && end < next
+}
+
+priv fn load_slot(place: Place, strict: bool, mut s: Slot) needs { Online } {
+    if s.part.gap {
+        s.fault = "the sender marks it as missing"
+        return
+    }
+    try {
+        let p = place.join(s.part.uri)?
+        load_piece(p, strict, s.part.range, PART_BYTES, s.quick, s.time, mut s.bytes, mut s.took)?
+        if s.bytes.is_empty() { s.fault = "it is empty" }
+    } catch { Bad { why } => s.fault = why }
+}
+
+/// Loads a file, or a range of a file that may be growing. The first try gives up after a silence of `quick`; no try
+/// starts later than `time` after the first, and none waits beyond that. `took` becomes the time of the try that worked, or
+/// of the longest wait if none did.
+priv fn load_piece(p: Place, strict: bool, range: Option<(u64, u64)>, limit: u64, quick: u64, time: u64, mut into: std.bytes.Bytes, mut took: u64) needs { Online } fails { Bad } {
+    let end = std.sys.Clock.now().saturating_add(time)
+    let tries: u64 = 0
+    loop {
+        into.clear()
+        let l = hurried(Rules.limits(), quick, tries)
+        let left = std.num.max(end.saturating_sub(std.sys.Clock.now()), QUICK / 2)
+        if left < l.patience.silence { l.patience.silence = left }
+        let bad: Option<str> = .None
+        let broken = ""
+        let began = std.sys.Clock.now()
+        provide { Rules.Of(l) } {
+            try {
+                load_piece_once(p, strict, range, limit, mut into)?
+                took = std.sys.Clock.now() - began
+                return
+            } catch {
+                Bad { why } => bad = .Some(why)
+                Broken { why } => broken = why
+            }
+        }
+        if bad is .Some(why) { fail Bad { why: why.clone() } }
+        tries += 1
+        let spent = std.sys.Clock.now() - began
+        took = std.num.max(took, spent)
+        if tries > Rules.limits().tries { fail Bad { why: "$broken; $tries tries" } }
+        // The first pause is a quarter of a second.
+        if std.sys.Clock.now().saturating_add(SECOND / 4) >= end { fail Bad { why: "$broken; $tries tries, and the next parts cannot wait longer" } }
+        // After a silence there was a pause already.
+        if spent < SECOND { pause(tries, .None) }
+    }
+}
+
+priv fn load_piece_once(p: Place, strict: bool, range: Option<(u64, u64)>, limit: u64, mut into: std.bytes.Bytes) needs { Online } fails { Bad, Broken } {
+    let .Some((from, len)) = range else {
+        let _ = load_once(p, strict, limit, mut into)?
+        return
+    }
+    if len > limit { fail Bad { why: "a part has $len bytes, more than the limit of $limit" } }
+    let (h, a, place) = question(p, strict, .Some((from, from + len - 1)))?
+    let f = Remote { place: place.clone(), size: a.total ?? from + len, tag: a.tag.clone(), changed: a.changed.clone() }
+    try { f.part_body(mut h, a, place, from, len, mut into)? } catch {
+        Bad { why } => {
+            h.close()
+            fail Bad { why }
+        }
+        Broken { why } => {
+            h.close()
+            fail Broken { why }
+        }
+    }
+    settle(move h)
+    if into.len() != len { fail Broken { why: "${p.host} sent ${into.len()} bytes instead of $len" } }
+}
+
+/// Adds a part to the recording, or a note that it is lost.
+fn Feed.keep(mut f: Feed, s: Slot, plain: bool) needs { std.sys.Fs, Online } fails { Bad, std.sys.IoError } {
+    let why = s.fault.clone()
+    let start: Option<u64> = .None
+    if why.is_empty() && s.part.start is .Some(x) {
+        try { start = .Some(f.use_start(x)?) } catch {
+            Bad { why: w } => why = w
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+    }
+    if why.is_empty() {
+        let boxed = is_boxed(s.bytes)
+        if !boxed && !is_stream(s.bytes) { why = "it is neither a transport stream nor MP4" } else {
+            if f.reel.boxed is .None {
+                if boxed && plain { fail Bad { why: "the parts of this stream are MP4; give the recording a name that ends with .mp4" } }
+                f.reel.boxed = .Some(boxed)
+            }
+            if f.reel.boxed != .Some(boxed) { why = "it is of another kind than the parts before" }
+        }
+    }
+    if !why.is_empty() {
+        f.told.lost += 1
+        f.hole = f.hole.saturating_add(s.part.length)
+        f.told.notes.push("warning: part ${s.number} is lost: $why")
+        f.failures += 1
+        if f.failures >= FAILURES { fail Bad { why: "$FAILURES parts in a row could not be loaded: $why" } }
+        if f.told.lost > LIST_PARTS { fail Bad { why: "more than $LIST_PARTS parts are lost" } }
+        return
+    }
+    f.reel.write(s.bytes)?
+    let n = s.bytes.len()
+    let count = f.reel.list.pieces.len()
+    let joined = false
+    if count > 0 {
+        let last = f.reel.list.pieces[count - 1].at + f.reel.list.pieces[count - 1].len
+        joined = !s.part.breaks && f.hole == 0 && last == f.reel.at && f.reel.list.pieces[count - 1].start == start
+    }
+    // One piece as long as nothing changes, so that a recording of many days takes little memory.
+    if joined { f.reel.list.pieces[count - 1].len += n } else {
+        f.reel.list.pieces.push(hls.Piece { path: f.reel.path.clone(), at: f.reel.at, len: n, breaks: s.part.breaks && count > 0, hole: if count > 0 { f.hole } else { 0 }, start })
+        if count > LIST_PARTS { fail Bad { why: "the stream breaks more than $LIST_PARTS times" } }
+    }
+    f.hole = 0
+    f.reel.at += n
+    f.told.parts += 1
+    f.failures = 0
+    f.told.bytes += n
+    f.told.length += s.part.length
+}
+
+/// Loads an initialization segment if it is not the one in use, and returns its number.
+fn Feed.use_start(mut f: Feed, x: Start) -> u64 needs { std.sys.Fs, Online } fails { Bad, std.sys.IoError } {
+    if f.reel.start is .Some(y) { if x == y { if f.reel.start_number is .Some(n) { return n } } }
+    let b = std.bytes.Bytes.new()
+    let took: u64 = 0
+    load_piece(f.place.join(x.uri)?, f.strict, x.range, START_BYTES, first_patience(f.target), 4 * first_patience(f.target), mut b, mut took)?
+    let n = f.reel.list.starts.len()
+    // The same content under a new name is no change.
+    if n > 0 && b.view_of() == f.reel.start_bytes.view_of() { n -= 1 } else {
+        if n == 256 { fail Bad { why: "the stream has more than 256 initialization segments" } }
+        f.reel.write(b)?
+        f.reel.list.starts.push(hls.Piece { path: f.reel.path.clone(), at: f.reel.at, len: b.len() })
+        f.reel.at += b.len()
+        f.reel.start_bytes = b.into_vec()
+    }
+    f.reel.start = .Some(x.clone())
+    f.reel.start_number = .Some(n)
+    n
+}
+
+/// Adds bytes behind the last ones.
+priv fn Reel.write(r: Reel, d: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(r.path, .ReadWrite)?
+    defer std.sys.Fs.close(move fd)?
+    put(fd, r.at, d)?
+}
+
+/// Whether a part starts with a box of MP4.
+priv fn is_boxed(d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    let k = d[4..8]
+    k == b"ftyp" || k == b"styp" || k == b"moof" || k == b"sidx" || k == b"moov" || k == b"emsg" || k == b"prft"
+}
+
+priv fn is_stream(d: [u8]) -> bool { d.len() >= 188 && d[0] == 0x47 && (d.len() < 189 || d[188] == 0x47) }
+
+/// Makes the recording from the parts.
+priv fn finish_reel(mut f: Feed, out: str, plain: bool) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let path = f.reel.path.clone()
+    if f.told.parts == 0 {
+        std.sys.Fs.remove(path) ?? ()
+        fail Bad { why: if f.fault.is_empty() { "the stream had no part that could be recorded" } else { f.fault.clone() } }
+    }
+    if plain {
+        std.sys.Fs.rename(path, out)?
+        return
+    }
+    try {
+        if f.reel.boxed == .Some(true) {
+            let j = hls.gather_fragments(f.reel.list)?
+            mp4.write_file(j.inputs, j.movie, std.mem.take(mut j.takes), mp4.Look { timescale: j.timescale, again: f.reel.list.bytes() }, out)?
+            f.told.length = j.length
+            f.told.notes.append_cloned(j.notes)
+        } else {
+            let r = hls.record(f.reel.list.pieces, out)?
+            f.told.length = r.length
+            f.told.notes.append_cloned(r.notes)
+        }
+    } catch {
+        mp4.Bad { why } => fail Bad { why: "no MP4 file could be made: $why; the parts as they came are in $path" }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    std.sys.Fs.remove(path) ?? ()
+}
+
+/// Puts picture and sound that came as two streams together.
+priv fn finish_both(mut feeds: Vec<Feed>, out: str) -> Told needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let films: Vec<str> = ["$out.live.mp4", "$out.sound.mp4"]
+    defer {
+        std.sys.Fs.remove(films[0]) ?? ()
+        std.sys.Fs.remove(films[1]) ?? ()
+    }
+    let starts: Vec<i64> = []
+    for i in 0..2 {
+        starts.push(first_moment(feeds[i].reel) ?? 0)
+        finish_reel(mut feeds[i], films[i], false)?
+    }
+    let t = std.mem.take(mut feeds[0].told)
+    let s = std.mem.take(mut feeds[1].told)
+    t.length = unite(films, (starts[1] - starts[0]), out)?
+    t.lost += s.lost
+    t.bytes += s.bytes
+    for n in s.notes { t.notes.push("sound: $n") }
+    move t
+}
+
+/// When the first packet of a recording is shown by its own clock, in millionths of a second.
+priv fn first_moment(r: Reel) -> i64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let p = r.list.pieces[0]
+    if r.boxed != .Some(true) {
+        let d = std.bytes.Bytes.new()
+        let fd = std.sys.Fs.open(r.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_at(fd, p.at, 1_048_576, mut d)?
+        for i in 0..d.len() / hls.PACKET {
+            let x = d.view_range(i * hls.PACKET, (i + 1) * hls.PACKET)
+            let from = 4 + (if x[3] & 0x20 != 0 { 1 + x[4].to_u64() } else { 0 })
+            if x[1] & 0x40 != 0 && from < hls.PACKET { if pes_time(x[from..x.len()]) is .Some(t) { return t * 100 / 9 } }
+        }
+        fail mp4.Bad { why: "no time was found" }
+    }
+    let parts: Vec<mp4.Stretch> = []
+    if p.start is .Some(i) { parts.push(mp4.Stretch { path: r.path.clone(), at: r.list.starts[i].at, len: r.list.starts[i].len }) }
+    // The first fragment is at the start; a long recording need not be read for it.
+    parts.push(mp4.Stretch { path: r.path.clone(), at: p.at, len: p.len })
+    let m = mp4.Movie.read_stretches(parts, mp4.HEAD_LIMIT)?
+    let walk = mp4.Samples.new(0)
+    let first: Option<i64> = .None
+    // Pictures are not in the order in which they are shown.
+    for _ in 0..32 {
+        let .Some(x) = walk.next(m)? else { break }
+        first = .Some(std.num.min(x.pts, first ?? x.pts))
+    }
+    let .Some(x) = first else { fail mp4.Bad { why: "no time was found" } }
+    mp4.scale_signed(x, 1_000_000, m.tracks[0].timescale)?
+}
+
+/// Writes the tracks of two files into one. The second begins `later` millionths of a second after the first.
+fn unite(films: Vec<str>, later: i64, out: str) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let inputs: Vec<mp4.Input> = []
+    let movies: Vec<mp4.Movie> = []
+    for path in films {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        inputs.push(mp4.Input.of(path, fd)?)
+        movies.push(mp4.Movie.read(fd)?)
+    }
+    let timescale = mp4.common_scale([movies[0].timescale, movies[1].timescale])
+    let takes: Vec<mp4.Take> = []
+    let longest: u64 = 0
+    let number: u64 = 0
+    // More than a minute between them means that their clocks have nothing to do with each other.
+    let shift = if later > 60_000_000 || later < -60_000_000 { 0 } else { later }
+    for i in 0..2 {
+        let wait = std.num.max(if i == 0 { 0 - shift } else { shift }, 0).to_u64()
+        for k in 0..movies[i].tracks.len() {
+            let walk = mp4.Samples.new(k)
+            let packets: Vec<mp4.Packet> = []
+            while walk.next(movies[i])? is .Some(p) { packets.push(p) }
+            let n = packets.len()
+            number += 1
+            if n == 0 { continue }
+            let edits: Vec<mp4.Edit> = []
+            let length = mp4.scale(wait, timescale, 1_000_000)?
+            if length > 0 { edits.push(mp4.Edit { length, start: -1, rate: 0x10000 }) }
+            for e in movies[i].tracks[k].edits {
+                let l = mp4.scale(e.length, timescale, movies[i].timescale)?
+                length += l
+                edits.push(mp4.Edit { length: l, ..e })
+            }
+            longest = std.num.max(longest, length)
+            takes.push(mp4.Take { track: number - 1, packets: move packets, origins: [mp4.Origin { input: i, until: n }], edits: move edits })
+        }
+    }
+    let both = joined_heads(move movies)
+    mp4.write_file(inputs, both, move takes, mp4.Look { timescale }, out)?
+    mp4.scale(longest, 1000, timescale)?
+}
+
+/// One movie with the tracks of both, whose headers lie one behind the other in memory.
+priv fn joined_heads(move list: Vec<mp4.Movie>) -> mp4.Movie {
+    let head = std.bytes.Bytes.new()
+    let tracks: Vec<mp4.Track> = []
+    for m in list {
+        let by = head.len()
+        head.push_bytes(m.head)
+        for t in m.tracks {
+            let x = t.clone()
+            x.id = tracks.len() + 1
+            x.track_header = later_in(t.track_header, by)
+            x.references = later_in(t.references, by)
+            x.media_header = later_in(t.media_header, by)
+            x.handler_box = later_in(t.handler_box, by)
+            x.information = later_in(t.information, by)
+            x.entries = later_in(t.entries, by)
+            tracks.push(move x)
+        }
+    }
+    mp4.Movie { size: list[0].size, brand: list[0].brand, timescale: list[0].timescale, header: list[0].header, tracks: move tracks, head: move head }
+}
+
+priv fn later_in(s: mp4.Span, by: u64) -> mp4.Span { mp4.Span { at: s.at + by, len: s.len } }

@@ -1,0 +1,62 @@
+namespace hls
+
+/// The next `n` bits of `d`, at most 32; bits behind the end are zero.
+priv fn bits(d: [u8], mut at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for _ in 0..n {
+        let b: u64 = if at / 8 < d.len() { d[at / 8].to_u64() } else { 0 }
+        out = (out << 1) | ((b >> (7 - at % 8)) & 1)
+        at += 1
+    }
+    out
+}
+
+/// An unsigned Exp-Golomb number (ITU-T H.264, 9.1). More than 32 leading zeros are no number; they
+/// count as zero.
+priv fn golomb(d: [u8], mut at: u64) -> u64 {
+    let zeros: u64 = 0
+    while bits(d, mut at, 1) == 0 {
+        zeros += 1
+        if zeros > 32 { return 0 }
+    }
+    (1u64 << zeros) - 1 + bits(d, mut at, zeros)
+}
+
+/// A signed Exp-Golomb number.
+priv fn signed_golomb(d: [u8], mut at: u64) -> i64 {
+    let x = golomb(d, mut at).to_i64()
+    if x % 2 == 1 { x / 2 + 1 } else { - (x / 2) }
+}
+
+/// The content of a NAL unit without the bytes that prevent start codes in it (H.264, 7.4.1): the 3 in
+/// 0, 0, 3 goes. Stops after `most` bytes.
+priv fn unescaped(d: [u8], most: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    for b in d {
+        if out.len() == most { break }
+        if zeros >= 2 && b == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+        out.push(b)
+    }
+    out
+}
+
+/// A writer for single bits.
+priv struct BitsOut { bytes: Vec<u8> = [], free: u64 = 0 }
+
+priv fn put_bits(mut o: BitsOut, x: u64, n: u64) {
+    for i in 0..n {
+        if o.free == 0 {
+            o.bytes.push(0)
+            o.free = 8
+        }
+        o.free -= 1
+        let last = o.bytes.len() - 1
+        let b = o.bytes[last] | (((x >> (n - 1 - i)) & 1) << o.free).to_u8()
+        std.bytes.set_byte(mut o.bytes, last, b)
+    }
+}

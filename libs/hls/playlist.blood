@@ -1,0 +1,311 @@
+namespace hls
+
+/// The largest playlist that is read, and the most segments in one.
+priv const PLAYLIST_LIMIT: u64 = 16 * 1024 * 1024
+priv const SEGMENT_LIMIT: u64 = 100_000
+/// How much larger the segments can be than four times the bytes that they name.
+priv const REPEAT_ROOM: u64 = 256 * 1024 * 1024
+/// The name of a playlist that we write.
+pub const PLAYLIST: str = "index.m3u8"
+priv const SECOND: u64 = 1_000_000_000
+
+/// The number of a segment in five digits or more.
+priv fn segment_name(i: u64, fragments: bool) -> str {
+    let zeros = ""
+    let limit: u64 = 10_000
+    while limit > 1 && i < limit {
+        zeros.push("0")
+        limit /= 10
+    }
+    if fragments { "seg$zeros$i.m4s" } else { "seg$zeros$i.ts" }
+}
+
+/// The text of a playlist for video on demand. `lengths` are in nanoseconds.
+priv fn playlist_text(lengths: Vec<u64>, fragments: bool, clean: bool) -> str {
+    let longest: u64 = 1
+    for x in lengths { longest = std.num.max(longest, (x + SECOND / 2) / SECOND) }
+    let out = "#EXTM3U\n#EXT-X-VERSION:${if fragments { "7" } else { "3" }}\n#EXT-X-TARGETDURATION:$longest\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    if clean { out.push("#EXT-X-INDEPENDENT-SEGMENTS\n") }
+    if fragments { out.push("#EXT-X-MAP:URI=\"init.mp4\"\n") }
+    for i in 0..lengths.len() {
+        let micros = (lengths[i] + 500) / 1000
+        out.push("#EXTINF:")
+        std.text.push_u64(mut out, micros / 1_000_000)
+        out.push(".")
+        let digits = "${micros % 1_000_000 + 1_000_000}"
+        out.push(digits[1..])
+        out.push(",\n")
+        out.push(segment_name(i, fragments))
+        out.push("\n")
+    }
+    out.push("#EXT-X-ENDLIST\n")
+    out
+}
+
+/// A stretch of a stream: one segment of a playlist, or a whole file.
+pub struct Piece {
+    pub path: str
+    pub at: u64 = 0
+    pub len: u64
+    /// Whether times start anew here.
+    pub breaks: bool = false
+    /// Milliseconds of the stream that are known to be missing in front of it, while the clock goes on.
+    pub hole: u64 = 0
+    /// The number of its initialization segment in [[Playlist.starts]].
+    pub start: Option<u64> = .None
+}
+
+/// What a media playlist names, with every path checked.
+pub struct Playlist {
+    pub pieces: Vec<Piece> = []
+    /// Initialization segments.
+    pub starts: Vec<Piece> = []
+    pub notes: Vec<str> = []
+}
+
+@derive(Copy)
+priv struct ByteRange { len: u64, at: Option<u64> }
+
+/// Reads the media playlist at `path`. All files that it names must be below its own folder.
+pub fn Playlist.read(path: str) -> Playlist needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let stat = std.sys.Fs.stat(path)?
+    if !(stat.kind is .File) { fail mp4.Bad { why: "the playlist is not a regular file" } }
+    if stat.len > PLAYLIST_LIMIT { fail mp4.Bad { why: "the playlist is larger than ${PLAYLIST_LIMIT / 1048576} MiB" } }
+    let bytes = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.read_at(fd, 0, PLAYLIST_LIMIT, mut bytes)?
+    let text = try { bytes.to_str()? } catch { std.Malformed { .. } => fail mp4.Bad { why: "the playlist is not UTF-8 text" } }
+    let folder = std.path.parent(std.sys.Fs.resolve(path)?) ?? "/"
+    parse(text, folder)?
+}
+
+/// Reads the lines of a playlist (RFC 8216, 4).
+priv fn parse(text: str, folder: str) -> Playlist needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let list = Playlist {}
+    let b: [u8] = text
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let number: u64 = 0
+    let ended = false
+    let breaks = false
+    let timed = false
+    let gap = false
+    let gaps: u64 = 0
+    let hole: u64 = 0
+    let length: u64 = 0
+    let named: u64 = 0
+    let range: Option<ByteRange> = .None
+    let start: Option<u64> = .None
+    // Where the last range ended and in which file: the next one can continue there.
+    let last_path = ""
+    let last_end: u64 = 0
+    while at < b.len() && !ended {
+        let end = std.bytes.find_byte(b, at, b.len(), '\n')
+        let line = text[at..end].trim()
+        at = end + 1
+        number += 1
+        if number == 1 {
+            if line != "#EXTM3U" { fail mp4.Bad { why: "this is not a playlist: it does not start with #EXTM3U" } }
+            continue
+        }
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            if gap {
+                gap = false
+                gaps += 1
+                hole = hole.saturating_add(length)
+                timed = false
+                range = .None
+                continue
+            }
+            if !timed { fail mp4.Bad { why: "line $number: a segment has no #EXTINF line" } }
+            if list.pieces.len() == SEGMENT_LIMIT { fail mp4.Bad { why: "the playlist has more than $SEGMENT_LIMIT segments" } }
+            let piece = locate(folder, line, range, last_path, last_end, number)?
+            last_path = piece.path.clone()
+            last_end = piece.at + piece.len
+            piece.breaks = breaks
+            piece.hole = if breaks { 0 } else { hole }
+            hole = 0
+            piece.start = start
+            list.pieces.push(move piece)
+            breaks = false
+            timed = false
+            range = .None
+            continue
+        }
+        if line.starts_with("#EXTINF:") {
+            timed = true
+            length = milliseconds(line[8..])
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            breaks = true
+        } else if line == "#EXT-X-GAP" {
+            gap = true
+        } else if line == "#EXT-X-ENDLIST" {
+            ended = true
+        } else if line.starts_with("#EXT-X-BYTERANGE:") {
+            range = .Some(byte_range(line[17..], number)?)
+        } else if line.starts_with("#EXT-X-MAP:") {
+            named += 1
+            if named > SEGMENT_LIMIT { fail mp4.Bad { why: "the playlist has more than $SEGMENT_LIMIT #EXT-X-MAP lines" } }
+            let .Some(uri) = attribute(line[11..], "URI") else { fail mp4.Bad { why: "line $number: #EXT-X-MAP has no URI" } }
+            let part: Option<ByteRange> = .None
+            if attribute(line[11..], "BYTERANGE") is .Some(r) { part = .Some(byte_range(r, number)?) }
+            // Without a place, the range starts at the start of the file.
+            let piece = locate(folder, uri, part, "", 0, number)?
+            let same: Option<u64> = .None
+            for i in 0..list.starts.len() {
+                let s = list.starts[i]
+                if s.path == piece.path && s.at == piece.at && s.len == piece.len { same = .Some(i) }
+            }
+            if same is .None {
+                if list.starts.len() == 256 { fail mp4.Bad { why: "the playlist has more than 256 initialization segments" } }
+                same = .Some(list.starts.len())
+                list.starts.push(move piece)
+            }
+            start = same
+        } else if line.starts_with("#EXT-X-KEY:") {
+            if attribute(line[11..], "METHOD") != .Some("NONE") { fail mp4.Bad { why: "line $number: the segments are encrypted, which is not supported" } }
+        } else if line.starts_with("#EXT-X-STREAM-INF:") || line.starts_with("#EXT-X-MEDIA:") || line.starts_with("#EXT-X-I-FRAME-STREAM-INF:") {
+            fail mp4.Bad { why: "this is a master playlist, which only names other playlists; use one of those" }
+        } else if line == "#EXT-X-I-FRAMES-ONLY" {
+            fail mp4.Bad { why: "the playlist has keyframes only" }
+        }
+    }
+    if list.pieces.is_empty() { fail mp4.Bad { why: "the playlist names no segment" } }
+    check_repeats(list.pieces)?
+    if !ended { list.notes.push("warning: the playlist has no #EXT-X-ENDLIST line, so the recording may have been going on") }
+    if gaps > 0 { list.notes.push("warning: $gaps segments are marked as missing (#EXT-X-GAP)") }
+    list
+}
+
+/// The length in an #EXTINF line, at most an hour. Zero if it is no number, because only gaps need it.
+priv fn milliseconds(text: str) -> u64 {
+    let end = text.find(",") ?? text.len()
+    let x = std.num.parse_f64(text[..end].trim()) ?? 0.0
+    if x > 0.0 && x < 3600.0 { (x * 1000.0).to_u64() } else { 0 }
+}
+
+priv fn sum_of(pieces: Vec<Piece>) -> u64 {
+    let total: u64 = 0
+    for p in pieces { total = total.saturating_add(p.len) }
+    total
+}
+
+/// The size of all segments together.
+pub fn Playlist.bytes(list: Playlist) -> u64 { sum_of(list.pieces) }
+
+/// A playlist can name a segment more than once, but a short one that names a large file in every line would
+/// fill a disk.
+priv fn check_repeats(pieces: Vec<Piece>) fails { mp4.Bad } {
+    let order = [i for i in 0..pieces.len()]
+    order.sort_by { a, b =>
+        if pieces[a].path != pieces[b].path { pieces[a].path.cmp(pieces[b].path) } else { pieces[a].at.cmp(pieces[b].at) }
+    }
+    // Bytes that are named at least once, and where those of the present file end.
+    let covered: u64 = 0
+    let end: u64 = 0
+    for k in 0..order.len() {
+        let p = pieces[order[k]]
+        if k > 0 && pieces[order[k - 1]].path != p.path { end = 0 }
+        let stop = p.at + p.len
+        if stop > end {
+            covered = covered.saturating_add(stop - std.num.max(p.at, end))
+            end = stop
+        }
+    }
+    let total = sum_of(pieces)
+    if total > covered.saturating_mul(4).saturating_add(REPEAT_ROOM) {
+        fail mp4.Bad { why: "the playlist names the same bytes again and again: its segments are $total bytes, its files $covered" }
+    }
+}
+
+/// The value of an attribute (RFC 8216, 4.2), without quotes.
+priv fn attribute(list: str, name: str) -> Option<str> {
+    let b: [u8] = list
+    let at: u64 = 0
+    while at < b.len() {
+        let equals = std.bytes.find_byte(b, at, b.len(), '=')
+        if equals == b.len() { return .None }
+        let from = equals + 1
+        let quoted = from < b.len() && b[from] == '"'
+        if quoted { from += 1 }
+        let end = std.bytes.find_byte(b, from, b.len(), if quoted { '"' } else { ',' })
+        if list[at..equals].trim() == name { return .Some(list[from..end].clone()) }
+        at = std.bytes.find_byte(b, end, b.len(), ',') + 1
+    }
+    .None
+}
+
+/// A range of bytes: a length, and a place behind an @.
+priv fn byte_range(text: str, line: u64) -> ByteRange fails { mp4.Bad } {
+    let b: [u8] = text
+    let middle = std.bytes.find_byte(b, 0, b.len(), '@')
+    try {
+        let len = std.num.parse_u64(text[..middle].trim())?
+        if middle == b.len() { return ByteRange { len, at: .None } }
+        ByteRange { len, at: .Some(std.num.parse_u64(text[middle + 1..].trim())?) }
+    } catch {
+        _ => fail mp4.Bad { why: "line $line: '$text' is not a range of bytes" }
+    }
+}
+
+/// The piece that a line of the playlist names.
+priv fn locate(folder: str, uri: str, range: Option<ByteRange>, last_path: str, last_end: u64, line: u64) -> Piece needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let path = safe_path(folder, uri, line)?
+    let stat = std.sys.Fs.stat(path)?
+    // Opening a pipe or a device could wait for ever.
+    if !(stat.kind is .File) { fail mp4.Bad { why: "line $line: $path is not a regular file" } }
+    let .Some(r) = range else { return Piece { path, len: stat.len } }
+    let at: u64 = 0
+    if r.at is .Some(x) {
+        at = x
+    } else if !last_path.is_empty() {
+        if path != last_path { fail mp4.Bad { why: "line $line: a range of bytes has no place, and the segment before is in another file" } }
+        at = last_end
+    }
+    if at > stat.len || r.len > stat.len - at { fail mp4.Bad { why: "line $line: the range of bytes is outside of $path" } }
+    Piece { path, at, len: r.len }
+}
+
+/// The file that `uri` names. It must be inside of `folder`, also after following links.
+priv fn safe_path(folder: str, uri: str, line: u64) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let name = unquoted(uri, line)?
+    let b: [u8] = name
+    let slash = std.bytes.find_byte(b, 0, b.len(), '/')
+    if std.bytes.find_byte(b, 0, slash, ':') < slash || name.starts_with("//") {
+        fail mp4.Bad { why: "line $line: '$uri' is not a local file; nothing is fetched from a network" }
+    }
+    let outside = "line $line: '$uri' leads out of the folder of the playlist"
+    if name.starts_with("/") { fail mp4.Bad { why: move outside } }
+    for x in b { if x == 0 || x == '\\' { fail mp4.Bad { why: "line $line: '$uri' is not a usable name" } } }
+    for part in name.split("/") { if part == ".." { fail mp4.Bad { why: move outside } } }
+    let path = std.sys.Fs.resolve(std.path.join(folder, name))?
+    if !path.starts_with(if folder == "/" { "/" } else { "$folder/" }) { fail mp4.Bad { why: move outside } }
+    path
+}
+
+/// Replaces %41 by A and the like.
+priv fn unquoted(uri: str, line: u64) -> str fails { mp4.Bad } {
+    let b: [u8] = uri
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let high = if b[i] == '%' && i + 2 < b.len() + 0 { hex(b[i + 1]) } else { 16 }
+        let low = if high < 16 { hex(b[i + 2]) } else { 16 }
+        if low < 16 {
+            out.push_byte(high * 16 + low)
+            i += 3
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => fail mp4.Bad { why: "line $line: '$uri' is not a usable name" } }
+}
+
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    16
+}

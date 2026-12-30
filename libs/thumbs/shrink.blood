@@ -1,0 +1,100 @@
+/// Makes one component of a picture smaller. Every new sample is the exact average over its area of the old picture; old samples on
+/// the border count by the part that lies inside. The rows come one after the other, so the old picture is never needed whole.
+namespace thumbs
+
+/// New samples are kept in sixty-fourths, so that the colours after it are rounded only once.
+pub const FINE: u64 = 64
+
+pub struct Plane {
+    // The old size and the new one.
+    wide: u64
+    high: u64
+    w: u64
+    h: u64
+    /// The old row that comes next, and the new one that is being added up.
+    y: u64 = 0
+    row: u64 = 0
+    /// Where the added rows end. An old row is `h` units high and a new one `high`, so that every border is a whole number.
+    at: u64 = 0
+    /// One sum for each old column.
+    sums: Vec<u32>
+    pub out: Vec<u16>
+}
+
+/// All four sizes are from 1 to 16384.
+pub fn Plane.new(wide: u64, high: u64, w: u64, h: u64) -> Plane {
+    Plane { wide, high, w, h, sums: Vec.filled(wide, 0), out: Vec.filled(w * h, 0) }
+}
+
+/// Takes the next rows of the old picture; more rows than it has are ignored.
+pub fn Plane.take(mut p: Plane, rows: [u8]) {
+    let i: u64 = 0
+    while i + p.wide <= rows.len() && p.y < p.high {
+        let end = (p.y + 1) * p.h
+        while p.at < end {
+            let border = (p.row + 1) * p.high
+            let to = std.num.min(end, border)
+            add(mut p.sums, rows[i..i + p.wide], (to - p.at).to_u32())
+            p.at = to
+            if to == border {
+                p.finish_row()
+                p.row += 1
+            }
+        }
+        p.y += 1
+        i += p.wide
+    }
+}
+
+/// Adds a row `times` times. Without overflow checks: all weights of a sum together are the old height, at most 16384, so a sum stays
+/// below 2^22.
+@overflow(wrap)
+priv fn add(mut sums: Vec<u32>, row: [u8], times: u32) {
+    let n = row.len()
+    let s: [u32] = sums.slice_mut(0, n)
+    if times == 1 {
+        for x in 0..n { s[x] += row[x].to_u32() }
+    } else {
+        for x in 0..n { s[x] += row[x].to_u32() * times }
+    }
+}
+
+/// Averages the sums over the columns of each new sample. Without overflow checks: weights of a new sample together are the old
+/// width times the old height, at most 2^28, so a sum stays below 2^36 and `FINE` times that below 2^42. An index `x` stays below the
+/// old width, because the last border is the width times `w`; it is checked in any case.
+@overflow(wrap)
+priv fn Plane.finish_row(mut p: Plane) {
+    let all = p.wide * p.high
+    let (x, at): (u64, u64) = (0, 0)
+    let line = p.row * p.w
+    for c in 0..p.w {
+        let border = (c + 1) * p.wide
+        let sum: u64 = 0
+        while at < border {
+            let end = (x + 1) * p.w
+            if at + p.w == end && end <= border {
+                // Whole columns.
+                let n = (border - at) / p.w
+                sum += total(p.sums.view_of()[x..x + n]) * p.w
+                x += n
+                at += n * p.w
+            } else {
+                let to = std.num.min(end, border)
+                sum += p.sums[x].to_u64() * (to - at)
+                at = to
+                if to == end { x += 1 }
+            }
+        }
+        p.out[line + c] = ((sum * FINE + all / 2) / all).to_u16()
+    }
+    for s in mut p.sums { s = 0 }
+}
+
+/// Without overflow checks: at most 16384 numbers below 2^22.
+@inline
+@overflow(wrap)
+priv fn total(s: [u32]) -> u64 {
+    let sum: u64 = 0
+    for x in s { sum += x.to_u64() }
+    sum
+}

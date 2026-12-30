@@ -1,0 +1,266 @@
+/// Coded blocks of sequential pictures to samples.
+namespace jpeg
+
+/// Where the coefficients of the zigzag order go in a pair of blocks, column times 16 plus row, and eight more for the second block. The
+/// places behind 63, where the end of a block and damaged runs lead, are all one that nobody reads.
+priv const PLACE: [[u8; 256]; 2] = [placed(0), placed(8)]
+
+priv fn placed(half: u8) -> [u8; 256] {
+    let t: [u8; 256] = [240; 256]
+    for k in 0..64u64 { t[k] = ZIGZAG[k] % 8 * 16 + ZIGZAG[k] / 8 + half }
+    t
+}
+
+/// A block of a group of units: its component, the tables for its codes, and where it lies in its unit, in blocks; `wide` is how many blocks
+/// the component has across in a unit. Its coefficients go to one half of a pair.
+@derive(Copy)
+priv struct Spot { part: u64, dc: u64, ac: u64, x: u64, y: u64, wide: u64, unit: u64, pair: u64, half: u64 }
+
+/// Where a component is painted: the first sample of the row of units at hand, and the distance of rows.
+@derive(Copy)
+pub struct Plane { at: u64, stride: u64 }
+
+/// What a scan needs while it is read.
+pub struct Reader {
+    bits: Bits
+    priv t: Tables
+    priv last: [i32; 4]
+    /// The coefficients of pairs of blocks, as `jpeg.inverse` wants them; the rest is for places that are not read.
+    priv pairs: [[i16; 256]; 10]
+    /// Whether a code was wrong.
+    bad: bool
+}
+
+/// What does not change within a scan.
+priv struct Tables {
+    /// The blocks of one unit, or of two if a unit has an odd number of luma or of colour blocks. So luma can be paired with luma and colour with
+    /// colour: colour blocks are often nearly empty, and two of them together take less work. The other list has the two blocks of each pair.
+    spots: Vec<Spot>, pairs: Vec<(u64, u64)>, group: u64
+    /// The steps of each component, as [[steps_of]] arranges them.
+    steps: [[i16; 128]; 4]
+    /// For each table of other coefficients: one or two of them at once.
+    twos: [Vec<u64>; 4]
+}
+
+pub fn Reader.new() -> Reader { Reader { bits: Bits.new(), t: Tables { spots: [], pairs: [], group: 1, steps: [[1; 128]; 4], twos: [[], [], [], []] }, last: [0; 4], pairs: [[0; 256]; 10], bad: false } }
+
+/// Steps of the zigzag order in the places of a pair of blocks, the same for both.
+pub fn steps_of(steps: [u16; 64]) -> [i16; 128] {
+    let t: [i16; 128] = [0; 128]
+    for k in 0..64u64 { for half in 0..2u64 { t[PLACE[half][k].to_u64()] = steps[k].to_i16() } }
+    t
+}
+
+/// What the next [[WIDE]] bits say about other coefficients: one, or two if both fit. From the lowest bits on, a byte each: how many bits
+/// both take; how many places the first moves on; how many the second one moves on after that, 0 if there is none; how many bits the first
+/// one takes. Then the values, 16 bits each; the second is a copy of the first if there is only one. 0 if the code is longer or wrong, or
+/// its value is still to be read.
+priv fn twos_of(t: Decoding) -> Vec<u64> {
+    let all: Vec<u64> = Vec.filled(1u64 << WIDE, 0)
+    for i in 0..1u64 << WIDE {
+        let one = t.quick[i << (LOOK - WIDE)].to_u64()
+        let bits = one & 127
+        if one == 0 || one & 128 != 0 || bits > WIDE { continue }
+        let (step, value) = (one >> 8 & 255, one >> 16)
+        let two = if step == BLOCK_END { 0u64 } else { t.quick[(i << bits & ((1u64 << WIDE) - 1)) << (LOOK - WIDE)].to_u64() }
+        all[i] = if two != 0 && two & 128 == 0 && bits + (two & 127) <= WIDE {
+            bits + (two & 127) | step << 8 | (two >> 8 & 255) << 16 | bits << 24 | value << 32 | (two >> 16) << 48
+        } else { bits | step << 8 | bits << 24 | value << 32 | value << 48 }
+    }
+    all
+}
+
+priv const WIDE: u64 = 10
+
+/// Gets ready for a scan of a sequential picture.
+pub fn Reader.prepare(mut r: Reader, h: Header, s: State, scan: Scan) fails { Bad } {
+    r.t.spots.clear()
+    r.t.pairs.clear()
+    r.bad = false
+    let counts: [u64; 2] = [0, 0]
+    for (k, dc, ac) in scan.parts {
+        let p = h.parts[k]
+        if !s.has_steps[p.table] { fail Bad { why: "a quantizer table is missing" } }
+        if !s.dc[dc].exists() || !s.ac[ac].exists() { fail Bad { why: "a Huffman table is missing" } }
+        r.t.twos[ac] = twos_of(s.ac[ac])
+        r.t.steps[k] = steps_of(s.steps[p.table])
+        // A component alone comes block after block, without filling up to units (A.2.2).
+        let (x, y) = if scan.parts.len() == 1 { (1u64, 1u64) } else { (p.x, p.y) }
+        for j in 0..y { for i in 0..x { r.t.spots.push(Spot { part: k, dc, ac, x: i, y: j, wide: x, unit: 0, pair: 0, half: 0 }) } }
+        counts[if k == 0 { 0 } else { 1 }] += x * y
+    }
+    let one = r.t.spots.len()
+    r.t.group = if counts[0] % 2 + counts[1] % 2 > 0 { 2 } else { 1 }
+    if r.t.group == 2 { for i in 0..one { r.t.spots.push(Spot { unit: 1, ..r.t.spots[i] }) } }
+    // Luma blocks with luma blocks, and colour blocks with colour blocks, in their order.
+    for luma in [true, false] {
+        let open: Option<u64> = .None
+        for i in 0..r.t.spots.len() {
+            if (r.t.spots[i].part == 0) != luma { continue }
+            if open is .Some(other) {
+                r.t.spots[i].pair = r.t.pairs.len()
+                r.t.spots[i].half = 1
+                r.t.pairs.push((other, i))
+                open = .None
+            } else {
+                r.t.spots[i].pair = r.t.pairs.len()
+                open = .Some(i)
+            }
+        }
+    }
+}
+
+/// Begins a restart interval at a place of the file.
+pub fn Reader.begin(mut r: Reader, d: [u8], at: u64) {
+    r.bits.start(d, at)
+    r.last = [0; 4]
+}
+
+/// Decodes `count` units and paints them; the first one is at column `first` of units.
+pub fn Reader.units(mut r: Reader, d: [u8], s: State, first: u64, count: u64, planes: [Plane; 4], mut out: [u8]) {
+    let t = std.mem.replace(mut r.t, Tables { spots: [], pairs: [], group: 1, steps: [[1; 128]; 4], twos: [[], [], [], []] })
+    read_units(mut r, t, d, s, first, count, planes, mut out)
+    r.t = move t
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn read_units(mut r: Reader, t: Tables, d: [u8], s: State, first: u64, count: u64, planes: [Plane; 4], mut out: [u8]) {
+    let n = t.spots.len()
+    // Where the blocks of the first units go, how far it is to the next group, the distance of rows, and the last coefficient of each block.
+    let at: [u64; 32] = [0; 32]
+    let step: [u64; 32] = [0; 32]
+    let stride: [u64; 32] = [0; 32]
+    let last: [u64; 32] = [0; 32]
+    for i in 0..n {
+        let w = t.spots[i]
+        let p = planes[w.part & 3]
+        at[i & 31] = p.at + ((first + w.unit) * w.wide + w.x) * 8 + w.y * 8 * p.stride
+        step[i & 31] = w.wide * 8 * t.group
+        stride[i & 31] = p.stride
+    }
+    let unit: u64 = 0
+    while unit < count {
+        let units = std.num.min(t.group, count - unit)
+        let blocks = if units == t.group { n } else { n / 2 }
+        for i in 0..blocks {
+            let w = t.spots[i]
+            if (i == 0 || i == n / 2) && r.bits.p + UNIT_BYTES > r.bits.end {
+                // At most the bytes in `buf` are behind the end here, so a unit always finds its place in the window.
+                if r.bits.overrun() {
+                    r.bad = true
+                    return
+                }
+                r.bits.fill(d)
+            }
+            last[i & 31] = block(mut r.bits, mut r.last[w.part & 3], mut r.pairs[w.pair], mut r.bad, s.dc[w.dc & 3], s.ac[w.ac & 3], t.twos[w.ac & 3], w.half & 1)
+        }
+        for i in 0..t.pairs.len() {
+            let (one, two) = (t.pairs[i].0 & 31, t.pairs[i].1 & 31)
+            if one >= blocks { continue }
+            // Without a second unit some blocks have no partner. They get themselves.
+            let other = if two < blocks { two } else { one }
+            paint(mut r.pairs[i], std.num.max(last[one], last[other]), t.steps[t.spots[one].part & 3], at[one], stride[one], t.steps[t.spots[other].part & 3], at[other], stride[other], mut out)
+        }
+        for i in 0..n { at[i & 31] += step[i & 31] }
+        unit += units
+    }
+}
+
+/// Paints a pair of blocks and clears the coefficients. No coefficient is behind the place `last` in either of them. If `one` and `two` are the same place, there is one block only.
+@inline(always)
+@overflow(wrap)
+priv fn paint(mut c: [i16; 256], last: u64, one_steps: [i16; 128], one: u64, one_stride: u64, two_steps: [i16; 128], two: u64, two_stride: u64, mut out: [u8]) {
+    if last == 0 {
+        for (at, stride, value) in [(two, two_stride, c[8].to_i32() * two_steps[0].to_i32()), (one, one_stride, c[0].to_i32() * one_steps[0].to_i32())] {
+            let v = ((value + 4) >> 3) + 128
+            let all = (if v < 0 { 0i32 } else if v > 255 { 255i32 } else { v }).to_u64() * 0x0101_0101_0101_0101
+            for y in 0..8u64 { std.bytes.store_u64_le_slice(mut out, at + y * stride, all) }
+        }
+        c[0] = 0
+        c[8] = 0
+        return
+    }
+    if one == two {
+        // The second half is empty; it goes to the same place.
+        for i in 0..8u64 { for j in 0..8u64 { c[i * 16 + 8 + j] = c[i * 16 + j] } }
+    }
+    if last <= jpeg.inverse.SMALL { jpeg.inverse.small_pair(c, one_steps, two_steps, mut out, one, one_stride, two, two_stride) } else { jpeg.inverse.pair(c, one_steps, two_steps, mut out, one, one_stride, two, two_stride) }
+    let zero = std.simd.i16x16.splat(0)
+    for i in 0..8u64 { zero.store_slice(mut c, i * 16) }
+}
+
+/// Reads a block into one half of the pair. Returns the place of its last coefficient, or 63 if that is not known. The window has [[UNIT_BYTES]] for the whole
+/// unit, or everything up to the end and zeros behind.
+@inline(always)
+@overflow(wrap)
+priv fn block(mut b: Bits, mut last: i32, mut c: [i16; 256], mut bad: bool, dc: Decoding, ac: Decoding, twos: Vec<u64>, half: u64) -> u64 {
+    let (buf, have, p) = (b.buf, b.have, b.p)
+    // Afterwards there are 56 bits or more: enough for a first coefficient, which has at most 27.
+    buf = buf | (std.bytes.load_u64_be(b.window, p) >> have)
+    p += (63 - have) >> 3
+    have = have | 56
+    let e = dc.quick[buf >> (64 - LOOK)]
+    if e == 0 || e & 128 != 0 {
+        e = dc.slow(buf, e)
+        if e == 0 {
+            bad = true
+            e = 1
+        }
+    }
+    buf = buf << (e & 63)
+    have -= (e & 63).to_u64()
+    last += e.to_i32() >> 16
+    c[half * 8] = last.to_i16()
+    let look = twos.view_of()[0..1u64 << WIDE]
+    let k: u64 = 0
+    loop {
+        if have < 4 * WIDE {
+            buf = buf | (std.bytes.load_u64_be(b.window, p) >> have)
+            p += (63 - have) >> 3
+            have = have | 56
+        }
+        // Four times at most [[WIDE]] bits.
+        for _ in 0..4u64 {
+            let e = look[buf >> (64 - WIDE)]
+            if e == 0 {
+                // A longer code or value. It may need more bits than there are, and afterwards there are to be as many as at first.
+                buf = buf | (std.bytes.load_u64_be(b.window, p) >> have)
+                p += (63 - have) >> 3
+                have = have | 56
+                let one = ac.slow(buf, ac.quick[buf >> (64 - LOOK)])
+                if one == 0 {
+                    bad = true
+                    one = 1 + 256 * BLOCK_END.to_u32()
+                }
+                buf = buf << (one & 63)
+                have -= (one & 63).to_u64()
+                k += (one >> 8 & 127).to_u64()
+                c[PLACE[half][k & 255].to_u64()] = (one >> 16).to_i16()
+                break
+            }
+            // Places are at most 62 + 16 + 80. If there is only one coefficient, it is written twice.
+            let first = k + (e >> 8 & 255)
+            k = first + (e >> 16 & 255)
+            c[PLACE[half][first & 255].to_u64()] = (e >> 32).to_i16()
+            c[PLACE[half][k & 255].to_u64()] = (e >> 48).to_i16()
+            if k >= 63 {
+                // If the block ended with the first one already, the second one belongs to the next block.
+                let bits = if first >= 63 { e >> 24 & 63 } else { e & 63 }
+                if first >= 63 { k = first }
+                buf = buf << bits
+                have -= bits
+                break
+            }
+            buf = buf << (e & 63)
+            have -= e & 63
+        }
+        if k >= 63 { break }
+    }
+    b.buf = buf
+    b.have = have
+    b.p = p
+    // The end of a block leads to 80 and more; a run that leads behind 63 is damage.
+    if k > 63 && k < BLOCK_END { bad = true }
+    if k >= BLOCK_END { k - BLOCK_END } else { 63 }
+}

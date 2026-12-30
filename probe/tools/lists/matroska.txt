@@ -1,0 +1,6 @@
+# Packets of Matroska, as far as they are listed here.
+-v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=print_section=0 {}
+-v error -show_entries packet=stream_index,codec_type,pts,size,flags -of compact {}
+-v error -select_streams a:0 -show_entries packet=pts,size,flags -of json {}
+-v error -count_packets -show_entries stream=index,nb_read_packets -of csv {}
+-v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 {}

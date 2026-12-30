@@ -1,0 +1,702 @@
+== as it is
+BEGIN RESULTS
+STOPPED: there is no NVIDIA card in this machine
+{"stopped": "there is no NVIDIA card in this machine"}
+END RESULTS
+exit status 3
+== without an encoder library
+BEGIN RESULTS
+STOPPED: the driver has no encoder library (libnvidia-encode.so.1) and it cannot be installed; in a container, NVIDIA_DRIVER_CAPABILITIES must contain video
+{"stopped": "the driver has no encoder library (libnvidia-encode.so.1) and it cannot be installed; in a container, NVIDIA_DRIVER_CAPABILITIES must contain video"}
+END RESULTS
+exit status 3
+== only the checks, with the stand-in driver
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:05:02 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-306182, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  28 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  28 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  28 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  28 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  28 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  28 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  28 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  28 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  28 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  28 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  28 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  28 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  28 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  28 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  28 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  28 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  28 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  28 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  28 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  28 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  28 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  28 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  28 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  28 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  28 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  28 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] all within 1 step
+BEGIN PART check
+{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"}
+END PART
+[  31 s] rehearsal: denoise light: bbnvidia, 1 part(s): runs, 43 pictures
+[  33 s] rehearsal: denoise light: bbnvidia, 2 part(s): runs, 43 pictures
+[  35 s] rehearsal: denoise light: processor: runs, PSNR against ours 54.4, 53.8, 53.9 dB
+[  37 s] rehearsal: denoise light: vulkan on the processor: runs, PSNR against ours 45.3, 43.3, 43.4 dB
+[  37 s] rehearsal: denoise light: a command that fails: no ([CUDA @ 0x638cf75d1ec0] Cannot load cuDeviceComputeCapability)
+[  38 s] rehearsal: hdr to sdr: bbnvidia, 1 part(s): runs, 50 pictures
+[  39 s] rehearsal: hdr to sdr: bbnvidia, 2 part(s): runs, 50 pictures
+[  39 s] blood crash: SIGILL (signal 4) addr=0x7c0ad0f0507d
+[  39 s] CHECKS DONE: all kernels right
+BEGIN RESULTS
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:05:02 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-306182, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  28 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  28 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  28 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  28 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  28 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  28 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  28 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  28 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  28 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  28 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  28 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  28 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  28 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  28 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  28 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  28 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  28 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  28 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  28 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  28 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  28 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  28 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  28 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  28 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  28 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  28 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] all within 1 step
+[  31 s] rehearsal: denoise light: bbnvidia, 1 part(s): runs, 43 pictures
+[  33 s] rehearsal: denoise light: bbnvidia, 2 part(s): runs, 43 pictures
+[  35 s] rehearsal: denoise light: processor: runs, PSNR against ours 54.4, 53.8, 53.9 dB
+[  37 s] rehearsal: denoise light: vulkan on the processor: runs, PSNR against ours 45.3, 43.3, 43.4 dB
+[  37 s] rehearsal: denoise light: a command that fails: no ([CUDA @ 0x638cf75d1ec0] Cannot load cuDeviceComputeCapability)
+[  38 s] rehearsal: hdr to sdr: bbnvidia, 1 part(s): runs, 50 pictures
+[  39 s] rehearsal: hdr to sdr: bbnvidia, 2 part(s): runs, 50 pictures
+[  39 s] blood crash: SIGILL (signal 4) addr=0x7c0ad0f0507d
+[  39 s] CHECKS DONE: all kernels right
+{"kit":2,"mode":"check","dry_run":true,"steps":{"facts":{"system":"Linux-7.0.0-44-generic-x86_64-with-glibc2.39","processors":4,"date":"2026-12-29 02:05:02 UTC","processor":"AMD EPYC","memory_mb":7935,"ffmpeg":"ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers","nvidia_smi":"","card":"stand-in without a card (PoCL)\n4096 MiB, 1 multiprocessors, CUDA 12.4\ndecoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2","work folder":"/dev/shm/bbnvidia-kit-306182, 3967 MB free","vulkan":"llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)","opencl":"Portable Computing Language / cpu-skylake-avx512-AMD EPYC"},"check":{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"},"rehearsal":{"denoise light: bbnvidia, 1 part(s)":"runs, 43 pictures","denoise light: bbnvidia, 2 part(s)":"runs, 43 pictures","denoise light: processor":"runs, PSNR against ours 54.4, 53.8, 53.9 dB","denoise light: vulkan on the processor":"runs, PSNR against ours 45.3, 43.3, 43.4 dB","denoise light: a command that fails":"no: [CUDA @ 0x638cf75d1ec0] Cannot load cuDeviceComputeCapability\n[CUDA @ 0x638cf75d1ec0] Could not dynamically load CUDA\nDevice creation failed: -1.\n[vist#0:0/h264 @ 0x638cf7545940] [dec:h264 @ 0x638cf75483c0] No device available for decoder: device type cuda needed for codec h264.\n[vist#0:0/h264 @ 0x638cf7545940] [dec:h264 @ 0x638cf75483c0] Hardware device setup failed for decoder: Operation not permitted\nError opening output file /dev/shm/bbnvidia-kit-306182/rival.mp4.\nError opening output files: Operation not permitted","hdr to sdr: bbnvidia, 1 part(s)":"runs, 50 pictures","hdr to sdr: bbnvidia, 2 part(s)":"runs, 50 pictures"},"fault on purpose":{"status":-4,"text":"blood crash: SIGILL (signal 4) addr=0x7c0ad0f0507d"}},"problems":[],"nvidia_smi_full":"","note":"This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.","seconds":39.3,"finished":true}
+END RESULTS
+== checks and race, with the stand-in driver
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:05:42 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-306513, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  28 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  28 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  28 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  28 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  28 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  28 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  28 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  28 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  28 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  28 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  28 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  28 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  28 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  28 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  28 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  28 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  28 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  28 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  28 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  28 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  28 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  28 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  28 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  28 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  28 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  28 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] all within 1 step
+BEGIN PART check
+{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"}
+END PART
+[  33 s] denoise light: processor: 1.64 s, 26 pictures/s
+[  35 s] denoise light: vulkan on the processor: 2.07 s, 21 pictures/s
+[  35 s] denoise light: a command that fails: no ([CUDA @ 0x625acf00cec0] Cannot load cuDeviceComputeCapability)
+[  37 s] denoise light: processor, a variant: 1.44 s, 30 pictures/s
+[  38 s] denoise light: processor, a variant: 1.52 s, 28 pictures/s
+[  40 s] denoise light: processor: 1.70 s, 25 pictures/s
+[  41 s] denoise light: processor, a variant, 2 processes: 1.06 s, 41 pictures/s
+[  43 s] denoise light: processor, 2 processes: 1.18 s, 36 pictures/s
+[  45 s] denoise light: bbnvidia, parts by itself: 2.20 s, 20 pictures/s
+[  47 s] denoise light: bbnvidia, parts 1: 2.22 s, 19 pictures/s
+[  47 s] denoise light: best ffmpeg command: processor, a variant, 2 process(es); bbnvidia with parts by itself
+BEGIN PART tuning, denoise light
+{"clip":"noisy-a","frames":43,"rivals":{"processor":{"wall":1.7020969389996026,"cpu":2.055333,"wrong":null},"vulkan on the processor":{"wall":2.0669653000004473,"cpu":5.448773,"wrong":null},"a command that fails":{"wall":0.018990065000252798,"cpu":0.018748,"wrong":"[CUDA @ 0x625acf00cec0] Cannot load cuDeviceComputeCapability\n[CUDA @ 0x625acf00cec0] Could not dynamically load CUDA\nDevice creation failed: -1.\n[vist#0:0/h264 @ 0x625acef80940] [dec:h264 @ 0x625acef833c0] No device available for decoder: device type cuda needed for codec h264.\n[vist#0:0/h264 @ 0x625acef80940] [dec:h264 @ 0x625acef833c0] Hardware device setup failed for decoder: Operation not permitted\nError opening output file /dev/shm/bbnvidia-kit-306513/rival.mp4.\nError opening output files: Operation not permitted"},"processor, a variant":{"wall":1.5246883019972302,"cpu":1.837852,"wrong":null},"processor, a variant, 2 processes":{"wall":1.0613059159986733,"cpu":2.0731959999999994,"wrong":null},"processor, 2 processes":{"wall":1.1828330110001843,"cpu":2.136889,"wrong":null}},"ours":{"0":{"wall":2.195166744000744,"cpu":7.184435000000001,"wrong":null},"1":{"wall":2.2178582870001264,"cpu":7.201597,"wrong":null}},"best parts":0,"pictures of the race":43,"best rival":{"name":"processor, a variant","processes":2,"command":"ffmpeg -hide_banner -v error -nostdin -y -i IN -map 0:v:0 -vf 'nlmeans=s=4:p=5:r=9' -c:v libx264 -preset ultrafast -b:v 8M OUT"}}
+END PART
+[  57 s] FINAL denoise light, noisy-a, 43 frames: bbnvidia 2.187 s (2.163 to 2.211), ffmpeg 1.140 s (1.107 to 1.172), 0.52 times: stop
+[  57 s]       processor time 7.15 and 2.24 s, memory 108 and 96 MB
+[  58 s]       ours against ffmpeg: PSNR 54.46 dB luma, 54.28 dB in all
+BEGIN PART denoise light, noisy-a
+{"frames":43,"rounds":2,"runs":{"ours":[{"wall":2.2114633659984975,"cpu":7.14815,"memory_mb":108},{"wall":2.1625755819986807,"cpu":7.1490990000000005,"memory_mb":108}],"rival":[{"wall":1.1074825069990766,"cpu":2.1771519999999995,"memory_mb":96},{"wall":1.1721720950008603,"cpu":2.30278,"memory_mb":96}]},"ours":{"median":2.187019473998589,"least":2.1625755819986807,"most":2.2114633659984975,"cpu":7.1486245,"memory_mb":108,"bytes":1233261},"rival":{"median":1.1398273009999684,"least":1.1074825069990766,"most":1.1721720950008603,"cpu":2.239966,"memory_mb":96,"bytes":1604451},"ratio":0.5211783957808067,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":54.45995,"u":53.86318,"v":54.000401,"average":54.276471}}}
+END PART
+[  59 s] hdr to sdr: processor: 0.17 s, 581 pictures/s
+[  59 s] hdr to sdr: processor, 2 processes: 0.18 s, 545 pictures/s
+[  60 s] hdr to sdr: bbnvidia, parts by itself: 0.73 s, 138 pictures/s
+[  60 s] hdr to sdr: bbnvidia, parts 1: 0.69 s, 145 pictures/s
+[  60 s] hdr to sdr: best ffmpeg command: processor, 1 process(es); bbnvidia with parts 1
+BEGIN PART tuning, hdr to sdr
+{"clip":"hdr-a","frames":100,"rivals":{"processor":{"wall":0.17201189900151803,"cpu":0.360927,"wrong":null},"processor, 2 processes":{"wall":0.1834266200021375,"cpu":0.4452809999999999,"wrong":null}},"ours":{"0":{"wall":0.7261953449997236,"cpu":1.484695,"wrong":null},"1":{"wall":0.6875634789976175,"cpu":1.5978979999999998,"wrong":null}},"best parts":1,"pictures of the race":100,"best rival":{"name":"processor","processes":1,"command":"ffmpeg -hide_banner -v error -nostdin -y -i IN -map 0:v:0 -vf 'zscale=w=320:h=180:t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0:peak=4.93,zscale=t=bt709:m=bt709:r=tv,format=yuv420p' -c:v libx264 -preset ultrafast -b:v 8M -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv OUT"}}
+END PART
+[  63 s] FINAL hdr to sdr, hdr-a, 100 frames: bbnvidia 0.646 s (0.646 to 0.646), ffmpeg 0.184 s (0.159 to 0.208), 0.28 times: stop
+[  63 s]       processor time 1.39 and 0.37 s, memory 131 and 58 MB
+[  63 s]       ours against ffmpeg: PSNR 32.83 dB luma, 32.91 dB in all
+BEGIN PART hdr to sdr, hdr-a
+{"frames":100,"rounds":2,"runs":{"ours":[{"wall":0.6455574739993608,"cpu":1.443709,"memory_mb":131},{"wall":0.6459647899973788,"cpu":1.330114,"memory_mb":131}],"rival":[{"wall":0.20778618199983612,"cpu":0.405169,"memory_mb":58},{"wall":0.15947072400012985,"cpu":0.329869,"memory_mb":57}]},"ours":{"median":0.6457611319983698,"least":0.6455574739993608,"most":0.6459647899973788,"cpu":1.3869115,"memory_mb":131,"bytes":792448},"rival":{"median":0.18362845299998298,"least":0.15947072400012985,"most":0.20778618199983612,"cpu":0.36751900000000004,"memory_mb":58,"bytes":1192195},"ratio":0.28435971739538907,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":32.833106,"u":32.694636,"v":33.503737,"average":32.913973}}}
+END PART
+[  69 s] FINAL denoise light, noisy-b, 25 frames: bbnvidia 1.323 s (1.254 to 1.392), ffmpeg 0.620 s (0.596 to 0.645), 0.47 times: stop
+[  69 s]       processor time 4.37 and 0.85 s, memory 107 and 48 MB
+[  70 s]       ours against ffmpeg: PSNR 55.32 dB luma, 55.20 dB in all
+BEGIN PART denoise light, noisy-b
+{"frames":25,"rounds":2,"runs":{"ours":[{"wall":1.3921695149983861,"cpu":4.551136,"memory_mb":107},{"wall":1.254367188001197,"cpu":4.194197,"memory_mb":107}],"rival":[{"wall":0.6446952779988351,"cpu":0.8873409999999999,"memory_mb":48},{"wall":0.5955750159992022,"cpu":0.817279,"memory_mb":48}]},"ours":{"median":1.3232683514997916,"least":1.254367188001197,"most":1.3921695149983861,"cpu":4.372666499999999,"memory_mb":107,"bytes":466822},"rival":{"median":0.6201351469990186,"least":0.5955750159992022,"most":0.6446952779988351,"cpu":0.8523099999999999,"memory_mb":48,"bytes":612191},"ratio":0.4686389924584517,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":55.317376,"u":55.141909,"v":54.830783,"average":55.203229}}}
+END PART
+[  70 s] damaged file (denoise light, cut off): status 1, bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost
+[  70 s] damaged file (denoise light, few errors): status 1, 10 11
+[h264 @ 0x5cd8b9bb98c0] error while decoding MB 10 11, bytestream 3136
+bbnvidia: the video is damaged at time 4608
+[  71 s] damaged file (denoise light, many errors): status 1,  0x639cd5c108c0] decode_slice_header error
+[h264 @ 0x639cd5c108c0] no frame!
+bbnvidia: the video is damaged at time 6144
+[  71 s] damaged file (hdr to sdr, cut off): status 1, bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost
+[  72 s] damaged file (hdr to sdr, few errors): status 0, 150 pictures in 1 part(s)
+[  72 s] damaged file (hdr to sdr, many errors): status 1, bbnvidia: the file ends inside its moov box, so the list of its packets is lost
+[  72 s] VERDICT denoise light: 0.49 times (median of 2 clip(s), 0.47 to 0.52): stop: the job is dropped
+[  72 s] VERDICT hdr to sdr: 0.28 times (median of 1 clip(s), 0.28 to 0.28): stop: the job is dropped
+[  72 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[  72 s] done (a dry run: the numbers mean nothing)
+BEGIN RESULTS
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:05:42 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-306513, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  28 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  28 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  28 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  28 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  28 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  28 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  28 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  28 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  28 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  28 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  28 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  28 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  28 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  28 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  28 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  28 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  28 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  28 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  28 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  28 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  28 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  28 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  28 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  28 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  28 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  28 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  28 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  28 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  28 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  28 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  28 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  28 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  28 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  28 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  28 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  28 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  28 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  28 s] all within 1 step
+[  33 s] denoise light: processor: 1.64 s, 26 pictures/s
+[  35 s] denoise light: vulkan on the processor: 2.07 s, 21 pictures/s
+[  35 s] denoise light: a command that fails: no ([CUDA @ 0x625acf00cec0] Cannot load cuDeviceComputeCapability)
+[  37 s] denoise light: processor, a variant: 1.44 s, 30 pictures/s
+[  38 s] denoise light: processor, a variant: 1.52 s, 28 pictures/s
+[  40 s] denoise light: processor: 1.70 s, 25 pictures/s
+[  41 s] denoise light: processor, a variant, 2 processes: 1.06 s, 41 pictures/s
+[  43 s] denoise light: processor, 2 processes: 1.18 s, 36 pictures/s
+[  45 s] denoise light: bbnvidia, parts by itself: 2.20 s, 20 pictures/s
+[  47 s] denoise light: bbnvidia, parts 1: 2.22 s, 19 pictures/s
+[  47 s] denoise light: best ffmpeg command: processor, a variant, 2 process(es); bbnvidia with parts by itself
+[  57 s] FINAL denoise light, noisy-a, 43 frames: bbnvidia 2.187 s (2.163 to 2.211), ffmpeg 1.140 s (1.107 to 1.172), 0.52 times: stop
+[  57 s]       processor time 7.15 and 2.24 s, memory 108 and 96 MB
+[  58 s]       ours against ffmpeg: PSNR 54.46 dB luma, 54.28 dB in all
+[  59 s] hdr to sdr: processor: 0.17 s, 581 pictures/s
+[  59 s] hdr to sdr: processor, 2 processes: 0.18 s, 545 pictures/s
+[  60 s] hdr to sdr: bbnvidia, parts by itself: 0.73 s, 138 pictures/s
+[  60 s] hdr to sdr: bbnvidia, parts 1: 0.69 s, 145 pictures/s
+[  60 s] hdr to sdr: best ffmpeg command: processor, 1 process(es); bbnvidia with parts 1
+[  63 s] FINAL hdr to sdr, hdr-a, 100 frames: bbnvidia 0.646 s (0.646 to 0.646), ffmpeg 0.184 s (0.159 to 0.208), 0.28 times: stop
+[  63 s]       processor time 1.39 and 0.37 s, memory 131 and 58 MB
+[  63 s]       ours against ffmpeg: PSNR 32.83 dB luma, 32.91 dB in all
+[  69 s] FINAL denoise light, noisy-b, 25 frames: bbnvidia 1.323 s (1.254 to 1.392), ffmpeg 0.620 s (0.596 to 0.645), 0.47 times: stop
+[  69 s]       processor time 4.37 and 0.85 s, memory 107 and 48 MB
+[  70 s]       ours against ffmpeg: PSNR 55.32 dB luma, 55.20 dB in all
+[  70 s] damaged file (denoise light, cut off): status 1, bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost
+[  70 s] damaged file (denoise light, few errors): status 1, 10 11
+[h264 @ 0x5cd8b9bb98c0] error while decoding MB 10 11, bytestream 3136
+bbnvidia: the video is damaged at time 4608
+[  71 s] damaged file (denoise light, many errors): status 1,  0x639cd5c108c0] decode_slice_header error
+[h264 @ 0x639cd5c108c0] no frame!
+bbnvidia: the video is damaged at time 6144
+[  71 s] damaged file (hdr to sdr, cut off): status 1, bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost
+[  72 s] damaged file (hdr to sdr, few errors): status 0, 150 pictures in 1 part(s)
+[  72 s] damaged file (hdr to sdr, many errors): status 1, bbnvidia: the file ends inside its moov box, so the list of its packets is lost
+[  72 s] VERDICT denoise light: 0.49 times (median of 2 clip(s), 0.47 to 0.52): stop: the job is dropped
+[  72 s] VERDICT hdr to sdr: 0.28 times (median of 1 clip(s), 0.28 to 0.28): stop: the job is dropped
+[  72 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[  72 s] done (a dry run: the numbers mean nothing)
+{"kit":2,"mode":"race","dry_run":true,"steps":{"facts":{"system":"Linux-7.0.0-44-generic-x86_64-with-glibc2.39","processors":4,"date":"2026-12-29 02:05:42 UTC","processor":"AMD EPYC","memory_mb":7935,"ffmpeg":"ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers","nvidia_smi":"","card":"stand-in without a card (PoCL)\n4096 MiB, 1 multiprocessors, CUDA 12.4\ndecoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2","work folder":"/dev/shm/bbnvidia-kit-306513, 3967 MB free","vulkan":"llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)","opencl":"Portable Computing Language / cpu-skylake-avx512-AMD EPYC"},"check":{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"},"tuning, denoise light":{"clip":"noisy-a","frames":43,"rivals":{"processor":{"wall":1.7020969389996026,"cpu":2.055333,"wrong":null},"vulkan on the processor":{"wall":2.0669653000004473,"cpu":5.448773,"wrong":null},"a command that fails":{"wall":0.018990065000252798,"cpu":0.018748,"wrong":"[CUDA @ 0x625acf00cec0] Cannot load cuDeviceComputeCapability\n[CUDA @ 0x625acf00cec0] Could not dynamically load CUDA\nDevice creation failed: -1.\n[vist#0:0/h264 @ 0x625acef80940] [dec:h264 @ 0x625acef833c0] No device available for decoder: device type cuda needed for codec h264.\n[vist#0:0/h264 @ 0x625acef80940] [dec:h264 @ 0x625acef833c0] Hardware device setup failed for decoder: Operation not permitted\nError opening output file /dev/shm/bbnvidia-kit-306513/rival.mp4.\nError opening output files: Operation not permitted"},"processor, a variant":{"wall":1.5246883019972302,"cpu":1.837852,"wrong":null},"processor, a variant, 2 processes":{"wall":1.0613059159986733,"cpu":2.0731959999999994,"wrong":null},"processor, 2 processes":{"wall":1.1828330110001843,"cpu":2.136889,"wrong":null}},"ours":{"0":{"wall":2.195166744000744,"cpu":7.184435000000001,"wrong":null},"1":{"wall":2.2178582870001264,"cpu":7.201597,"wrong":null}},"best parts":0,"pictures of the race":43,"best rival":{"name":"processor, a variant","processes":2,"command":"ffmpeg -hide_banner -v error -nostdin -y -i IN -map 0:v:0 -vf 'nlmeans=s=4:p=5:r=9' -c:v libx264 -preset ultrafast -b:v 8M OUT"}},"final":{"denoise light, noisy-a":{"frames":43,"rounds":2,"runs":{"ours":[{"wall":2.2114633659984975,"cpu":7.14815,"memory_mb":108},{"wall":2.1625755819986807,"cpu":7.1490990000000005,"memory_mb":108}],"rival":[{"wall":1.1074825069990766,"cpu":2.1771519999999995,"memory_mb":96},{"wall":1.1721720950008603,"cpu":2.30278,"memory_mb":96}]},"ours":{"median":2.187019473998589,"least":2.1625755819986807,"most":2.2114633659984975,"cpu":7.1486245,"memory_mb":108,"bytes":1233261},"rival":{"median":1.1398273009999684,"least":1.1074825069990766,"most":1.1721720950008603,"cpu":2.239966,"memory_mb":96,"bytes":1604451},"ratio":0.5211783957808067,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":54.45995,"u":53.86318,"v":54.000401,"average":54.276471}}},"hdr to sdr, hdr-a":{"frames":100,"rounds":2,"runs":{"ours":[{"wall":0.6455574739993608,"cpu":1.443709,"memory_mb":131},{"wall":0.6459647899973788,"cpu":1.330114,"memory_mb":131}],"rival":[{"wall":0.20778618199983612,"cpu":0.405169,"memory_mb":58},{"wall":0.15947072400012985,"cpu":0.329869,"memory_mb":57}]},"ours":{"median":0.6457611319983698,"least":0.6455574739993608,"most":0.6459647899973788,"cpu":1.3869115,"memory_mb":131,"bytes":792448},"rival":{"median":0.18362845299998298,"least":0.15947072400012985,"most":0.20778618199983612,"cpu":0.36751900000000004,"memory_mb":58,"bytes":1192195},"ratio":0.28435971739538907,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":32.833106,"u":32.694636,"v":33.503737,"average":32.913973}}},"denoise light, noisy-b":{"frames":25,"rounds":2,"runs":{"ours":[{"wall":1.3921695149983861,"cpu":4.551136,"memory_mb":107},{"wall":1.254367188001197,"cpu":4.194197,"memory_mb":107}],"rival":[{"wall":0.6446952779988351,"cpu":0.8873409999999999,"memory_mb":48},{"wall":0.5955750159992022,"cpu":0.817279,"memory_mb":48}]},"ours":{"median":1.3232683514997916,"least":1.254367188001197,"most":1.3921695149983861,"cpu":4.372666499999999,"memory_mb":107,"bytes":466822},"rival":{"median":0.6201351469990186,"least":0.5955750159992022,"most":0.6446952779988351,"cpu":0.8523099999999999,"memory_mb":48,"bytes":612191},"ratio":0.4686389924584517,"verdict":"stop","pictures":{"ours against ffmpeg":{"y":55.317376,"u":55.141909,"v":54.830783,"average":55.203229}}}},"tuning, hdr to sdr":{"clip":"hdr-a","frames":100,"rivals":{"processor":{"wall":0.17201189900151803,"cpu":0.360927,"wrong":null},"processor, 2 processes":{"wall":0.1834266200021375,"cpu":0.4452809999999999,"wrong":null}},"ours":{"0":{"wall":0.7261953449997236,"cpu":1.484695,"wrong":null},"1":{"wall":0.6875634789976175,"cpu":1.5978979999999998,"wrong":null}},"best parts":1,"pictures of the race":100,"best rival":{"name":"processor","processes":1,"command":"ffmpeg -hide_banner -v error -nostdin -y -i IN -map 0:v:0 -vf 'zscale=w=320:h=180:t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=mobius:desat=0:peak=4.93,zscale=t=bt709:m=bt709:r=tv,format=yuv420p' -c:v libx264 -preset ultrafast -b:v 8M -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv OUT"}},"damaged files":{"denoise light, cut off":{"status":1,"says":"bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost","good":true},"denoise light, few errors":{"status":1,"says":"[h264 @ 0x5cd8b9bb98c0] cabac decode of qscale diff failed at 10 11\n[h264 @ 0x5cd8b9bb98c0] error while decoding MB 10 11, bytestream 3136\nbbnvidia: the video is damaged at time 4608","good":true},"denoise light, many errors":{"status":1,"says":"[h264 @ 0x639cd5c108c0] illegal modification_of_pic_nums_idc 8\n[h264 @ 0x639cd5c108c0] decode_slice_header error\n[h264 @ 0x639cd5c108c0] no frame!\nbbnvidia: the video is damaged at time 6144","good":true},"hdr to sdr, cut off":{"status":1,"says":"bbnvidia: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost","good":true},"hdr to sdr, few errors":{"status":0,"says":"150 pictures in 1 part(s)","good":true},"hdr to sdr, many errors":{"status":1,"says":"bbnvidia: the file ends inside its moov box, so the list of its packets is lost","good":true}}},"problems":[],"nvidia_smi_full":"","note":"This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.","seconds":72.4,"verdicts":{"denoise light":{"ratio":0.49490869411962923,"clips":2,"verdict":"stop: the job is dropped"},"hdr to sdr":{"ratio":0.28435971739538907,"clips":1,"verdict":"stop: the job is dropped"}},"finished":true}
+END RESULTS
+== a time limit that is too short
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:06:54 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-308213, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  26 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  26 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  26 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  26 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  26 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  26 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  26 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  26 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  26 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  26 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  26 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  26 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  26 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  26 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  26 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  26 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  26 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  26 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  26 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  26 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  26 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  26 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  26 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  26 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  26 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  26 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  26 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  26 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  26 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  26 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  26 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  26 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  26 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  26 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  26 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  26 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  26 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  26 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  26 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  26 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  26 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  26 s] all within 1 step
+BEGIN PART check
+{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"}
+END PART
+[  26 s] PROBLEM denoise light: left out, the time is up
+[  26 s] PROBLEM hdr to sdr: left out, the time is up
+[  26 s] PROBLEM damaged files: left out, the time is up
+[  26 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[  26 s] done (a dry run: the numbers mean nothing)
+BEGIN RESULTS
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:06:54 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-308213, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  26 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  26 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  26 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  26 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  26 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  26 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  26 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)
+[  26 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  26 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  26 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  26 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  26 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  26 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  26 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  26 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  26 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  26 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  26 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  26 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  26 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  26 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  26 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  26 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  26 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  26 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  26 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  26 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  26 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  26 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  26 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  26 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  26 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  26 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  26 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  26 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  26 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  26 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  26 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  26 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  26 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  26 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  26 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  26 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  26 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  26 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  26 s] all within 1 step
+[  26 s] PROBLEM denoise light: left out, the time is up
+[  26 s] PROBLEM hdr to sdr: left out, the time is up
+[  26 s] PROBLEM damaged files: left out, the time is up
+[  26 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[  26 s] done (a dry run: the numbers mean nothing)
+{"kit":2,"mode":"race","dry_run":true,"steps":{"facts":{"system":"Linux-7.0.0-44-generic-x86_64-with-glibc2.39","processors":4,"date":"2026-12-29 02:06:54 UTC","processor":"AMD EPYC","memory_mb":7935,"ffmpeg":"ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers","nvidia_smi":"","card":"stand-in without a card (PoCL)\n4096 MiB, 1 multiprocessors, CUDA 12.4\ndecoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2","work folder":"/dev/shm/bbnvidia-kit-308213, 3967 MB free","vulkan":"llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)","opencl":"Portable Computing Language / cpu-skylake-avx512-AMD EPYC"},"check":{"status":0,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: luma at most 1 (2 of 57600 differ), chroma at most 1 (1 of 28800)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\nall within 1 step\n"}},"problems":["denoise light: left out, the time is up","hdr to sdr: left out, the time is up","damaged files: left out, the time is up"],"nvidia_smi_full":"","note":"This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.","seconds":26.8,"finished":true}
+END RESULTS
+== a kernel that stops
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:07:21 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-309166, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  23 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  23 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  23 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  23 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  23 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  23 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  23 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: STOPPED: the kernel bbn_tone stopped: stand-in error (719)
+[  23 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  23 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  23 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  23 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  23 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  23 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  23 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  23 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  23 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  23 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  23 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  23 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  23 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  23 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  23 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  23 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  23 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  23 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  23 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  23 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  23 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  23 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  23 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  23 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  23 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  23 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  23 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  23 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  23 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  23 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  23 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  23 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  23 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  23 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  23 s] 53 right, 0 WRONG, 1 STOPPED
+[  23 s] bbnvidia: the kernels do not give the right pictures on this card
+BEGIN PART check
+{"status":1,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: STOPPED: the kernel bbn_tone stopped: stand-in error (719)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\n53 right, 0 WRONG, 1 STOPPED\nbbnvidia: the kernels do not give the right pictures on this card\n"}
+END PART
+[  23 s] STOPPED: the kernels do not give the right pictures on this card; no times are taken
+BEGIN RESULTS
+[   0 s] system: Linux-7.0.0-44-generic-x86_64-with-glibc2.39
+[   0 s] processors: 4
+[   0 s] date: 2026-12-29 02:07:21 UTC
+[   0 s] processor: AMD EPYC
+[   0 s] memory_mb: 7935
+[   0 s] ffmpeg: ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers
+[   0 s] nvidia_smi: 
+[   0 s] card: stand-in without a card (PoCL); 4096 MiB, 1 multiprocessors, CUDA 12.4; decoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2
+[   0 s] work folder: /dev/shm/bbnvidia-kit-309166, 3967 MB free
+[   0 s] NOTE: This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.
+[   0 s] vulkan: llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)
+[   0 s] opencl: Portable Computing Language / cpu-skylake-avx512-AMD EPYC
+[  23 s] 1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)
+[  23 s] 2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)
+[  23 s] 3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)
+[  23 s] 4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)
+[  23 s] 5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)
+[  23 s] 6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)
+[  23 s] 7/54 sdr 320x180 to 320x180 peak 4000.0: STOPPED: the kernel bbn_tone stopped: stand-in error (719)
+[  23 s] 8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)
+[  23 s] 9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)
+[  23 s] 10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)
+[  23 s] 11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  23 s] 14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)
+[  23 s] 16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)
+[  23 s] 17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)
+[  23 s] 18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)
+[  23 s] 19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)
+[  23 s] 20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  23 s] 21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)
+[  23 s] 22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  23 s] 25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  23 s] 28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)
+[  23 s] 29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)
+[  23 s] 30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  23 s] 31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)
+[  23 s] 32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  23 s] 33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)
+[  23 s] 34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)
+[  23 s] 35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)
+[  23 s] 36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)
+[  23 s] 37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)
+[  23 s] 38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)
+[  23 s] 39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)
+[  23 s] 40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)
+[  23 s] 41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)
+[  23 s] 42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  23 s] 43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)
+[  23 s] 46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)
+[  23 s] 47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)
+[  23 s] 48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)
+[  23 s] 49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)
+[  23 s] 50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)
+[  23 s] 51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)
+[  23 s] 52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)
+[  23 s] 53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)
+[  23 s] 54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)
+[  23 s] 53 right, 0 WRONG, 1 STOPPED
+[  23 s] bbnvidia: the kernels do not give the right pictures on this card
+[  23 s] STOPPED: the kernels do not give the right pictures on this card; no times are taken
+{"kit":2,"mode":"race","dry_run":true,"steps":{"facts":{"system":"Linux-7.0.0-44-generic-x86_64-with-glibc2.39","processors":4,"date":"2026-12-29 02:07:21 UTC","processor":"AMD EPYC","memory_mb":7935,"ffmpeg":"ffmpeg version n9.1-68-g08fe207199-20261228 Copyright (c) 2000-2026 the FFmpeg developers","nvidia_smi":"","card":"stand-in without a card (PoCL)\n4096 MiB, 1 multiprocessors, CUDA 12.4\ndecoders: 2 for H.264, 2 for HEVC with 10 bits; encoders: 2","work folder":"/dev/shm/bbnvidia-kit-309166, 3967 MB free","vulkan":"llvmpipe (LLVM 20.1.2, 256 bits) (software) (0x0)","opencl":"Portable Computing Language / cpu-skylake-avx512-AMD EPYC"},"check":{"status":1,"text":"1/54 denoise 200x118 s=4.0 p=5 r=9: luma at most 0 (0 of 23600 differ), chroma at most 0 (0 of 11800)\n2/54 denoise 146x98 s=1.0 p=7 r=15: luma at most 0 (0 of 14308 differ), chroma at most 0 (0 of 7154)\n3/54 denoise 162x90 s=12.0 p=3 r=5: luma at most 0 (0 of 14580 differ), chroma at most 0 (0 of 7290)\n4/54 denoise 178x74 s=6.5 p=7 r=25: luma at most 1 (1 of 13172 differ), chroma at most 0 (0 of 6586)\n5/54 denoise 154x86 s=4.0 p=5 r=9, planar: luma at most 0 (0 of 13244 differ), chroma at most 0 (0 of 6622)\n6/54 sdr 480x270 to 240x134 peak 1000.0: luma at most 1 (4 of 32160 differ), chroma at most 0 (0 of 16080)\n7/54 sdr 320x180 to 320x180 peak 4000.0: STOPPED: the kernel bbn_tone stopped: stand-in error (719)\n8/54 sdr 256x144 to 384x216 peak 600.0: luma at most 1 (3 of 82944 differ), chroma at most 1 (1 of 41472)\n9/54 sdr 400x226 to 146x82 peak 10000.0: luma at most 1 (2 of 11972 differ), chroma at most 0 (0 of 5986)\n10/54 sdr 200x120 to 160x90 peak 203.0: luma at most 0 (0 of 14400 differ), chroma at most 0 (0 of 7200)\n11/54 denoise 1920x1080 s=4.0 p=5 r=9, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n12/54 denoise 1920x1080 s=4.0 p=7 r=15, raw layout: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n13/54 sdr 3840x2160 to 1920x1080 peak 1000.0, raw layout: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n14/54 denoise 1920x1080 s=4.0 p=5 r=9: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n15/54 denoise 1920x1080 s=4.0 p=7 r=15: luma at most 0 (0 of 4261 differ), chroma at most 0 (0 of 2193)\n16/54 sdr 3840x2160 to 1920x1080 peak 1000.0: luma at most 1 (73 of 2073600 differ), chroma at most 1 (20 of 1036800)\n17/54 denoise 48x48 s=8.0 p=7 r=25: luma at most 0 (0 of 336 differ), chroma at most 0 (0 of 165)\n18/54 denoise 48x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 225 differ), chroma at most 0 (0 of 110)\n19/54 denoise 48x52 s=8.0 p=7 r=25: luma at most 0 (0 of 233 differ), chroma at most 0 (0 of 114)\n20/54 denoise 48x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n21/54 denoise 50x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 273 differ), chroma at most 0 (0 of 134)\n22/54 denoise 50x50 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n23/54 denoise 50x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n24/54 denoise 50x54 s=8.0 p=7 r=25: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n25/54 denoise 52x48 s=8.0 p=7 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n26/54 denoise 52x50 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n27/54 denoise 52x52 s=8.0 p=7 r=25: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n28/54 denoise 52x54 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 318 differ), chroma at most 0 (0 of 156)\n29/54 denoise 54x48 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 242 differ), chroma at most 0 (0 of 118)\n30/54 denoise 54x50 s=8.0 p=7 r=25: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n31/54 denoise 54x52 s=8.0 p=7 r=25, planar: luma at most 0 (0 of 262 differ), chroma at most 0 (0 of 128)\n32/54 denoise 54x54 s=8.0 p=7 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n33/54 denoise 50x54 s=8.0 p=7 r=23: luma at most 0 (0 of 306 differ), chroma at most 0 (0 of 150)\n34/54 denoise 54x50 s=8.0 p=7 r=23: luma at most 0 (0 of 252 differ), chroma at most 0 (0 of 123)\n35/54 denoise 52x52 s=8.0 p=7 r=23: luma at most 0 (0 of 307 differ), chroma at most 0 (0 of 151)\n36/54 denoise 50x50 s=8.0 p=5 r=25: luma at most 0 (0 of 284 differ), chroma at most 0 (0 of 139)\n37/54 denoise 54x54 s=8.0 p=5 r=25: luma at most 0 (0 of 272 differ), chroma at most 0 (0 of 133)\n38/54 denoise 52x50 s=8.0 p=3 r=25: luma at most 0 (0 of 295 differ), chroma at most 0 (0 of 145)\n39/54 denoise 64x50 s=8.0 p=3 r=3, raw layout: luma at most 0 (0 of 301 differ), chroma at most 0 (0 of 150)\n40/54 denoise 56x62 s=8.0 p=5 r=3, raw layout: luma at most 0 (0 of 322 differ), chroma at most 0 (0 of 158)\n41/54 denoise 72x58 s=8.0 p=7 r=3, raw layout: luma at most 0 (0 of 332 differ), chroma at most 0 (0 of 165)\n42/54 sdr 48x48 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n43/54 sdr 50x54 to 54x50 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n44/54 sdr 54x50 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n45/54 sdr 52x62 to 130x98 peak 1000.0: luma at most 0 (0 of 12740 differ), chroma at most 0 (0 of 6370)\n46/54 sdr 126x94 to 52x54 peak 1000.0: luma at most 0 (0 of 2808 differ), chroma at most 0 (0 of 1404)\n47/54 sdr 384x384 to 48x48 peak 1000.0, raw layout: luma at most 0 (0 of 2304 differ), chroma at most 0 (0 of 1152)\n48/54 sdr 398x386 to 50x54 peak 1000.0: luma at most 0 (0 of 2700 differ), chroma at most 0 (0 of 1350)\n49/54 sdr 48x48 to 384x386 peak 1000.0, raw layout: luma at most 1 (5 of 148224 differ), chroma at most 1 (2 of 74112)\n50/54 sdr 130x66 to 64x50 peak 1000.0, raw layout: luma at most 0 (0 of 3200 differ), chroma at most 0 (0 of 1600)\n51/54 denoise 8192x48 s=4.0 p=3 r=5, raw layout: luma at most 1 (9 of 393216 differ), chroma at most 1 (1 of 196608)\n52/54 denoise 48x8190 s=4.0 p=3 r=5: luma at most 1 (6 of 393120 differ), chroma at most 1 (3 of 196560)\n53/54 sdr 8192x48 to 1024x48 peak 1000.0, raw layout: luma at most 1 (1 of 49152 differ), chroma at most 1 (2 of 24576)\n54/54 sdr 48x8192 to 48x8190 peak 1000.0: luma at most 1 (14 of 393120 differ), chroma at most 1 (3 of 196560)\n53 right, 0 WRONG, 1 STOPPED\nbbnvidia: the kernels do not give the right pictures on this card\n"}},"problems":[],"nvidia_smi_full":"","note":"This machine has 4 processors only. ffmpeg's filters on the processor are weak here, and every step on the processor (decoding, copies, starting programs) costs ffmpeg's commands more than bbnvidia, which does little there. A result here is better for bbnvidia than one on a machine with many processors.","seconds":23.1,"stopped":"the kernels give wrong pictures"}
+END RESULTS
+exit status 4

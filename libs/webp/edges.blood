@@ -1,0 +1,224 @@
+/// The loop filter (RFC 6386, section 15), sixteen places of an edge at a time.
+///
+/// Samples are kept with their sign, 128 less than they are, in 16 bits. No sum here leaves them: the largest is
+/// 27 * 127 + 63.
+namespace webp
+
+/// What a macroblock wants: the limits for its outer and inner edges, for differences inside, and for a high variance.
+/// `outer` is 0 if nothing is filtered.
+@derive(Copy)
+pub struct Trim { outer: i16 = 0, inner: i16 = 0, inside: i16 = 0, steep: i16 = 0, whole: bool = true }
+
+/// Section 15.4. `whole` says that the edges inside the macroblock are left alone.
+@overflow(wrap)
+pub fn Trim.of(level: i64, sharpness: i64, whole: bool) -> Trim {
+    if level <= 0 { return Trim {} }
+    let inside = level
+    if sharpness > 0 {
+        inside >>= if sharpness > 4 { 2 } else { 1 }
+        inside = std.num.min(inside, 9 - sharpness)
+    }
+    inside = std.num.max(inside, 1)
+    Trim { outer: ((level + 2) * 2 + inside).to_i16(), inner: (level * 2 + inside).to_i16(), inside: inside.to_i16(), steep: if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }, whole }
+}
+
+@inline(always)
+priv fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// Limits to a byte with a sign.
+@inline(always)
+priv fn cut(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(-128)).min(all(127)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn between(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> { (a - b).max(b - a) }
+
+@inline(always)
+@overflow(wrap)
+priv fn signed(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) - all(128) }
+
+@inline(always)
+@overflow(wrap)
+priv fn sample(v: simd<i16, 16>) -> simd<u8, 16> { pack(cut(v) + all(128)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn near_edge(p1: simd<i16, 16>, p0: simd<i16, 16>, q0: simd<i16, 16>, q1: simd<i16, 16>, limit: i16) -> simd<bool, 16> {
+    between(p0, q0) + between(p0, q0) + (between(p1, q1) >> all(1)) <= all(limit)
+}
+
+/// The simple filter (15.2) on the four rows around an edge; returns the two in the middle.
+@inline(always)
+@overflow(wrap)
+priv fn simple(v: [simd<u8, 16>; 4], limit: i16) -> [simd<u8, 16>; 2] {
+    let (p1, p0, q0, q1) = (signed(v[0]), signed(v[1]), signed(v[2]), signed(v[3]))
+    let on = near_edge(p1, p0, q0, q1, limit)
+    let d = q0 - p0
+    let a = std.simd.i16x16.select(on, cut(cut(p1 - q1) + d + d + d), all(0))
+    // Where nothing is to be done, both steps are 0, for (0 + 4) >> 3 and (0 + 3) >> 3 are.
+    [sample(p0 + (cut(a + all(3)) >> all(3))), sample(q0 - (cut(a + all(4)) >> all(3)))]
+}
+
+/// The normal filter (15.3) on the eight rows around an edge; the first and the last do not change. `outer` is the edge between
+/// macroblocks.
+@inline(always)
+@overflow(wrap)
+priv fn normal(v: [simd<u8, 16>; 8], t: Trim, outer: bool) -> [simd<u8, 16>; 8] {
+    let (p3, p2, p1, p0) = (signed(v[0]), signed(v[1]), signed(v[2]), signed(v[3]))
+    let (q0, q1, q2, q3) = (signed(v[4]), signed(v[5]), signed(v[6]), signed(v[7]))
+    let inside = all(t.inside)
+    let (dp, dq) = (between(p1, p0), between(q1, q0))
+    let on = near_edge(p1, p0, q0, q1, if outer { t.outer } else { t.inner })
+        & (between(p3, p2).max(between(p2, p1)).max(dp) <= inside) & (between(q3, q2).max(between(q2, q1)).max(dq) <= inside)
+    if !on.any() { return v }
+    let steep = dp.max(dq) > all(t.steep)
+    let zero = all(0)
+    let d = q0 - p0
+    let tap = cut(p1 - q1)
+    let r = v
+    if outer {
+        let w = std.simd.i16x16.select(on, cut(tap + d + d + d), zero)
+        let hard = std.simd.i16x16.select(steep, w, zero)
+        let soft = w - hard
+        let nine = (soft << all(3)) + soft
+        // (27w + 63) / 128 and so on are at most 27 in size, so they need no cut.
+        let a = (nine + nine + nine + all(63)) >> all(7)
+        let b = (nine + nine + all(63)) >> all(7)
+        let c = (nine + all(63)) >> all(7)
+        r[1] = sample(p2 + c)
+        r[2] = sample(p1 + b)
+        r[3] = sample(p0 + a + (cut(hard + all(3)) >> all(3)))
+        r[4] = sample(q0 - a - (cut(hard + all(4)) >> all(3)))
+        r[5] = sample(q1 - b)
+        r[6] = sample(q2 - c)
+    } else {
+        let w = std.simd.i16x16.select(on, cut(std.simd.i16x16.select(steep, tap, zero) + d + d + d), zero)
+        let a = cut(w + all(4)) >> all(3)
+        let half = std.simd.i16x16.select(steep, zero, (a + all(1)) >> all(1))
+        r[2] = sample(p1 + half)
+        r[3] = sample(p0 + (cut(w + all(3)) >> all(3)))
+        r[4] = sample(q0 - a)
+        r[5] = sample(q1 - half)
+    }
+    r
+}
+
+/// The planes of a picture in whole macroblocks: luma, then Cb and Cr, without gaps between rows.
+pub struct Planes { across: u64, down: u64, y: Vec<u8>, u: Vec<u8>, v: Vec<u8> }
+
+pub fn Planes.new(across: u64, down: u64) -> Planes {
+    let n = across * down * 64
+    Planes { across, down, y: Vec.zeroed_u8(n * 4), u: Vec.zeroed_u8(n), v: Vec.zeroed_u8(n) }
+}
+
+/// An edge between rows of luma, sixteen samples long. `at` is the first sample below it.
+@overflow(wrap)
+priv fn luma_rows(mut y: [u8], at: u64, stride: u64, t: Trim, outer: bool) {
+    let v: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8u64 { v[i] = std.simd.u8x16.load(y, at + i * stride - 4 * stride) }
+    let r = normal(v, t, outer)
+    for i in 1..7u64 { r[i].store(mut y, at + i * stride - 4 * stride) }
+}
+
+@overflow(wrap)
+priv fn luma_columns(mut y: [u8], at: u64, stride: u64, t: Trim, outer: bool) {
+    turn_out(mut y, at - 4, stride, normal(turn_in(y, at - 4, stride), t, outer))
+}
+
+/// Eight samples of Cb and eight of Cr side by side.
+@inline(always)
+@overflow(wrap)
+priv fn both(u: [u8], v: [u8], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(u, at))
+    std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(v, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_both(mut u: [u8], mut v: [u8], at: u64, x: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    x.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut u, at, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut v, at, std.bytes.load_u64_le(t, 8))
+}
+
+@overflow(wrap)
+priv fn chroma_rows(mut u: [u8], mut v: [u8], at: u64, stride: u64, t: Trim, outer: bool) {
+    let a: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8u64 { a[i] = both(u, v, at + i * stride - 4 * stride) }
+    let r = normal(a, t, outer)
+    for i in 1..7u64 { put_both(mut u, mut v, at + i * stride - 4 * stride, r[i]) }
+}
+
+@overflow(wrap)
+priv fn chroma_columns(mut u: [u8], mut v: [u8], at: u64, stride: u64, t: Trim, outer: bool) {
+    // Both blocks one below the other, as sixteen rows of eight samples.
+    let b: [u8; 128] = [0; 128]
+    for i in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut b, i * 8, std.bytes.load_u64_le(u, at + i * stride - 4))
+        std.bytes.store_u64_le_slice(mut b, 64 + i * 8, std.bytes.load_u64_le(v, at + i * stride - 4))
+    }
+    let r = normal(turn_in(b, 0, 8), t, outer)
+    turn_out(mut b, 0, 8, r)
+    for i in 0..8u64 {
+        std.bytes.store_u64_le_slice(mut u, at + i * stride - 4, std.bytes.load_u64_le(b, i * 8))
+        std.bytes.store_u64_le_slice(mut v, at + i * stride - 4, std.bytes.load_u64_le(b, 64 + i * 8))
+    }
+}
+
+@overflow(wrap)
+priv fn simple_rows(mut y: [u8], at: u64, stride: u64, limit: i16) {
+    let r = simple([std.simd.u8x16.load(y, at - 2 * stride), std.simd.u8x16.load(y, at - stride), std.simd.u8x16.load(y, at), std.simd.u8x16.load(y, at + stride)], limit)
+    r[0].store(mut y, at - stride)
+    r[1].store(mut y, at)
+}
+
+@overflow(wrap)
+priv fn simple_columns(mut y: [u8], at: u64, stride: u64, limit: i16) {
+    let a = turn_in(y, at - 4, stride)
+    let r = simple([a[2], a[3], a[4], a[5]], limit)
+    a[3] = r[0]
+    a[4] = r[1]
+    turn_out(mut y, at - 4, stride, a)
+}
+
+/// Filters one row of macroblocks. The rows above have to be done, the one below must not be.
+/// Places are products of the numbers of macroblocks, at most 1024 each way.
+@overflow(wrap)
+pub fn Planes.trim_row(mut p: Planes, my: u64, trims: [Trim], is_simple: bool) {
+    let (ys, cs) = (p.across * 16, p.across * 8)
+    let yp: [u8] = p.y.view_of_mut()
+    let up: [u8] = p.u.view_of_mut()
+    let vp: [u8] = p.v.view_of_mut()
+    for mx in 0..p.across {
+        let t = trims[mx]
+        if t.outer == 0 { continue }
+        let at = my * 16 * ys + mx * 16
+        if is_simple {
+            if mx > 0 { simple_columns(mut yp, at, ys, t.outer) }
+            if !t.whole { for i in 1..4u64 { simple_columns(mut yp, at + i * 4, ys, t.inner) } }
+            if my > 0 { simple_rows(mut yp, at, ys, t.outer) }
+            if !t.whole { for i in 1..4u64 { simple_rows(mut yp, at + i * 4 * ys, ys, t.inner) } }
+            continue
+        }
+        let c = my * 8 * cs + mx * 8
+        if mx > 0 {
+            luma_columns(mut yp, at, ys, t, true)
+            chroma_columns(mut up, mut vp, c, cs, t, true)
+        }
+        if !t.whole {
+            for i in 1..4u64 { luma_columns(mut yp, at + i * 4, ys, t, false) }
+            chroma_columns(mut up, mut vp, c + 4, cs, t, false)
+        }
+        if my > 0 {
+            luma_rows(mut yp, at, ys, t, true)
+            chroma_rows(mut up, mut vp, c, cs, t, true)
+        }
+        if !t.whole {
+            for i in 1..4u64 { luma_rows(mut yp, at + i * 4 * ys, ys, t, false) }
+            chroma_rows(mut up, mut vp, c + 4 * cs, cs, t, false)
+        }
+    }
+}

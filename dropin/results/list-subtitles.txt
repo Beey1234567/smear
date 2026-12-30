@@ -1,0 +1,190 @@
+ours   -y -i words.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i words.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i words.srt o.ass -> done by smear: subrip to ass
+ours   -y -i crlf.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i crlf.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i crlf.srt o.ass -> done by smear: subrip to ass
+ours   -y -i colour.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i colour.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i colour.srt o.ass -> done by smear: subrip to ass
+ours   -y -i words.vtt o.srt -> done by smear: webvtt to subrip
+ours   -y -i words.vtt o.vtt -> done by smear: webvtt to webvtt
+ours   -y -i words.vtt o.ass -> done by smear: webvtt to ass
+ours   -y -i long.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i long.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i long.srt o.ass -> done by smear: subrip to ass
+ours   -y -i one.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i one.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i one.srt o.ass -> done by smear: subrip to ass
+ours   -y -i zero.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i zero.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i zero.srt o.ass -> done by smear: subrip to ass
+ours   -y -i late.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i late.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i late.srt o.ass -> done by smear: subrip to ass
+ours   -y -i settings.vtt o.srt -> done by smear: webvtt to subrip
+ours   -y -i settings.vtt o.vtt -> done by smear: webvtt to webvtt
+ours   -y -i settings.vtt o.ass -> done by smear: webvtt to ass
+ours   -y -i s1.mp4 -map 0:s:0 o.srt -> done by smear: mov_text to subrip
+ours   -y -i s1.mp4 o.vtt -> done by smear: mov_text to webvtt
+ours   -y -i s1.mp4 -vn -an -c:s ass o.ass -> done by smear: mov_text to ass
+ours   -y -i s1.mp4 -map 0:2 -f srt - -> done by smear: mov_text to subrip
+ours   -y -i s1.mkv -map 0:s:0 o.srt -> done by smear: subrip to subrip
+ours   -y -i s1.mkv o.vtt -> done by smear: subrip to webvtt
+ours   -y -i s1.mkv -vn -an -c:s ass o.ass -> done by smear: subrip to ass
+ours   -y -i s1.mkv -map 0:2 -f srt - -> done by smear: subrip to subrip
+ours   -y -i s3.webm -map 0:s:0 o.srt -> done by smear: webvtt to subrip
+ours   -y -i s3.webm o.vtt -> done by smear: webvtt to webvtt
+ours   -y -i s3.webm -vn -an -c:s ass o.ass -> done by smear: webvtt to ass
+ours   -y -i s3.webm -map 0:2 -f srt - -> done by smear: webvtt to subrip
+ours   -y -i s2.mp4 -map 0:s:1 o.srt -> done by smear: mov_text to subrip
+ours   -y -i s2.mkv -map 0:s:1 -c:s webvtt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i s2.mkv -map 0:s:0 -c:s subrip o.srt -> done by smear: subrip to subrip
+ours   -v error -y -i s1.mkv -map 0:s:0 o.srt -> done by smear: subrip to subrip
+ours   -v error -y -i words.srt -f webvtt - -> done by smear: subrip to webvtt
+ours   -y -i h_8.mp4 -i words.srt -map 0 -map 1 -c copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 language=eng o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i h_8.mp4 -i words.srt -c:v copy -c:a copy -c:s mov_text -metadata:s:s language=deu o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i x_8.mp4 -i words.vtt -map 0:v -map 0:a -map 1:s -c:v copy -c:a copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i h_8.mp4 -i words.srt -i one.srt -map 0 -map 1 -map 2 -c copy -c:s mov_text -metadata:s:s:0 language=eng -metadata:s:s:1 language=fra o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i h_422.mp4 -i colour.srt -c copy -c:s mov_text o.mov -> ffmpeg does it (/usr/bin/ffmpeg): subtitles in a file of the kind mov
+ours   -y -i a_8.mp4 -i zero.srt -c copy -c:s mov_text -movflags +faststart o.mp4 -> done by smear: copied with subtitles
+         no [libdav1d @ 0x] libdav1d 1.4.1
+         tag compatible_brands: isomiso4mp41 not isomav01iso2mp41
+ours   -y -i h_8.mp4 -i long.srt -c copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i s1.mkv -c copy -c:s mov_text o.mp4 -> done by smear: remuxed with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i s1.mkv -map 0 -c copy -c:s mov_text o.mp4 -> done by smear: remuxed with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i s2.mkv -map 0 -c:v copy -c:a copy -c:s mov_text o.mp4 -> done by smear: remuxed with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i s3.webm -map 0 -c copy -c:s mov_text o.mp4 -> done by smear: remuxed with subtitles
+         duration 5.0 not 5.021
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 sample_aspect_ratio None not 1:1
+         stream 0 display_aspect_ratio None not 16:9
+         stream 0 field_order None not progressive
+         stream 0 start_time 0.0 not 0.007
+         stream 0 tag encoder: None not Lavc60.31.102 libvpx-vp9
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 0: pts_time of all packets by -0.007 s
+         stream 0: dts_time of all packets by -0.007 s
+         stream 1 duration 5.0 not 5.021
+         stream 1 tag handler_name: Sound not SoundHandler
+         stream 1: pts_time of all packets by -0.007 s
+         stream 1: dts_time of all packets by -0.007 s
+ours   -y -i s1.mkv -c copy o.mp4 -> done by smear: remuxed
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i s1.mkv -c copy -sn o.mp4 -> done by smear: remuxed
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i s1.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i s1.mp4 -map 0 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i s2.mp4 -map 0 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i s2.mp4 -map 0:v -map 0:s:1 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ffmpeg -y -i s1.mp4 -map 0 -c copy -movflags +faststart o.mov -> ffmpeg does it (/usr/bin/ffmpeg): subtitles in a file of the kind mov
+ffmpeg -y -i s1.mp4 -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): titles with marks go from one track of MP4 to another
+ours   -y -i s1.mp4 -c copy -sn o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -v warning -y -i s1.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i s1.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -ss 1 -i s1.mp4 -frames:v 1 o.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:22kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:27kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         pixel shape None not (1, 1)
+ours   -y -i s1.mkv -vf fps=2 o%d.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:214kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:265kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         o1.png: pixel shape None not (1, 1) [10 files]
+ours   -y -i s1.mp4 -vn o.wav -> done by smear: AAC to WAV
+         last time 5.01 s not 4.99
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.015, later 0.015, level 2041
+ffmpeg -y -i s1.mp4 -map 0:s:0 -map 0:s:0 o.srt -> ffmpeg does it (/usr/bin/ffmpeg): several streams go into one file with subtitles
+ffmpeg -y -i s1.mp4 -map 0:s:1 o.srt -> ffmpeg does it (/usr/bin/ffmpeg): no such track with subtitles
+ffmpeg -y -i s1.mp4 -map 0:v -c copy -map 0:s -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): titles with marks go from one track of MP4 to another
+ffmpeg -y -i s2.mkv o.srt -> ffmpeg does it (/usr/bin/ffmpeg): there are several tracks with subtitles to choose from
+ffmpeg -y -i s1.mkv -map 0:s:0 -c copy o.srt -> ffmpeg does it (/usr/bin/ffmpeg): the codec copy for subtitles
+ffmpeg -y -i s1.mkv -map 0:s:0 -c:s copy o.srt -> ffmpeg does it (/usr/bin/ffmpeg): the codec copy for subtitles
+ffmpeg -y -i s1.mkv -map 0 -c copy o.mkv -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'mkv'
+ffmpeg -y -i s1.mkv -map 0 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): subtitles would be copied into MP4
+ffmpeg -y -i s1.mp4 -map 0 -c:v copy -c:a copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): there is no word about how subtitles are written
+ffmpeg -y -i s1.mp4 -map 0 -c copy -c:s srt o.mkv -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'mkv'
+ffmpeg -y -i ass.mkv o.ass -> ffmpeg does it (/usr/bin/ffmpeg): subtitles of the kind ass
+ffmpeg -y -i ass.mkv o.srt -> ffmpeg does it (/usr/bin/ffmpeg): subtitles of the kind ass
+ffmpeg -y -i ass.mkv -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): subtitles of the kind ass
+ours   -y -i ass.mkv -vf fps=1 o%d.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:108kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:134kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         o1.png: pixel shape None not (1, 1) [5 files]
+ffmpeg -y -i words.ass o.srt -> ffmpeg does it (/usr/bin/ffmpeg): words.ass is neither a film nor a file with subtitles that is read here
+ffmpeg -y -i bom.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): bom.srt is empty or begins with a mark for its letters
+ffmpeg -y -i places.srt o.srt -> ffmpeg does it (/usr/bin/ffmpeg): a title has more in it than italic, bold, underlined and coloured letters
+ours   -y -i over.srt o.srt -> done by smear: subrip to subrip
+ffmpeg -y -i h_8.mp4 -i over.srt -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): titles that are seen at the same time
+ffmpeg -y -i classes.vtt o.srt -> ffmpeg does it (/usr/bin/ffmpeg): a title has more in it than italic, bold, underlined and coloured letters
+ffmpeg -y -i styles.vtt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): the subtitles have more in them than titles
+ffmpeg -y -i blank.srt o.srt -> ffmpeg does it (/usr/bin/ffmpeg): a title has more in it than italic, bold, underlined and coloured letters
+ffmpeg -y -i wrong.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): wrong.srt: there are no titles in the text
+ffmpeg -y -i back.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): titles in no order, or without a length
+ffmpeg -y -i latin.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): latin.srt is not in UTF-8
+ffmpeg -y -ss 1 -i words.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): -ss is not used for subtitles here
+ffmpeg -y -i words.srt -t 2 o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): the option -t for the output is not used for webvtt here
+ffmpeg -y -itsoffset 1 -i words.srt o.srt -> ffmpeg does it (/usr/bin/ffmpeg): the option -itsoffset is not known here
+ffmpeg -y -sub_charenc latin1 -i latin.srt o.srt -> ffmpeg does it (/usr/bin/ffmpeg): the option -sub_charenc is not known here
+ffmpeg -y -i words.srt -c:s copy o.srt -> ffmpeg does it (/usr/bin/ffmpeg): the codec copy for subtitles
+ffmpeg -y -i words.srt o.ssa -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'ssa'
+ours   -y -i words.srt -f ass - -> done by smear: subrip to ass
+         standard output has 1333 bytes, not 1347
+ffmpeg -y -i words.srt -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): words.srt is of a kind that is not read here
+ffmpeg -y -i words.srt -i h_8.mp4 -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): subtitles stand in front of the film
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): words.srt: there is no moov box: not an MP4 or MOV file, or one that was not finished
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -disposition:s:0 default o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -disposition:s:0 is not known here
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 title=English o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -metadata:s:s:0 title=English
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata title=Film o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -metadata title=Film
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 language=en o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the language en
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:a:0 language=eng o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -metadata:s:a:0 language=eng
+ffmpeg -y -i h_8.mp4 -vf subtitles=words.srt -frames:v 2 o%d.png -> ffmpeg does it (/usr/bin/ffmpeg): the filter 'subtitles=words.srt' is not one of ours
+ffmpeg -y -ss 1 -i h_8.mp4 -i words.srt -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -ss is not used for copying from several inputs here
+ffmpeg -y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -t 3 o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -t is not used for copying from several inputs here
+ffmpeg -y -i h_8.mp4 -i words.srt -map 0:v -map 1 -c:v copy -c:s mov_text -shortest o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -shortest for the output is not used for mp4 here
+ours   -y -i nested.srt o.srt -> done by smear: subrip to subrip
+ours   -y -i nested.srt o.vtt -> done by smear: subrip to webvtt
+ours   -y -i nested.srt o.ass -> done by smear: subrip to ass
+ffmpeg -y -i h_8.mp4 -i nested.srt -c copy -c:s mov_text o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a title has letters that are of two kinds at once
+ours   -y -i s2.mp4 -map 0:v -map 0:s:1 -c copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i s2.mp4 -map 0:v -map 0:s:1 -c copy -c:s mov_text -metadata:s:s:0 language=ita o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+121 commands, 76 done by smear, 0 with a difference that has no name

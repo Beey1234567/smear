@@ -1,0 +1,234 @@
+/// Finished pictures. One thread makes a picture from top to bottom while others already read its finished rows, so it is handed over in bands that nobody changes any
+/// more. This follows libs/h264enc/bands.blood and libs/av1/bands.blood.
+///
+/// The filters still change the last rows above a superblock when the next ones come. So band k has the rows from 64 k - 8 up to 64 k + 56 of luma, and half as many
+/// of each chroma plane; the first one has 56 and the last one what is left.
+namespace av1enc
+
+/// How many samples more than the picture has each row holds on either side; they repeat the outermost ones. Blocks may lie completely there.
+pub const EDGE: u64 = 96
+/// The same for chroma. Both chroma planes lie beside each other, each in one half of a row.
+pub const TINT_EDGE: u64 = 48
+/// How far bands lie above superblocks.
+pub const LIFT: u64 = 8
+
+pub struct Band { pub samples: Vec<u8> = [] }
+
+/// One picture, for all that still need it; the last one gives its bands back to the shelf.
+pub struct Picture {
+    priv bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>>
+    /// How many bands are there, from the top.
+    priv ready: std.sync.Atomic<u64>
+    /// One for each band, open when it is there.
+    priv gates: Vec<std.sync.Latch>
+    /// The probabilities after its last symbol.
+    priv odds: std.sync.Mutex<Option<std.sync.Shared<Vec<i16>>>>
+    priv odds_there: std.sync.Latch
+    pub shape: Room
+}
+
+/// How the samples of a picture lie in memory.
+@derive(Copy, Eq)
+pub struct Room {
+    pub width: u64
+    pub height: u64
+    /// The length of rows: one of [[LINES]].
+    pub line: u64
+    /// How many bands there are.
+    pub high: u64
+}
+
+/// Rows have one of these lengths, for pictures up to 1280, 2112 and 4096 samples wide. A function that is made for each of them needs only one check for all rows
+/// of a block, and the compiler leaves the others out.
+pub const LINES: [u64; 3] = [1472, 2304, 4288]
+
+pub fn Room.new(s: Shape) -> Room {
+    let need = s.cols * 4 + 2 * EDGE
+    let line = LINES[2]
+    for l in [LINES[1], LINES[0]] { if need <= l { line = l } }
+    // The rows below the last superblock that belong to no band of their own are in one more.
+    Room { width: s.width, height: s.height, line, high: (s.height + LIFT + 63) / 64 }
+}
+
+/// Where the first sample of plane `c` lies in a band, behind its edge.
+@inline(always)
+@overflow(wrap)
+pub fn Room.start(r: Room, c: u64) -> u64 { if c == 0 { EDGE } else { r.line * 64 + (c - 1) * (r.line / 2) + TINT_EDGE } }
+
+pub fn Room.size(r: Room) -> u64 { r.line * 96 + 64 }
+
+/// Bands to use again.
+pub struct Shelf { priv bands: std.sync.Mutex<Vec<Band>> }
+
+/// How often a thread looks again before it goes to sleep until a band is there.
+priv const PATIENCE: u64 = 2000
+
+pub fn Shelf.new() -> Shelf { Shelf { bands: std.sync.Mutex.new([]) } }
+
+/// A band to fill, used or new.
+pub fn Shelf.band(s: Shelf, size: u64) -> Band {
+    let old = s.bands.with { mut l => (try l.pop()).ok() }
+    // One of another size comes from an earlier video.
+    if move old is .Some(b) { if b.samples.len() == size { return move b } }
+    Band { samples: Vec.zeroed_u8(size) }
+}
+
+pub fn Shelf.drop_band(s: Shelf, move h: std.sync.Shared<Band>) {
+    h.release_with { move b => s.bands.with { mut l => l.push(move b) } }
+}
+
+pub fn Shelf.drop_picture(s: Shelf, move h: std.sync.Shared<Picture>) {
+    h.release_with { move p =>
+        let Picture { bands, odds, .. } = move p
+        bands.drain_with { move m =>
+            let old = std.sync.Mutex.into_inner(move m)
+            if move old is .Some(x) { s.drop_band(move x) }
+        }
+        let last = std.sync.Mutex.into_inner(move odds)
+        if move last is .Some(x) { x.release() }
+    }
+}
+
+pub fn Picture.new(r: Room) -> Picture {
+    let bands: Vec<std.sync.Mutex<Option<std.sync.Shared<Band>>>> = []
+    let gates: Vec<std.sync.Latch> = []
+    for _ in 0..r.high {
+        bands.push(std.sync.Mutex.new(.None))
+        gates.push(std.sync.Latch.new(1))
+    }
+    Picture { bands: move bands, ready: std.sync.Atomic.new(0u64), gates: move gates, odds: std.sync.Mutex.new(.None), odds_there: std.sync.Latch.new(1), shape: r }
+}
+
+/// Gives the next band to all who wait for it.
+pub fn Picture.publish(p: Picture, k: u64, b: std.sync.Shared<Band>) {
+    let old = p.bands[k].with { mut v => std.mem.replace(mut v, .Some(b.share())) }
+    if move old is .Some(o) { o.release() }
+    p.ready.store(k + 1, .Release)
+    p.gates[k].count_down()
+}
+
+/// A share of band `k`; waits until it is there.
+pub fn Picture.share(p: Picture, k: u64) -> Option<std.sync.Shared<Band>> {
+    let n: u64 = 0
+    while p.ready.load(.Acquire) <= k {
+        n += 1
+        if n == PATIENCE { p.gates[k].wait() }
+    }
+    p.bands[k].with { mut v => match v { .Some(h) => .Some(h.share()), .None => .None } }
+}
+
+/// Says with which probabilities the picture ended.
+pub fn Picture.give_odds(p: Picture, move v: Vec<i16>) {
+    let h = std.sync.Shared.new(move v)
+    let old = p.odds.with { mut x => std.mem.replace(mut x, .Some(h.share())) }
+    if move old is .Some(o) { o.release() }
+    h.release()
+    p.odds_there.count_down()
+}
+
+/// These probabilities; waits until they are known.
+pub fn Picture.take_odds(p: Picture, mut out: [i16; 11_136]) {
+    p.odds_there.wait()
+    p.odds.with { mut x => if x is .Some(h) { h.with { v => let _ = std.slice.copy_from(mut out, v) } } }
+}
+
+/// Appends the visible part to `out`, as planar 4:2:0. For tests: it is what a decoder must show.
+pub fn Picture.write(p: Picture, mut out: std.bytes.Bytes) {
+    let r = p.shape
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        for k in 0..r.high {
+            let .Some(h) = p.share(k) else { return }
+            h.with { b =>
+                let from = if k == 0 { 0 } else { (k * 64 - LIFT) >> less }
+                let to = std.num.min((k * 64 + 64 - LIFT) >> less, r.height >> less)
+                for y in from..std.num.max(to, from) {
+                    let at = r.start(c) + (y + (LIFT >> less) - (k * 64 >> less)) * r.line
+                    out.push_bytes(b.samples[at..at + (r.width >> less)])
+                }
+            }
+            h.release()
+        }
+    }
+}
+
+/// Rows of another picture that a thread has copied for itself, so that they lie in one piece: from row `top` up to `end`, of luma. Rows outside of the picture repeat the
+/// outermost ones.
+pub struct View {
+    /// Luma, and both chroma planes.
+    pub planes: [Vec<u8>; 2] = [[], []]
+    pub line: u64 = 0
+    pub top: i64 = 0
+    priv end: i64 = 0
+}
+
+/// How many rows a view holds: what one row of superblocks needs, and some to go on without moving it.
+priv const VIEW_ROWS: u64 = 2 * REACH.to_u64() + 64 + 16 + 384
+/// How far a block may have moved up or down, in samples, counted from its row of superblocks.
+pub const REACH: i64 = 192
+
+/// Gets ready for a picture of this kind.
+pub fn View.open(mut v: View, r: Room) {
+    if v.line != r.line {
+        v.line = r.line
+        v.planes[0] = Vec.zeroed_u8(r.line * VIEW_ROWS + 64)
+        v.planes[1] = Vec.zeroed_u8(r.line * VIEW_ROWS / 2 + 64)
+    }
+    v.top = 0 - REACH - 16
+    v.end = v.top
+}
+
+/// The place of a sample of plane `c`.
+@inline(always)
+@overflow(wrap)
+pub fn View.at(v: View, c: u64, x: i64, y: i64) -> u64 {
+    if c == 0 { return ((y - v.top) * v.line.to_i64() + x + EDGE.to_i64()).to_u64() }
+    ((y - v.top / 2) * v.line.to_i64() + x + TINT_EDGE.to_i64()).to_u64() + (c - 1) * (v.line / 2)
+}
+
+/// Makes room for the superblocks from row `y` of samples on: what lies further above than [[REACH]] is forgotten when the room ends.
+@overflow(wrap)
+pub fn View.go_to(mut v: View, y: i64) {
+    let first = y - REACH - 16
+    if y + 64 + REACH + 16 - v.top <= VIEW_ROWS.to_i64() { return }
+    let (keep, from) = (std.num.max(v.end - first, 0).to_u64(), (first - v.top).to_u64())
+    v.planes[0].copy_within(0, from * v.line, keep * v.line)
+    v.planes[1].copy_within(0, from / 2 * v.line, keep / 2 * v.line)
+    v.top = first
+    v.end = std.num.max(v.end, first)
+}
+
+/// Copies rows of the picture up to row `end`, an even number, and waits until they are there.
+@overflow(wrap)
+pub fn View.fetch(mut v: View, p: Picture, end: i64) {
+    let r = p.shape
+    let rows = r.height.to_i64()
+    while v.end < end {
+        let row = std.num.clamp(v.end, 0, rows - 2).to_u64()
+        let k = (row + LIFT) / 64
+        let to = (v.end - v.top).to_u64()
+        // As many rows as the band has, or two that repeat the edge.
+        let inside = v.end >= 0 && v.end < rows
+        let n: u64 = if inside { std.num.min(std.num.min(64 - (row + LIFT) % 64, (rows - v.end).to_u64()), (end - v.end).to_u64()) } else { 2 }
+        if p.share(k) is .Some(h) {
+            h.with { b =>
+                for c in 0..2u64 {
+                    let less = c
+                    let line = r.line
+                    let from = c * 64 * line + ((row + LIFT) % 64 >> less) * line
+                    let place = (to >> less) * line
+                    if inside {
+                        let m = n >> less
+                        let _ = std.slice.copy_bytes(mut v.planes[c].slice_mut(place, place + m * line), b.samples.view_of()[from..from + m * line])
+                    } else {
+                        // The very first or the very last row.
+                        let one = if v.end < 0 { from } else { from + if c == 0 { line } else { 0 } }
+                        for j in 0..if c == 0 { 2u64 } else { 1 } { let _ = std.slice.copy_bytes(mut v.planes[c].slice_mut(place + j * line, place + (j + 1) * line), b.samples.view_of()[one..one + line]) }
+                    }
+                }
+            }
+            h.release()
+        }
+        v.end += n.to_i64()
+    }
+}

@@ -1,0 +1,190 @@
+/// The bbffv1 command.
+namespace ffv1
+
+priv const USAGE: str = """
+    bbffv1 encode --size WxH --rate N[/D] --format FORMAT [options] FILE -o OUT.mkv
+    bbffv1 decode FILE.mkv [--threads N] -o OUT
+    bbffv1 probe FILE.mkv
+
+    encode reads raw frames, the planes Y, Cb and Cr one after the other, and writes FFV1 version 3 without loss.
+    decode writes such frames again. A FILE or OUT that is - means standard input or output.
+
+      --size WxH       size of a frame in pixels
+      --rate N[/D]     frames per second, for example 25 or 30000/1001
+      --format FORMAT  yuv420p, yuv422p, yuv444p, or with 10 bit (two bytes, the lower one first): yuv420p10, yuv422p10, yuv444p10
+      --slices N       parts of a frame that are coded on their own, 1 to 256 (default 16, more for large pictures)
+      --threads N      workers; default and maximum: the number of processors
+    """
+
+@derive(Copy)
+priv struct Usage {}
+
+priv struct Asked { size: Option<(u64, u64)>, rate: Option<Rate>, format: str, slices: u64, threads: u64, input: str, output: str }
+
+priv fn number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad, Usage } {
+    let q = Asked { size: .None, rate: .None, format: "", slices: 0, threads: width, input: "", output: "" }
+    let encoding = a[0] == "encode"
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "-" || !f.starts_with("-") {
+            if !q.input.is_empty() { fail Usage {} }
+            q.input = move f
+            continue
+        }
+        if i == a.len() { fail Usage {} }
+        let v = a[i].clone()
+        i += 1
+        if f == "-o" && a[0] != "probe" {
+            q.output = move v
+        } else if f == "--threads" && a[0] != "probe" {
+            q.threads = std.num.min<u64>(number(f, v, 1, 4096)?, width)
+        } else if f == "--size" && encoding {
+            let p = v.split("x")
+            if p.len() != 2 { fail Bad { why: "--size must look like 1920x1080" } }
+            q.size = .Some((number(f, p[0], 1, MOST_SIDE)?, number(f, p[1], 1, MOST_SIDE)?))
+        } else if f == "--rate" && encoding {
+            let p = v.split("/")
+            if p.len() > 2 { fail Bad { why: "--rate must look like 25 or 30000/1001" } }
+            let r = Rate { over: number(f, p[0], 1, 1_000_000)?, under: if p.len() == 2 { number(f, p[1], 1, 1_000_000)? } else { 1 } }
+            if r.over > 1000 * r.under { fail Bad { why: "--rate can be at most 1000, because times are kept in milliseconds" } }
+            q.rate = .Some(r)
+        } else if f == "--format" && encoding {
+            q.format = move v
+        } else if f == "--slices" && encoding {
+            q.slices = number(f, v, 1, 256)?
+        } else {
+            fail Usage {}
+        }
+    }
+    if q.input.is_empty() || (a[0] != "probe" && q.output.is_empty()) { fail Usage {} }
+    q
+}
+
+/// Bits, and by how much chroma is smaller in both directions.
+priv const FORMATS: [(str, u64, u64, u64); 6] = [
+    ("yuv420p", 8, 1, 1), ("yuv422p", 8, 1, 0), ("yuv444p", 8, 0, 0), ("yuv420p10", 10, 1, 1), ("yuv422p10", 10, 1, 0), ("yuv444p10", 10, 0, 0),
+]
+
+priv fn format_name(p: Picture) -> str {
+    for f in FORMATS { if f.1 == p.bits && f.2 == p.sx && f.3 == p.sy { return f.0.clone() } }
+    "?"
+}
+
+priv fn run_encode(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let .Some(size) = q.size else { fail Bad { why: "--size is missing" } }
+    let .Some(rate) = q.rate else { fail Bad { why: "--rate is missing" } }
+    let p = Picture { width: size.0, height: size.1, bits: 0, sx: 0, sy: 0 }
+    for f in FORMATS { if q.format == f.0 || (f.1 > 8 && q.format == "${f.0}le") { p = Picture { width: size.0, height: size.1, bits: f.1, sx: f.2, sy: f.3 } } }
+    if p.bits == 0 { fail Bad { why: if q.format.is_empty() { "--format is missing" } else { "--format ${q.format} is not supported" } } }
+    if q.output == "-" { fail Bad { why: "encode needs a file to write to, because the index is written at the end" } }
+    let cut = if q.slices == 0 { Option.Some(usual_grid(p)) } else { grid(p, q.slices) }
+    let .Some(g) = cut else { fail Bad { why: "a picture of ${p.width}x${p.height} cannot be cut into ${q.slices} slices" } }
+    // The name is taken only when all is written. Until then the work is beside it.
+    let part = "${q.output}.part"
+    if q.input == "-" { return write_film(q, p, rate, g, .Stdin, .None, part)? }
+    let fd = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    refuse_same(fd, q.input, q.output, part)?
+    if std.sys.Fs.stat_fd(fd)?.kind != .File { fail Bad { why: "${q.input} is not a file; pipes are read with - from standard input" } }
+    write_film(q, p, rate, g, .File { size: std.sys.Fs.size(fd)? }, .Some(fd), part)?
+}
+
+/// Writing over the file that is read would destroy it.
+priv fn refuse_same(fd: std.os.Fd, path: str, output: str, part: str) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let input = mp4.Input.of(path, fd)?
+    if input.is_at(output) || input.is_at(part) { fail Bad { why: "writing $output would destroy the input file" } }
+}
+
+priv fn write_film(q: Asked, p: Picture, rate: Rate, g: (u64, u64), source: Source, input: Option<view std.os.Fd>, part: str)
+    needs { std.sys.Host, std.tasks.Tasks } fails { Bad, std.sys.IoError }
+{
+    let out = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
+    errdefer std.sys.Fs.remove(part) ?? ()
+    let r = {
+        defer std.sys.Fs.close_quiet(move out)
+        encode(source, input, out, p, rate, g.0, g.1, q.threads)?
+    }
+    std.sys.Fs.rename(part, q.output)?
+    std.sys.Stdio.eprintln("${r.frames} frames, ${r.bytes} bytes")
+}
+
+priv fn run_decode(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = Film.open(fd)?
+    warn(f)
+    if q.output == "-" {
+        let _ = f.decode(fd, q.threads, .None)?
+        return
+    }
+    refuse_same(fd, q.input, q.output, q.output)?
+    let out = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move out)
+    let _ = f.decode(fd, q.threads, .Some(out))?
+}
+
+priv fn warn(f: Film) needs { std.sys.Stdio } {
+    if f.lacks_edge() { std.sys.Stdio.eprintln("note: the program that made this file left out the last column or row of chroma; it is given as zeros") }
+    let gaps = f.gaps()
+    if gaps > 0 { std.sys.Stdio.eprintln("note: the times in the file leave room for $gaps more frames") }
+}
+
+priv fn run_probe(q: Asked) needs { std.sys.Host } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = Film.open(fd)?
+    warn(f)
+    let r = f.record
+    let coder = if r.coder == .Rice { "Golomb-Rice" } else { "range" }
+    let step = f.file.tracks[f.track].step
+    std.sys.Stdio.write_out("""
+        size ${r.picture.width}x${r.picture.height}
+        format ${format_name(r.picture)}
+        frames ${f.frames()}
+        nanoseconds per frame $step
+        coder $coder
+        slices ${r.columns}x${r.rows}
+        slice checksums ${r.checksums}
+        every frame on its own ${r.intra}
+
+        """)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or damaged, 2 wrong use.
+fn run(a: Vec<str>) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    try {
+        if a.is_empty() || (a[0] != "encode" && a[0] != "decode" && a[0] != "probe") { fail Usage {} }
+        let q = read_flags(a, std.tasks.Tasks.width())?
+        if a[0] == "encode" { run_encode(q)? } else if a[0] == "decode" { run_decode(q)? } else { run_probe(q)? }
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbffv1: $why")
+            1
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbffv1: $why")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbffv1: $path: ${kind.message()}")
+            1
+        }
+    }
+}

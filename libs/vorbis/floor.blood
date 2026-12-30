@@ -1,0 +1,188 @@
+/// The rough shape of the spectrum: a line of straight pieces, or the answer of a filter (Vorbis I, sections 6 and 7).
+///
+/// The functions run without overflow checks. Points of a line are held within 0 to 255, their positions have 15 bits, and
+/// lines of a block are below 4096.
+namespace vorbis
+
+/// What a packet says about the floor of one channel.
+struct Shape {
+    /// Kind 1: the heights of the points, and whether a point is one of the line.
+    height: [i32; 72] = [0; 72]
+    bend: [bool; 72] = [false; 72]
+    /// Kind 0: how loud, and twice the cosines of the coefficients.
+    amp: f64 = 0.0
+    turn: [f32; 256] = [0.0; 256]
+}
+
+const RANGES: [i32; 4] = [256, 128, 86, 64]
+
+/// Reads the floor of one channel. False when the channel is silent, or the packet ends here.
+fn read_shape(s: Setup, f: Floor, b: [u8], mut p: Bits, mut h: Shape) -> bool { if f.kind == 1 { read_line(s, f, b, mut p, mut h) } else { read_filter(s, f, b, mut p, mut h) } }
+
+/// Section 7.2.3, and step 1 of section 7.2.4.
+@overflow(wrap)
+priv fn read_line(s: Setup, f: Floor, b: [u8], mut p: Bits, mut h: Shape) -> bool {
+    if p.take(b, 1) == 0 { return false }
+    let range = RANGES[f.factor - 1]
+    let bits = ilog((range - 1).to_u64())
+    h.height[0] = p.take(b, bits).to_i32()
+    h.height[1] = p.take(b, bits).to_i32()
+    let n: u64 = 2
+    for c8 in f.parts {
+        let c: u64 = c8.to_u64()
+        let bits = f.subs[c]
+        let way: u64 = 0
+        if bits > 0 { way = s.books[f.master[c].to_u64()].word(b, mut p) }
+        for _ in 0..f.dims[c] {
+            let k = f.books[8 * c + (way & ((1u64 << bits) - 1))]
+            way = way >> bits
+            h.height[n] = if k == NONE { 0 } else { s.books[k.to_u64()].word(b, mut p).to_i32() }
+            n += 1
+        }
+    }
+    if p.over() { return false }
+    h.bend[0] = true
+    h.bend[1] = true
+    h.height[0] = std.num.min(h.height[0], range - 1)
+    h.height[1] = std.num.min(h.height[1], range - 1)
+    for i in 2..n {
+        let l = f.left[i].to_u64()
+        let r = f.right[i].to_u64()
+        let dy = h.height[r] - h.height[l]
+        let dx = (f.x[r] - f.x[l]).to_i32()
+        let off = dy.abs() * (f.x[i] - f.x[l]).to_i32() / dx
+        let guess = if dy < 0 { h.height[l] - off } else { h.height[l] + off }
+        let v = h.height[i]
+        if v == 0 {
+            h.bend[i] = false
+            h.height[i] = guess
+            continue
+        }
+        h.bend[l] = true
+        h.bend[r] = true
+        h.bend[i] = true
+        let above = range - guess
+        let below = guess
+        let room = 2 * std.num.min(above, below)
+        let y = if v >= room {
+            if above > below { v - below + guess } else { guess - v + above - 1 }
+        } else if v & 1 == 1 {
+            guess - ((v + 1) >> 1)
+        } else {
+            guess + (v >> 1)
+        }
+        h.height[i] = std.num.min(std.num.max(y, 0), range - 1)
+    }
+    true
+}
+
+/// Section 6.2.2. The coefficients are kept as twice their cosines.
+priv fn read_filter(s: Setup, f: Floor, b: [u8], mut p: Bits, mut h: Shape) -> bool {
+    let amp = p.take(b, std.num.min(f.amp_bits, 32))
+    if f.amp_bits > 32 { amp |= p.take(b, f.amp_bits - 32) << 32 }
+    if p.over() || amp == 0 { return false }
+    let which = p.take(b, ilog(f.list.len()))
+    if p.over() || which >= f.list.len() { return false }
+    let k = s.books[f.list[which].to_u64()]
+    let last: f32 = 0.0
+    let n: u64 = 0
+    while n < f.order {
+        let w = k.word(b, mut p)
+        if p.over() { return false }
+        let v = k.values.view_of()[w * k.dims..(w + 1) * k.dims]
+        let base = last
+        for x in v {
+            last = base + x
+            if n < f.order {
+                h.turn[n] = (2.0 * std.f64.cos(last.to_f64())).to_f32()
+                n += 1
+            }
+        }
+    }
+    h.amp = amp.to_f64() * f.amp_offset / ((1u64 << f.amp_bits) - 1).to_f64()
+    true
+}
+
+/// Multiplies the first `top` lines of a block with the floor. `long` says which of the two block lengths it is.
+fn shape_line(f: Floor, h: Shape, long: bool, top: u64, mut line: [f32]) { if f.kind == 1 { draw_line(f, h, mut line[0..top]) } else { draw_filter(f, h, long, top, mut line) } }
+
+/// Step 2 of section 7.2.4 and section 9.2.7.
+@inline(never)
+@overflow(wrap)
+priv fn draw_line(f: Floor, h: Shape, mut line: [f32]) {
+    let factor = f.factor.to_i32()
+    let x0: u64 = 0
+    let y0 = h.height[0] * factor
+    for k in 1..f.sorted.len() {
+        let i = f.sorted[k].to_u64()
+        if !h.bend[i] { continue }
+        let x1 = f.x[i].to_u64()
+        let y1 = h.height[i] * factor
+        if x1 >= line.len() {
+            draw_piece(x1 - x0, y0, y1, mut line[x0..])
+            return
+        }
+        draw_piece(x1 - x0, y0, y1, mut line[x0..x1])
+        x0 = x1
+        y0 = y1
+    }
+    draw_piece(1, y0, y0, mut line[x0..])
+}
+
+/// A piece that is `wide` lines long and goes from height y0 to y1; `part` is what of it is in the block. Heights are 0 to 255.
+@inline(always)
+@overflow(wrap)
+priv fn draw_piece(wide: u64, y0: i32, y1: i32, mut part: [f32]) {
+    if y0 == y1 {
+        let v = HEIGHTS[y0.to_u64() & 255]
+        for i in 0..part.len() { part[i] = part[i] * v }
+        return
+    }
+    let wide = wide.to_i32()
+    let dy = y1 - y0
+    let base = dy / wide
+    let rest = dy.abs() - base.abs() * wide
+    let more = if dy < 0 { base - 1 } else { base + 1 }
+    let y = y0
+    let e: i32 = 0
+    for i in 0..part.len() {
+        part[i] = part[i] * HEIGHTS[y.to_u64() & 255]
+        e += rest
+        let over = e >= wide
+        y += if over { more } else { base }
+        e -= if over { wide } else { 0 }
+    }
+}
+
+/// Section 6.2.3. Lines of the same place on the scale of the ear have the same height.
+@inline(never)
+priv fn draw_filter(f: Floor, h: Shape, long: bool, top: u64, mut line: [f32]) {
+    let which: u64 = if long { 1 } else { 0 }
+    let from: u64 = 0
+    for k in 0..f.ends[which].len() {
+        if from >= top { return }
+        let w: f64 = f.turns[which][k].to_f64()
+        // Products of (2 cos a - 2 cos w)^2; the 4 before each factor of the specification is in there.
+        let p: f64 = 1.0
+        let q: f64 = 1.0
+        let j: u64 = 0
+        while j + 1 < f.order {
+            q = q * (h.turn[j].to_f64() - w)
+            p = p * (h.turn[j + 1].to_f64() - w)
+            j += 2
+        }
+        if j < f.order {
+            q = q * (h.turn[j].to_f64() - w)
+            p = p * p * (1.0 - w * w * 0.25)
+            q = q * q * 0.25
+        } else {
+            p = p * p * (0.5 - w * 0.25)
+            q = q * q * (0.5 + w * 0.25)
+        }
+        let db = h.amp / std.f64.sqrt(p + q) - f.amp_offset
+        let v = tame(std.f64.exp(0.11512925 * std.f64.min(db, 600.0)))
+        let end = std.num.min(f.ends[which][k].to_u64(), top)
+        for i in from..end { line[i] = line[i] * v }
+        from = end
+    }
+}

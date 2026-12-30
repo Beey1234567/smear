@@ -1,0 +1,543 @@
+/// Small files made by hand, so that every rule has its own case.
+namespace mkv
+
+/// An element with a size of eight bytes.
+fn el(id: u64, body: [u8]) -> Vec<u8> { sized(id, 0x0100_0000_0000_0000 | body.len(), body) }
+
+/// An element that does not say how long it is.
+fn open(id: u64, body: [u8]) -> Vec<u8> { sized(id, 0x01FF_FFFF_FFFF_FFFF, body) }
+
+fn sized(id: u64, size: u64, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for shift in [24u64, 16, 8, 0] {
+        if id >> shift > 0 { out.push_byte(((id >> shift) & 255).to_u8()) }
+    }
+    out.push_u64_be(size)
+    out.push_bytes(body)
+    out.into_vec()
+}
+
+fn num(id: u64, x: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(x)
+    el(id, b)
+}
+
+fn real(id: u64, x: f64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(std.f64.to_bits(x))
+    el(id, b)
+}
+
+fn words(id: u64, s: str) -> Vec<u8> { el(id, std.bytes.of_str(s)) }
+
+fn glue(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// A block: relative time, flags and what follows.
+fn block(id: u64, track: u8, time: i64, flags: u8, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(track | 128)
+    b.push_u16_be((time & 0xFFFF).to_u16())
+    b.push_byte(flags)
+    b.push_bytes(data)
+    el(id, b)
+}
+
+fn simple(track: u8, time: i64, data: [u8]) -> Vec<u8> { block(0xA3, track, time, 0x80, data) }
+
+fn cluster(time: u64, parts: Vec<Vec<u8>>) -> Vec<u8> { el(CLUSTER, glue([num(0xE7, time), glue(parts)])) }
+
+/// A picture track with settings that are long enough.
+fn picture(more: Vec<Vec<u8>>) -> Vec<u8> {
+    let look = el(0xE0, glue([num(0xB0, 640), num(0xBA, 360)]))
+    el(0xAE, glue([num(0xD7, 1), num(0x83, 1), words(0x86, "V_MPEG4/ISO/AVC"), el(0x63A2, [1u8, 77, 0, 30, 255, 225, 0]), move look, glue(more)]))
+}
+
+/// A sound track with the number 2.
+fn sound(codec: str, settings: [u8], more: Vec<Vec<u8>>) -> Vec<u8> {
+    let look = el(0xE1, glue([real(0xB5, 48000.0), num(0x9F, 2)]))
+    el(0xAE, glue([num(0xD7, 2), num(0x83, 2), words(0x86, codec), el(0x63A2, settings), move look, glue(more)]))
+}
+
+fn aac(more: Vec<Vec<u8>>) -> Vec<u8> { sound("A_AAC", [0x11u8, 0x90], more) }
+
+fn opus_head() -> Vec<u8> {
+    let out = b"OpusHead\x01\x02\x38\x01\x80\xBB\x00\x00\x00\x00\x00".to_vec()
+    out
+}
+
+fn start() -> Vec<u8> { el(EBML, words(0x4282, "matroska")) }
+
+fn info() -> Vec<u8> { el(INFO, num(0x2AD7B1, 1_000_000)) }
+
+fn whole(tracks: Vec<Vec<u8>>, clusters: Vec<Vec<u8>>) -> Vec<u8> {
+    glue([start(), el(SEGMENT, glue([info(), el(TRACKS, glue(tracks)), glue(clusters)]))])
+}
+
+fn made(data: Vec<u8>) -> New needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("t.mkv", data)?
+    let fd = std.sys.Fs.open("t.mkv", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = File.read(fd, .Convertible)?
+    convert(mut f)?
+}
+
+/// The packets of a track as "dts/pts/size", with a star for a keyframe, and the edits as "start+length".
+fn show(n: New, track: u64) -> str {
+    let out = ""
+    for p in n.takes[track].packets { out = "$out${p.dts}/${p.pts}/${p.size}${if p.key { "*" } else { "" }} " }
+    for e in n.takes[track].edits { out = "$out${e.start}+${e.length} " }
+    out
+}
+
+fn listing(data: Vec<u8>, track: u64) -> str needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } { show(made(data)?, track) }
+
+fn refusal(data: Vec<u8>) -> str needs { std.sys.Fs } {
+    try {
+        let _ = made(data)?
+        ""
+    } catch {
+        mp4.Bad { why } => why.clone(),
+        std.sys.IoError { .. } => "io",
+    }
+}
+
+test "numbers have one to eight bytes" {
+    let at: u64 = 0
+    let d = [0x81u8, 0x40, 0x02, 0x01, 0, 0, 0, 0, 0, 0, 3, 0xFF, 0]
+    assert (vint(d, mut at, 8, false) ?? (99u64, 99u64)).0 == 1
+    assert (vint(d, mut at, 8, false) ?? (99u64, 99u64)).0 == 2
+    assert (vint(d, mut at, 8, false) ?? (99u64, 99u64)).0 == 3
+    assert at == 11
+}
+
+test "rounded times become an even rate" {
+    // 24000/1001 pictures in a second, in whole milliseconds.
+    let tracks: Vec<Vec<u8>> = [picture([num(0x23E383, 41_708_333)])]
+    let c = cluster(1000, [simple(1, 0, [1u8]), simple(1, 42, [2u8]), simple(1, 83, [3u8]), simple(1, 125, [4u8]), simple(1, 167, [5u8]), simple(1, 209, [6u8]), simple(1, 250, [7u8])])
+    provide { std.sys.MemFs } {
+        let n = made(whole(tracks, [move c]))?
+        assert n.movie.tracks[0].timescale == 24000
+        assert show(n, 0) == "0/0/1* 1001/1001/1* 2002/2002/1* 3003/3003/1* 4004/4004/1* 5005/5005/1* 6006/6006/1* 0+7007 "
+    }
+}
+
+test "uneven times stay as they are" {
+    let c = cluster(0, [simple(1, 0, [1u8]), simple(1, 40, [2u8]), simple(1, 97, [3u8]), simple(1, 301, [4u8])])
+    provide { std.sys.MemFs } {
+        let n = made(whole([picture([])], [move c]))?
+        assert n.movie.tracks[0].timescale == 10000
+        assert show(n, 0) == "0/0/1* 400/400/1* 970/970/1* 3010/3010/1* 0+5050 "
+    }
+}
+
+test "decode times are made from the times of display" {
+    // I P B B, shown as I B B P.
+    let parts: Vec<Vec<u8>> = [simple(1, 0, [1u8])]
+    for t in [120i64, 40, 80, 240, 160, 200] { parts.push(block(0xA3, 1, t, 0, [9u8])) }
+    let c = cluster(0, parts)
+    provide { std.sys.MemFs } {
+        assert listing(whole([picture([num(0x23E383, 40_000_000)])], [move c]), 0)?
+            == "-1000/0/1* 0/3000/1 1000/1000/1 2000/2000/1 3000/6000/1 4000/4000/1 5000/5000/1 1000+7000 "
+    }
+}
+
+test "pictures at the same time are moved apart by a tick" {
+    let parts: Vec<Vec<u8>> = []
+    for t in [0i64, 50, 50, 50, 170] { parts.push(simple(1, t, [9u8])) }
+    provide { std.sys.MemFs } {
+        assert listing(whole([picture([])], [cluster(0, parts)]), 0)?
+            == "0/0/1* 500/500/1* 501/501/1* 502/502/1* 1700/1700/1* 0+2898 "
+    }
+}
+
+test "all kinds of laces give their packets" {
+    let tracks: Vec<Vec<u8>> = [aac([])]
+    let xiph = block(0xA3, 2, 0, 0x82, [2u8, 1, 3, 7, 8, 8, 8, 9, 9])
+    let equal = block(0xA3, 2, 64, 0x84, [2u8, 1, 1, 2, 2, 3, 3])
+    // Sizes 2, 2 + 1 and the rest.
+    let ebml = block(0xA3, 2, 128, 0x86, [2u8, 0x82, 0xC0, 1, 1, 2, 2, 2, 3])
+    provide { std.sys.MemFs } {
+        assert listing(whole(tracks, [cluster(0, [move xiph, move equal, move ebml])]), 0)?
+            == "0/0/1* 1024/1024/3* 2048/2048/2* 3072/3072/2* 4096/4096/2* 5120/5120/2* 6144/6144/2* 7168/7168/3* 8192/8192/1* 0+9216 "
+    }
+}
+
+test "laces longer than their block are damage" {
+    for data in [[255u8, 255, 255, 255], [2, 200, 1, 1], [1, 5, 1, 1]] {
+        for flags in [0x82u8, 0x86] {
+            let c = cluster(0, [block(0xA3, 2, 0, flags, data), simple(2, 21, [1u8, 2])])
+            provide { std.sys.MemFs } {
+                let n = made(whole([aac([])], [move c]))?
+                assert n.takes[0].packets.len() == 1
+                assert n.notes.len() == 1
+            }
+        }
+    }
+}
+
+test "block groups say what is a keyframe and how long the last picture is" {
+    let c = cluster(0, [
+        el(0xA0, block(0xA1, 1, 0, 0, [1u8, 1])),
+        el(0xA0, glue([block(0xA1, 1, 33, 0, [2u8]), num(0xFB, 33)])),
+        el(0xA0, glue([block(0xA1, 1, 90, 0, [3u8]), num(0xFB, 1), num(0x9B, 77)])),
+    ])
+    provide { std.sys.MemFs } {
+        assert listing(whole([picture([])], [move c]), 0)? == "0/0/2* 330/330/1 900/900/1 0+1670 "
+    }
+}
+
+test "a live recording has no sizes" {
+    let a = open(CLUSTER, glue([num(0xE7, 0), simple(1, 0, [1u8])]))
+    let b = open(CLUSTER, glue([num(0xE7, 40), simple(1, 0, [2u8]), simple(1, 40, [3u8])]))
+    let data = glue([start(), open(SEGMENT, glue([info(), el(TRACKS, picture([])), move a, move b]))])
+    provide { std.sys.MemFs } { assert listing(data, 0)? == "0/0/1* 1000/1000/1* 2000/2000/1* 0+3000 " }
+}
+
+test "the list of tracks can stand behind the clusters" {
+    let data = glue([start(), el(SEGMENT, glue([info(), cluster(0, [simple(1, 0, [1u8])]), el(TRACKS, picture([]))]))])
+    provide { std.sys.MemFs } { assert listing(data, 0)? == "0/0/1* 0+400 " }
+}
+
+test "bytes taken off the front come back" {
+    let packed = el(0x6D80, el(0x6240, el(0x5034, glue([num(0x4254, 3), el(0x4255, [7u8, 8])]))))
+    let c = cluster(0, [simple(1, 0, [1u8, 2, 3]), simple(1, 40, [4u8])])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.mkv", whole([picture([move packed])], [move c]))?
+        std.sys.Fs.write("empty.mkv", whole([picture([el(0x6D80, el(0x6240, []))])], [cluster(0, [simple(1, 0, [1u8, 2, 3])])]))?
+        provide { std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+            assert tool.run(["mp4", "in.mkv", "-o", "out.mp4"]) == 0
+            assert tool.run(["mp4", "empty.mkv", "-o", "empty.mp4"]) == 0
+        }
+        let d = std.sys.Fs.read("out.mp4")?
+        assert d[d.len() - 8..] == [7u8, 8, 1, 2, 3, 7, 8, 4]
+        let e = std.sys.Fs.read("empty.mp4")?
+        assert e[e.len() - 3..] == [1u8, 2, 3]
+    }
+}
+
+test "other compression and encryption are refused" {
+    let zlib = el(0x6D80, el(0x6240, el(0x5034, num(0x4254, 0))))
+    let secret = el(0x6D80, el(0x6240, num(0x5033, 1)))
+    let c = cluster(0, [simple(1, 0, [1u8])])
+    provide { std.sys.MemFs } {
+        assert refusal(whole([picture([move zlib])], [c.clone()])).ends_with("its packets are compressed with zlib")
+        assert refusal(whole([picture([move secret])], [c.clone()])).ends_with("it is encrypted")
+    }
+}
+
+test "sound follows its samples, not the rounded times" {
+    let parts: Vec<Vec<u8>> = []
+    for i in 0..50u64 { parts.push(simple(2, ((i * 1024 + 24) / 48).to_i64(), [1u8])) }
+    provide { std.sys.MemFs } {
+        let n = made(whole([aac([])], [cluster(0, parts)]))?
+        for i in 0..50u64 { assert n.takes[0].packets[i].dts == (i * 1024).to_i64() }
+        assert n.takes[0].edits.len() == 1 && n.takes[0].edits[0].length == 51200
+    }
+}
+
+test "a gap in the sound stays a gap" {
+    let c = cluster(0, [simple(2, 0, [1u8]), simple(2, 21, [1u8]), simple(2, 500, [1u8]), simple(2, 521, [1u8])])
+    provide { std.sys.MemFs } {
+        assert listing(whole([aac([])], [move c]), 0)? == "0/0/1* 1024/1024/1* 24000/24000/1* 25024/25024/1* 0+26048 "
+    }
+}
+
+test "codec delay and discard padding become an edit" {
+    // Opus packets of 20 ms: 312 samples at the front and 10 ms at the end are not heard.
+    let head = opus_head()
+    let last = el(0xA0, glue([block(0xA1, 2, 40, 0, [0x78u8, 1]), num(0x75A2, 10_000_000)]))
+    let c = cluster(0, [simple(2, 0, [0x78u8]), simple(2, 20, [0x78u8, 1, 1]), move last])
+    provide { std.sys.MemFs } {
+        let n = made(whole([sound("A_OPUS", head, [num(0x56AA, 6_500_000)])], [move c]))?
+        assert show(n, 0) == "-312/-312/1* 648/648/3* 1608/1608/2* 312+2088 "
+    }
+}
+
+test "tracks that start later get a pause" {
+    let c = cluster(5000, [simple(1, 0, [1u8]), simple(1, 40, [1u8]), simple(2, 500, [1u8])])
+    provide { std.sys.MemFs } {
+        let n = made(whole([picture([num(0x23E383, 40_000_000)]), aac([])], [move c]))?
+        assert n.takes[0].edits.len() == 1
+        assert n.takes[1].edits.len() == 2
+        assert n.takes[1].edits[0].start == -1 && n.takes[1].edits[0].length * 2 == n.timescale
+    }
+}
+
+test "other tracks are named, a main track must fit" {
+    let text = el(0xAE, glue([num(0xD7, 3), num(0x83, 17), words(0x86, "S_DVBSUB"), words(0x536E, "Words")]))
+    let vorbis = sound("A_VORBIS", [], [num(0x88, 0), num(0xD7, 4)])
+    let c = cluster(0, [simple(1, 0, [1u8]), simple(3, 0, [1u8]), simple(2, 0, [1u8])])
+    provide { std.sys.MemFs } {
+        let n = made(whole([picture([]), move text], [c.clone()]))?
+        assert n.takes.len() == 1
+        assert n.notes == ["track 1 (subtitles, S_DVBSUB, \"Words\") is not in the new file"]
+        assert refusal(whole([picture([]), vorbis.clone()], [c.clone()])) == "track 1 (sound, A_VORBIS) cannot be stored in an MP4 file: its codec is not one that can be stored; --sound aac encodes it anew"
+        let both = made(whole([picture([]), move vorbis, aac([])], [c.clone()]))?
+        assert both.takes.len() == 2
+    }
+}
+
+test "sound that was made anew takes the place of a track" {
+    let vorbis = sound("A_VORBIS", [], [])
+    let c = cluster(0, [simple(1, 0, [1u8]), simple(2, 0, [1u8]), simple(1, 40, [1u8])])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.mkv", whole([picture([num(0x23E383, 40_000_000)]), move vorbis], [move c]))?
+        let fd = std.sys.Fs.open("in.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = File.read(fd, .Storable)?
+        // 1500 samples from 10 ms on, in three packets.
+        let n = convert_with(mut f, .Some(Anew { track: 1, sizes: [5, 7, 9], setup: [0x11, 0x90], rate: 48000, channels: 2, start: 480, samples: 1500 }))?
+        assert n.takes.len() == 2 && n.notes.len() == 1
+        let t = n.takes[1]
+        assert t.origins.len() == 1 && t.origins[0].input == 1 && t.origins[0].until == 3 && t.front.len == 0
+        assert [p.pos for p in t.packets] == [0, 5, 12] && [p.dts for p in t.packets] == [-544, 480, 1504]
+        // A pause of 10 ms, then the sound without the first packet.
+        assert t.edits.len() == 2 && t.edits[0].start == -1 && t.edits[0].length * 100 == n.timescale
+        assert t.edits[1].start == 1024 && t.edits[1].length * 48000 == 1500 * n.timescale
+        assert n.takes[0].origins.is_empty()
+    }
+}
+
+test "damage between clusters is passed over" {
+    let a = cluster(0, [simple(1, 0, [1u8])])
+    let b = cluster(40, [simple(1, 0, [2u8])])
+    provide { std.sys.MemFs } {
+        let n = made(whole([picture([])], [move a, [0u8, 0, 0, 7, 7, 7], move b]))?
+        assert show(n, 0) == "0/0/1* 1000/1000/1* 0+2000 "
+        assert n.notes == ["warning: 6 bytes in 1 places of the file are damaged and were passed over"]
+    }
+}
+
+test "a file that is cut off or changed anywhere is read or refused, without a trap" {
+    let c = cluster(0, [simple(1, 0, [1u8, 2]), block(0xA3, 2, 0, 0x86, [2u8, 0x82, 0xC0, 1, 1, 2, 2, 2, 3])])
+    let d = cluster(40, [el(0xA0, glue([block(0xA1, 1, 0, 0, [1u8]), num(0xFB, 1), num(0x9B, 40)])), simple(2, 60, [1u8])])
+    let data = whole([picture([]), aac([])], [move c, move d])
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+        for n in 0..data.len() {
+            let _ = refusal(data[0..n].to_vec())
+            for x in [0u8, 0x7F, 0x80, 0xFF] {
+                let other = data.clone()
+                std.bytes.set_byte(mut other, n, x)
+                std.sys.Fs.write("x.mkv", other)?
+                assert tool.run(["probe", "x.mkv", "--packets"]) < 2
+                assert tool.run(["mp4", "x.mkv", "-o", "x.mp4"]) < 2
+            }
+        }
+    }
+}
+
+test "packet headers say how many samples there are" {
+    assert opus_samples(0x78, 0) == 960
+    assert opus_samples(0x7B, 2) == 1920
+    assert opus_samples(0x18, 0) == 2880
+    assert opus_samples(0x1B, 3) == 0
+    assert mp3_samples([0xFFu8, 0xFB, 0x90, 0x64]) == 1152
+    assert mp3_samples([0xFFu8, 0xF3, 0x90, 0x64]) == 576
+    assert mp3_samples([0xFFu8, 0xFD, 0x90, 0x64]) == 0
+    // 4096 samples, then 16 bits that are one less than the number.
+    assert flac_samples([0xFFu8, 0xF8, 0xC9, 0x18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) == 4096
+    assert flac_samples([0xFFu8, 0xF8, 0x79, 0x18, 0xC2, 0x80, 0x01, 0x2B, 0, 0, 0, 0, 0, 0, 0, 0]) == 300
+}
+
+test "speakers beyond the usual ones of E-AC-3 keep their places" {
+    // A frame that depends on another one, with a map for the pairs Lrs/Rrs and Lvh/Rvh.
+    let bits_of = "${"0000101101110111"}${"01"}${"000"}${"00000001111"}${"00"}${"11"}${"010"}${"0"}${"10000"}${"11111"}${"0"}${"1"}${"0000001000010000"}"
+    let d = [0u8; 32]
+    let i: u64 = 0
+    for c in std.bytes.of_str(bits_of) {
+        if c == '1' { d[i / 8] |= 128 >> (i % 8).to_u8() }
+        i += 1
+    }
+    let .Some(f) = eac3_frame(d) else { assert false; return }
+    assert f.kind == 1 && f.size == 32 && f.rate == 48000 && f.blocks == 6
+    let x = eac3_info(d, f)
+    assert x.version == 16 && x.places == 0b100_0010
+    // An AC-3 frame of 576 kb/s in front of such a frame.
+    let .Some(g) = eac3_frame([0x0Bu8, 0x77, 0xFD, 0x0D, 0x22, 0x30]) else { assert false; return }
+    assert g.old && g.size == 2304 && g.blocks == 6
+    let .Some(h) = eac3_frame([0x0Bu8, 0x77, 0, 0, 0x41, 0x40]) else { assert false; return }
+    assert h.size == 140 && h.rate == 44100
+}
+
+test "languages get the code that MP4 uses" {
+    assert language("ger") == "deu"
+    assert language("eng") == "eng"
+    assert language("fr-CA") == "fra"
+    assert language("xx") == "und"
+    assert language("") == "und"
+    assert packed_language("und") == 0x55C4
+}
+
+test "turned and mirrored pictures stay in the corner" {
+    let b = std.bytes.Bytes.new()
+    put_matrix(mut b, turns(90.0), [false; 2], 100, 50)
+    assert b.view_of()[24..32] == [0u8, 0, 0, 0, 0, 0, 0, 100]
+    b.clear()
+    put_matrix(mut b, turns(0.0), [true, false], 100, 50)
+    assert b.view_of()[0..4] == [255u8, 255, 0, 0]
+    assert b.view_of()[24..32] == [0u8, 0, 0, 100, 0, 0, 0, 0]
+}
+
+test "wrong use gives status 2, and the input is never written over" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks, mp4.Blocks.No } {
+        std.sys.Fs.write("a.mkv", whole([picture([])], [cluster(0, [simple(1, 0, [1u8])])]))?
+        assert tool.run([]) == 2
+        assert tool.run(["mp4", "a.mkv"]) == 2
+        assert tool.run(["probe", "a.mkv", "-o", "b"]) == 2
+        assert tool.run(["mp4", "a.mkv", "-o", "a.mkv"]) == 1
+        assert tool.run(["mp4", "missing.mkv", "-o", "b.mp4"]) == 1
+    }
+}
+
+/// A track with text and the number 3.
+fn text_track(codec: str, more: Vec<Vec<u8>>) -> Vec<u8> { el(0xAE, glue([num(0xD7, 3), num(0x83, 17), words(0x86, codec), glue(more)])) }
+
+/// A title with a length and what stands beside it.
+fn title(time: i64, length: u64, text: str, more: str) -> Vec<u8> {
+    let beside = if more == "" { [] } else { el(0x75A1, el(0xA6, glue([num(0xEE, 1), words(0xA5, more)]))) }
+    el(0xA0, glue([block(0xA1, 3, time, 0, std.bytes.of_str(text)), num(0x9B, length), move beside]))
+}
+
+test "text subtitles go into the new file" {
+    let c = cluster(5000, [simple(1, 0, [1u8]), simple(1, 40, [2u8]), title(20, 30, "<i>a</i>", ""), title(40, 100, "b", "")])
+    provide { std.sys.MemFs } {
+        let n = made(whole([picture([num(0x23E383, 40_000_000)]), text_track("S_TEXT/UTF8", [words(0x22B59D, "pt-BR"), words(0x536E, "Words"), num(0x88, 0), num(0x55AA, 1)])], [move c]))?
+        assert n.takes.len() == 2 && n.takes[1].origins[0].input == 1
+        let t = n.movie.tracks[1]
+        assert t.handler == mp4.tag("sbtl") && t.tag == "pt-BR" && mp4.language(t.language) == "por" && t.timescale == 1000
+        // Not shown without being asked for; in the group of subtitles.
+        assert mp4.get32(n.movie.head.view_of(), t.track_header, 0)? == 2 && mp4.get16(n.movie.head.view_of(), t.track_header, 34)? == 2
+        // The film begins at 5000, so the first title begins at 20.
+        assert [p.duration for p in n.takes[1].packets] == [20u64, 20, 10, 90]
+        assert n.held.view_of()[0..6] == [0u8, 0, 0, 1, 97, 0][..]
+        assert n.notes == ["track 1 (subtitles, S_TEXT/UTF8, \"Words\"): 2 titles overlap in time; tx3g shows them below each other in one text"]
+    }
+}
+
+test "titles as files have them" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        let web = whole([picture([]), text_track("S_TEXT/WEBVTT", [words(0x63A2, "WEBVTT\n\nSTYLE\nx")])], [cluster(1000, [simple(1, 0, [1u8]), title(500, 700, "a <00:00:00.200>b", "line:0\nid\nNOTE x")])])
+        assert file_of(web)? == "WEBVTT\n\nSTYLE\nx\n\nNOTE x\n\nid\n00:00:00.500 --> 00:00:01.200 line:0\na <00:00:00.700>b\n"
+        // Lines of ASS come back in the order of their first number. Comments stay in the header.
+        let head = "[Script Info]\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nComment: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,c\n"
+        let ass = whole([picture([]), text_track("S_TEXT/ASS", [words(0x63A2, head)])], [cluster(0, [simple(1, 0, [1u8]), title(500, 700, "1,0,Default,,0,0,0,,later, x", ""), title(900, 100, "0,0,Default,,0,0,0,,first", "")])])
+        assert file_of(ass)?.ends_with("Comment: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,c\nDialogue: 0,0:00:00.90,0:00:01.00,Default,,0,0,0,,first\nDialogue: 0,0:00:00.50,0:00:01.20,Default,,0,0,0,,later, x\n")
+        // Without a length a title is shown until the next one.
+        let short = whole([text_track("S_TEXT/UTF8", [])], [cluster(0, [block(0xA3, 3, 0, 0, b"a"), block(0xA3, 3, 900, 0, b"b")])])
+        assert file_of(short)? == "1\n00:00:00,000 --> 00:00:00,900\na\n\n2\n00:00:00,900 --> 00:00:05,900\nb\n\n"
+    }
+}
+
+/// The only track with text as a file.
+fn file_of(data: Vec<u8>) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    std.sys.Fs.write("t.mkv", data)?
+    let fd = std.sys.Fs.open("t.mkv", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = File.read_titles(fd, .None)?
+    let first: i64 = 0
+    for t in f.tracks { if t.first is .Some(x) { first = x } }
+    subs.write(f.script(f.tracks.len() - 1, first * 1_000_000)?).to_str() ?? ""
+}
+
+test "reading in stretches gives the same titles" {
+    let clusters: Vec<Vec<u8>> = []
+    for i in 0..40u64 { clusters.push(cluster(i * 1000, [simple(1, 0, Vec.filled<u8>(300, i.to_u8())), title(10, 20, "title $i", "")])) }
+    // Damage in the middle, and a part that looks like a cluster in a picture.
+    clusters.insert(20, [9u8, 9, 9, 9, 9]) ?? ()
+    clusters.push(cluster(50_000, [simple(1, 0, glue([Vec.filled<u8>(200, 1), cluster(3, [])]))]))
+    let data = whole([picture([]), text_track("S_TEXT/UTF8", [])], clusters)
+    // Another cluster behind the end of the segment must not be a place to start.
+    data.push_bytes(cluster(99_000, [title(0, 1, "outside", "")]))
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.write("t.mkv", data)?
+        let fd = std.sys.Fs.open("t.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let one = File.read_titles_by(fd, .None, std.u64.MAX)?
+        assert one.tracks[1].titles.len() == 40 && one.damaged == 5 && one.tracks[0].first == .Some(0)
+        for least in [1u64, 50, 333, 1000, 5000] {
+            let f = File.read_titles_by(fd, .None, least)?
+            assert f.damaged == 5 && f.places == 1 && f.tracks[1].titles.len() == 40
+            for i in 0..40u64 { assert f.tracks[1].titles[i].time == one.tracks[1].titles[i].time && f.tracks[1].titles[i].text == one.tracks[1].titles[i].text }
+        }
+        assert File.read_titles(fd, .Some(0))?.tracks[1].titles.is_empty()
+    }
+}
+
+test "titles come behind sound that was made anew" {
+    let c = cluster(0, [simple(1, 0, [1u8]), simple(2, 0, [1u8]), simple(1, 40, [1u8]), title(10, 20, "a", "")])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in.mkv", whole([picture([num(0x23E383, 40_000_000)]), sound("A_VORBIS", [], []), text_track("S_TEXT/UTF8", [])], [move c]))?
+        let fd = std.sys.Fs.open("in.mkv", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = File.read(fd, .Convertible)?
+        let n = convert_with(mut f, .Some(Anew { track: 1, sizes: [5, 7, 9], setup: [0x11, 0x90], rate: 48000, channels: 2, start: 0, samples: 1500 }))?
+        assert n.takes.len() == 3 && n.takes[1].origins[0].input == 1 && n.takes[2].origins[0].input == 2 && !n.held.is_empty()
+    }
+}
+
+test "WebM clusters share a buffer and preserve timestamps, flags and final Opus padding" {
+    let c = Cluster {}
+    c.pack(0)
+    c.add(1, 0, true, b"first", 0)
+    c.add(2, 0, true, b"\xF8\xFF\xFE", 0)
+    c.add(1, 33, false, b"second", 0)
+    c.seal()?
+    let next_at = c.out.len()
+    c.pack(50)
+    c.add(2, 51, true, b"\xF8\xFF\xFE", 13_500_000, 7)
+    c.seal()?
+    let first = element_at(c.out, 0) ?? Element { id: 0, at: 0, size: 0, unknown: true }
+    let second = element_at(c.out, next_at) ?? first
+    assert first.id == CLUSTER && first.end() == next_at
+    assert second.id == CLUSTER && second.end() == c.out.len()
+    let audio = sound("A_OPUS", opus_head(), [num(0x56AA, 6_500_000)])
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("t.webm", whole([picture([]), move audio], [c.out.into_vec()]))?
+        let fd = std.sys.Fs.open("t.webm", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = File.read(fd, .Webm)?
+        assert f.damaged == 0 && f.tracks.len() == 2
+        assert f.tracks[0].packets[0].key && !f.tracks[0].packets[1].key
+        assert f.tracks[0].packets[1].begin() == 33 && f.tracks[1].packets[1].begin() == 51
+        assert f.tracks[1].last_length == 7 && f.tracks[1].drop_end == 13_500_000 && f.tracks[1].delay == 6_500_000
+    }
+}
+
+test "a Matroska block can carry a short duration without discarding samples" {
+    let c = Cluster {}
+    c.pack(0)
+    c.add(2, 0, true, b"audio", 0, 11)
+    c.seal()?
+    let d = c.out.view_of()
+    let absent = Element { id: 0, at: 0, size: 0, unknown: true }
+    let cluster = element_at(d, 0) ?? absent
+    let time = element_at(d, cluster.at) ?? absent
+    let group = element_at(d, time.end()) ?? absent
+    let block = element_at(d, group.at) ?? absent
+    let duration = element_at(d, block.end()) ?? absent
+    assert group.id == 0xA0 && block.id == 0xA1 && duration.id == 0x9B
+    assert duration.end() == group.end() && d[duration.at] == 11
+}
+
+test "the WebM copier refuses hidden, laced and augmented blocks and non-final padding" {
+    for extra in [
+        block(0xA3, 2, 0, 0x88, b"hidden"),
+        block(0xA3, 2, 0, 0x84, [1u8, 1, 2, 3, 4]),
+        el(0xA0, glue([block(0xA1, 2, 0, 0, b"data"), num(0x75A2, 10), el(0x75A1, [1u8])])),
+        el(0xA0, glue([block(0xA1, 2, 0, 0, b"data"), num(0x75A2, 10)])),
+    ] {
+        provide { std.sys.MemFs } {
+            let c = cluster(0, [extra.clone(), simple(2, 20, b"more")])
+            std.sys.Fs.write("t.webm", whole([sound("A_OPUS", opus_head(), [])], [move c]))?
+            let fd = std.sys.Fs.open("t.webm", .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let f = File.read(fd, .Webm)?
+            assert f.damaged > 0
+        }
+    }
+}

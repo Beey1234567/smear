@@ -1,0 +1,169 @@
+# Sound: command lines on the files of `media.py small`.
+-y -i a.mp3 o.wav
+-y -i vbr.mp3 o.wav
+-y -i mono.mp3 o.wav
+-y -i low.mp3 o.wav
+-y -i cover.mp3 o.wav
+-y -i hurt.mp3 o.wav
+-y -i a.m4a o.wav
+-y -i noise.m4a o.wav
+-y -i mono.m4a o.wav
+-y -i cover.m4a o.wav
+-y -i a.mp4 o.wav
+-y -i a.mp4 -vn o.wav
+-y -i cut.mp4 o.wav
+-y -i late.mp4 o.wav
+-y -i two.mp4 o.wav
+-y -i two.mp4 -map 0:a:1 o.wav
+-y -i chap.mp4 o.wav
+-y -i a.flac o.wav
+-y -i s24.flac o.wav
+-y -i s24.flac -c:a pcm_s24le o.wav
+-y -i a.opus o.wav
+-y -i a.ogg o.wav
+-y -i a.aac o.wav
+-y -i a.ac3 o.wav
+-y -i a.mkv o.wav
+-y -i s16.wav o.wav
+-y -i s24.wav o.wav
+-y -i f32.wav o.wav
+-y -i u8.wav o.wav
+-y -i six.wav o.wav
+-y -i low.wav -ar 48000 o.wav
+-y -i s16.wav -ar 16000 -ac 1 o.wav
+-y -i s16.wav -ar 48000 o.wav
+-y -i s16.wav -ar 8000 o.wav
+-y -i s16.wav -ac 1 o.wav
+-y -i mono.wav -ac 2 o.wav
+-y -i mono.mp3 -ac 2 o.wav
+-y -i a.mp3 -ac 1 o.wav
+-y -i a.mp3 -ar 16000 -ac 1 -c:a pcm_s16le o.wav
+-y -i a.mp4 -vn -acodec pcm_s16le -ar 44100 -ac 2 o.wav
+-y -i a.mp4 -vn -ar 16000 -ac 1 o.wav
+-y -i six.wav -ac 2 o.wav
+-y -i s16.wav -sample_fmt s16 o.wav
+-y -i s16.wav -c:a pcm_s24le o.wav
+-y -i s16.wav -c:a pcm_f32le o.wav
+-y -i a.mp3 -c:a pcm_f32le o.wav
+-y -i a.mp3 -c:a pcm_s24le o.wav
+-y -i s24.wav -c:a pcm_s16le o.wav
+-y -i s24.wav -c:a copy o.wav
+-y -i s16.wav o.flac
+-y -i s24.wav o.flac
+-y -i f32.wav o.flac
+-y -i mono.wav o.flac
+-y -i six.wav o.flac
+-y -i a.mp3 o.flac
+-y -i vbr.mp3 o.flac
+-y -i a.m4a o.flac
+-y -i a.flac o.flac
+-y -i a.opus o.flac
+-y -i a.mp4 o.flac
+-y -i a.mp4 -vn o.flac
+-y -i s16.wav -compression_level 8 o.flac
+-y -i s16.wav -compression_level 12 o.flac
+-y -i s16.wav -compression_level 0 o.flac
+-y -i s16.wav -ar 48000 o.flac
+-y -i s16.wav o.m4a
+-y -i s16.wav -c:a aac -b:a 128k o.m4a
+-y -i s16.wav -c:a aac -b:a 192k o.m4a
+-y -i s16.wav -c:a aac -b:a 96k o.m4a
+-y -i mono.wav -b:a 64k o.m4a
+-y -i mono.wav o.m4a
+-y -i a.mp3 -c:a aac -b:a 128k o.m4a
+-y -i a.flac -b:a 192k o.m4a
+-y -i a.mp4 -vn -b:a 128k o.m4a
+-y -i s16.wav -c:a aac -b:a 128k o.mp4
+-y -i low.wav o.m4a
+-y -i six.wav o.m4a
+-y -i s16.wav o.mp3
+-y -i s16.wav -b:a 192k o.mp3
+-y -i s16.wav -q:a 2 o.mp3
+-y -i a.mp4 o.mp3
+-y -i s16.wav o.opus
+-y -i s16.wav -c:a libopus -b:a 96k o.opus
+-y -i s16.wav o.ogg
+-y -ss 1 -i s16.wav -t 2 o.wav
+-y -ss 1.5 -i a.mp3 -t 2 o.wav
+-y -ss 1.5 -i a.m4a -to 3 o.wav
+-y -ss 1.234 -i a.flac o.wav
+-y -ss 1 -i a.opus -t 1 o.wav
+-y -ss 1 -i a.mp4 -t 2 o.wav
+-y -i s16.wav -ss 1 -t 2 o.wav
+-y -i a.mp3 -ss 1.111 -to 2.222 o.wav
+-y -i a.m4a -ss 1 o.wav
+-y -i a.flac -ss 1 -t 2 o.flac
+-y -t 2 -i a.mp3 o.wav
+-y -ss 50 -i s16.wav o.wav
+-y -i s16.wav -af volume=0.5 o.wav
+-y -i s16.wav -af volume=2 o.wav
+-y -i s16.wav -af volume=-6dB o.wav
+-y -i s16.wav -filter:a volume=1.5 o.wav
+-y -i a.mp3 -af volume=10dB o.wav
+-y -i s16.wav -af volume=0.5,afade=in:d=1 o.wav
+-y -i s16.wav -af loudnorm o.wav
+-y -i s16.wav -af atempo=1.5 o.wav
+-y -i a.mp3 -f s16le -ac 1 -ar 16000 o.raw
+-nostdin -threads 0 -i a.mp3 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 -
+-nostdin -i s16.wav -f s16le -
+-i a.flac -f s16le pipe:1
+-i a.mp3 -f f32le -ac 1 -ar 16000 -
+-i a.mp3 -f wav -
+-i a.mp3 -f mp3 -
+-y -i - o.wav |< a.mp3
+-y -i - o.wav |< a.flac
+-y -i pipe:0 o.wav |< s16.wav
+-y -i - -ar 16000 -ac 1 o.wav |< a.mp3
+-y -i - o.wav |< a.mp4
+-y -i - o.mp3 |< s16.wav
+-y -i - o.wav < a.mp3
+-y -i - o.wav |< a.ogg
+-y -i - -af loudnorm o.wav |< a.mp3
+-i - -f s16le - |< a.mp3
+-hide_banner -i a.mp3 -af volumedetect -f null -
+-hide_banner -i s16.wav -af volumedetect -f null /dev/null
+-i a.mp4 -vn -af volumedetect -f null -
+-i a.mp4 -vn -sn -dn -af volumedetect -f null -
+-i s16.wav -af ebur128 -f null -
+-i s16.wav -f null -
+-y -i s16.wav -ac 1 -b:a 64k o.m4a
+-y -i s16.wav -ac 1 -c:a pcm_f32le o.wav
+-y -i s24.wav -ac 1 -c:a pcm_s24le o.wav
+-y -i s24.wav -ac 1 o.flac
+-y -i mono.wav -ac 2 -b:a 128k o.m4a
+-y -i mono.wav -ac 2 -c:a pcm_f32le o.wav
+-y -i s16.wav -ar 48000 -b:a 128k o.m4a
+-y -i a.mp3 -ab 128k o.wav
+-y -i s16.wav -b 128k o.flac
+-y -i s16.wav -ab 1 o.flac
+-y -i a.mp3 s24.wav
+-y -i a.ogg o.flac
+-y -i a.ogg -ar 16000 -ac 1 o.wav
+-y -i a.ogg -b:a 128k o.m4a
+-y -i a.ogg o.mp3
+-y -i a.ogg -af volume=0.5 o.wav
+-y -ss 1.5 -i a.ogg -t 2 o.wav
+-y -i a.ogg -ss 1.5 -t 2 o.wav
+-y -i one.ogg -c:a pcm_f32le o.wav
+-y -i one.ogg -af volumedetect -f null -
+-i a.ogg -f s16le -
+-y -i a.ac3 o.flac
+-y -i a.ac3 -ar 16000 -ac 1 o.wav
+-y -i a.ac3 -b:a 192k o.m4a
+-y -ss 1.5 -i a.ac3 -t 2 o.wav
+-y -i a.ac3 -ss 1.5 -t 2 o.wav
+-y -i one.ac3 o.wav
+-y -i six.ac3 o.wav
+-y -i six.ac3 -ac 2 o.wav
+-y -i a.eac3 o.wav
+-y -i a.dts o.wav
+-y -i a.dts o.flac
+-y -i a.dts -c:a pcm_s24le o.wav
+-y -i a.dts -ar 44100 -b:a 128k o.m4a
+-y -ss 1.5 -i a.dts -t 2 o.wav
+-y -i a.dts -t 2 o.wav
+-y -i six.dts o.wav
+-y -i six.dts -ac 2 o.wav
+-y -i - o.wav |< a.ogg
+-y -i - o.wav |< a.ac3
+-y -i - o.wav |< a.dts

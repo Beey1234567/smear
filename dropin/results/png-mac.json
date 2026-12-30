@@ -1,0 +1,175 @@
+{
+  "date": "2026-12-29",
+  "host": "MacBook Air M4, 16 GB, macOS 27.3.1 arm64",
+  "compiler": "Blood 0.0.25 release",
+  "ffmpeg": "9.0.2 Homebrew",
+  "before": "6e8299c",
+  "binary_sha256": {
+    "before": "d8dc9012ce3a691816d7d89f7d1fb6ee8416d749cc7ea2c2c993c5a4e15a5149",
+    "after": "132a07c3c264bd238b007568f973aab1575642898360fc27cfcee43fb77904c5"
+  },
+  "command": "-y -i INPUT [options] out%05d.png",
+  "source_format": "H.264 8-bit 4:2:0 at 30 fps. Local files, unscaled RGB24 PNG output, default thread counts.",
+  "sources": {
+    "short.mp4": {
+      "sha256": "7ffc43227cce5465d2680ac074d98a7c6b943bdc23ab78febd60aa5f56387fba",
+      "generation": "Five seconds starting at 20 s of film.mp4, encoded with libx264 medium CRF 20, as in dropin/tools/media.py."
+    },
+    "film.mp4": {
+      "sha256": "9b1665efa834bc715d6c4f5005ea685ac64b4e37260ed51bba9f80c8722154bc",
+      "generation": "60 s from a looped six-second 1280x720 testsrc2 clip, libx264 veryfast CRF 22, four threads, keyint 60, starting at 4 s. AAC audio from a 731 Hz tone."
+    },
+    "h264.mp4": {
+      "sha256": "b811f3d4c177f6adc50fb7a721def713f2aacef6c54ee6f5c463cc757285794f",
+      "generation": "Four seconds of 1920x1080 testsrc2, libx264 veryfast CRF 21, four threads, keyint 60."
+    },
+    "tiny.mp4": {
+      "sha256": "b9ae873e8cb2b8d0b9bccd91440341c496ad8e78ac949a15c8de85f58bf3933d",
+      "generation": "Five seconds of 64x48 generated video."
+    }
+  },
+  "method": "One excluded warmup per tool. All six permutations of ffmpeg, before, after in order, repeated for 12 rounds where indicated. Each list is chronological, in milliseconds. All runs checked for exit status, frame count and total file size. Warmups checked for native routing and hashed by decoding the complete PNG sequences to RGB24 with FFmpeg.",
+  "cases": {
+    "720p": {
+      "source": "short.mp4",
+      "options": [],
+      "rounds": 12,
+      "ffmpeg": {
+        "frames": 150,
+        "bytes": 25492070,
+        "rgb_sha256": "59619a7ee5d491ca887f0647ab52f46f3a4b7342e458f1a42bf0640ebd3b4326",
+        "wall_ms": [504.842, 484.089, 517.297, 468.754, 478.082, 471.926, 464.977, 514.183, 472.898, 471.292, 551.442, 490.19],
+        "cpu_ms": [3849.274, 3730.877, 3708.349, 3770.017, 3848.596, 3856.081, 3897.659, 3983.409, 3854.304, 3832.539, 3914.318, 3818.453]
+      },
+      "before": {
+        "frames": 150,
+        "bytes": 25720673,
+        "rgb_sha256": "16d0f10f07df7e9e456c356a6af433260f25cb198c7ddc2c0a8da84d5026c7c0",
+        "wall_ms": [772.741, 779.26, 778.893, 762.047, 731.435, 769.61, 749.381, 733.196, 805.626, 732.057, 797.95, 754.201],
+        "cpu_ms": [919.853, 960.446, 982.701, 937.708, 952.423, 976.185, 941.574, 918.144, 1045.032, 945.419, 911.504, 913.4]
+      },
+      "after": {
+        "frames": 150,
+        "bytes": 25616089,
+        "rgb_sha256": "59619a7ee5d491ca887f0647ab52f46f3a4b7342e458f1a42bf0640ebd3b4326",
+        "wall_ms": [107.694, 101.976, 99.508, 98.959, 101.025, 103.757, 102.407, 110.816, 100.451, 104.141, 100.742, 103.55],
+        "cpu_ms": [724.154, 730.583, 713.36, 741.202, 733.52, 764.092, 758.921, 771.727, 723.236, 756.531, 732.276, 737.648]
+      }
+    },
+    "1080p": {
+      "source": "h264.mp4",
+      "options": [],
+      "rounds": 6,
+      "ffmpeg": {
+        "frames": 120,
+        "bytes": 38106174,
+        "rgb_sha256": "3ccaa8dfbe6ed5891907494da7d91eb17b0308a2266fb4ae1520530c0fa73300",
+        "wall_ms": [703.428, 736.431, 755.167, 750.496, 752.448, 747.562],
+        "cpu_ms": [5983.281, 6121.555, 6061.026, 6186.839, 6282.347, 6199.143]
+      },
+      "before": {
+        "frames": 120,
+        "bytes": 38007333,
+        "rgb_sha256": "a21341f760b8ad2d28943897e4a1171cbec50511400243328d4b5bed32994bc6",
+        "wall_ms": [567.174, 590.292, 567.371, 604.43, 577.547, 596.567],
+        "cpu_ms": [1046.372, 1062.321, 1053.787, 1052.874, 1064.831, 1069.472]
+      },
+      "after": {
+        "frames": 120,
+        "bytes": 37938194,
+        "rgb_sha256": "3ccaa8dfbe6ed5891907494da7d91eb17b0308a2266fb4ae1520530c0fa73300",
+        "wall_ms": [146.382, 148.877, 160.063, 146.276, 158.651, 150.815],
+        "cpu_ms": [1188.856, 1209.397, 1233.689, 1185.031, 1216.102, 1197.966]
+      }
+    },
+    "one_per_second": {
+      "source": "film.mp4",
+      "options": ["-vf", "fps=1"],
+      "rounds": 6,
+      "ffmpeg": {
+        "frames": 60,
+        "bytes": 9772400,
+        "rgb_sha256": "c9ebd7b2cae5bed09de6f691b183f8260e99194fd51e002f87ed0f1613600c31",
+        "wall_ms": [563.857, 574.817, 578.706, 585.289, 588.131, 590.41],
+        "cpu_ms": [4674.091, 4766.807, 4831.753, 4812.507, 4847.651, 4893.562]
+      },
+      "before": {
+        "frames": 60,
+        "bytes": 9883690,
+        "rgb_sha256": "08c57b57f31350b993b23c7c1d8dc9d48ada9233b0725e58e4503e7c58d88418",
+        "wall_ms": [429.302, 435.376, 438.434, 454.061, 442.677, 435.691],
+        "cpu_ms": [3522.43, 3569.216, 3569.66, 3616.151, 3578.061, 3646.14]
+      },
+      "after": {
+        "frames": 60,
+        "bytes": 9850770,
+        "rgb_sha256": "c9ebd7b2cae5bed09de6f691b183f8260e99194fd51e002f87ed0f1613600c31",
+        "wall_ms": [398.484, 405.692, 408.499, 412.247, 415.146, 465.302],
+        "cpu_ms": [3544.205, 3549.253, 3592.513, 3602.317, 3605.675, 3751.535]
+      }
+    },
+    "first_frame": {
+      "source": "short.mp4",
+      "options": ["-frames:v", "1"],
+      "rounds": 12,
+      "ffmpeg": {
+        "frames": 1,
+        "bytes": 146997,
+        "rgb_sha256": "9ba4cd5b99d5d992d45efccb52dfdfba7fe79eb65b09f5d7413b7b3508f77122",
+        "wall_ms": [45.66, 46.311, 45.846, 45.803, 46.358, 45.732, 45.461, 46.33, 46.521, 46.031, 45.384, 45.499],
+        "cpu_ms": [72.803, 73.259, 73.415, 73.153, 75.509, 72.456, 75.419, 73.723, 73.341, 73.253, 74.658, 71.487]
+      },
+      "before": {
+        "frames": 1,
+        "bytes": 148357,
+        "rgb_sha256": "084e30fb1c9b6927473000afbefcc8a9a982384a288dfe162e8626ab883a70fc",
+        "wall_ms": [16.121, 15.868, 13.288, 12.667, 14.185, 14.935, 15.305, 13.287, 16.624, 15.143, 15.71, 15.724],
+        "cpu_ms": [29.018, 35.95, 35.935, 30.796, 31.803, 31.226, 36.706, 30.05, 29.066, 29.993, 33.415, 28.705]
+      },
+      "after": {
+        "frames": 1,
+        "bytes": 150134,
+        "rgb_sha256": "9ba4cd5b99d5d992d45efccb52dfdfba7fe79eb65b09f5d7413b7b3508f77122",
+        "wall_ms": [10.267, 9.949, 10.423, 10.373, 10.073, 10.438, 10.518, 11.92, 10.782, 10.031, 9.878, 10.79],
+        "cpu_ms": [29.674, 34.156, 35.772, 32.565, 29.779, 34.003, 32.0, 44.38, 33.091, 32.892, 30.248, 34.049]
+      }
+    },
+    "64x48": {
+      "source": "tiny.mp4",
+      "options": [],
+      "rounds": 6,
+      "ffmpeg": {
+        "frames": 150,
+        "bytes": 489494,
+        "rgb_sha256": "a8a6ec42525814792f69714f6b54a47bbfce9285076f50340d24a0d8ca6a4196",
+        "wall_ms": [35.535, 34.392, 45.435, 35.363, 33.474, 45.862],
+        "cpu_ms": [88.641, 91.853, 105.291, 88.095, 90.912, 106.058]
+      },
+      "before": {
+        "frames": 150,
+        "bytes": 420666,
+        "rgb_sha256": "fd7d7b17d72f691c8a025022e02ccd316b5f44b53dda2d561ca3d8a91383b332",
+        "wall_ms": [411.821, 424.464, 741.819, 727.341, 735.417, 766.189],
+        "cpu_ms": [146.922, 142.625, 247.616, 209.429, 218.912, 216.08]
+      },
+      "after": {
+        "frames": 150,
+        "bytes": 432353,
+        "rgb_sha256": "a8a6ec42525814792f69714f6b54a47bbfce9285076f50340d24a0d8ca6a4196",
+        "wall_ms": [27.331, 21.586, 21.295, 25.436, 21.345, 30.126],
+        "cpu_ms": [59.312, 45.396, 44.585, 53.733, 46.042, 67.509]
+      }
+    }
+  },
+  "separate_720p_run": {
+    "method": "dropin/tools/everyday.py time, alternating order. Peak memory is wait4 ru_maxrss in whole MiB on Darwin.",
+    "ffmpeg": {
+      "peak_mib": [132, 132, 131, 131, 131, 131],
+      "wall_ms": [457.721, 463.962, 448.771, 460.459, 516.044, 457.218]
+    },
+    "smear": {
+      "peak_mib": [108, 109, 108, 109, 108, 109],
+      "wall_ms": [96.379, 96.4, 96.518, 98.835, 97.704, 105.182]
+    }
+  }
+}

@@ -1,0 +1,16 @@
+# For jobs_time.py: subtitles, with a film of 60 s and one of an hour (long.mkv, long.mp4: see docs/dropin.md, "Method").
+way: -threads 1
+way: -probesize 32 -analyzeduration 0
+srt to vtt, 1500 titles | -i long.srt o.vtt
+srt to ass, 1500 titles | -i long.srt o.ass
+vtt to srt | -i words.vtt o.srt
+out of a small mp4 | -i s1.mp4 -map 0:s:0 o.srt
+out of a small mkv | -i s1.mkv -map 0:s:0 o.vtt
+out of a film of an hour, mp4 | -i hour.mp4 -map 0:s:0 o.srt
+out of a film of an hour, mkv | -i hour.mkv -map 0:s:0 o.srt
+into a small mp4 | -i h_8.mp4 -i words.srt -c copy -c:s mov_text o.mp4
+into a film of 60 s | -i film.mp4 -i long.srt -c copy -c:s mov_text o.mp4
+into a film of an hour | -i hour.mp4 -i long.srt -map 0:v -map 0:a -map 1 -c copy -c:s mov_text o.mp4
+mkv with subtitles to mp4 | -i s1.mkv -c copy -c:s mov_text o.mp4
+hour, mkv with subtitles to mp4 | -i hour.mkv -c copy -c:s mov_text o.mp4
+copy with subtitles, an hour | -i hour.mp4 -map 0 -c copy o.mp4

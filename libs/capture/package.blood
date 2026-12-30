@@ -1,0 +1,12 @@
+/// Recording the screen, a camera and sound while it happens: everything that needs no device, so that it can be tested anywhere.
+Package {
+    name: "capture"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "jpeg", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

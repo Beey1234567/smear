@@ -1,0 +1,406 @@
+/// What the bbsubs command does.
+namespace subs.cli
+
+const USAGE: str = """
+    bbsubs list FILM [--json]
+    bbsubs extract FILM [--track N] [--to FORMAT] -o OUT
+    bbsubs extract FILM --all [--to FORMAT] -o NAME
+    bbsubs convert IN [--charset C] [--track N] [--to FORMAT] -o OUT
+    bbsubs shift IN [--by T] [--stretch A/B] [--charset C] [--track N] [--to FORMAT] -o OUT
+    bbsubs add FILM.mp4 SUBS [options] [SUBS [options] ...] -o OUT.mp4
+    bbsubs add FILM.mp4 SUBS [options] [SUBS [options] ...] --in-place
+
+    FILM is MKV, WebM, MP4 or MOV. IN and SUBS are SRT, WebVTT, ASS or SSA files, or films with such tracks.
+    OUT may be - for standard output; its ending says the format, or --to srt, vtt or ass. Without either the format stays.
+
+      --track N       number of the track, as list shows it; not needed if there is only one with text
+      --all           every track; the files are NAME.N.LANGUAGE.srt and so on
+      --charset C     utf-8, utf-16le, utf-16be, windows-1252 or latin-1; without it this is found out and said
+      --by T          later by T, such as 2.5 or 0:01:30, or earlier with -2.5
+      --stretch A/B   times multiplied by A/B before that, such as 25/23.976 or 1.001
+    Options for add, each for the SUBS before it:
+      --language L    such as en, ger or pt-BR
+      --name TEXT     name of the track
+      --default       shown without being asked for
+      --forced        holds only what everybody must see, such as signs
+      --charset C, --track N
+      --as wvtt       WebVTT in MP4 instead of tx3g; keeps places and settings, but fewer players read it
+    """
+
+@derive(Copy)
+struct Usage {}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbsubs: $why")
+            1
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbsubs: $path: $kind")
+            1
+        }
+    }
+}
+
+/// A file with titles and what is said about it.
+struct Source { path: str, charset: Option<subs.Charset> = .None, track: Option<u64> = .None, wanted: subs.Wanted = subs.Wanted {} }
+
+/// A command line.
+struct Asked {
+    files: Vec<Source> = []
+    out: str = ""
+    to: Option<subs.Format> = .None
+    json: bool = false
+    all: bool = false
+    in_place: bool = false
+    by: i64 = 0
+    top: u64 = 1
+    under: u64 = 1
+}
+
+fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    if args.len() < 2 { fail Usage {} }
+    let what = args[0]
+    if what != "list" && what != "extract" && what != "convert" && what != "shift" && what != "add" { fail Usage {} }
+    let a = read_arguments(what, args)?
+    if a.files.is_empty() { fail Usage {} }
+    if what == "list" {
+        if a.files.len() != 1 { fail Usage {} }
+        return list(a.files[0].path, a.json)?
+    }
+    if what == "add" { return add(a)? }
+    if a.files.len() != 1 || a.out.is_empty() { fail Usage {} }
+    if what == "extract" { return extract(a)? }
+    let s = read_source(a.files[0])?
+    if what == "shift" { s.shift(a.top, a.under, a.by)? }
+    save(a, move s, a.out)?
+}
+
+fn read_arguments(what: str, args: Vec<str>) -> Asked fails { Usage, mp4.Bad } {
+    let a = Asked {}
+    let i: u64 = 1
+    while i < args.len() {
+        let f = args[i].clone()
+        i += 1
+        if !f.starts_with("-") {
+            a.files.push(Source { path: f })
+            continue
+        }
+        if what == "list" && f == "--json" {
+            a.json = true
+            continue
+        }
+        if what == "extract" && f == "--all" {
+            a.all = true
+            continue
+        }
+        let last = a.files.len()
+        if what == "add" && f == "--in-place" {
+            a.in_place = true
+            continue
+        }
+        if what == "add" && (f == "--default" || f == "--forced") {
+            if last < 2 { fail mp4.Bad { why: "$f belongs behind a file with subtitles" } }
+            if f == "--default" { a.files[last - 1].wanted.main = true } else { a.files[last - 1].wanted.forced = true }
+            continue
+        }
+        if i == args.len() { fail Usage {} }
+        let v = args[i].clone()
+        i += 1
+        if f == "-o" && what != "list" {
+            a.out = move v
+            continue
+        }
+        if f == "--to" && what != "add" && what != "list" {
+            a.to = .Some(format_named(v) ?? fail mp4.Bad { why: "--to is srt, vtt or ass, not '$v'" })
+            continue
+        }
+        if what == "shift" && f == "--by" {
+            a.by = signed_time(v)?
+            continue
+        }
+        if what == "shift" && f == "--stretch" {
+            let (top, under) = ratio(v)?
+            a.top = top
+            a.under = under
+            continue
+        }
+        if last == 0 || (what == "add" && last < 2) { fail mp4.Bad { why: "$f belongs behind the file that it is meant for, or is no option of $what" } }
+        if f == "--track" && what != "list" {
+            a.files[last - 1].track = .Some(std.num.parse_u64(v) catch { _ => fail mp4.Bad { why: "--track needs a number, not '$v'" } })
+        } else if f == "--charset" && what != "list" && what != "extract" {
+            a.files[last - 1].charset = .Some(subs.Charset.from_name(v)?)
+        } else if what == "add" && f == "--language" {
+            let (code, tag) = subs.film.languages(v)?
+            a.files[last - 1].wanted.language = code
+            a.files[last - 1].wanted.tag = tag
+        } else if what == "add" && f == "--name" {
+            if v.len() > 1000 { fail mp4.Bad { why: "the name of a track may have 1,000 bytes at most" } }
+            if v.contains("\0") { fail Usage {} }
+            a.files[last - 1].wanted.name = move v
+        } else if what == "add" && f == "--as" {
+            if v != "wvtt" && v != "tx3g" { fail mp4.Bad { why: "--as is tx3g or wvtt, not '$v'" } }
+            a.files[last - 1].wanted.web = v == "wvtt"
+        } else { fail Usage {} }
+    }
+    a
+}
+
+fn format_named(s: str) -> Option<subs.Format> { if s == "srt" { .Some(.Srt) } else if s == "vtt" || s == "webvtt" { .Some(.Vtt) } else if s == "ass" { .Some(.Ass) } else { .None } }
+
+/// The format that the ending of a name says.
+fn format_of(path: str) -> Option<subs.Format> {
+    let b: [u8] = path
+    if b.len() < 4 { return .None }
+    let end = std.bytes.Bytes.new()
+    for c in b[b.len() - 4..] { end.push_byte(subs.low(c)) }
+    let e = end.to_str() ?? ""
+    if e == ".srt" { .Some(.Srt) } else if e == ".vtt" { .Some(.Vtt) } else if e == ".ass" { .Some(.Ass) } else if e == ".ssa" { .Some(.Ssa) } else { .None }
+}
+
+fn signed_time(v: str) -> i64 fails { mp4.Bad } {
+    let below = v.starts_with("-")
+    let t = mp4.parse_time(if below || v.starts_with("+") { v[1..] } else { v })?
+    if t >= subs.MOST_TIME.to_u64() { fail mp4.Bad { why: "--by may be 100,000 hours at most" } }
+    if below { - t.to_i64() } else { t.to_i64() }
+}
+
+/// "25/23.976" or "1.001" as a fraction of whole numbers.
+fn ratio(v: str) -> (u64, u64) fails { mp4.Bad } {
+    let p = v.split("/")
+    if p.len() > 2 { fail mp4.Bad { why: "--stretch looks like 25/23.976 or 1.001, not '$v'" } }
+    let top = millionths(p[0])?
+    let under = if p.len() == 2 { millionths(p[1])? } else { 1_000_000 }
+    if under == 0 || top / under >= 100 || under / std.num.max(top, 1) >= 100 { fail mp4.Bad { why: "--stretch must be between 0.01 and 100" } }
+    (top, under)
+}
+
+fn millionths(v: str) -> u64 fails { mp4.Bad } {
+    let wrong = "--stretch looks like 25/23.976 or 1.001"
+    let b: [u8] = v
+    let at: u64 = 0
+    let whole = if subs.digits(b, mut at) is .Some(x) { x.0 } else { fail mp4.Bad { why: move wrong } }
+    let part: u64 = 0
+    if at < b.len() {
+        if b[at] != '.' { fail mp4.Bad { why: move wrong } }
+        at += 1
+        let unit: u64 = 100_000
+        while at < b.len() {
+            if !subs.is_digit(b[at]) { fail mp4.Bad { why: move wrong } }
+            part += (b[at] - '0').to_u64() * unit
+            unit /= 10
+            at += 1
+        }
+    }
+    whole * 1_000_000 + part
+}
+
+fn say(path: str, notes: Vec<str>) needs { std.sys.Stdio } { for x in notes { std.sys.Stdio.eprintln("$path: ${printable(x)}") } }
+
+/// Text from a file without signs that would steer a terminal.
+priv fn printable(s: str) -> str {
+    let out = ""
+    for c in s.chars() { out.push_char(std.text.Char(if c < 32 || (c >= 127 && c < 160) { 32 } else { c })) }
+    out
+}
+
+/// A language as part of a file name. A film can have any text there, also one that leads to another folder.
+priv fn in_name(language: str) -> str {
+    let b: [u8] = language
+    for c in b { if !((subs.low(c) >= 'a' && subs.low(c) <= 'z') || subs.is_digit(c) || c == '-') { return "und" } }
+    if b.len() == 0 || b.len() > 35 { "und" } else { language.clone() }
+}
+
+/// Reads titles from a file with text or from a film.
+fn read_source(x: Source) -> subs.Script needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    {
+        let fd = std.sys.Fs.open(x.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let first = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, 8, mut first)?
+        if subs.film.is_film(first) {
+            if x.charset is .Some(_) { fail mp4.Bad { why: "--charset is for files with text; ${x.path} is a film" } }
+            let f = subs.film.open(fd)?
+            let index = if x.track is .Some(i) { i } else { subs.film.choose(f)? }
+            let lost = subs.Losses.new()
+            let y = subs.film.read_text(fd, f, index, mut lost)?
+            say_start(x.path, y)
+            say("${x.path}, track $index", y.script.notes)
+            say("${x.path}, track $index", lost.lines())
+            let s = std.mem.take(mut y.script.cues)
+            return subs.Script { format: y.script.format, head: y.script.head.clone(), cues: move s, tail: y.script.tail.clone() }
+        }
+    }
+    if x.track is .Some(_) { fail mp4.Bad { why: "--track is for films; ${x.path} is not one" } }
+    let d = std.sys.Fs.read_regular_bounded(x.path, subs.MOST_TEXT)?
+    let t = subs.decode(d, x.charset) catch { mp4.Bad { why } => fail mp4.Bad { why: "${x.path}: $why" } }
+    std.sys.Stdio.eprintln("${x.path}: read as ${t.charset.name()} (${t.how})")
+    let s = subs.read(t.text) catch { mp4.Bad { why } => fail mp4.Bad { why: "${x.path}: $why" } }
+    say(x.path, s.notes)
+    s.notes = []
+    s
+}
+
+fn say_start(path: str, y: subs.film.Found) needs { std.sys.Stdio } {
+    if y.start > 0 { std.sys.Stdio.eprintln("$path: the film begins at ${y.start / subs.MS} ms on the clock of the file; the titles count from there") }
+}
+
+/// Writes titles to a file or to standard output, in the format that is asked for.
+fn save(a: Asked, move s: subs.Script, path: str) needs { std.sys.Fs, std.sys.Stdio } fails { mp4.Bad, std.sys.IoError } {
+    let to = a.to ?? (format_of(path) ?? s.format)
+    if to == .Ssa && s.format != .Ssa { fail mp4.Bad { why: "SSA is not written from other formats; take ASS, its newer form" } }
+    let out = subs.convert(move s, to)
+    say(if path == "-" { a.files[0].path } else { path }, out.notes)
+    let b = subs.write(out)
+    if path == "-" { return std.sys.Stdio.write_out(b)? }
+    for x in a.files { check_target(x.path, path)? }
+    write_new(path, b)?
+}
+
+/// Writes a small file, which gets its name when it is complete.
+fn write_new(path: str, b: [u8]) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let part = "$path.part"
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .Truncate)?
+        defer std.sys.Fs.close(move fd)?
+        mp4.write_whole(fd, 0, b)?
+    }
+    std.sys.Fs.rename(part, path)?
+}
+
+/// Refuses to write over a file that is read, also through the name used while writing.
+fn check_target(source: str, path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(source, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let x = mp4.Input.of(source, fd)?
+    if x.is_at(path) || x.is_at("$path.part") { fail mp4.Bad { why: "writing $path would destroy $source, which is read" } }
+}
+
+fn extract(a: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError, Usage } {
+    let x = a.files[0]
+    let fd = std.sys.Fs.open(x.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = subs.film.open(fd)?
+    let numbers: Vec<u64> = []
+    if a.all {
+        if x.track is .Some(_) || a.out == "-" { fail Usage {} }
+        for t in f.tracks {
+            if t.kind == .Other || t.closed != "" { std.sys.Stdio.eprintln("track ${t.index} (${printable(t.codec)}) is not copied: ${if t.closed != "" { t.closed } else { "its form cannot be read here" }}") } else { numbers.push(t.index) }
+        }
+        if numbers.is_empty() { fail mp4.Bad { why: "the film has no subtitles that can be copied" } }
+    } else { numbers.push(if x.track is .Some(i) { i } else { subs.film.choose(f)? }) }
+    for i in numbers {
+        let t = subs.film.find(f, i)?
+        let path = if a.all { "${a.out}.$i.${in_name(t.language)}" } else { a.out.clone() }
+        if t.kind == .Pictures {
+            if path == "-" || a.to is .Some(_) || format_of(path) is .Some(_) { fail mp4.Bad { why: "track $i (${t.codec}) holds pictures, not text; they can only be copied, to a .sup or .idx file" } }
+            if a.all && t.codec == "hdmv_pgs_subtitle" { path = "$path.sup" }
+            for y in subs.film.picture_files(t, path) { check_target(x.path, y)? }
+            let n = subs.film.copy_pictures(fd, f, t, path)?
+            std.sys.Stdio.eprintln("track $i: $n packets with pictures copied to ${std.text.join(subs.film.picture_files(t, path), " and ")}")
+            continue
+        }
+        let lost = subs.Losses.new()
+        let y = subs.film.read_text(fd, f, i, mut lost)?
+        say_start(x.path, y)
+        say("${x.path}, track $i", y.script.notes)
+        say("${x.path}, track $i", lost.lines())
+        let s = subs.Script { format: y.script.format, head: y.script.head.clone(), cues: std.mem.take(mut y.script.cues), tail: y.script.tail.clone() }
+        if a.all {
+            let to = a.to ?? s.format
+            path = "$path.${if to == .Srt { "srt" } else if to == .Vtt { "vtt" } else if to == .Ass { "ass" } else { "ssa" }}"
+        }
+        save(a, move s, path)?
+    }
+}
+
+fn add(a: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } fails { Usage, mp4.Bad, std.sys.IoError } {
+    if a.files.len() < 2 || a.in_place != a.out.is_empty() { fail Usage {} }
+    let film = a.files[0].path
+    if a.in_place && mp4.is_unfinished(film)? {
+        // Its last step was to move the headers to the front, so its tracks are in the file.
+        let _ = mp4.pack_in_place(film)?
+        std.sys.Stdio.eprintln("$film: completed an earlier run that was stopped after it had added its tracks; nothing else was added")
+        return
+    }
+    let extras: Vec<mp4.Extra> = []
+    {
+        let fd = std.sys.Fs.open(film, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let input = mp4.Input.of(film, fd)?
+        let m = mp4.Movie.read(fd)?
+        if mp4.what_is_missing(m) is .Some(w) { std.sys.Stdio.eprintln("warning: $w") }
+        let (width, height) = subs.film.picture_size(m)?
+        for i in 1..a.files.len() {
+            let x = a.files[i]
+            let notes: Vec<str> = []
+            let e = subs.make_extra(read_source(x)?, x.wanted, width, height, mut notes)?
+            subs.film.check_extra(m, e, mut notes)?
+            say(x.path, notes)
+            extras.push(move e)
+        }
+        if !a.in_place {
+            for x in a.files { check_target(x.path, a.out)? }
+            for t in mp4.add_tracks_wide(fd, input, mut m, extras, a.out)? { std.sys.Stdio.eprintln("track $t is not in the new file") }
+            return
+        }
+    }
+    let front = mp4.add_tracks_in_place(film, extras)?
+    if !front { return }
+    // The headers were in front, where films from the network need them. The file system can make room there again.
+    try { let _ = mp4.pack_in_place(film)? } catch { mp4.Bad { why } => {
+        std.sys.Stdio.eprintln("$film: the track was added. The headers are at the end of the file now, not in front any more: $why")
+    }
+    _ => ? }
+}
+
+fn list(path: str, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let f = subs.film.open(fd)?
+    let out = std.bytes.Bytes.new()
+    if json { out.push_str("{\"tracks\":[") } else if f.tracks.is_empty() { std.sys.Stdio.eprintln("the film has no subtitles") }
+    for i in 0..f.tracks.len() {
+        let t = f.tracks[i]
+        let kind = match t.kind {
+            .Text => "text",
+            .Pictures => "pictures",
+            .Other => "other",
+        }
+        if json {
+            if i > 0 { out.push_byte(',') }
+            out.push_str("\n{\"track\":${t.index},\"id\":${t.id},\"codec\":")
+            mkv.put_text(mut out, t.codec)
+            out.push_str(",\"kind\":\"$kind\",\"language\":")
+            mkv.put_text(mut out, t.language)
+            out.push_str(",\"name\":")
+            mkv.put_text(mut out, t.name)
+            out.push_str(",\"default\":${t.main},\"forced\":${t.forced},\"closed\":")
+            mkv.put_text(mut out, t.closed)
+            out.push_byte('}')
+            continue
+        }
+        out.push_str("${t.index}  ${printable(t.codec)}  $kind  ${printable(t.language)}")
+        if t.main { out.push_str("  default") }
+        if t.forced { out.push_str("  forced") }
+        if t.name != "" {
+            out.push_str("  ")
+            mkv.put_text(mut out, t.name)
+        }
+        if t.closed != "" { out.push_str("  (${printable(t.closed)})") }
+        out.push_byte(10)
+    }
+    if json { out.push_str("\n]}\n") }
+    std.sys.Stdio.write_out(out)?
+}

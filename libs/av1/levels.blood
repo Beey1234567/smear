@@ -1,0 +1,142 @@
+/// Reading the coefficients of a transform block (5.11.39).
+///
+/// Calculated without overflow checks: a level is cut to 20 bits and a quantizer has at most 15, both in 64 bits; the result is cut to 24 bits and
+/// then to the 18 that a coefficient may have, which fit into a word above its place. Every access to memory is checked all the same.
+namespace av1
+
+/// How wide a coded transform block is and how high, in coefficients; 64 counts as 32.
+@inline(always)
+priv fn coded_log(t: u64) -> (u64, u64) { (std.num.min(TX_WIDE_LOG[t].to_u64(), 5), std.num.min(TX_HIGH_LOG[t].to_u64(), 5)) }
+
+/// get_tx_class: 0 for both directions, 1 only across, 2 only down.
+@inline(always)
+pub fn tx_class(kind: u64) -> u64 { if kind < 10 { 0 } else { 2 - (kind & 1) } }
+
+/// The levels behind the last one, from the highest frequency down. `far` and `farther` are the distances to the two neighbours that
+/// only the first context looks at, `third` to the one that both look at besides those at the right and below.
+///
+/// A level x is kept as x + 256 * min(x, 3), so that one sum gives both contexts: at most five times 15 in the low byte.
+@inline(always)
+@overflow(wrap)
+priv fn read_levels(mut a: Arith, d: [u8], mut cdf: [i16; 11_136], mut levels: [u16; 1408], from: u64, eob: u64, base: u64, more: u64, line: u64, third: u64, far: u64, farther: u64, flat: bool) {
+    let c = eob
+    while c > 0 {
+        c -= 1
+        let e = STEPS[from + c].to_u64()
+        let i = (e >> 10) & 2047
+        let near = levels[i + 1].to_u64() + levels[i + line].to_u64() + levels[i + third].to_u64()
+        let sum = near + levels[i + far].to_u64() + levels[i + farther].to_u64()
+        let k = std.num.min(((sum >> 8) + 1) >> 1, 4) + ((e >> 21) & 63)
+        // The first coefficient of a block with transforms in both directions has a context of its own.
+        if flat && e & 1023 == 0 { k = 0 }
+        let x = a.four(d, mut cdf, base + k * 8)
+        if x == 0 { continue }
+        if x == 3 { x += read_more(mut a, d, mut cdf, more, near, e) }
+        levels[i] = (x + (std.num.min(x, 3) << 8)).to_u16()
+    }
+}
+
+/// coeff_br, up to four times: what a level has above 3.
+@inline(always)
+@overflow(wrap)
+priv fn read_more(mut a: Arith, d: [u8], mut cdf: [i16; 11_136], more: u64, near: u64, e: u64) -> u64 {
+    let at = more + (std.num.min(((near & 255) + 1) >> 1, 6) + ((e >> 27) & 15)) * 8
+    let x: u64 = 0
+    for _ in 0..4 {
+        let y = a.four(d, mut cdf, at)
+        x += y
+        if y < 3 { break }
+    }
+    x
+}
+
+/// Reads the coefficients of a transform block that has some, appends them to `out`, and returns cul_level + 64 * dcCategory for the
+/// contexts of later blocks. `q` has the quantizers for the first coefficient and for the others; `matrix` is where the quantizer
+/// matrix begins, or [[NO_MATRIX]].
+@overflow(wrap)
+pub fn Parser.coefficients(mut p: Parser, d: [u8], mut out: Vec<u32>, t: u64, plane: u64, kind: u64, q: [u64; 2], matrix: u64) -> u64 {
+    let a = p.a
+    let (wl, hl) = coded_log(t)
+    let ctx = (TX_SMALL[t].to_u64() + TX_LARGE[t].to_u64() + 1) >> 1
+    let colour: u64 = if plane > 0 { 1 } else { 0 }
+    let class = tx_class(kind)
+    // Where the last coefficient is.
+    let size = wl + hl - 4
+    let side: u64 = if class == 0 { 0 } else { 1 }
+    let point = 1 + match size {
+        0 => a.symbol(d, mut p.cdf, P_EOB_16 + (colour * 2 + side) * 8, 5),
+        1 => a.symbol(d, mut p.cdf, P_EOB_32 + (colour * 2 + side) * 8, 6),
+        2 => a.symbol(d, mut p.cdf, P_EOB_64 + (colour * 2 + side) * 8, 7),
+        3 => a.symbol(d, mut p.cdf, P_EOB_128 + (colour * 2 + side) * 16, 8),
+        4 => a.symbol(d, mut p.cdf, P_EOB_256 + (colour * 2 + side) * 16, 9),
+        5 => a.symbol(d, mut p.cdf, P_EOB_512 + colour * 16, 10),
+        _ => a.symbol(d, mut p.cdf, P_EOB_1024 + colour * 16, 11),
+    }
+    let eob = if point < 2 { point } else { (1u64 << (point - 2)) + 1 }
+    if point >= 3 {
+        let bits = point - 2
+        let high = a.two(d, mut p.cdf, P_EOB_EXTRA + (ctx * 18 + colour * 9 + point - 3) * 4)
+        eob += (high << (bits - 1)) + a.literal(d, bits - 1)
+    }
+    let from = STEPS_AT[t * 3 + class].to_u64()
+    let line = (1u64 << wl) + 4
+    let base = P_BASE + (ctx * 2 + colour) * 42 * 8
+    let more = P_MORE + (std.num.min(ctx, 3) * 2 + colour) * 21 * 8
+    // The last level is not 0 and has contexts of its own.
+    {
+        let c = eob - 1
+        let e = STEPS[from + c].to_u64()
+        let all = 1u64 << (wl + hl)
+        let k: u64 = if c == 0 { 0 } else if c <= all / 8 { 1 } else if c <= all / 4 { 2 } else { 3 }
+        let x = 1 + a.symbol(d, mut p.cdf, P_LAST_BASE + ((ctx * 2 + colour) * 4 + k) * 4, 3)
+        if x == 3 { x += read_more(mut a, d, mut p.cdf, more, 0, e) }
+        p.levels[(e >> 10) & 2047] = (x + (std.num.min(x, 3) << 8)).to_u16()
+    }
+    match class {
+        0 => read_levels(mut a, d, mut p.cdf, mut p.levels, from, eob - 1, base, more, line, line + 1, 2, 2 * line, true),
+        1 => read_levels(mut a, d, mut p.cdf, mut p.levels, from, eob - 1, base, more, line, 2, 3, 4, false),
+        _ => read_levels(mut a, d, mut p.cdf, mut p.levels, from, eob - 1, base, more, line, 2 * line, 3 * line, 4 * line, false),
+    }
+    // Signs, large levels and dequantization.
+    let down = if t == 4 || t == 11 || t == 12 { 2u64 } else if t == 3 || t == 9 || t == 10 || t == 17 || t == 18 { 1 } else { 0 }
+    let most = (1i64 << (7 + p.depth.to_i64()))
+    let (total, sign_of_dc) = (0u64, 0u64)
+    for c in 0..eob {
+        let e = STEPS[from + c].to_u64()
+        let i = (e >> 10) & 2047
+        let x = p.levels[i].to_u64() & 255
+        if x == 0 { continue }
+        p.levels[i] = 0
+        let place = e & 1023
+        let minus = if c == 0 { a.two(d, mut p.cdf, P_DC_SIGN + (colour * 3 + p.dc_context) * 4) } else { a.bool(d) }
+        if x > 14 { x += p.golomb(d, mut a) }
+        x &= 0xF_FFFF
+        total += x
+        if place == 0 { sign_of_dc = 2 - minus }
+        let by = if place == 0 { q[0] } else { q[1] }
+        if matrix != NO_MATRIX { by = (by * MATRIX[matrix + (place & 31) * (1 << wl) + (place >> 5)].to_u64() + 16) >> 5 }
+        let v = (((x * by) & 0xFF_FFFF) >> down).to_i64()
+        v = if minus == 1 { std.num.max(0 - v, 0 - most) } else { std.num.min(v, most - 1) }
+        out.push((place | ((if c + 1 == eob { 1u64 } else { 0 }) << 10)).to_u32() | (v.to_i32() << 11).to_u32())
+    }
+    p.a = a
+    std.num.min(total, 63) | (sign_of_dc << 6)
+}
+
+/// No quantizer matrix.
+priv const NO_MATRIX: u64 = 1_000_000
+
+/// What a level has above 15, as an Exp-Golomb number.
+@cold
+@overflow(wrap)
+priv fn Parser.golomb(mut p: Parser, d: [u8], mut a: Arith) -> u64 {
+    let n: u64 = 0
+    while a.bool(d) == 0 {
+        n += 1
+        if n == 20 {
+            p.fault = true
+            return 0
+        }
+    }
+    (1u64 << n) + a.literal(d, n) - 1
+}

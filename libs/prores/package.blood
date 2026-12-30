@@ -1,0 +1,8 @@
+/// Reads and writes Apple ProRes 422 and 4444 video in MOV files, as raw frames, on all cores.
+Package {
+    name: "prores"
+    version: "0.1.0"
+    entry: "prores.cli.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }]
+}

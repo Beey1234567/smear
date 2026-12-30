@@ -1,0 +1,227 @@
+/// Plain CPU versions of the kernels, in f64, written from the formulas and not from the tables
+/// or constants that the program hands to the GPU. Only tests use them.
+namespace smear
+
+/// Planes as they lie in memory: 8 bit samples, or 16 bit with a 10 bit code in the high bits.
+struct Frame { width: u64, height: u64, depth: u64, y: Vec<u8>, uv: Vec<u8> }
+
+/// A sample as an 8 bit code with fraction, coordinates clamped to the plane.
+fn Frame.code(f: Frame, chroma: bool, c: u64, x: i64, y: i64) -> f64 {
+    let w = if chroma { f.width / 2 } else { f.width }
+    let h = if chroma { f.height / 2 } else { f.height }
+    let cx = std.num.clamp(x, 0, w.to_i64() - 1).to_u64()
+    let cy = std.num.clamp(y, 0, h.to_i64() - 1).to_u64()
+    let i = if chroma { (cy * w + cx) * 2 + c } else { cy * w + cx }
+    if f.depth == 8 { return (if chroma { f.uv[i] } else { f.y[i] }).to_f64() }
+    let lo = if chroma { f.uv[i * 2] } else { f.y[i * 2] }
+    let hi = if chroma { f.uv[i * 2 + 1] } else { f.y[i * 2 + 1] }
+    (hi.to_u64() * 256 + lo.to_u64()).to_f64() / 64.0 / 4.0
+}
+
+/// Moving colour ramps, hard edges and noise, all codes of the video range in use.
+fn make_frame(width: u64, height: u64, depth: u64) -> Frame {
+    let y: Vec<u8> = []
+    let uv: Vec<u8> = []
+    let seed = 12345u64
+    let top = if depth == 8 { 219u64 } else { 876u64 }
+    let put = depth
+    for plane in 0u64..2 {
+        let rows = if plane == 0 { height } else { height / 2 }
+        for j in 0..rows {
+            for i in 0..width {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let noise = (seed / 65536) % (top / 6)
+                let block = if (i / 11 + j / 7) % 5 == 0 { top / 2 } else { 0 }
+                let ramp = if plane == 0 { i * top / width } else { (i % 2 * 37 + j * 3 + i) * top / (width + rows * 3 + 37) }
+                let v = (ramp + block + noise) % (top + 1) + top * 16 / 219
+                if put == 8 { if plane == 0 { y.push(v.to_u8()) } else { uv.push(v.to_u8()) } }
+                else {
+                    let word = v * 64
+                    if plane == 0 { y.push((word % 256).to_u8()); y.push((word / 256).to_u8()) }
+                    else { uv.push((word % 256).to_u8()); uv.push((word / 256).to_u8()) }
+                }
+            }
+        }
+    }
+    Frame { width, height, depth, y, uv }
+}
+
+fn ref_kernel(lanczos: bool, x: f64) -> f64 {
+    let t = std.f64.abs(x)
+    if lanczos {
+        if t < 1.0e-12 { return 1.0 }
+        if t >= 3.0 { return 0.0 }
+        let a = 3.141592653589793 * t
+        return std.f64.sin(a) / a * (std.f64.sin(a / 3.0) / (a / 3.0))
+    }
+    if t < 1.0 { return 1.5 * t * t * t - 2.5 * t * t + 1.0 }
+    if t < 2.0 { return -0.5 * t * t * t + 2.5 * t * t - 4.0 * t + 2.0 }
+    0.0
+}
+
+/// One direction of the resampling of a whole plane kept as f64.
+struct Grid { width: u64, height: u64, v: Vec<f64> }
+
+/// `centers` maps an output index to a position between source samples.
+fn resample(g: Grid, across: bool, out: u64, scale: f64, shift: f64, lanczos: bool) -> Grid {
+    let n = if across { g.width } else { g.height }
+    let w = if across { out } else { g.width }
+    let h = if across { g.height } else { out }
+    let wide = std.f64.max(1.0, scale)
+    let reach = (if lanczos { 3.0 } else { 2.0 }) * wide
+    let v: Vec<f64> = Vec.filled<f64>(w * h, 0.0)
+    for k in 0..out {
+        let at = k.to_f64() * scale + shift
+        let from = std.f64.ceil(at - reach).to_i64()
+        let to = std.f64.floor(at + reach).to_i64()
+        let total = 0.0
+        for i in from..to + 1 { total += ref_kernel(lanczos, (i.to_f64() - at) / wide) }
+        for i in from..to + 1 {
+            let weight = ref_kernel(lanczos, (i.to_f64() - at) / wide) / total
+            let s = std.num.clamp(i, 0, n.to_i64() - 1).to_u64()
+            if across { for j in 0..h { v[j * w + k] += weight * g.v[j * g.width + s] } }
+            else { for j in 0..w { v[k * w + j] += weight * g.v[s * w + j] } }
+        }
+    }
+    Grid { width: w, height: h, v }
+}
+
+fn plane(f: Frame, chroma: bool, c: u64) -> Grid {
+    let width = if chroma { f.width / 2 } else { f.width }
+    let height = if chroma { f.height / 2 } else { f.height }
+    let v: Vec<f64> = Vec.with_capacity(width * height)
+    for j in 0..height { for i in 0..width { v.push(f.code(chroma, c, i.to_i64(), j.to_i64())) } }
+    Grid { width, height, v }
+}
+
+struct RefJob { width: u64, height: u64, lanczos: bool, matrix: i32, primaries: i32, pq: bool, peak: f64, chroma_top: bool }
+
+/// BT.2087 rounds the BT.2020 to BT.709 matrix to four digits; this is the same to seven.
+const M2020: [f64; 9] = [1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+
+fn ref_pq_eotf(e: f64) -> f64 {
+    let p = std.f64.pow(e, 1.0 / 78.84375)
+    10000.0 * std.f64.pow(std.f64.max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125)
+}
+
+fn ref_pq_inverse(nits: f64) -> f64 {
+    let p = std.f64.pow(nits / 10000.0, 0.1593017578125)
+    std.f64.pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375)
+}
+
+/// BT.2390-10 section 5.4.1, black level 0, target 203 cd/m2.
+fn ref_eetf(nits: f64, peak: f64) -> f64 {
+    let lw = ref_pq_inverse(peak)
+    let max_lum = ref_pq_inverse(203.0) / lw
+    let ks = 1.5 * max_lum - 0.5
+    let e1 = std.f64.min(ref_pq_inverse(nits) / lw, 1.0)
+    if e1 < ks || ks >= 1.0 { return ref_pq_eotf(e1 * lw) }
+    let t = (e1 - ks) / (1.0 - ks)
+    let p = (2.0 * t * t * t - 3.0 * t * t + 1.0) * ks + (t * t * t - 2.0 * t * t + t) * (1.0 - ks)
+        + (-2.0 * t * t * t + 3.0 * t * t) * max_lum
+    ref_pq_eotf(p * lw)
+}
+
+fn clamp01(x: f64) -> f64 { std.f64.clamp(x, 0.0, 1.0) }
+
+/// Whole reference chain. `over` is drawn in the end, on the Y'CbCr codes.
+fn reference(f: Frame, job: RefJob, over: Option<Image>) -> Frame {
+    let w = job.width
+    let h = job.height
+    let sx = f.width.to_f64() / w.to_f64()
+    let sy = f.height.to_f64() / h.to_f64()
+    let direct = job.matrix == 1 && job.primaries == 1 && !job.pq
+    let luma = resample(resample(plane(f, false, 0), true, w, sx, 0.5 * sx - 0.5, job.lanczos), false, h, sy, 0.5 * sy - 0.5, job.lanczos)
+    let cb: Vec<f64> = []
+    let cr: Vec<f64> = []
+    if direct {
+        // left-sited to left-sited; vertically between two lines on both sides
+        for c in 0u64..2 {
+            let g = resample(resample(plane(f, true, c), true, w / 2, sx, (0.5 * sx - 0.5) / 2.0, job.lanczos), false, h / 2, sy, 0.5 * sy - 0.5, job.lanczos)
+            for v in g.v { if c == 0 { cb.push(v) } else { cr.push(v) } }
+        }
+    } else {
+        let top = if job.chroma_top { 0.0 } else { 0.5 }
+        let planes: Vec<Grid> = [resample(resample(plane(f, true, c), true, w, sx / 2.0, (0.5 * sx - 0.5) / 2.0, job.lanczos), false, h, sy / 2.0, (0.5 * sy - 0.5 - top) / 2.0, job.lanczos) for c in 0u64..2]
+        let kr = if job.matrix == 9 { 0.2627 } else if job.matrix == 6 { 0.299 } else { 0.2126 }
+        let kb = if job.matrix == 9 { 0.0593 } else if job.matrix == 6 { 0.114 } else { 0.0722 }
+        let full_b: Vec<f64> = []
+        let full_r: Vec<f64> = []
+        for i in 0..w * h {
+            let y = (luma.v[i] - 16.0) / 219.0
+            let pb = (planes[0].v[i] - 128.0) / 224.0
+            let pr = (planes[1].v[i] - 128.0) / 224.0
+            let r = clamp01(y + 2.0 * (1.0 - kr) * pr)
+            let b = clamp01(y + 2.0 * (1.0 - kb) * pb)
+            let g = clamp01((y - kr * (y + 2.0 * (1.0 - kr) * pr) - kb * (y + 2.0 * (1.0 - kb) * pb)) / (1.0 - kr - kb))
+            let rgb: [f64; 3] = [r, g, b]
+            if job.pq || job.primaries != 1 {
+                let lin: [f64; 3] = [0.0, 0.0, 0.0]
+                if job.pq {
+                    for c in 0u64..3 { lin[c] = ref_pq_eotf(rgb[c]) }
+                    let m = std.f64.max(std.f64.max(lin[0], lin[1]), lin[2])
+                    let gain = if m > 0.0 { ref_eetf(m, job.peak) / m / 203.0 } else { 0.0 }
+                    for c in 0u64..3 { lin[c] = lin[c] * gain }
+                } else { for c in 0u64..3 { lin[c] = std.f64.pow(rgb[c], 2.4) } }
+                for c in 0u64..3 {
+                    rgb[c] = std.f64.pow(clamp01(M2020[c * 3] * lin[0] + M2020[c * 3 + 1] * lin[1] + M2020[c * 3 + 2] * lin[2]), 1.0 / 2.4)
+                }
+            }
+            let out = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+            luma.v[i] = 16.0 + 219.0 * out
+            full_b.push(128.0 + 224.0 * (rgb[2] - out) / 1.8556)
+            full_r.push(128.0 + 224.0 * (rgb[0] - out) / 1.5748)
+        }
+        for c in 0u64..2 {
+            for j in 0..h / 2 {
+                for i in 0..w / 2 {
+                    let sum = 0.0
+                    for row in 0u64..2 {
+                        for k in 0u64..3 {
+                            let x = std.num.clamp((i * 2 + k).to_i64() - 1, 0, w.to_i64() - 1).to_u64()
+                            let at = (j * 2 + row) * w + x
+                            let v = if c == 0 { full_b[at] } else { full_r[at] }
+                            sum += v * (if k == 1 { 2.0 } else { 1.0 })
+                        }
+                    }
+                    if c == 0 { cb.push(sum / 8.0) } else { cr.push(sum / 8.0) }
+                }
+            }
+        }
+    }
+    let y: Vec<u8> = []
+    let uv: Vec<u8> = []
+    for i in 0..w * h {
+        let v = std.f64.clamp(luma.v[i], 0.0, 255.0)
+        if over is .Some(img) {
+            let a = img.rgba[i * 4 + 3].to_f64() / 255.0
+            let l = (0.2126 * img.rgba[i * 4].to_f64() + 0.7152 * img.rgba[i * 4 + 1].to_f64() + 0.0722 * img.rgba[i * 4 + 2].to_f64()) / 255.0
+            v = v * (1.0 - a) + 16.0 * a + 219.0 * l
+        }
+        y.push(std.f64.floor(v + 0.5).to_u8())
+    }
+    for i in 0..w * h / 4 {
+        for c in 0u64..2 {
+            let v = std.f64.clamp(if c == 0 { cb[i] } else { cr[i] }, 0.0, 255.0)
+            if over is .Some(img) {
+                // average premultiplied RGBA over the footprint of the chroma sample
+                let p: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+                let cx = (i % (w / 2)) * 2
+                let cy = i / (w / 2) * 2
+                for row in 0u64..2 {
+                    for k in 0u64..3 {
+                        let x = std.num.clamp((cx + k).to_i64() - 1, 0, w.to_i64() - 1).to_u64()
+                        for q in 0u64..4 {
+                            p[q] += img.rgba[((cy + row) * w + x) * 4 + q].to_f64() * (if k == 1 { 2.0 } else { 1.0 }) / 8.0 / 255.0
+                        }
+                    }
+                }
+                let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2]
+                let d = if c == 0 { (p[2] - l) / 1.8556 } else { (p[0] - l) / 1.5748 }
+                v = v * (1.0 - p[3]) + 128.0 * p[3] + 224.0 * d
+            }
+            uv.push(std.f64.floor(v + 0.5).to_u8())
+        }
+    }
+    Frame { width: w, height: h, depth: 8, y, uv }
+}

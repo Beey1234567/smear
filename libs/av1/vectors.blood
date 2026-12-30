@@ -1,0 +1,146 @@
+/// Small pieces of vector code: sixteen numbers of 16 bits, or eight of 32. The compiler makes one or two instructions of each.
+namespace av1
+
+priv const NO: u8 = 128
+
+@inline(always)
+pub fn bytes_16(v: simd<i16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn shorts_of(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn bytes_of(v: simd<i32, 8>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn words_of(v: simd<u8, 32>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+pub fn all(x: i32) -> simd<i16, 16> { std.simd.i16x16.splat(x.to_i16()) }
+
+/// Numbers of `a` and `b` in turn: the first four and the third four of each.
+@inline(always)
+pub fn weave_low(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let p = std.simd.u8x32.from_array([0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO])
+    let q = std.simd.u8x32.from_array([NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7, NO, NO, 0, 1, NO, NO, 2, 3, NO, NO, 4, 5, NO, NO, 6, 7])
+    shorts_of(bytes_16(a).swizzle(p) | bytes_16(b).swizzle(q))
+}
+
+/// The same for the second and the last four.
+@inline(always)
+pub fn weave_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let p = std.simd.u8x32.from_array([8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO])
+    let q = std.simd.u8x32.from_array([NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15, NO, NO, 8, 9, NO, NO, 10, 11, NO, NO, 12, 13, NO, NO, 14, 15])
+    shorts_of(bytes_16(a).swizzle(p) | bytes_16(b).swizzle(q))
+}
+
+/// Puts what was made of [[weave_low]] and [[weave_high]] together again. All numbers have to fit into 16 bits.
+@inline(always)
+pub fn unweave(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let p = std.simd.u8x32.from_array([0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO])
+    let q = std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO, 0, 1, 4, 5, 8, 9, 12, 13])
+    shorts_of(bytes_of(a).swizzle(p) | bytes_of(b).swizzle(q))
+}
+
+/// Results for even places and for odd ones as one vector. All numbers have to fit into 16 bits.
+@inline(always)
+@overflow(wrap)
+pub fn join_even_odd(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    shorts_of(bytes_of((a & std.simd.i32x8.splat(0xFFFF)) | (b << std.simd.i32x8.splat(16))))
+}
+
+/// Two numbers of 16 bits, again and again.
+@inline(always)
+@overflow(wrap)
+pub fn pair_of(a: i32, b: i32) -> simd<i16, 16> { shorts_of(bytes_of(std.simd.i32x8.splat((a & 0xFFFF) | (b << 16)))) }
+
+/// Between 0 and `most`.
+@inline(always)
+pub fn in_range(v: simd<i16, 16>, most: simd<i16, 16>) -> simd<i16, 16> { v.max(std.simd.i16x16.splat(0)).min(most) }
+
+/// The absolute value; none is -32768 here.
+@inline(always)
+@overflow(wrap)
+pub fn size_of(v: simd<i16, 16>) -> simd<i16, 16> { v.max(std.simd.i16x16.splat(0) - v) }
+
+/// Eight numbers from each of two places.
+@inline(always)
+@overflow(wrap)
+pub fn two_eights(d: [i16], a: u64, b: u64) -> simd<i16, 16> {
+    let t: [i16; 16] = [0; 16]
+    std.simd.i16x8.load_slice(d, a).store_slice(mut t, 0)
+    std.simd.i16x8.load_slice(d, b).store_slice(mut t, 8)
+    std.simd.i16x16.load_slice(t, 0)
+}
+
+/// Writes the halves of a vector to two places.
+@inline(always)
+@overflow(wrap)
+pub fn put_eights(v: simd<i16, 16>, mut d: [i16], a: u64, b: u64) {
+    let t: [i16; 16] = [0; 16]
+    v.store_slice(mut t, 0)
+    std.simd.i16x8.load_slice(t, 0).store_slice(mut d, a)
+    std.simd.i16x8.load_slice(t, 8).store_slice(mut d, b)
+}
+
+/// Writes the first `n` numbers, at most sixteen.
+@inline(always)
+@overflow(wrap)
+pub fn put_some(v: simd<i16, 16>, mut d: [i16], at: u64, n: u64) {
+    if n >= 16 {
+        v.store_slice(mut d, at)
+        return
+    }
+    let t: [i16; 16] = [0; 16]
+    v.store_slice(mut t, 0)
+    if n == 8 {
+        std.simd.i16x8.load_slice(t, 0).store_slice(mut d, at)
+    } else {
+        let e = d[at..at + n]
+        for i in 0..e.len() { d[at + i] = t[i & 15] }
+    }
+}
+
+/// The low bytes of sixteen numbers.
+@inline(always)
+@overflow(wrap)
+pub fn low_bytes(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, NO, NO, NO, NO, NO, NO, NO, NO])
+    let high = std.simd.u8x16.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.load(t, 0).swizzle(low) | std.simd.u8x16.load(t, 16).swizzle(high)
+}
+
+/// The low bytes of 32 numbers.
+@inline(always)
+@overflow(wrap)
+pub fn pack_bytes(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<u8, 32> {
+    let p = std.simd.u8x32.from_array([0, 2, 4, 6, 8, 10, 12, 14, NO, NO, NO, NO, NO, NO, NO, NO, 0, 2, 4, 6, 8, 10, 12, 14, NO, NO, NO, NO, NO, NO, NO, NO])
+    let q = std.simd.u8x32.from_array([NO, NO, NO, NO, NO, NO, NO, NO, 0, 2, 4, 6, 8, 10, 12, 14, NO, NO, NO, NO, NO, NO, NO, NO, 0, 2, 4, 6, 8, 10, 12, 14])
+    // Half of each in both halves now: the second and the third quarter change places.
+    let t: [u8; 32] = [0; 32]
+    (bytes_16(a).swizzle(p) | bytes_16(b).swizzle(q)).store(mut t, 0)
+    let r: [u8; 32] = [0; 32]
+    std.bytes.store_u64_le_slice(mut r, 0, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut r, 8, std.bytes.load_u64_le(t, 16))
+    std.bytes.store_u64_le_slice(mut r, 16, std.bytes.load_u64_le(t, 8))
+    std.bytes.store_u64_le_slice(mut r, 24, std.bytes.load_u64_le(t, 24))
+    std.simd.u8x32.load(r, 0)
+}

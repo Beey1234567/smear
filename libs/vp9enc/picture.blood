@@ -1,0 +1,175 @@
+/// Pictures in memory: planar 4:2:0 with 8 bits, with room around each plane that repeats its outermost samples.
+namespace vp9enc
+
+/// Room around luma. A prediction may begin 4 samples and its own size of up to 64 outside the picture, and the filter for places between samples
+/// reaches 3 or 4 further; whole vectors are read. Chroma has half of it.
+pub const PAD: u64 = 96
+
+/// One picture. After it is finished nobody changes it any more, and all threads may read it.
+pub struct Picture {
+    pub size: Size
+    for_what: Use = .Source
+    /// The distance of rows of luma; that of chroma is half.
+    stride: u64 = 0
+    /// Where the first sample of each plane is.
+    place: [u64; 3] = [0; 3]
+    samples: Vec<u8> = []
+    /// Where the first sample of luma is, and of three more planes that lie behind chroma: luma half a sample to the right, half a sample down, and both. Only pictures
+    /// that others refer to have them. The search compares blocks with these and with means of them.
+    halves: [u64; 4] = [0; 4]
+    /// Luma at a quarter of the size, for the first look for motion, with [[SMALL_PAD]] around it.
+    small: Vec<u8> = []
+    small_line: u64 = 0
+    /// The motion of each block of 8x8, with [[Size.cols]] + 8 in a row: two references of two bits, as numbers from 1 on, and two vectors.
+    refs: Vec<u8> = []
+    motion: [Vec<u32>; 2] = [[], []]
+    /// The probabilities that pictures coded after this one count with. Those that are really written depend on the order in which pictures are written
+    /// and are known later.
+    odds: Option<Odds> = .None
+}
+
+/// Room around the small picture.
+pub const SMALL_PAD: u64 = 32
+
+/// What a picture is for: one of the source, an encoded one, or an encoded one that others refer to.
+@derive(Copy, Eq)
+pub enum Use { Source, Shown, Reference }
+
+/// Memory for a picture of this size.
+pub fn Picture.new(size: Size, for_what: Use) -> Picture {
+    let stride = size.wide * 64 + 2 * PAD
+    let high = size.high * 64 + 2 * PAD
+    let luma = stride * high
+    let place = [PAD * stride + PAD, luma + PAD / 2 * (stride / 2) + PAD / 2, luma + luma / 4 + PAD / 2 * (stride / 2) + PAD / 2]
+    // Whole vectors are read at the end.
+    let planes = luma + luma / 2 + 64
+    let line = size.wide * 16 + 2 * SMALL_PAD
+    let p = Picture {
+        size, stride, place, samples: Vec.zeroed_u8(if for_what is .Reference { planes + 3 * luma + 64 } else { planes }),
+        halves: [place[0], planes + place[0], planes + luma + place[0], planes + 2 * luma + place[0]],
+        small: if for_what is .Source { Vec.zeroed_u8(line * (size.high * 16 + 2 * SMALL_PAD) + 64) } else { [] }, small_line: line, for_what,
+    }
+    if !(for_what is .Source) {
+        let n = (size.cols + 8) * (size.high * 8)
+        p.refs = Vec.zeroed_u8(n)
+        p.motion = [Vec.filled(n, 0), Vec.filled(n, 0)]
+    }
+    move p
+}
+
+@inline(always)
+pub fn Picture.line(p: Picture, c: u64) -> u64 { if c == 0 { p.stride } else { p.stride / 2 } }
+
+/// Fills the room around the picture. Samples outside of its real size are replaced as well.
+@overflow(wrap)
+pub fn Picture.extend(mut p: Picture) {
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 0 } else { 1 }
+        let line = p.line(c)
+        let pad = PAD >> sub
+        let (w, n) = ((p.size.width + sub) >> sub, (p.size.height + sub) >> sub)
+        let (all_w, all_n) = ((p.size.wide * 64) >> sub, (p.size.high * 64) >> sub)
+        let from = p.place[c]
+        for y in 0..n {
+            let at = from + y * line
+            let (a, b) = (p.samples[at], p.samples[at + w - 1])
+            std.slice.fill(mut p.samples.slice_mut(at - pad, at), a)
+            std.slice.fill(mut p.samples.slice_mut(at + w, at + all_w + pad), b)
+        }
+        for y in 1..pad + 1 { p.samples.copy_within(from - pad - y * line, from - pad, line) }
+        let last = from - pad + (n - 1) * line
+        for y in n..all_n + pad { p.samples.copy_within(from - pad + y * line, last, line) }
+    }
+}
+
+/// Takes the samples of a picture in planar 4:2:0, luma first. The room around them is not filled yet.
+pub fn Picture.take(mut p: Picture, d: [u8]) {
+    let at: u64 = 0
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 0 } else { 1 }
+        let (w, n) = ((p.size.width + sub) >> sub, (p.size.height + sub) >> sub)
+        for y in 0..n {
+            let to = p.place[c] + y * p.line(c)
+            let _ = std.slice.copy_from(mut p.samples.slice_mut(to, to + w), d[at..at + w])
+            at += w
+        }
+    }
+}
+
+/// Makes the small picture: means of 4x4 samples.
+@overflow(wrap)
+pub fn Picture.shrink(mut p: Picture) {
+    let (w, n) = (p.size.wide * 16, p.size.high * 16)
+    let line = p.small_line
+    for y in 0..n {
+        let from = p.place[0] + 4 * y * p.stride
+        let to = (y + SMALL_PAD) * line + SMALL_PAD
+        let x: u64 = 0
+        while x < w {
+            // Sums of four samples in a row and four rows, eight results at once.
+            let sum = std.simd.i32x8.splat(8)
+            for k in 0..4 { sum = sum + pair_sums(std.simd.u8x32.load(p.samples, from + k * p.stride + 4 * x)).madd(all(1)) }
+            let r = (sum >> std.simd.i32x8.splat(4)).to_array()
+            for i in 0..8 { p.small[to + x + i] = r[i].to_u8() }
+            x += 8
+        }
+        let (a, b) = (p.small[to], p.small[to + w - 1])
+        std.slice.fill(mut p.small.slice_mut(to - SMALL_PAD, to), a)
+        std.slice.fill(mut p.small.slice_mut(to + w, to + w + SMALL_PAD), b)
+    }
+    let first = SMALL_PAD * line
+    let last = (SMALL_PAD + n - 1) * line
+    for y in 0..SMALL_PAD {
+        p.small.copy_within(y * line, first, line)
+        p.small.copy_within(last + (y + 1) * line, last, line)
+    }
+}
+
+/// Sums of two neighbouring samples.
+@inline(always)
+@overflow(wrap)
+priv fn pair_sums(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let x = std.simd.i16x16.load(t, 0)
+    (x & all(255)) + ((x >> all(8)) & all(255))
+}
+
+/// Makes the planes between the samples of luma.
+@overflow(wrap)
+pub fn Picture.fill_halves(mut p: Picture, mut row: Vec<u8>) {
+    let line = p.stride
+    let w = line - 32
+    let n = p.size.high * 64 + 2 * PAD
+    if row.len() < line { row = Vec.zeroed_u8(line + 64) }
+    // The outermost rows and columns, which the filter does not reach, stay as they were: nothing is looked for so far out.
+    for y in 0..n {
+        let at = y * line + 16
+        filter_row(p.samples, at - 3, 1, mut row, w)
+        let to = p.halves[1] - p.place[0] + at
+        let _ = std.slice.copy_from(mut p.samples.slice_mut(to, to + w), row.view_of()[0..w])
+    }
+    for k in 0..2 {
+        let (from, base) = (p.halves[k] - p.place[0], p.halves[2 + k] - p.place[0])
+        for y in 3..n - 4 {
+            filter_row(p.samples, from + (y - 3) * line + 16, line, mut row, w)
+            let to = base + y * line + 16
+            let _ = std.slice.copy_from(mut p.samples.slice_mut(to, to + w), row.view_of()[0..w])
+        }
+    }
+}
+
+/// How many bytes a picture has.
+pub fn Size.bytes(s: Size) -> u64 { s.width * s.height + 2 * (((s.width + 1) / 2) * ((s.height + 1) / 2)) }
+
+/// Appends the visible samples, as a decoder must show them.
+pub fn Picture.write(p: Picture, mut out: std.bytes.Bytes) {
+    for c in 0..3 {
+        let sub: u64 = if c == 0 { 0 } else { 1 }
+        let (w, n) = ((p.size.width + sub) >> sub, (p.size.height + sub) >> sub)
+        for y in 0..n {
+            let at = p.place[c] + y * p.line(c)
+            out.push_bytes(p.samples.view_of()[at..at + w])
+        }
+    }
+}

@@ -1,0 +1,413 @@
+/// From the plan to samples: one stretch of the output at a time.
+namespace sound
+
+/// The numbers a stretch is added up in: f32 for output in 16 bit, f64 for all other output.
+pub struct Desk<T> { sum: Vec<T>, one: Vec<T>, line: Vec<T> }
+
+/// What one thread needs.
+pub struct Worker {
+    raw: std.bytes.Bytes,
+    made: std.bytes.Bytes,
+    small: Desk<f32>,
+    fine: Desk<f64>,
+    ride: Vec<u32>,
+    paths: Paths,
+    key: Vec<f32>,
+    cells: Vec<u32>,
+    /// Blocks that go over full scale.
+    hot: Vec<u64>,
+    /// The highest point before limiting, the lowest gain of the limiter, and samples cut off.
+    top: f64,
+    lowest: u32,
+    cut: u64,
+    fault: Option<str>,
+}
+
+pub fn Desk.new<T>() -> Desk<T> { Desk { sum: [], one: [], line: [] } }
+
+pub fn Worker.new() -> Worker {
+    Worker {
+        raw: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), small: Desk.new<f32>(), fine: Desk.new<f64>(), ride: [], paths: Paths.new(),
+        key: [], cells: [], hot: [], top: 0.0, lowest: ONE.to_u32(), cut: 0, fault: .None,
+    }
+}
+
+/// What a row of numbers has to do beyond the functions of `resample`.
+pub trait Row {
+    /// The highest distance from 0.
+    fn highest(x: [Self]) -> f64
+    /// Adds `x` to `out`.
+    fn add(x: [Self], mut out: [Self])
+    /// Multiplies the frame `i` with `g[i] / ONE`.
+    fn turn(mut x: [Self], channels: u64, g: [u32])
+    /// Multiplies one frame.
+    fn scale(mut x: [Self], g: f64)
+    /// The highest gain, `ONE` or less, that keeps a frame within full scale.
+    fn allowed(x: [Self]) -> u32
+    /// Rounds to samples of the format.
+    fn write(kind: resample.Kind, x: [Self], mut out: [u8])
+    /// How many are over full scale.
+    fn over(x: [Self]) -> u64
+}
+
+/// `ONE / x` for x above 1, rounded down.
+@inline(always)
+priv fn room_for(x: f64) -> u32 { if x > 1.0 { std.f64.floor(1073741824.0 / x).to_u32() } else { ONE.to_u32() } }
+
+/// A row of samples without regard to channels.
+priv fn flat(kind: resample.Kind) -> resample.Format { resample.Format { kind, channels: 1, rate: 48000, mask: 0 } }
+
+/// Added to a number, it leaves no room for places after the point; the lowest bits are then the whole number.
+const WHOLE: f64 = 6755399441055744.0
+
+/// The same samples as `resample.put` gives in 24 bit, four at a time; returns how many were done.
+///
+/// Without overflow checks: `i` is at most the length of `x`, and `out` has three bytes for each of them.
+@overflow(wrap)
+priv fn write_s24(x: [f64], mut out: [u8]) -> u64 {
+    assert out.len() == x.len() * 3
+    let whole = std.simd.f64x4.splat(WHOLE)
+    let i: u64 = 0
+    // Two bytes more than twelve are written, which the next samples cover.
+    while i + 5 <= x.len() {
+        let v = std.simd.f64x4.load_slice(x, i) * std.simd.f64x4.splat(8388608.0) + std.simd.f64x4.splat(0.5)
+        v = v.max(std.simd.f64x4.splat(-8388608.0)).min(std.simd.f64x4.splat(8388607.0))
+        let near = (v + whole) - whole
+        // What was rounded up is lowered by one.
+        near = std.simd.f64x4.select(near > v, near - std.simd.f64x4.splat(1.0), near)
+        let a = (near + whole).to_array()
+        let low = (std.f64.to_bits(a[0]) & 0xFFFFFF) | ((std.f64.to_bits(a[1]) & 0xFFFFFF) << 24)
+        let high = (std.f64.to_bits(a[2]) & 0xFFFFFF) | ((std.f64.to_bits(a[3]) & 0xFFFFFF) << 24)
+        std.bytes.store_u64_le_slice(mut out, i * 3, low)
+        std.bytes.store_u64_le_slice(mut out, i * 3 + 6, high)
+        i += 4
+    }
+    i
+}
+
+impl Row for f32 {
+    fn write(kind: resample.Kind, x: [f32], mut out: [u8]) { resample.put<f32>(flat(kind), x, 0, 0, false, mut out) }
+    fn highest(x: [f32]) -> f64 {
+        let m = std.simd.f32x8.splat(0.0)
+        let i: u64 = 0
+        while i + 8 <= x.len() {
+            m = m.max(std.simd.f32x8.load_slice(x, i).abs())
+            i += 8
+        }
+        let top = m.reduce_max()
+        while i < x.len() {
+            if x[i].abs() > top { top = x[i].abs() }
+            i += 1
+        }
+        top.to_f64()
+    }
+    fn add(x: [f32], mut out: [f32]) {
+        assert x.len() == out.len()
+        let i: u64 = 0
+        while i + 8 <= x.len() {
+            (std.simd.f32x8.load_slice(out, i) + std.simd.f32x8.load_slice(x, i)).store_slice(mut out, i)
+            i += 8
+        }
+        while i < x.len() {
+            out[i] = out[i] + x[i]
+            i += 1
+        }
+    }
+    fn turn(mut x: [f32], channels: u64, g: [u32]) {
+        for i in 0..g.len() {
+            let v = (g[i].to_f64() * 0.000000000931322574615478515625).to_f32()
+            for c in i * channels..(i + 1) * channels { x[c] = x[c] * v }
+        }
+    }
+    @inline(always)
+    fn scale(mut x: [f32], g: f64) { for i in 0..x.len() { x[i] = (x[i].to_f64() * g).to_f32() } }
+    @inline(always)
+    fn allowed(x: [f32]) -> u32 {
+        let top: f32 = 0.0
+        for i in 0..x.len() { if x[i].abs() > top { top = x[i].abs() } }
+        room_for(top.to_f64())
+    }
+    fn over(x: [f32]) -> u64 {
+        let n: u64 = 0
+        for i in 0..x.len() { if x[i].abs() > 1.0 { n += 1 } }
+        n
+    }
+}
+
+impl Row for f64 {
+    fn write(kind: resample.Kind, x: [f64], mut out: [u8]) {
+        let done = if kind == .S24 { write_s24(x, mut out) } else { 0 }
+        resample.put<f64>(flat(kind), x[done..], 0, 0, false, mut out[done * kind.bytes()..])
+    }
+    fn highest(x: [f64]) -> f64 {
+        let m = std.simd.f64x4.splat(0.0)
+        let i: u64 = 0
+        while i + 4 <= x.len() {
+            m = m.max(std.simd.f64x4.load_slice(x, i).abs())
+            i += 4
+        }
+        let top = m.reduce_max()
+        while i < x.len() {
+            if x[i].abs() > top { top = x[i].abs() }
+            i += 1
+        }
+        top
+    }
+    fn add(x: [f64], mut out: [f64]) {
+        assert x.len() == out.len()
+        let i: u64 = 0
+        while i + 4 <= x.len() {
+            (std.simd.f64x4.load_slice(out, i) + std.simd.f64x4.load_slice(x, i)).store_slice(mut out, i)
+            i += 4
+        }
+        while i < x.len() {
+            out[i] = out[i] + x[i]
+            i += 1
+        }
+    }
+    fn turn(mut x: [f64], channels: u64, g: [u32]) {
+        for i in 0..g.len() {
+            let v = g[i].to_f64() * 0.000000000931322574615478515625
+            for c in i * channels..(i + 1) * channels { x[c] = x[c] * v }
+        }
+    }
+    @inline(always)
+    fn scale(mut x: [f64], g: f64) { for i in 0..x.len() { x[i] = x[i] * g } }
+    @inline(always)
+    fn allowed(x: [f64]) -> u32 {
+        let top: f64 = 0.0
+        for i in 0..x.len() { if x[i].abs() > top { top = x[i].abs() } }
+        room_for(top)
+    }
+    fn over(x: [f64]) -> u64 {
+        let n: u64 = 0
+        for i in 0..x.len() { if x[i].abs() > 1.0 { n += 1 } }
+        n
+    }
+}
+
+/// The limiter: ready 5 ms ahead, holds 10 ms, and needs 0.5 s for the way from silence to 1.
+pub fn limiter(rate: u64) -> Ride { Ride.new(rate / 200, rate / 100, rate / 2) }
+
+/// Frames in a cell. The gain for lowering music is worked out for each cell and runs in a straight line in between.
+const CELL: u64 = 64
+
+/// Lowering music: 50 ms ahead of the speech, held for 0.4 s, and 1 s for the whole way from silence to 1.
+pub fn ducker(rate: u64) -> Ride { Ride.new(rate / 20 / CELL, rate * 2 / 5 / CELL, rate / CELL) }
+
+const LOST: str = "cannot read an input"
+
+/// Reads frames `from` to `to` of an input into `raw`.
+priv fn fetch(fd: std.os.Fd, wav: resample.Wav, from: u64, to: u64, mut raw: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let size = wav.f.frame()
+    resample.read_piece(fd, wav.data_at + from * size, (to - from) * size, mut raw) catch { std.sys.IoError { .. } => return false }
+    raw.len() == (to - from) * size
+}
+
+/// The samples of `b` in the channels of the output, times the gain of the track, into `out`.
+priv fn take_in<T: resample.Real + Row + std.Copy>(t: Track, to: resample.Format, b: [u8], mut line: Vec<T>, mut out: [T]) {
+    if t.map.is_empty() {
+        // All channels alike: one long row.
+        let flat = resample.Format { kind: t.wav.f.kind, channels: 1, rate: t.wav.f.rate, mask: 0 }
+        resample.mix_in<T>(flat, b, [t.gain], mut out)
+        return
+    }
+    let n = b.len() / t.wav.f.frame()
+    size_to<T>(mut line, n)
+    let from = t.wav.f.channels
+    let g: [f64; 8] = [0.0; 8]
+    for o in 0..to.channels {
+        for c in 0..from { g[c] = t.map[o * from + c] * t.gain }
+        resample.mix_in<T>(t.wav.f, b, g[0..from], mut line.items.slice_mut(0, n))
+        for i in 0..n { out[i * to.channels + o] = resample.Real.value<T>(line[i]) }
+    }
+}
+
+priv fn size_to<T: resample.Real + std.Copy>(mut v: Vec<T>, n: u64) {
+    if v.len() > n { v.truncate(n) }
+    v.reserve(n - v.len())
+    while v.len() < n { v.push(resample.Real.of<T>(0.0)) }
+}
+
+/// Adds up frames `from` to `to` of the output in `d.sum`.
+priv fn add_up<T: resample.Real + Row + std.Copy>(
+    p: Plan, inputs: [std.os.Fd], from: u64, to: u64, mut d: Desk<T>, mut raw: std.bytes.Bytes, mut key: Vec<f32>, mut cells: Vec<u32>, mut paths: Paths,
+) -> bool needs { std.sys.Fs } {
+    let ch = p.to.channels
+    let zero = resample.Real.of<T>(0.0)
+    size_to<T>(mut d.sum, (to - from) * ch)
+    let (first, stop) = p.touching(from, to)
+    // Up to here the sum has been written.
+    let clean: u64 = 0
+    let ducked = false
+    for k in first..stop {
+        let c = p.clips[k]
+        let (a, b) = c.within(from, to)
+        if a == b { continue }
+        let t = p.tracks[c.track.to_u64()]
+        let begin = c.from + (a - c.start)
+        if !fetch(inputs[c.track.to_u64()], t.wav, begin, begin + (b - a), mut raw) { return false }
+        let (lo, hi) = ((a - from) * ch, (b - from) * ch)
+        // The first sound of a stretch can go straight to its place.
+        let direct = lo >= clean
+        if !direct { size_to<T>(mut d.one, hi - lo) }
+        for i in clean..(if lo > clean { lo } else { clean }) { d.sum[i] = zero }
+        if direct { take_in<T>(t, p.to, raw.view_of(), mut d.line, mut d.sum.items.slice_mut(lo, hi)) }
+        else { take_in<T>(t, p.to, raw.view_of(), mut d.line, mut d.one.items.slice_mut(0, hi - lo)) }
+        if !c.steady(a - c.start, b - c.start) {
+            for i in a..b {
+                let at = i - c.start
+                if c.steady(at, at + 1) { continue }
+                let g = c.fade(at)
+                let w = (i - a) * ch
+                if direct { Row.scale<T>(mut d.sum.items.slice_mut(lo + w, lo + w + ch), g) } else { Row.scale<T>(mut d.one.items.slice_mut(w, w + ch), g) }
+            }
+        }
+        if t.ducked && p.duck is .Some(k) {
+            if !ducked {
+                if !duck_curve(p, k, inputs, from, to, mut raw, mut key, mut cells, mut paths) { return false }
+                ducked = true
+            }
+            let g = cells.view_of()[a - from..b - from]
+            if direct { Row.turn<T>(mut d.sum.items.slice_mut(lo, hi), ch, g) } else { Row.turn<T>(mut d.one.items.slice_mut(0, hi - lo), ch, g) }
+        }
+        if !direct {
+            // What lies on sound that is there already is added, the rest is new.
+            let shared = if hi < clean { hi } else { clean }
+            Row.add<T>(d.one.view_of()[0..shared - lo], mut d.sum.items.slice_mut(lo, shared))
+            for i in shared..hi { d.sum[i] = resample.Real.value<T>(d.one[i - lo]) }
+        }
+        if hi > clean { clean = hi }
+    }
+    for i in clean..(to - from) * ch { d.sum[i] = zero }
+    true
+}
+
+/// The gain of the ducked tracks for each frame from `from` to `to`, into `out`. It depends only on the first track,
+/// with its gain and at its place.
+priv fn duck_curve(
+    p: Plan, k: Duck, inputs: [std.os.Fd], from: u64, to: u64, mut raw: std.bytes.Bytes, mut key: Vec<f32>, mut out: Vec<u32>, mut paths: Paths,
+) -> bool needs { std.sys.Fs } {
+    let r = ducker(p.to.rate)
+    let c0 = from / CELL
+    let first = if c0 > r.before() { c0 - r.before() } else { 0 }
+    // One cell more, because the gain runs towards that of the next cell.
+    let last = (to + CELL - 1) / CELL + 1 + r.ahead
+    let cells: Vec<u32> = Vec.filled(last - first, ONE.to_u32())
+    let low = (k.low * 1073741824.0).to_u32()
+    let t = p.tracks[0]
+    let level = if t.gain > 0.0 { (k.level / t.gain).to_f32() } else { std.f32.INFINITY }
+    let ch = t.wav.f.channels
+    let flat = resample.Format { kind: t.wav.f.kind, channels: 1, rate: t.wav.f.rate, mask: 0 }
+    for i in 0..p.clips.len() {
+        let c = p.clips[i]
+        if c.track != 0 { continue }
+        let (a, b) = c.within(first * CELL, last * CELL)
+        let at = a
+        while at < b {
+            let end = if b - at > 65536 { at + 65536 } else { b }
+            let begin = c.from + (at - c.start)
+            if !fetch(inputs[0], t.wav, begin, begin + (end - at), mut raw) { return false }
+            size_to<f32>(mut key, (end - at) * ch)
+            resample.mix_in<f32>(flat, raw.view_of(), [1.0], mut key.items.slice_mut(0, (end - at) * ch))
+            let x = at
+            while x < end {
+                let cell = x / CELL
+                let y = if (cell + 1) * CELL < end { (cell + 1) * CELL } else { end }
+                if Row.highest<f32>(key.view_of()[(x - at) * ch..(y - at) * ch]) > level.to_f64() { cells[cell - first] = low }
+                x = y
+            }
+            at = end
+        }
+    }
+    r.shape(mut cells, mut paths)
+    out.clear()
+    out.reserve(to - from)
+    for i in from..to {
+        let cell = i / CELL - first
+        let (g, h) = (cells[cell].to_i64(), cells[cell + 1].to_i64())
+        out.push((g + (h - g) * (i % CELL).to_i64() / CELL.to_i64()).to_u32())
+    }
+    true
+}
+
+/// Whether the stretch is made of unchanged samples of inputs in the format of the output, without two at one place.
+priv fn is_copy(p: Plan, from: u64, to: u64, first: u64, stop: u64) -> bool {
+    let free = from
+    for k in first..stop {
+        let c = p.clips[k]
+        let (a, b) = c.within(from, to)
+        if a == b { continue }
+        let t = p.tracks[c.track.to_u64()]
+        if a < free || !t.is_plain(p.to) || !c.steady(a - c.start, b - c.start) { return false }
+        free = b
+    }
+    true
+}
+
+/// Copies the stretch into `made`.
+priv fn copy_over(p: Plan, inputs: [std.os.Fd], from: u64, to: u64, first: u64, stop: u64, mut raw: std.bytes.Bytes, mut made: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let size = p.to.frame()
+    made.clear()
+    for k in first..stop {
+        let c = p.clips[k]
+        let (a, b) = c.within(from, to)
+        if a == b { continue }
+        made.resize((a - from) * size, 0)
+        let begin = c.from + (a - c.start)
+        let wav = p.tracks[c.track.to_u64()].wav
+        if a == from && b == to { return fetch(inputs[c.track.to_u64()], wav, begin, begin + (b - a), mut made) }
+        if !fetch(inputs[c.track.to_u64()], wav, begin, begin + (b - a), mut raw) { return false }
+        made.push_bytes(raw.view_of())
+    }
+    made.resize((to - from) * size, 0)
+    true
+}
+
+/// Makes the frames `from` to `to` of the output in `w.made`. False when a peak is over full scale and has to be limited;
+/// with `limit` the limiter works. Any stretch gives the same samples as part of a longer one.
+pub fn render(p: Plan, inputs: [std.os.Fd], from: u64, to: u64, limit: bool, mut w: Worker) -> bool needs { std.sys.Fs } {
+    let (first, stop) = p.touching(from, to)
+    if !limit && is_copy(p, from, to, first, stop) {
+        if !copy_over(p, inputs, from, to, first, stop, mut w.raw, mut w.made) { w.fault = .Some(LOST.clone()) }
+        return true
+    }
+    w.made.resize((to - from) * p.to.frame(), 0)
+    if p.to.kind == .S16 { render_in<f32>(p, inputs, from, to, limit, mut w.small, mut w.raw, mut w.made, mut w.key, mut w.cells, mut w.ride, mut w.paths, mut w.top, mut w.lowest, mut w.cut, mut w.fault) }
+    else { render_in<f64>(p, inputs, from, to, limit, mut w.fine, mut w.raw, mut w.made, mut w.key, mut w.cells, mut w.ride, mut w.paths, mut w.top, mut w.lowest, mut w.cut, mut w.fault) }
+}
+
+priv fn render_in<T: resample.Real + Row + std.Copy>(
+    p: Plan, inputs: [std.os.Fd], from: u64, to: u64, limit: bool, mut d: Desk<T>, mut raw: std.bytes.Bytes, mut made: std.bytes.Bytes, mut key: Vec<f32>, mut cells: Vec<u32>,
+    mut ride: Vec<u32>, mut paths: Paths, mut top: f64, mut lowest: u32, mut cut: u64, mut fault: Option<str>,
+) -> bool needs { std.sys.Fs } {
+    let ch = p.to.channels
+    let (a, b) = (from, to)
+    let r = limiter(p.to.rate)
+    if limit {
+        a = if from > r.before() { from - r.before() } else { 0 }
+        b = if p.frames - to > r.ahead { to + r.ahead } else { p.frames }
+    }
+    if !add_up<T>(p, inputs, a, b, mut d, mut raw, mut key, mut cells, mut paths) {
+        fault = .Some(LOST.clone())
+        return true
+    }
+    let (lo, hi) = ((from - a) * ch, (to - a) * ch)
+    if limit {
+        ride.clear()
+        ride.reserve(b - a)
+        for i in 0..b - a { ride.push(Row.allowed<T>(d.sum.view_of()[i * ch..(i + 1) * ch])) }
+        r.shape(mut ride, mut paths)
+        for i in from - a..to - a { if ride[i] < lowest { lowest = ride[i] } }
+        Row.turn<T>(mut d.sum.items.slice_mut(lo, hi), ch, ride.view_of()[from - a..to - a])
+    } else {
+        let h = Row.highest<T>(d.sum.view_of()[lo..hi])
+        if h > top { top = h }
+        if h > 1.0 && p.to.kind != .F32 {
+            if p.over == .Limit { return false }
+            cut += Row.over<T>(d.sum.view_of()[lo..hi])
+        }
+    }
+    Row.write<T>(p.to.kind, d.sum.view_of()[lo..hi], mut made.slice_mut(0, (to - from) * p.to.frame()))
+    true
+}

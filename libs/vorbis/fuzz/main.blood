@@ -1,0 +1,278 @@
+/// Feeds damaged files, headers and packets to the tool. The frame of this program is that of the package `opus`. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT`. With COUNT 1 the input is written to fuzz-input if it is a file.
+namespace vorbis.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that upset size and time arithmetic.
+priv const EDGES: [u64; 20] = [
+    0, 1, 2, 7, 8, 63, 64, 255, 256, 4096, 8192, 65535, 65536, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF,
+    0x8000_0000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF,
+]
+
+priv struct Seed {
+    bytes: Vec<u8>
+    ogg: bool
+    /// Where pages start.
+    marks: Vec<u64>
+    /// The first and the third header, and places and lengths of the packets that are in one piece.
+    first: Vec<u8>
+    third: Vec<u8>
+    packets: Vec<(u64, u64)>
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, width: u64, little: bool) {
+    for i in 0..width {
+        let place = at + i
+        let shift = 8 * (if little { i } else { width - 1 - i })
+        if place < b.len() { std.bytes.set_byte(mut b, place, ((value >> shift) & 255).to_u8()) }
+    }
+}
+
+/// Damages a copy of the seed in one to six places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    let heads = r.below(3) > 0
+    for _ in 0..1 + r.below(6) {
+        let at = if heads && s.marks.len() > 0 { s.marks[r.below(s.marks.len())] + r.below(64) } else { r.below(b.len()) }
+        if at >= b.len() { continue }
+        let what = r.below(14)
+        if what < 3 {
+            put(mut b, at, EDGES[r.below(20)], [1u64, 2, 4, 8][r.below(4)], s.ogg)
+        } else if what < 6 {
+            put(mut b, at, (b[at] ^ (1u8 << r.below(8).to_u8())).to_u64(), 1, false)
+        } else if what < 8 {
+            put(mut b, at, r.next(), 1 + r.below(8), false)
+        } else if what == 8 && s.ogg && s.marks.len() > 0 {
+            // A page's place in time, and its number.
+            let page = s.marks[r.below(s.marks.len())]
+            if r.below(2) == 0 { put(mut b, page + 6, if r.below(2) == 0 { EDGES[r.below(20)] } else { r.next() >> r.below(64) }, 8, true) } else { put(mut b, page + 18, r.below(8), 4, true) }
+        } else if what == 9 && s.ogg && s.marks.len() > 3 {
+            // A page is missing.
+            let k = r.below(s.marks.len() - 1)
+            if s.marks[k + 1] <= b.len() {
+                let rest = b.view_of()[s.marks[k + 1]..].to_vec()
+                b.truncate(s.marks[k])
+                b.push_bytes(rest)
+            }
+        } else if what < 12 {
+            b.truncate(at)
+        } else {
+            // Some bytes come out or go in.
+            let rest = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            for _ in 0..r.below(9) { b.push(r.below(256).to_u8()) }
+            b.push_bytes(rest.view_of()[std.num.min(r.below(9), rest.len())..])
+        }
+        if b.is_empty() { return b }
+    }
+    b
+}
+
+/// Writes the right checksum into every page, so that damage behind it is looked at.
+priv fn repair(sums: [u32], mut b: Vec<u8>) {
+    let at: u64 = 0
+    while at + 27 <= b.len() {
+        let size = 27 + b[at + 26].to_u64()
+        if std.bytes.load_u32_be(b, at) != 0x4F67_6753 || at + size > b.len() {
+            at += 1
+            continue
+        }
+        for i in at + 27..at + 27 + b[at + 26].to_u64() { size += b[i].to_u64() }
+        if at + size > b.len() {
+            at += 1
+            continue
+        }
+        put(mut b, at + 22, 0, 4, true)
+        let c = opus.checksum(sums, 0, b.view_of()[at..at + size])
+        put(mut b, at + 22, c.to_u64(), 4, true)
+        at += size
+    }
+}
+
+/// Runs the tool on a whole file; true when it accepted it.
+priv fn try_file(data: Vec<u8>, mut r: Dice) -> bool needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.write("in", data)?
+        let threads = if r.below(8) == 0 { "2" } else { "1" }
+        let form = ["s16", "s24", "s32", "f32"]
+        // Short blocks, so that a small file has some joints.
+        vorbis.run(["decode", "in", "--threads", threads.clone(), "--format", form[r.below(4)].clone(), "--block", ["1000", "9600", "100000"][r.below(3)].clone(), "-o", "out"], 2) == 0
+    }
+}
+
+/// Reads the file as a package does that goes on working with the sound: any stretch of it, and now and then as AAC.
+priv fn try_track(data: Vec<u8>, mut r: Dice) needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in", data)?
+        let fd = std.sys.Fs.open("in", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        try {
+            let t = vorbis.Track.new(vorbis.read_source(fd)?)
+            let w = vorbis.Worker.new(t.head.channels)
+            let out: Vec<f32> = Vec.filled(3000 * t.head.channels, 0.0)
+            for _ in 0..4u64 {
+                let from = r.below(t.samples + 1)
+                let to = std.num.min(from + r.below(3000), t.samples)
+                w.listen(t, fd, from, to, mut out.items.slice_mut(0, 3000 * t.head.channels), 3000)?
+            }
+            if t.samples < 200000 && r.below(4) == 0 { let _ = vorbis.to_aac(t, fd, 96000, 1 + r.below(2))? }
+        } catch {
+            vorbis.Bad { .. } => {}
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+        }
+    }
+}
+
+/// How often what happened.
+priv struct Count { setups: u64 = 0, refused: u64 = 0, packets: u64 = 0, good: u64 = 0, odd: u64 = 0 }
+
+/// Bytes with room behind them, which holds ones, so that reading too far is seen.
+priv fn guarded(b: [u8]) -> Vec<u8> {
+    let v = b.to_vec()
+    for _ in 0..vorbis.GUARD { v.push(0xFF) }
+    v
+}
+
+priv fn flip(mut p: Vec<u8>, from: u64, mut r: Dice) {
+    if p.len() <= from { return }
+    let n = from + r.below(p.len() - from)
+    let old = p[n]
+    std.bytes.set_byte(mut p, n, if r.below(3) == 0 { r.below(256).to_u8() } else { old ^ (1u8 << r.below(8).to_u8()) })
+}
+
+/// Damages the setup, or leaves it, and decodes damaged packets and made-up ones with it.
+priv fn try_packets(s: Seed, mut k: Count, mut r: Dice) {
+    let head = vorbis.read_head(s.first) catch { vorbis.Bad { .. } => return }
+    if r.below(4) == 0 {
+        // Other channels and block lengths than the setup was made for.
+        let short = 6 + r.below(8)
+        head = vorbis.Head { channels: 1 + r.below(8), rate: head.rate, short: 1u64 << short, long: 1u64 << (short + r.below(14 - short)) }
+    }
+    let third = s.third.clone()
+    if r.below(3) > 0 { for _ in 0..1 + r.below(3) { flip(mut third, 7, mut r) } }
+    k.setups += 1
+    let setup = vorbis.read_setup(head, guarded(third), third.len()) catch {
+        vorbis.Bad { .. } => {
+            k.refused += 1
+            return
+        }
+    }
+    let t = vorbis.Turns.new(head)
+    let d = vorbis.Decoder.new(head.channels)
+    let i = r.below(s.packets.len())
+    for _ in 0..20u64 {
+        let p: Vec<u8> = []
+        i += 1
+        if r.below(3) == 0 {
+            for _ in 0..1 + r.below([4u64, 30, 300, 3000][r.below(4)]) { p.push(r.below(256).to_u8()) }
+            let first = p[0]
+            std.bytes.set_byte(mut p, 0, first & 0xFE)
+        } else {
+            let (at, len) = s.packets[i % s.packets.len()]
+            p.push_bytes(s.bytes.view_of()[at..at + len])
+        }
+        for _ in 0..r.below(4) { flip(mut p, 0, mut r) }
+        if r.below(4) == 0 { p.truncate(r.below(p.len() + 1)) }
+        if r.below(12) == 0 { d.reset() }
+        k.packets += 1
+        let made = d.packet(setup, t, guarded(p), p.len())
+        if made == 0 { continue }
+        k.good += 1
+        let out = std.bytes.Bytes.new()
+        vorbis.push_samples([resample.Kind.S16, .S24, .S32, .F32][r.below(4)], d.out, head.channels, r.below(made), made, mut out)
+        for n in 0..made { if !(d.out[n].abs() < 1.0e30) { k.odd += 1 } }
+    }
+}
+
+/// Pages, headers and packets of an Ogg file that is right.
+priv fn read_seed(b: [u8], ogg: bool) -> Seed {
+    let s = Seed { bytes: b.to_vec(), ogg, marks: [], first: [], third: [], packets: [] }
+    if !ogg {
+        for i in [0u64, 0, 12, 20, 36, 40, 100, 200, 300, 400, 4000, 4300, 4600] { s.marks.push(i) }
+        return s
+    }
+    let at: u64 = 0
+    let number: u64 = 0
+    let serial = std.bytes.load_u32_le(b, 14)
+    while at + 27 <= b.len() && std.bytes.load_u32_le(b, at + 14) == serial {
+        s.marks.push(at)
+        let n: u64 = b[at + 26].to_u64()
+        let place = at + 27 + n
+        let start = place
+        for i in at + 27..at + 27 + n {
+            place += b[i].to_u64()
+            if number == 2 { s.third.push_bytes(b[place - b[i].to_u64()..place]) }
+            if b[i] < 255 {
+                if number == 0 { s.first.push_bytes(b[start..place]) }
+                if number >= 3 && place > start { s.packets.push((start, place - start)) }
+                number += 1
+                start = place
+            }
+        }
+        at = place
+    }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+                return 2
+            }
+            let first = std.num.parse_u64(args[1])?
+            let count = std.num.parse_u64(args[2])?
+            let seeds: Vec<Seed> = []
+            let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+            names.sort()
+            for name in names { seeds.push(read_seed(std.sys.Fs.read(std.path.join(args[0], name))?, name.ends_with(".ogg"))) }
+            let sums = opus.checksum_tables()
+            let k = Count {}
+            let slowest: u64 = 0
+            let accepted: u64 = 0
+            let files: u64 = 0
+            for i in first..first + count {
+                let r = Dice { state: i }
+                let s = seeds[r.below(seeds.len())]
+                let start = std.perf.now_ns()
+                if s.packets.len() > 0 && r.below(2) == 0 {
+                    try_packets(s, mut k, mut r)
+                } else {
+                    let data = damage(s, mut r)
+                    if s.ogg && r.below(4) > 0 { repair(sums, mut data) }
+                    if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+                    if r.below(4) == 0 { try_track(data, mut r)? }
+                    if try_file(data, mut r)? { accepted += 1 }
+                    files += 1
+                }
+                slowest = std.num.max(slowest, std.perf.now_ns() - start)
+                if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                    std.sys.Stdio.write_out("${i + 1} files=$files accepted=$accepted setups=${k.setups} refused=${k.refused} packets=${k.packets} good=${k.good} odd=${k.odd} slowest_us=${slowest / 1000}\n")?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+            std.Malformed { .. } | std.Overflow {} => 2,
+        }
+    }
+}

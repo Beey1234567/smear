@@ -1,0 +1,133 @@
+/// Small steps on vectors. The loops over fixed arrays are written so that the compiler makes one machine instruction
+/// of each, two at most.
+namespace scale
+
+@inline(always)
+pub fn values(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+/// The upper halves of the products.
+@inline(always)
+@overflow(wrap)
+pub fn high(a: simd<i16, 16>, c: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = c.to_array()
+    let r: [i16; 16] = [0; 16]
+    // Two 16-bit values never overflow 32 bits when multiplied.
+    for i in 0..16 { r[i] = ((x[i].to_i32() * y[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Lanes 0 to 3 and 8 to 11 of a and b in turn.
+@inline(always)
+@overflow(wrap)
+pub fn zip_low(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..4 {
+        r[2 * i] = x[i]
+        r[2 * i + 1] = y[i]
+        r[2 * i + 8] = x[i + 8]
+        r[2 * i + 9] = y[i + 8]
+    }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Lanes 4 to 7 and 12 to 15 of a and b in turn.
+@inline(always)
+@overflow(wrap)
+pub fn zip_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..4 {
+        r[2 * i] = x[i + 4]
+        r[2 * i + 1] = y[i + 4]
+        r[2 * i + 8] = x[i + 12]
+        r[2 * i + 9] = y[i + 12]
+    }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The bytes of a and b in turn.
+@inline(always)
+@overflow(wrap)
+pub fn zip_bytes(a: simd<u8, 32>, b: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    let (r, s): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for i in 0..16 {
+        r[2 * i] = x[i]
+        r[2 * i + 1] = y[i]
+        s[2 * i] = x[i + 16]
+        s[2 * i + 1] = y[i + 16]
+    }
+    (std.simd.u8x32.from_array(r), std.simd.u8x32.from_array(s))
+}
+
+/// Pairs of bytes of a and b in turn.
+@inline(always)
+@overflow(wrap)
+pub fn zip_pairs(a: simd<u8, 32>, b: simd<u8, 32>) -> (simd<u8, 32>, simd<u8, 32>) {
+    let (x, y) = (a.to_array(), b.to_array())
+    let (r, s): ([u8; 32], [u8; 32]) = ([0; 32], [0; 32])
+    for i in 0..8 {
+        for k in 0..2 {
+            r[4 * i + k] = x[2 * i + k]
+            r[4 * i + 2 + k] = y[2 * i + k]
+            s[4 * i + k] = x[2 * i + 16 + k]
+            s[4 * i + 2 + k] = y[2 * i + 16 + k]
+        }
+    }
+    (std.simd.u8x32.from_array(r), std.simd.u8x32.from_array(s))
+}
+
+/// Limits both to 0 to 255 and puts them into bytes.
+@inline(always)
+@overflow(wrap)
+pub fn bytes_of(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<u8, 32> {
+    let x = a.max(values(0)).min(values(255)).to_array()
+    let y = b.max(values(0)).min(values(255)).to_array()
+    let r: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        r[i] = x[i].to_u8()
+        r[i + 16] = y[i].to_u8()
+    }
+    std.simd.u8x32.from_array(r)
+}
+
+/// The lower halves of what `madd` made of `zip_low` and `zip_high`, in the order from before the zipping.
+@inline(always)
+@overflow(wrap)
+pub fn narrow(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let x = a.to_array()
+    let y = b.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..4 {
+        r[i] = x[i].to_i16()
+        r[i + 4] = y[i].to_i16()
+        r[i + 8] = x[i + 4].to_i16()
+        r[i + 12] = y[i + 4].to_i16()
+    }
+    std.simd.i16x16.from_array(r)
+}
+
+/// Two halves as one.
+@inline(always)
+@overflow(wrap)
+pub fn join(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 32> {
+    let (x, y) = (a.to_array(), b.to_array())
+    let r: [u8; 32] = [0; 32]
+    for i in 0..16 {
+        r[i] = x[i]
+        r[i + 16] = y[i]
+    }
+    std.simd.u8x32.from_array(r)
+}
+
+/// Sixteen bytes at `at` and sixteen at `then`.
+@inline(always)
+pub fn load_two(b: [u8], at: u64, then: u64) -> simd<u8, 32> { join(std.simd.u8x16.load(b, at), std.simd.u8x16.load(b, then)) }
+
+/// The same 32 bytes as sixteen values.
+@inline(always)
+pub fn as_values(v: simd<u8, 32>) -> simd<i16, 16> { std.simd.i16x16.load(v.to_array(), 0) }

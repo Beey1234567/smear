@@ -1,0 +1,37 @@
+ok    a good file: status 0, 0.02 s, 3 MB
+ok    an empty file: status 1, 0.00 s, 2 MB: bbwebp: empty.webp: this is not a WebP file
+ok    one byte: status 1, 0.00 s, 2 MB: bbwebp: one.webp: this is not a WebP file
+ok    a file that is not there: status 1, 0.00 s, 2 MB: bbwebp: none.webp: cannot read it: No such file or directory
+ok    a folder as input: status 1, 0.00 s, 2 MB: bbwebp: ~/hostile/w: cannot read it: Is a directory
+ok    half a file: status 1, 0.00 s, 2 MB: bbwebp: half.webp: the file is cut off: 274572 bytes are announced, 137286 are there
+ok    half a file with its size made right: status 1, 0.00 s, 2 MB: bbwebp: half2.webp: the file is cut off: a part of 274552 bytes at 12 goes beyond its end
+ok    a good file among broken ones: status 1, 0.01 s, 3 MB: bbwebp: one.webp: this is not a WebP file
+ok    268 million pixels in 50 bytes: status 1, 0.00 s, 2 MB: bbwebp: bomb.webp: 16384x16384 pixels are more than 100000000; --most-pixels allows more
+ok    the same, asked for: status 0, 8.04 s, 1034 MB
+ok    100 million pixels in 50 bytes: status 0, 1.64 s, 388 MB
+ok    four of 36 million pixels at once: status 0, 2.51 s, 147 MB
+ok    65,536 groups of codes: status 1, 0.12 s, 3 MB: bbwebp: groups.webp: a lossless picture is cut off
+ok    an animation of 16777216 x 65536: status 1, 0.00 s, 2 MB: bbwebp: canvas.webp: the canvas of 16777216x65536 is larger than WebP allows
+ok    an animation of 6 pictures of 16 million pixels: status 0, 1.03 s, 462 MB
+ok    many empty chunks: status 1, 0.02 s, 17 MB: bbwebp: chunks.webp: the file has no picture where one should be
+ok    no input at all: status 1, 0.00 s, 2 MB: bbwebp: the input has no picture in it
+ok    one byte too few: status 1, 0.01 s, 5 MB: bbwebp: the input ends in the middle of picture 1: 3110399 of 3110400 bytes are there
+ok    a picture and a half: status 1, 0.01 s, 5 MB: bbwebp: the input ends in the middle of picture 2: 1000 of 3110400 bytes are there
+ok    half a picture in a file: status 1, 0.00 s, 2 MB: bbwebp: the input ends in the middle of picture 1: 1000 of 3110400 bytes are there
+ok    two pictures for one name: status 1, 0.02 s, 11 MB: bbwebp: there are several pictures; the file name needs a number like %05d
+ok    a folder that is not there: status 1, 0.00 s, 2 MB: bbwebp: no/ is not a folder
+ok    a file in place of a folder: status 1, 0.00 s, 2 MB: bbwebp: ~/test/own/p34w02.webp/ is not a folder
+ok    a disk that is full after 100 kB: status 1, 0.04 s, 44 MB: bbwebp: cannot write out/00001.webp: File too large
+ok    nothing is left of it: []
+ok    no size: status 1, 0.00 s, 2 MB: bbwebp: --size is missing
+ok    size 0x0: status 1, 0.00 s, 2 MB: bbwebp: --size must be from 1 to 16383
+ok    size 16384x1: status 1, 0.00 s, 2 MB: bbwebp: --size must be from 1 to 16383
+ok    size 99999999999999999999x1: status 1, 0.00 s, 2 MB: bbwebp: --size needs a whole number, not '99999999999999999999'
+ok    quality 101: status 1, 0.00 s, 2 MB: bbwebp: --quality must be from 0 to 100
+ok    lossless from YUV: status 1, 0.00 s, 2 MB: bbwebp: --lossless keeps RGB; yuv420p would have to be converted first
+ok    an unknown option: status 1, 0.00 s, 2 MB: bbwebp: unknown option --fast
+ok    no command: status 2, 0.00 s, 2 MB: bbwebp encode --size WxH --format rgb24|rgba|yuv420p [options] RAW|- -o DIR/%05d.webp
+ok    the widest picture, 16383x1: status 0, 0.01 s, 4 MB
+ok    the highest, 1x16383, lossy: status 0, 0.11 s, 68 MB
+ok    input without end, stopped after 4 s: 1001 pictures, at most 59 MB
+0 wrong

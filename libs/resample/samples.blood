@@ -1,0 +1,82 @@
+/// Samples in a file or pipe to numbers and back. Full scale is 1.
+namespace resample
+
+/// Mixes the channels of the frames in `b` with the gains `g` into `out`, one number per frame.
+@inline(never)
+pub fn mix_in<T: Real + std.Copy>(f: Format, b: [u8], g: [f64], mut out: [T]) {
+    for i in 0..out.len() { out[i] = Real.of<T>(0.0) }
+    for c in 0..f.channels {
+        if g[c] == 0.0 { continue }
+        let at = c * f.kind.bytes()
+        match f.kind {
+            .S16 => add_channel<T>(.S16, f.channels, b, at, g[c], mut out)
+            .S24 => add_channel<T>(.S24, f.channels, b, at, g[c], mut out)
+            .S32 => add_channel<T>(.S32, f.channels, b, at, g[c], mut out)
+            .F32 => add_channel<T>(.F32, f.channels, b, at, g[c], mut out)
+        }
+    }
+}
+
+@inline(always)
+priv fn add_channel<T: Real + std.Copy>(kind: Kind, channels: u64, b: [u8], at: u64, g: f64, mut out: [T]) {
+    // The common numbers of channels get loops of their own, which the compiler can turn into vectors.
+    if channels == 1 { add_step<T>(kind, kind.bytes(), b[at..], g, mut out) }
+    else if channels == 2 { add_step<T>(kind, 2 * kind.bytes(), b[at..], g, mut out) }
+    else { add_step<T>(kind, channels * kind.bytes(), b[at..], g, mut out) }
+}
+
+@inline(always)
+priv fn add_step<T: Real + std.Copy>(kind: Kind, step: u64, b: [u8], g: f64, mut out: [T]) {
+    let gain = Real.of<T>(g)
+    for i in 0..out.len() { out[i] = Real.fma<T>(gain, Real.sample<T>(kind, b, i * step), out[i]) }
+}
+
+/// Triangular noise between -1 and 1 that depends only on the place of the sample (the mixing step of SplitMix64).
+@overflow(wrap)
+priv fn noise(at: u64) -> f64 {
+    let z = (at + 1) * 0x9E3779B97F4A7C15
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    ((z >> 32).to_f64() - (z & 0xFFFFFFFF).to_f64()) / 4294967296.0
+}
+
+/// Writes one channel of output samples `from` and following into `out`.
+@inline(never)
+pub fn put<T: Real + std.Copy>(f: Format, x: [T], channel: u64, from: u64, dither: bool, mut out: [u8]) {
+    let step = f.frame()
+    let at = channel * f.kind.bytes()
+    if dither && f.kind != .F32 {
+        let full = std.f64.exp2((f.kind.bytes() * 8 - 1).to_f64())
+        for i in 0..x.len() { whole(f.kind, Real.wide<T>(x[i]) * full + noise((from + i) * MAX_CHANNELS + channel), mut out, at + i * step) }
+        return
+    }
+    match f.kind {
+        .S16 => {
+            if f.channels == 1 { Real.row_s16<T>(x, mut out) } else if f.channels == 2 { put_16<T>(x, 4, mut out[at..]) } else { put_16<T>(x, step, mut out[at..]) }
+        }
+        .S24 => for i in 0..x.len() { whole(.S24, Real.wide<T>(x[i]) * 8388608.0, mut out, at + i * step) }
+        .S32 => for i in 0..x.len() { whole(.S32, Real.wide<T>(x[i]) * 2147483648.0, mut out, at + i * step) }
+        .F32 => for i in 0..x.len() { std.bytes.store_u32_le_slice(mut out, at + i * step, std.f32.to_bits(Real.wide<T>(x[i]).to_f32())) }
+    }
+}
+
+@inline(always)
+priv fn put_16<T: Real + std.Copy>(x: [T], step: u64, mut out: [u8]) {
+    for i in 0..x.len() { std.bytes.store_u16_le_slice(mut out, i * step, Real.to_s16<T>(x[i])) }
+}
+
+/// Rounds to the nearest whole number and stays within the format.
+@inline(always)
+priv fn whole(kind: Kind, x: f64, mut out: [u8], at: u64) {
+    let v = std.f64.floor(x + 0.5)
+    match kind {
+        .S16 => std.bytes.store_u16_le_slice(mut out, at, std.f64.min(std.f64.max(v, -32768.0), 32767.0).to_i32().to_u16())
+        .S24 => {
+            let w = std.f64.min(std.f64.max(v, -8388608.0), 8388607.0).to_i32().to_u32()
+            out[at] = w.to_u8()
+            std.bytes.store_u16_le_slice(mut out, at + 1, (w >> 8).to_u16())
+        }
+        _ => std.bytes.store_u32_le_slice(mut out, at, std.f64.min(std.f64.max(v, -2147483648.0), 2147483647.0).to_i32().to_u32())
+    }
+}

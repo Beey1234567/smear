@@ -1,0 +1,267 @@
+namespace hls
+
+/// A step back by more than this, or forward by more than the other, is a new start of the clock and not a gap.
+priv const BACK: i64 = 45_000
+priv const FORWARD: i64 = 900_000
+/// Sound that is off by less than this part of a second follows the count of its samples.
+priv const SLACK: i64 = 500
+/// The step between pictures where nothing says how long it is.
+priv const STEP: i64 = 3600
+
+/// The time that is nearest to `near` among all that a value of 33 bits can stand for.
+priv fn nearest(x: i64, near: i64) -> i64 {
+    let round = WRAP.to_i64()
+    let d = (((x - near) % round) + round) % round
+    if d >= round / 2 { near + d - round } else { near + d }
+}
+
+/// The longest hole in milliseconds that a clock of 33 bits can show for certain, which starts anew after 26.5 hours.
+priv const HOLE_MOST: u64 = 43_200_000
+
+/// A place where parts of the stream are known to be missing, after so many pictures and sound frames.
+@derive(Copy)
+priv struct Gap { pictures: u64, sounds: u64, ticks: i64 }
+
+/// One track while its times are settled, in ticks of 90 kHz.
+@derive(Copy)
+priv struct Hand {
+    /// Whether there was a packet, the time of the last one, and when the next one is expected.
+    any: bool = false
+    last: i64 = 0
+    end: i64 = 0
+    /// Which start of the clock counts.
+    epoch: u64 = 0
+    /// Whether the next packet is the first one after an announced start.
+    fresh: bool = true
+    /// How far forward the next time may lie without being a new start.
+    far: i64 = FORWARD
+    /// How many gaps were passed.
+    gaps: u64 = 0
+}
+
+/// How far apart pictures usually are. The first distance counts at once; a much longer one only if the next is like it.
+/// A single one is a gap, and the pictures behind it do not come more slowly because of it.
+@derive(Copy)
+priv struct Pace { step: i64 = STEP, known: bool = false, wide: i64 = 0 }
+
+pub fn Pace.learn(mut p: Pace, whole: i64) {
+    if whole > FORWARD { return }
+    let again = p.wide > 0 && whole <= 2 * p.wide && p.wide <= 2 * whole
+    if p.known && whole > 2 * p.step && !again {
+        p.wide = whole
+        return
+    }
+    p.step = whole
+    p.known = true
+    p.wide = 0
+}
+
+/// The time of a value on the clock, and the start that it belongs to. A jump is a new start, unless the
+/// other track made the same jump before. The packet is expected at `end`; only a time well before `least` is a jump back.
+priv fn place_time(mut h: Hand, mut starts: Vec<i64>, x: i64, end: i64, least: i64, near: i64) -> i64 {
+    let t = nearest(x + starts[h.epoch], if h.any { end } else { near })
+    let far = h.far
+    h.far = FORWARD
+    if h.fresh || !h.any {
+        h.fresh = false
+        return t
+    }
+    if t >= least - BACK && t <= end + far { return t }
+    for e in h.epoch + 1..starts.len() {
+        let other = nearest(x + starts[e], end)
+        if other >= least - BACK && other <= end + far {
+            h.epoch = e
+            return other
+        }
+    }
+    // Only the newest starts matter; damaged streams can have very many.
+    if starts.len() < 1000 {
+        starts.push(end - x)
+        h.epoch = starts.len() - 1
+    } else {
+        starts[h.epoch] = end - x
+    }
+    end
+}
+
+/// The first known decode time from packet `i` up to `end`.
+priv fn first_time(list: Vec<mp4.Packet>, i: u64, end: u64) -> Option<i64> {
+    for k in i..end { if list[k].dts != NEVER { return .Some(list[k].dts) } }
+    .None
+}
+
+/// Gives every packet its time on one line: the picture in 90 kHz, the sound in units of `rate`.
+///
+/// The clock of a transport stream has 33 bits and starts anew where recordings were put together. After an
+/// announced start (`breaks`), both tracks go on together: as early as possible, but so that neither overlaps
+/// what it had before.
+///
+/// Until then `duration` holds where in the source a packet's header is. This and not its place in the new file
+/// says which track comes first, because that place also depends on how much was read at once.
+priv fn settle(mut v: Vec<mp4.Packet>, mut a: Vec<mp4.Packet>, breaks: Vec<(u64, u64)>, gaps: Vec<Gap>, voices: Vec<Voice>, rate: u64) fails { mp4.Bad } {
+    let starts: Vec<i64> = [0]
+    let picture = Hand {}
+    let sound = Hand {}
+    let pace = Pace {}
+    // Sound counts samples of its own rate from a base.
+    let base: i64 = 0
+    let samples: u64 = 0
+    let voice: u64 = 0
+    let i: u64 = 0
+    let j: u64 = 0
+    // Pictures without a time that wait for the next one with a time.
+    let waiting: u64 = 0
+    for k in 0..breaks.len() + 1 {
+        let vend = if k < breaks.len() { breaks[k].0 } else { v.len() }
+        let aend = if k < breaks.len() { breaks[k].1 } else { a.len() }
+        let first = first_time(v, i, vend)
+        let other = first_time(a, j, aend)
+        if k > 0 && (picture.any || sound.any) {
+            let zero = first ?? other ?? 0
+            let offset: Option<i64> = .None
+            if first is .Some(_) && picture.any { offset = .Some(picture.end - zero) }
+            if other is .Some(x) && sound.any {
+                let y = sound.end - nearest(x, zero)
+                offset = .Some(std.num.max(y, offset ?? y))
+            }
+            starts.push(offset ?? (std.num.max(picture.end, sound.end) - zero))
+            picture.epoch = starts.len() - 1
+            sound.epoch = picture.epoch
+            picture.fresh = true
+            sound.fresh = true
+        }
+        while i < vend || j < aend {
+            if i < vend && (j >= aend || v[i].duration <= a[j].duration) {
+                if v[i].dts == NEVER {
+                    waiting += 1
+                    i += 1
+                    continue
+                }
+                let n = waiting.to_i64()
+                let near = if sound.any { sound.last } else { v[i].dts }
+                while picture.gaps < gaps.len() && gaps[picture.gaps].pictures <= i {
+                    picture.far += gaps[picture.gaps].ticks
+                    picture.gaps += 1
+                }
+                let end = picture.end + n * pace.step
+                // Behind a slow picture the next one may come sooner than expected.
+                let least = std.num.min(end, picture.last + (n + 1) * STEP)
+                let t = place_time(mut picture, mut starts, v[i].dts, end, least, near)
+                if picture.any {
+                    if t <= picture.last + n { t = picture.last + n + 1 }
+                } else {
+                    picture.last = t - (n + 1) * pace.step
+                }
+                let whole = t - picture.last
+                for w in 0..waiting {
+                    let x = picture.last + whole * (w.to_i64() + 1) / (n + 1)
+                    v[i - waiting + w].dts = x
+                    v[i - waiting + w].pts = x
+                }
+                let shift = nearest(v[i].pts, v[i].dts) - v[i].dts
+                v[i].pts = if shift >= 0 && shift < FORWARD { t + shift } else { t }
+                v[i].dts = t
+                if picture.any && n == 0 { pace.learn(whole) }
+                picture.any = true
+                picture.last = t
+                picture.end = t + pace.step
+                waiting = 0
+                i += 1
+                continue
+            }
+            // Sound: the expected time is that of the sample count.
+            let p = a[j]
+            let next = if sound.any { base + count_time(samples, rate, voices[voice].rate)? } else { 0 }
+            if voice != p.entry - 1 {
+                base = next
+                samples = 0
+                voice = p.entry - 1
+            }
+            if p.dts != NEVER {
+                let near = if picture.any { picture.last } else { p.dts }
+                while sound.gaps < gaps.len() && gaps[sound.gaps].sounds <= j {
+                    sound.far += gaps[sound.gaps].ticks
+                    sound.gaps += 1
+                }
+                let end = mp4.scale_signed(next, CLOCK, rate)?
+                let t = place_time(mut sound, mut starts, p.dts, end, end, near)
+                let want = mp4.scale_signed(t, rate, CLOCK)?
+                let off = want - next
+                if !sound.any || off > rate.to_i64() / SLACK || off < - rate.to_i64() / SLACK {
+                    base = want
+                    samples = 0
+                }
+            } else if !sound.any {
+                // Frames in front of the first time have no place on the clock; they count from zero.
+                base = 0
+                samples = 0
+            }
+            // Frames that overlap what was there before follow it at once, until the time is reached.
+            let s = base + count_time(samples, rate, voices[voice].rate)?
+            if sound.any { s = std.num.max(s, sound.last + 1) }
+            a[j].dts = s
+            a[j].pts = s
+            samples += FRAME
+            sound.any = true
+            sound.last = s
+            sound.end = mp4.scale_signed(base + count_time(samples, rate, voices[voice].rate)?, CLOCK, rate)?
+            j += 1
+        }
+        // Pictures at the end without a time go on at the same pace.
+        for w in 0..waiting {
+            picture.last += pace.step
+            v[vend - waiting + w].dts = picture.last
+            v[vend - waiting + w].pts = picture.last
+            picture.end = picture.last + pace.step
+            picture.any = true
+        }
+        waiting = 0
+    }
+    set_durations(mut v, pace.step.to_u64())
+    let end = if a.is_empty() { 0 } else { count_time(FRAME, rate, voices[voice].rate)?.to_u64() }
+    set_durations(mut a, end)
+}
+
+/// How long `n` samples of rate number `voice` last in units of `rate`.
+priv fn count_time(n: u64, rate: u64, voice: u64) -> i64 fails { mp4.Bad } {
+    if RATES[voice] == rate { n.to_i64() } else { mp4.time(mp4.scale(n, rate, RATES[voice])?)? }
+}
+
+/// Every packet lasts until the next one starts, and the last one as long as `end`.
+priv fn set_durations(mut list: Vec<mp4.Packet>, end: u64) {
+    for i in 0..list.len() {
+        list[i].duration = if i + 1 < list.len() { std.num.max(list[i + 1].dts - list[i].dts, 0).to_u64() } else { end }
+    }
+}
+
+/// Puts the times of a list for `probe` on the 33-bit clock without its wraps; jumps stay as they are.
+priv fn unwrap(mut list: Vec<mp4.Packet>, voices: Vec<Voice>, near: i64) fails { mp4.Bad } {
+    let last = near
+    let any = near != NEVER
+    let base: i64 = 0
+    let samples: u64 = 0
+    let pace = Pace {}
+    for i in 0..list.len() {
+        let p = list[i]
+        let expected = if voices.is_empty() { last + pace.step } else { base + count_time(samples, CLOCK, voices[p.entry - 1].rate)? }
+        let t = expected
+        if p.dts != NEVER {
+            t = if any { nearest(p.dts, last) } else { p.dts }
+            base = t
+            samples = 0
+            if i > 0 && t > last { pace.learn(t - last) }
+        } else if i == 0 {
+            t = if any { last } else { 0 }
+            base = t
+        }
+        list[i].pts = if p.dts == NEVER { t } else { t + nearest(p.pts, p.dts) - p.dts }
+        list[i].dts = t
+        samples += FRAME
+        last = t
+        any = true
+    }
+    let end = if list.is_empty() || voices.is_empty() { pace.step.to_u64() } else {
+        count_time(FRAME, CLOCK, voices[list[list.len() - 1].entry - 1].rate)?.to_u64()
+    }
+    set_durations(mut list, end)
+}

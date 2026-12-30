@@ -1,0 +1,352 @@
+/// Files from servers: whole ones and parts, with new tries when a connection breaks.
+namespace net
+
+/// Connections that wait for their next question.
+pub shareable service Pool {
+    fn take(p: Place) -> Option<Http>
+    fn give(move h: Http)
+}
+
+/// The most connections that are kept without work, and for how long.
+priv const IDLE: u64 = 8
+priv const IDLE_TIME: u64 = 30_000_000_000
+
+priv struct Shelf { list: Vec<Http> }
+
+/// Keeps connections until the program ends.
+pub layer Pool.Live: Pool needs { Machine } {
+    let shelf: std.sync.Shared<std.sync.Mutex<Shelf>> = std.sync.Shared.new_mutex(Shelf { list: Vec.new_linear<Http>() })
+    defer clear_shelf(move shelf)
+    fn take(p: Place) -> Option<Http> { std.sync.Shared.with_mutex(shelf, |mut s: Shelf| { from_shelf(mut s, p) }) }
+    fn give(move h: Http) {
+        let left = std.sync.Shared.with_mutex(shelf, |mut s: Shelf| { onto_shelf(mut s, move h) })
+        match move left { .Some(x) => x.close(), .None => {} }
+    }
+}
+
+priv fn clear_shelf(move shelf: std.sync.Shared<std.sync.Mutex<Shelf>>) needs { Machine } {
+    std.sync.Shared.release_mutex_with(move shelf) { move s =>
+        let Shelf { list } = move s
+        list.drain_with { move h => h.close() }
+    }
+}
+
+/// No connection is used twice.
+pub layer Pool.None: Pool needs { Machine } {
+    fn take(_p: Place) -> Option<Http> { .None }
+    fn give(move h: Http) { h.close() }
+}
+
+/// The youngest connection to the server of `p`. Others keep their order.
+priv fn from_shelf(mut s: Shelf, p: Place) -> Option<Http> {
+    let i = s.list.len()
+    while i > 0 && !s.list[i - 1].to.same_server(p) { i -= 1 }
+    if i == 0 { return .None }
+    let above: Vec<Http> = Vec.new_linear<Http>()
+    while s.list.len() > i {
+        let h = s.list.pop_linear() catch { _ => break }
+        above.push_linear(move h)
+    }
+    let found = try s.list.pop_linear()
+    loop {
+        let h = above.pop_linear() catch { _ => break }
+        s.list.push_linear(move h)
+    }
+    above.drain_with { move h => s.list.push_linear(move h) }
+    found.ok()
+}
+
+/// Adds a connection, or gives it back when there are enough.
+priv fn onto_shelf(mut s: Shelf, move h: Http) -> Option<Http> {
+    if s.list.len() >= IDLE { return .Some(move h) }
+    s.list.push_linear(move h)
+    .None
+}
+
+/// What the caller allows for all files.
+@derive(Copy)
+pub struct Limits {
+    pub patience: Patience = Patience {}
+    /// How often a part is asked for again without any progress.
+    pub tries: u64 = 4
+}
+
+pub shareable service Rules { fn limits() -> Limits }
+pub layer Rules.Of(l: Limits): Rules { fn limits() -> Limits { l } }
+
+/// Everything that loading a file needs.
+pub bundle Online = { Machine, Pool, Rules }
+
+/// A file on a server, as it was when it was opened.
+pub struct Remote {
+    /// Where it is, after redirects.
+    pub place: Place
+    pub size: u64
+    tag: str = ""
+    changed: str = ""
+    pub kind: str = ""
+    /// The start of the file, or all of it if the server cannot send parts.
+    pub front: Vec<u8> = []
+    /// Whether the server is outside of this machine and the local network. What its files name must be so too.
+    pub outside: bool = false
+}
+
+/// So much is read when a file is opened.
+pub const FRONT: u64 = 65_536
+/// A file from a server that sends no parts is kept in memory up to this size.
+pub const WHOLE_LIMIT: u64 = 67_108_864
+/// The longest pause that a server may ask for.
+priv const PAUSE_LIMIT: u64 = 30
+/// How often a part is asked for in all, progress or not.
+priv const ATTEMPTS: u64 = 1000
+
+/// Waits before the try with number `n`, from 1 on: a quarter of a second, then twice as long each time.
+priv fn pause(n: u64, asked: Option<u64>) needs { std.sys.Clock } {
+    let ns: u64 = if asked is .Some(s) { std.num.min(s, PAUSE_LIMIT) * SECOND } else { (SECOND / 4) << std.num.min(n - 1, 5) }
+    std.sys.Clock.sleep(std.time.Duration { ns: ns.to_i64() })
+}
+
+/// Sends one question and follows redirects. Returns the connection with the body still in it, and where it came from.
+priv fn question(p: Place, strict: bool, range: Option<(u64, u64)>) -> (Http, Answer, Place) needs { Online } fails { Bad, Broken } {
+    let place = p.clone()
+    let only_public = strict
+    for _ in 0..REDIRECTS + 1 {
+        let (h, a) = one_question(place, only_public, range)?
+        let moved = a.status == 301 || a.status == 302 || a.status == 303 || a.status == 307 || a.status == 308
+        if !moved { return (move h, move a, move place) }
+        let outside = h.wire.outside
+        settle(move h)
+        if a.location.is_empty() { fail Bad { why: "${place.host} sends to another address and does not say which" } }
+        place = place.join(a.location)?
+        only_public = only_public || outside
+    }
+    fail Bad { why: "${p.host} sends from one address to the next, more than $REDIRECTS times" }
+}
+
+/// Keeps a connection if it can be used again.
+priv fn settle(move h: Http) needs { Machine, Pool } {
+    if h.rest() { Pool.give(move h) } else { h.close() }
+}
+
+priv fn one_question(p: Place, strict: bool, range: Option<(u64, u64)>) -> (Http, Answer) needs { Online } fails { Bad, Broken } {
+    let l = Rules.limits()
+    // A server may have closed a connection that was idle. That is no fault, so a new one is opened at once.
+    loop {
+        match move Pool.take(p) {
+            .None => break
+            .Some(h) => {
+                h.wire.patience = l.patience
+                if h.is_stale() || (strict && !h.wire.outside) {
+                    h.close()
+                    continue
+                }
+                let began = std.sys.Clock.now()
+                let r = try { h.ask(p, range)? } catch {
+                    Broken { why } => {
+                        h.close()
+                        // A long silence is a try of its own. Otherwise each idle connection could cost as much time.
+                        if std.sys.Clock.now() - began > l.patience.silence / 2 { fail Broken { why } }
+                        continue
+                    }
+                    Bad { why } => {
+                        h.close()
+                        fail Bad { why }
+                    }
+                }
+                return (move h, move r)
+            }
+        }
+    }
+    let h = Http.open(p, strict, l.patience)?
+    let r = try { h.ask(p, range)? } catch {
+        Broken { why } => {
+            h.close()
+            fail Broken { why }
+        }
+        Bad { why } => {
+            h.close()
+            fail Bad { why }
+        }
+    }
+    (move h, move r)
+}
+
+/// Says no in words for an answer that is no success. Some are worth another try.
+priv fn refuse(p: Place, a: Answer) fails { Bad, Broken } {
+    let s = a.status
+    if s == 408 || s == 425 || s == 429 || s == 500 || s == 502 || s == 503 || s == 504 { fail Broken { why: "${p.host} answers with the error $s" } }
+    let what = if s == 401 { "asks for a name and a password, or refuses them" } else if s == 403 { "refuses access" } else if s == 404 || s == 410 { "does not have the file" } else { "gives an answer that is no file" }
+    fail Bad { why: "${p.shown()}: the server $what ($s)" }
+}
+
+/// Reads the body of an answer to its end, at most `limit` bytes.
+priv fn whole_body(mut h: Http, a: Answer, p: Place, limit: u64, mut into: std.bytes.Bytes) needs { Online } fails { Bad, Broken } {
+    let start = into.len()
+    if (a.length ?? 0) > limit { fail Bad { why: "${p.shown()} has ${a.length ?? 0} bytes, more than the limit of $limit" } }
+    if a.length is .Some(n) { into.reserve(n) }
+    while h.more(mut into, GULP)? {
+        if into.len() - start > limit { fail Bad { why: "${p.shown()} has more bytes than the limit of $limit" } }
+    }
+}
+
+/// Opens a file for reading in parts. A server that sends no parts has to send all of it, up to [[WHOLE_LIMIT]].
+pub fn Remote.open(p: Place, strict: bool) -> Remote needs { Online } fails { Bad } {
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        try { return open_once(p, strict)? } catch {
+            Bad { why } => fail Bad { why }
+            Broken { why } => if tries > Rules.limits().tries { fail Bad { why: "$why; $tries tries" } }
+        }
+        pause(tries, .None)
+    }
+}
+
+priv fn open_once(p: Place, strict: bool) -> Remote needs { Online } fails { Bad, Broken } {
+    let (h, a, place) = question(p, strict, .Some((0, FRONT - 1)))?
+    let bytes = std.bytes.Bytes.new()
+    let size = opened(mut h, a, place, mut bytes) catch {
+        Bad { why } => {
+            h.close()
+            fail Bad { why }
+        }
+        Broken { why } => {
+            h.close()
+            fail Broken { why }
+        }
+    }
+    let r = Remote { place, size, tag: a.tag, changed: a.changed, kind: a.kind, front: bytes.into_vec(), outside: h.wire.outside }
+    settle(move h)
+    r
+}
+
+/// Checks the first answer and reads what it brings. Returns the size of the file.
+priv fn opened(mut h: Http, a: Answer, p: Place, mut into: std.bytes.Bytes) -> u64 needs { Online } fails { Bad, Broken } {
+    // An empty file has no first byte.
+    if a.status == 416 && a.total == .Some(0) { return 0 }
+    if a.status != 200 && a.status != 206 { refuse(p, a)? }
+    if a.coded { fail Bad { why: "${p.host} sends the file in a compressed form that was not asked for" } }
+    if a.status == 206 {
+        let .Some((from, last)) = a.part else { fail Bad { why: "${p.host} sends a part and does not say which" } }
+        let .Some(total) = a.total else { fail Bad { why: "${p.host} does not say how large the file is" } }
+        if from != 0 || last >= FRONT { fail Bad { why: "${p.host} sends another part than the one asked for" } }
+        let n = last + 1
+        if (a.length ?? n) != n { fail Bad { why: "${p.host} sends a part whose length does not fit its range" } }
+        whole_body(mut h, a, p, n, mut into)?
+        if into.len() != n { fail Broken { why: "${p.host} sent ${into.len()} bytes instead of $n" } }
+        return total
+    }
+    if (a.length ?? 0) > WHOLE_LIMIT {
+        fail Bad { why: "${p.host} cannot send parts of a file, and this one has ${a.length ?? 0} bytes; load it with \"bbnet get\" first" }
+    }
+    whole_body(mut h, a, p, WHOLE_LIMIT, mut into)?
+    into.len()
+}
+
+/// Reads a whole file of at most `limit` bytes and appends it.
+pub fn load(p: Place, strict: bool, limit: u64, mut into: std.bytes.Bytes) -> Remote needs { Online } fails { Bad } {
+    let start = into.len()
+    let tries: u64 = 0
+    loop {
+        tries += 1
+        try { return load_once(p, strict, limit, mut into)? } catch {
+            Bad { why } => fail Bad { why }
+            Broken { why } => if tries > Rules.limits().tries { fail Bad { why: "$why; $tries tries" } }
+        }
+        into.truncate(start)
+        pause(tries, .None)
+    }
+}
+
+/// [[load]] with a single try.
+pub fn load_once(p: Place, strict: bool, limit: u64, mut into: std.bytes.Bytes) -> Remote needs { Online } fails { Bad, Broken } {
+    let (h, a, place) = question(p, strict, .None)?
+    try {
+        if a.status != 200 { refuse(place, a)? }
+        if a.coded { fail Bad { why: "${place.host} sends the file in a compressed form that was not asked for" } }
+        whole_body(mut h, a, place, limit, mut into)?
+    } catch {
+        Bad { why } => {
+            h.close()
+            fail Bad { why }
+        }
+        Broken { why } => {
+            h.close()
+            fail Broken { why }
+        }
+    }
+    let f = Remote { place, size: into.len(), tag: a.tag, changed: a.changed, kind: a.kind, outside: h.wire.outside }
+    settle(move h)
+    f
+}
+
+/// The same file without what is in memory of it.
+pub fn Remote.bare(r: Remote) -> Remote {
+    Remote { place: r.place.clone(), size: r.size, tag: r.tag.clone(), changed: r.changed.clone(), kind: r.kind.clone(), outside: r.outside }
+}
+
+/// Appends the `len` bytes at `from`. A broken connection is replaced, and reading goes on behind what is there.
+pub fn Remote.read(r: Remote, from: u64, len: u64, mut into: std.bytes.Bytes) needs { Online } fails { Bad } {
+    if from > r.size || len > r.size - from { fail Bad { why: "${r.place.shown()}: a part beyond its end was asked for" } }
+    let left = len
+    let at = from
+    if at < r.front.len() {
+        let n: u64 = std.num.min(left, r.front.len() - at)
+        into.push_bytes(r.front.view_of()[at..at + n])
+        at += n
+        left -= n
+    }
+    if left == 0 { return }
+    into.reserve(left)
+    let tries: u64 = 0
+    let all: u64 = 0
+    while left > 0 {
+        let before = into.len()
+        let fault: Option<str> = .None
+        try { r.part(at, left, mut into)? } catch {
+            Bad { why } => fail Bad { why }
+            Broken { why } => fault = .Some(why)
+        }
+        let n = into.len() - before
+        at += n
+        left -= n
+        let .Some(why) = fault else { continue }
+        all += 1
+        tries = if n > 0 { 1 } else { tries + 1 }
+        if tries > Rules.limits().tries || all > ATTEMPTS { fail Bad { why: "$why; $all tries" } }
+        pause(tries, .None)
+    }
+}
+
+/// Appends what one answer brings of the `len` bytes at `from`.
+priv fn Remote.part(r: Remote, from: u64, len: u64, mut into: std.bytes.Bytes) needs { Online } fails { Bad, Broken } {
+    let (h, a, place) = question(r.place, r.outside, .Some((from, from + len - 1)))?
+    try { r.part_body(mut h, a, place, from, len, mut into)? } catch {
+        Bad { why } => {
+            h.close()
+            fail Bad { why }
+        }
+        Broken { why } => {
+            h.close()
+            fail Broken { why }
+        }
+    }
+    settle(move h)
+}
+
+fn Remote.part_body(r: Remote, mut h: Http, a: Answer, p: Place, from: u64, len: u64, mut into: std.bytes.Bytes) needs { Online } fails { Bad, Broken } {
+    if a.status == 200 { fail Bad { why: "${p.host} sent parts of the file before and now sends all of it" } }
+    if a.status == 416 { fail Bad { why: "${p.shown()} became shorter while it was read" } }
+    if a.status != 206 { refuse(p, a)? }
+    let .Some((first, last)) = a.part else { fail Bad { why: "${p.host} sends a part and does not say which" } }
+    if (a.total ?? r.size) != r.size || a.tag != r.tag || a.changed != r.changed { fail Bad { why: "${p.shown()} changed while it was read" } }
+    if first != from || last - from >= len { fail Bad { why: "${p.host} sends another part than the one asked for" } }
+    let n = last - from + 1
+    if (a.length ?? n) != n { fail Bad { why: "${p.host} sends a part whose length does not fit its range" } }
+    let left = n
+    while left > 0 {
+        let before = into.len()
+        if !h.more(mut into, left)? { fail Broken { why: "${p.host} sent $left bytes too few" } }
+        left -= into.len() - before
+    }
+}

@@ -1,0 +1,214 @@
+/// WAV to FLAC on all cores.
+///
+/// The sound is cut into parts of a few frames. A part is read, coded and written by whichever thread is free. Two things go
+/// in order: the MD5 of the sound, which one thread at a time carries on, and the places of the parts in the file, which are
+/// known when all parts before are coded. No result depends on which thread did what, so the file is the same for any number.
+namespace flac
+
+/// Bytes of sound in a part, about.
+const PART: u64 = 262144
+
+/// The coded frames of a part and the length of each.
+priv struct Coded { bytes: std.bytes.Bytes, lens: Vec<u32> }
+
+/// What the threads share. Lists with one place for each part that may be under way are used in turn.
+priv struct Common {
+    /// The next part to be read.
+    next: u64,
+    /// The sound of parts that are read but not yet in the MD5.
+    raw: Vec<Option<std.bytes.Bytes>>,
+    md5: Option<Md5>,
+    summed: u64,
+    coded: Vec<Option<Coded>>,
+    placed: u64,
+    at: u64,
+    /// Where the first frame begins.
+    start: u64,
+    least: u64,
+    most: u64,
+    points: Vec<u8>,
+    /// Buffers that can be used again.
+    spare_raw: Vec<std.bytes.Bytes>,
+    spare_coded: Vec<Coded>,
+    fault: Option<str>,
+}
+
+priv enum Job {
+    Sum { md5: Md5, raw: std.bytes.Bytes }
+    Write { c: Coded, at: u64 }
+    Code { k: u64, raw: std.bytes.Bytes, c: Coded }
+    Wait
+    Stop
+}
+
+/// How the sound is cut.
+@derive(Copy)
+priv struct Cut { frames: u64, block: u64, per_part: u64, parts: u64, size: u64, points: Points, md5: bool }
+
+/// Sound that is read and waits for the MD5, in parts. Enough that nobody has to wait for a slow neighbour.
+priv fn ahead(threads: u64) -> u64 { 2 * threads + 6 }
+
+/// The next thing to do. The MD5 comes first, because all others can be shared.
+priv fn Common.choose(mut s: Common, cut: Cut) -> Job {
+    if s.fault is .Some(_) { return .Stop }
+    let room = s.raw.len()
+    let k = s.summed % room
+    if s.summed < cut.parts && s.md5 is .Some(_) && s.raw[k] is .Some(_) {
+        let m = std.mem.replace(mut s.md5, .None)
+        let r = std.mem.replace(mut s.raw[k], .None)
+        if move m is .Some(md5) { if move r is .Some(raw) { return .Sum { md5: move md5, raw: move raw } } }
+        return .Stop
+    }
+    let k = s.placed % room
+    if s.placed < cut.parts && s.coded[k] is .Some(_) {
+        let c = std.mem.replace(mut s.coded[k], .None)
+        if move c is .Some(c) {
+            let at = s.at
+            s.place(c, cut)
+            return .Write { c: move c, at }
+        }
+        return .Stop
+    }
+    if s.next < cut.parts && s.next < s.summed + room && s.next < s.placed + room {
+        let k = s.next
+        s.next += 1
+        let raw = s.spare_raw.pop() ?? std.bytes.Bytes.new()
+        let c = s.spare_coded.pop() ?? Coded { bytes: std.bytes.Bytes.new(), lens: [] }
+        return .Code { k, raw: move raw, c: move c }
+    }
+    if s.summed == cut.parts && s.placed == cut.parts { .Stop } else { .Wait }
+}
+
+/// Gives the next part its place in the file and notes the seek points in it.
+priv fn Common.place(mut s: Common, c: Coded, cut: Cut) {
+    let frame = s.placed * cut.per_part
+    for n in c.lens {
+        let n = n.to_u64()
+        if frame % cut.points.step == 0 {
+            let first = frame * cut.block
+            push_point(mut s.points, first, s.at - s.start, std.num.min(cut.block, cut.frames - first))
+        }
+        if n < s.least { s.least = n }
+        if n > s.most { s.most = n }
+        s.at += n
+        frame += 1
+    }
+    s.placed += 1
+}
+
+/// Reads part `k`, codes it, and hands the sound over to the MD5 and the frames to be written. False when it cannot be read.
+priv fn code_part(input: std.os.Fd, w: Wav, cut: Cut, k: u64, move raw: std.bytes.Bytes, move c: Coded, shared: std.sync.Mutex<Common>, mut d: Desk) -> bool needs { std.sys.Fs } {
+    let first = k * cut.per_part * cut.block
+    let n = std.num.min(cut.per_part * cut.block, cut.frames - first)
+    let raw = move raw
+    read_piece(input, w.data_at + first * cut.size, n * cut.size, mut raw) catch { std.sys.IoError { .. } => raw.clear() }
+    if raw.len() != n * cut.size { return false }
+    let c = move c
+    c.lens.clear()
+    d.out.b = std.mem.take(mut c.bytes)
+    d.out.at = 0
+    let depth = 8 * w.f.kind.bytes()
+    let done: u64 = 0
+    while done < n {
+        let len = std.num.min(cut.block, n - done)
+        let b = raw.view_of()[done * cut.size..(done + len) * cut.size]
+        for ch in 0..w.f.channels { read_channel(b, w.f.kind, ch, w.f.channels, mut d.plane[ch].items.slice_mut(0, len)) }
+        c.lens.push(d.frame(len, w.f.channels, depth, w.f.rate, (first + done) / cut.block).to_u32())
+        done += len
+    }
+    if w.f.kind == .U8 {
+        let len = raw.len()
+        flip(mut raw.slice_mut(0, len))
+    }
+    let len = d.out.at
+    c.bytes = std.mem.take(mut d.out.b)
+    c.bytes.truncate(len)
+    shared.with { mut s =>
+        let room = s.raw.len()
+        if cut.md5 { s.raw[k % room] = .Some(move raw) } else { s.spare_raw.push(move raw) }
+        s.coded[k % room] = .Some(move c)
+    }
+    true
+}
+
+priv fn stop(shared: std.sync.Mutex<Common>, why: str) { shared.with { mut s => s.fault = .Some(why.clone()) } }
+
+/// What each thread does until all is done.
+priv fn work(input: std.os.Fd, w: Wav, output: std.os.Fd, cut: Cut, shared: std.sync.Mutex<Common>, mut d: Desk) needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let job = shared.with { mut s => s.choose(cut) }
+        match move job {
+            .Stop => { return }
+            .Wait => pause()
+            .Sum { md5, raw } => {
+                let m = move md5
+                m.add(raw.view_of())
+                shared.with { mut s =>
+                    s.md5 = .Some(move m)
+                    s.summed += 1
+                    s.spare_raw.push(move raw)
+                }
+            }
+            .Write { c, at } => {
+                if !write_piece(output, at, c.bytes.view_of()) {
+                    stop(shared, "cannot write the output")
+                    return
+                }
+                shared.with { mut s => s.spare_coded.push(move c) }
+            }
+            .Code { k, raw, c } => {
+                if !code_part(input, w, cut, k, move raw, move c, shared, mut d) {
+                    stop(shared, "cannot read the sound")
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// A thread with nothing to do looks again after a moment. The thread that carries on the MD5 never waits while there is sound for it.
+pub fn pause() needs { std.tasks.Tasks } { std.tasks.sleep(std.time.nanos(60000)) catch { std.tasks.Cancelled {} => () } }
+
+pub fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Codes the sound of `input` into the empty file `output`, with the MD5 of the sound or without. Returns the length of the file.
+pub fn pack(input: std.os.Fd, w: Wav, tags: [Tag], output: std.os.Fd, e: Effort, md5: bool, threads: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let size = w.f.frame()
+    let per_part = std.num.max(1, PART / (e.block * size))
+    let part = per_part * e.block
+    let points = Points.new(w.frames, w.f.rate, e.block)
+    let cut = Cut { frames: w.frames, block: e.block, per_part, parts: (w.frames + part - 1) / part, size, points, md5 }
+    let info = Info { least_block: e.block, most_block: e.block, least_frame: 0, most_frame: 0, rate: w.f.rate, channels: w.f.channels, depth: 8 * w.f.kind.bytes(), total: w.frames, md5: [0; 16] }
+    let (head, points_at) = blocks(info, points, tags)
+    if !write_piece(output, 0, head) { fail Bad { why: "cannot write the output" } }
+    let raw: Vec<Option<std.bytes.Bytes>> = []
+    let coded: Vec<Option<Coded>> = []
+    for _ in 0..ahead(threads) {
+        raw.push(.None)
+        coded.push(.None)
+    }
+    let shared = std.sync.Mutex.new(Common {
+        next: 0, raw: move raw, md5: .Some(Md5.new()), summed: if md5 { 0 } else { cut.parts }, coded: move coded, placed: 0, at: head.len(), start: head.len(),
+        least: 0xFFFF_FFFF, most: 0, points: [], spare_raw: [], spare_coded: [], fault: .None,
+    })
+    let desks: Vec<Desk> = []
+    for _ in 0..threads { desks.push(Desk.new(e, w.f.channels)) }
+    std.tasks.par_for_chunks_mut(mut desks, 1) { _, d => work(input, w, output, cut, shared, mut d[0]) }
+    let s = std.sync.Mutex.into_inner(move shared)
+    if s.fault is .Some(why) { fail Bad { why: why.clone() } }
+    if md5 { if move s.md5 is .Some(m) { info.md5 = m.sum() } }
+    if w.frames > 0 {
+        info.least_frame = s.least
+        info.most_frame = s.most
+    }
+    if !write_piece(output, 8, info.bytes()) || !write_piece(output, points_at, s.points) { fail Bad { why: "cannot write the output" } }
+    s.at
+}

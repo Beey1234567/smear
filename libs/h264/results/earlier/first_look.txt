@@ -1,0 +1,4 @@
+Sandbox bx_rv2fj4w2, 4 cores AMD EPYC, ffmpeg 6.1.1 -threads 1 to rawvideo in /dev/shm, bbh264 --threads 1 the same. Wall seconds, 2 runs each, interleaved, no warm-up: a first look, not the measurement that was asked for.
+plain version (e0d0edf):     sunflower-1080 ffmpeg 7.97 4.91, bbh264 28.68 28.37; steel-1080 ffmpeg 3.34 3.09, bbh264 15.28 15.82
+vector inter prediction (844aa42): sunflower-1080 ffmpeg 4.56 4.97, bbh264 15.55 15.75; steel-1080 ffmpeg 3.24 3.53, bbh264 9.56 10.11
+Profile of the plain version, sunflower-1080, 150 frames: luma 41 %, Worker.predict 12 %, Store.load 8 %, filter_edge 8 %, fetch 7 %.

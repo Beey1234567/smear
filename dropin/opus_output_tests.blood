@@ -1,0 +1,26 @@
+namespace dropin
+
+test "native 96k Opus settings apply only to stereo 48 kHz 16-bit WAV" {
+    let s = Source { coding: .Wav, path: "in.wav", rate: 48000, channels: 2, depth: 16, tags: Tags {}, kinds: [.Audio] }
+    let g = Goal { coding: .Opus, rate: 48000, channels: 2, bitrate: 96000 }
+    assert stereo_opus(s, Change {}, g)
+    assert !stereo_opus(s, Change { from: 12 }, g)
+    assert !stereo_opus(s, Change { long: .Some(25) }, g)
+    assert !stereo_opus(s, Change { gain: .Some(0.5) }, g)
+    g.bitrate = 64000
+    assert !stereo_opus(s, Change {}, g)
+    g.bitrate = 96000
+    s.channels = 1
+    assert !stereo_opus(s, Change {}, g)
+    s.channels = 2
+    s.rate = 44100
+    assert !stereo_opus(s, Change {}, g)
+    s.rate = 48000
+    s.depth = 24
+    assert !stereo_opus(s, Change {}, g)
+    s.depth = 16
+    s.coding = .Aac
+    assert !stereo_opus(s, Change {}, g)
+    ask(.Ours, "opus write")?
+    assert (try ask(.Best, "opus write")).is_err()
+}

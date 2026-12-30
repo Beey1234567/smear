@@ -1,0 +1,474 @@
+{
+"commands": {
+"pan first, packets 16 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 16384 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"pan first, packets 32 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 32768 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"pan first, packets 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"pan first, packets 128 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 131072 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"pan first, packets 256 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"pan first, s16p inside, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:internal_sample_fmt=s16p' /dev/shm/m/o.wav",
+"pan first, raw output, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' -f s16le /dev/shm/m/o.wav",
+"pan first, one thread, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -threads 1 -filter_threads 1 -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' -threads 1 /dev/shm/m/o.wav",
+"pan first, soxr, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:resampler=soxr' /dev/shm/m/o.wav",
+"pan first, soxr 16, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:resampler=soxr:precision=16' /dev/shm/m/o.wav",
+"pan first, filter 64, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:filter_size=64' /dev/shm/m/o.wav",
+"soxr, 64 KB": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af aresample=16000:ochl=mono:resampler=soxr /dev/shm/m/o.wav",
+"bbresample": "taskset -c 1 ./bbresample /dev/shm/m/hour.wav --rate 16000 --channels 1 -o /dev/shm/m/o.wav"
+},
+"runs": [
+{
+"name": "pan first, packets 16 KB",
+"run": 1,
+"wall": 0.9431,
+"cpu": 0.9426,
+"mb": 51.6
+},
+{
+"name": "pan first, packets 32 KB",
+"run": 1,
+"wall": 0.6825,
+"cpu": 0.6821,
+"mb": 53.4
+},
+{
+"name": "pan first, packets 64 KB",
+"run": 1,
+"wall": 0.6,
+"cpu": 0.5996,
+"mb": 54.8
+},
+{
+"name": "pan first, packets 128 KB",
+"run": 1,
+"wall": 0.6,
+"cpu": 0.5995,
+"mb": 57.7
+},
+{
+"name": "pan first, packets 256 KB",
+"run": 1,
+"wall": 0.6691,
+"cpu": 0.6687,
+"mb": 56.5
+},
+{
+"name": "pan first, s16p inside, 64 KB",
+"run": 1,
+"wall": 0.6298,
+"cpu": 0.6292,
+"mb": 54.8
+},
+{
+"name": "pan first, raw output, 64 KB",
+"run": 1,
+"wall": 0.6694,
+"cpu": 0.6689,
+"mb": 54.7
+},
+{
+"name": "pan first, one thread, 64 KB",
+"run": 1,
+"wall": 0.711,
+"cpu": 0.7104,
+"mb": 54.8
+},
+{
+"name": "pan first, soxr, 64 KB",
+"run": 1,
+"wall": 0.7656,
+"cpu": 0.7651,
+"mb": 55.0
+},
+{
+"name": "pan first, soxr 16, 64 KB",
+"run": 1,
+"wall": 0.7886,
+"cpu": 0.7838,
+"mb": 55.2
+},
+{
+"name": "pan first, filter 64, 64 KB",
+"run": 1,
+"wall": 0.8171,
+"cpu": 0.8167,
+"mb": 54.7
+},
+{
+"name": "soxr, 64 KB",
+"run": 1,
+"wall": 0.9896,
+"cpu": 0.9883,
+"mb": 54.7
+},
+{
+"name": "bbresample",
+"run": 1,
+"wall": 0.5837,
+"cpu": 0.5831,
+"mb": 12.8
+},
+{
+"name": "pan first, packets 16 KB",
+"run": 2,
+"wall": 0.9176,
+"cpu": 0.917,
+"mb": 51.8
+},
+{
+"name": "pan first, packets 32 KB",
+"run": 2,
+"wall": 0.7023,
+"cpu": 0.7019,
+"mb": 53.0
+},
+{
+"name": "pan first, packets 64 KB",
+"run": 2,
+"wall": 0.581,
+"cpu": 0.5806,
+"mb": 55.2
+},
+{
+"name": "pan first, packets 128 KB",
+"run": 2,
+"wall": 0.6207,
+"cpu": 0.6202,
+"mb": 57.7
+},
+{
+"name": "pan first, packets 256 KB",
+"run": 2,
+"wall": 0.657,
+"cpu": 0.6566,
+"mb": 56.6
+},
+{
+"name": "pan first, s16p inside, 64 KB",
+"run": 2,
+"wall": 0.6208,
+"cpu": 0.6204,
+"mb": 54.7
+},
+{
+"name": "pan first, raw output, 64 KB",
+"run": 2,
+"wall": 0.6003,
+"cpu": 0.5998,
+"mb": 55.2
+},
+{
+"name": "pan first, one thread, 64 KB",
+"run": 2,
+"wall": 0.575,
+"cpu": 0.5746,
+"mb": 54.9
+},
+{
+"name": "pan first, soxr, 64 KB",
+"run": 2,
+"wall": 0.6412,
+"cpu": 0.6408,
+"mb": 54.8
+},
+{
+"name": "pan first, soxr 16, 64 KB",
+"run": 2,
+"wall": 0.6388,
+"cpu": 0.6385,
+"mb": 54.8
+},
+{
+"name": "pan first, filter 64, 64 KB",
+"run": 2,
+"wall": 0.7816,
+"cpu": 0.7812,
+"mb": 54.9
+},
+{
+"name": "soxr, 64 KB",
+"run": 2,
+"wall": 0.9155,
+"cpu": 0.9151,
+"mb": 54.5
+},
+{
+"name": "bbresample",
+"run": 2,
+"wall": 0.5517,
+"cpu": 0.5513,
+"mb": 12.8
+},
+{
+"name": "pan first, packets 16 KB",
+"run": 3,
+"wall": 0.8808,
+"cpu": 0.8804,
+"mb": 51.7
+},
+{
+"name": "pan first, packets 32 KB",
+"run": 3,
+"wall": 0.6454,
+"cpu": 0.645,
+"mb": 53.2
+},
+{
+"name": "pan first, packets 64 KB",
+"run": 3,
+"wall": 0.5644,
+"cpu": 0.5638,
+"mb": 54.9
+},
+{
+"name": "pan first, packets 128 KB",
+"run": 3,
+"wall": 0.5937,
+"cpu": 0.5932,
+"mb": 57.8
+},
+{
+"name": "pan first, packets 256 KB",
+"run": 3,
+"wall": 0.6185,
+"cpu": 0.6181,
+"mb": 56.6
+},
+{
+"name": "pan first, s16p inside, 64 KB",
+"run": 3,
+"wall": 0.5383,
+"cpu": 0.5379,
+"mb": 54.5
+},
+{
+"name": "pan first, raw output, 64 KB",
+"run": 3,
+"wall": 0.5485,
+"cpu": 0.5481,
+"mb": 54.4
+},
+{
+"name": "pan first, one thread, 64 KB",
+"run": 3,
+"wall": 0.5714,
+"cpu": 0.5709,
+"mb": 54.8
+},
+{
+"name": "pan first, soxr, 64 KB",
+"run": 3,
+"wall": 0.6798,
+"cpu": 0.6793,
+"mb": 54.8
+},
+{
+"name": "pan first, soxr 16, 64 KB",
+"run": 3,
+"wall": 0.6596,
+"cpu": 0.6592,
+"mb": 54.6
+},
+{
+"name": "pan first, filter 64, 64 KB",
+"run": 3,
+"wall": 0.8096,
+"cpu": 0.809,
+"mb": 54.8
+},
+{
+"name": "soxr, 64 KB",
+"run": 3,
+"wall": 0.9242,
+"cpu": 0.9236,
+"mb": 54.4
+},
+{
+"name": "bbresample",
+"run": 3,
+"wall": 0.5801,
+"cpu": 0.5795,
+"mb": 12.8
+},
+{
+"name": "pan first, packets 16 KB",
+"run": 4,
+"wall": 0.8804,
+"cpu": 0.88,
+"mb": 51.9
+},
+{
+"name": "pan first, packets 32 KB",
+"run": 4,
+"wall": 0.671,
+"cpu": 0.6705,
+"mb": 53.0
+},
+{
+"name": "pan first, packets 64 KB",
+"run": 4,
+"wall": 0.7555,
+"cpu": 0.755,
+"mb": 54.6
+},
+{
+"name": "pan first, packets 128 KB",
+"run": 4,
+"wall": 0.6525,
+"cpu": 0.652,
+"mb": 57.9
+},
+{
+"name": "pan first, packets 256 KB",
+"run": 4,
+"wall": 0.7025,
+"cpu": 0.7021,
+"mb": 56.4
+},
+{
+"name": "pan first, s16p inside, 64 KB",
+"run": 4,
+"wall": 0.5925,
+"cpu": 0.5921,
+"mb": 54.7
+},
+{
+"name": "pan first, raw output, 64 KB",
+"run": 4,
+"wall": 0.601,
+"cpu": 0.6005,
+"mb": 54.6
+},
+{
+"name": "pan first, one thread, 64 KB",
+"run": 4,
+"wall": 0.5937,
+"cpu": 0.593,
+"mb": 54.7
+},
+{
+"name": "pan first, soxr, 64 KB",
+"run": 4,
+"wall": 0.7037,
+"cpu": 0.7032,
+"mb": 54.5
+},
+{
+"name": "pan first, soxr 16, 64 KB",
+"run": 4,
+"wall": 0.6535,
+"cpu": 0.6531,
+"mb": 54.7
+},
+{
+"name": "pan first, filter 64, 64 KB",
+"run": 4,
+"wall": 0.7848,
+"cpu": 0.7843,
+"mb": 54.8
+},
+{
+"name": "soxr, 64 KB",
+"run": 4,
+"wall": 0.9008,
+"cpu": 0.9003,
+"mb": 54.8
+},
+{
+"name": "bbresample",
+"run": 4,
+"wall": 0.5323,
+"cpu": 0.5318,
+"mb": 12.8
+},
+{
+"name": "pan first, packets 16 KB",
+"run": 5,
+"wall": 0.8484,
+"cpu": 0.848,
+"mb": 51.8
+},
+{
+"name": "pan first, packets 32 KB",
+"run": 5,
+"wall": 0.6458,
+"cpu": 0.6454,
+"mb": 53.2
+},
+{
+"name": "pan first, packets 64 KB",
+"run": 5,
+"wall": 0.5608,
+"cpu": 0.5604,
+"mb": 54.7
+},
+{
+"name": "pan first, packets 128 KB",
+"run": 5,
+"wall": 0.5819,
+"cpu": 0.5815,
+"mb": 57.8
+},
+{
+"name": "pan first, packets 256 KB",
+"run": 5,
+"wall": 0.6194,
+"cpu": 0.6191,
+"mb": 56.8
+},
+{
+"name": "pan first, s16p inside, 64 KB",
+"run": 5,
+"wall": 0.5373,
+"cpu": 0.5369,
+"mb": 54.3
+},
+{
+"name": "pan first, raw output, 64 KB",
+"run": 5,
+"wall": 0.5662,
+"cpu": 0.5658,
+"mb": 54.9
+},
+{
+"name": "pan first, one thread, 64 KB",
+"run": 5,
+"wall": 0.5671,
+"cpu": 0.5667,
+"mb": 54.5
+},
+{
+"name": "pan first, soxr, 64 KB",
+"run": 5,
+"wall": 0.6471,
+"cpu": 0.6467,
+"mb": 55.0
+},
+{
+"name": "pan first, soxr 16, 64 KB",
+"run": 5,
+"wall": 0.6453,
+"cpu": 0.6448,
+"mb": 54.8
+},
+{
+"name": "pan first, filter 64, 64 KB",
+"run": 5,
+"wall": 0.7473,
+"cpu": 0.7469,
+"mb": 54.8
+},
+{
+"name": "soxr, 64 KB",
+"run": 5,
+"wall": 0.9341,
+"cpu": 0.9337,
+"mb": 54.3
+},
+{
+"name": "bbresample",
+"run": 5,
+"wall": 0.5622,
+"cpu": 0.5617,
+"mb": 12.8
+}
+]
+}

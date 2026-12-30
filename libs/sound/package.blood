@@ -1,0 +1,8 @@
+/// Everyday edits of sound in WAV files or raw samples: mixing, volume, fades, trimming silence, joining and cutting.
+Package {
+    name: "sound"
+    version: "0.1.0"
+    entry: "sound.main"
+    deps: [Dep { name: "resample", caps: [.Fs, .Stdio, .Env, .Scheduler] }]
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+}

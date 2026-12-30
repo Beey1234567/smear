@@ -1,0 +1,12 @@
+/// Text and subtitles drawn into raw video pictures, on all cores.
+Package {
+    name: "titles"
+    version: "0.1.0"
+    entry: "titles.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "subs", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "subs.film", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+    ]
+}

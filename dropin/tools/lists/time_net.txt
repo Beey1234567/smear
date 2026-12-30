@@ -1,0 +1,16 @@
+# For jobs_time.py: files on a server (dropin/tools/server.py FOLDER 8124 --delay 20) with a film of 60 s, one of an hour, its sound, and a playlist.
+way: -probesize 32 -analyzeduration 0
+way: -recv_buffer_size 4194304
+way: -multiple_requests 1
+copy a film of 60 s | -i http://127.0.0.1:8124/film.mp4 -c copy o.mp4
+copy a film of an hour | -i http://127.0.0.1:8124/hour.mp4 -c copy o.mp4
+60 s out of an hour | -ss 1801 -t 60 -i http://127.0.0.1:8124/hour.mp4 -c copy o.mp4
+10 s out of an hour | -ss 3001 -t 10 -i http://127.0.0.1:8124/hour.mp4 -c copy o.mp4
+60 s out of an hour, https | -ss 1801 -t 60 -i https://localhost:8125/hour.mp4 -c copy o.mp4
+sound of 60 s to wav | -i http://127.0.0.1:8124/film.mp4 -vn o.wav
+sound of an hour, copied | -i http://127.0.0.1:8124/hour.mp4 -vn -c:a copy o.m4a
+song, mp3 to wav | -i http://127.0.0.1:8124/song.mp3 o.wav
+one picture out of an hour | -ss 1234.5 -i http://127.0.0.1:8124/hour.mp4 -frames:v 1 -q:v 2 o.jpg
+one picture, png | -ss 30.2 -i http://127.0.0.1:8124/film.mp4 -frames:v 1 o.png
+a playlist of 60 s | -i http://127.0.0.1:8124/film.m3u8 -c copy o.mp4
+a small film | -i http://127.0.0.1:8124/h_8.mp4 -c copy o.mp4

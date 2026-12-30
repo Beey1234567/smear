@@ -1,0 +1,220 @@
+/// From 32 subbands to sound (clause C.3.6 of ETSI TS 102 114).
+///
+/// The pseudo-code of the clause is a cosine transform of the fourth kind over the 32 bands, times 1/4, and a filter of 16 taps for
+/// each sample over the results of the last 16 steps. Both are done here for eight time steps side by side. Even ages need the
+/// difference of the transformed numbers i and 31 - i, odd ages their sum, so these are what is kept.
+namespace dts
+
+/// Time steps in a frame at most; a step is one sample of every subband and makes 32 samples of sound.
+pub const STEPS: u64 = 128
+/// Samples in a frame at most.
+pub const FRAME: u64 = 4096
+/// A row of subband samples: four from the frame before for the prediction, from place 4 on, then those of the frame.
+pub const ROW: u64 = 136
+pub const HEAD: u64 = 8
+/// A row of the filter's memory: 16 steps of the past, then those of the frame.
+const PAST: u64 = 144
+
+@inline(always)
+fn vec(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+@inline(always)
+fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+/// a * b + c
+@inline(always)
+fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// What the synthesis needs to know, worked out once.
+pub struct Shapes {
+    /// The turns before and after the transform: cosine and sine for each of 16 numbers. The second has the factor 1/4.
+    before: [f32; 32]
+    after: [f32; 32]
+    /// The turns between its two halves.
+    between: [f32; 32]
+    /// For each i below 16 and each age the factors for sample i and for sample 31 - i: first FILTS = 0, then FILTS = 1.
+    taps: [f32; 1024]
+}
+
+pub fn Shapes.new(gain: f64) -> Shapes {
+    let s = Shapes { before: [0.0; 32], after: [0.0; 32], between: [0.0; 32], taps: [0.0; 1024] }
+    let pi = std.f64.PI
+    for n in 0..16u64 {
+        let a = pi * (4 * n + 1).to_f64() / 128.0
+        s.before[2 * n] = std.f64.cos(a).to_f32()
+        s.before[2 * n + 1] = std.f64.sin(a).to_f32()
+        let b = pi * n.to_f64() / 32.0
+        s.after[2 * n] = (std.f64.cos(b) * 0.25 * gain).to_f32()
+        s.after[2 * n + 1] = (std.f64.sin(b) * 0.25 * gain).to_f32()
+        let c = pi * ((n / 4) * (n % 4)).to_f64() / 8.0
+        s.between[2 * n] = std.f64.cos(c).to_f32()
+        s.between[2 * n + 1] = std.f64.sin(c).to_f32()
+    }
+    for kind in 0..2u64 {
+        for i in 0..16u64 {
+            for a in 0..16u64 {
+                let x = if kind == 0 { FIR_USUAL[i + 32 * a] } else { FIR_PERFECT[i + 32 * a] }
+                let y = if kind == 0 { FIR_USUAL[31 - i + 32 * a] } else { FIR_PERFECT[31 - i + 32 * a] }
+                s.taps[kind * 512 + i * 32 + a] = if a % 2 == 0 { x } else { -x }
+                s.taps[kind * 512 + i * 32 + 16 + a] = -y
+            }
+        }
+    }
+    s
+}
+
+/// What is kept of one channel, and its work space.
+pub struct Voice {
+    /// 32 rows of subband samples.
+    pub x: [f32; 4352]
+    /// 16 rows of differences and 16 rows of sums.
+    past: [f32; 4608]
+    /// The sound of the frame.
+    pub out: [f32; 4096]
+    /// Bands whose memory for the prediction is not what it would be if decoding had begun at the start of the stream.
+    pub unknown: u32
+}
+
+pub fn Voice.new() -> Voice { Voice { x: [0.0; 4352], past: [0.0; 4608], out: [0.0; 4096], unknown: 0 } }
+
+/// Four numbers become their transform, for eight steps at once. `r` and `i` are real and imaginary parts.
+@inline(always)
+priv fn four(r: [simd<f32, 8>; 4], i: [simd<f32, 8>; 4]) -> ([simd<f32, 8>; 4], [simd<f32, 8>; 4]) {
+    let ar = r[0] + r[2]
+    let ai = i[0] + i[2]
+    let br = r[0] - r[2]
+    let bi = i[0] - i[2]
+    let cr = r[1] + r[3]
+    let ci = i[1] + i[3]
+    let dr = r[1] - r[3]
+    let di = i[1] - i[3]
+    ([ar + cr, br + di, ar - cr, br - di], [ai + ci, bi - dr, ai - ci, bi + dr])
+}
+
+/// The transform for steps `t` to `t` + 7. All places are below the lengths of the arrays: t + 8 <= STEPS.
+@inline(never)
+@overflow(wrap)
+priv fn transform(s: Shapes, mut v: Voice, t: u64) {
+    let re: [f32; 128] = [0.0; 128]
+    let im: [f32; 128] = [0.0; 128]
+    let from = HEAD + t
+    for k in 0..4u64 {
+        let r: [simd<f32, 8>; 4] = [all(0.0); 4]
+        let i: [simd<f32, 8>; 4] = [all(0.0); 4]
+        for m in 0..4u64 {
+            let n = k + 4 * m
+            let a = vec(v.x, 2 * n * ROW + from)
+            let b = vec(v.x, (31 - 2 * n) * ROW + from)
+            let c = all(s.before[2 * n])
+            let d = all(s.before[2 * n + 1])
+            // (a + ib)(c - id)
+            r[m] = fma(a, c, b * d)
+            i[m] = fma(b, c, (a * d).neg())
+        }
+        let (p, q) = four(r, i)
+        for m in 0..4u64 {
+            let c = all(s.between[2 * (4 * m + k)])
+            let d = all(s.between[2 * (4 * m + k) + 1])
+            fma(p[m], c, q[m] * d).store_slice(mut re, 8 * (4 * m + k))
+            fma(q[m], c, (p[m] * d).neg()).store_slice(mut im, 8 * (4 * m + k))
+        }
+    }
+    // Numbers m, m + 4, m + 8 and m + 12 of the result; number n gives those at 2n and 31 - 2n.
+    let out: [f32; 256] = [0.0; 256]
+    for m in 0..4u64 {
+        let r: [simd<f32, 8>; 4] = [all(0.0); 4]
+        let i: [simd<f32, 8>; 4] = [all(0.0); 4]
+        for k in 0..4u64 {
+            r[k] = vec(re, 8 * (4 * m + k))
+            i[k] = vec(im, 8 * (4 * m + k))
+        }
+        let (p, q) = four(r, i)
+        for k in 0..4u64 {
+            let n = m + 4 * k
+            let c = all(s.after[2 * n])
+            let d = all(s.after[2 * n + 1])
+            fma(p[k], c, q[k] * d).store_slice(mut out, 16 * n)
+            fma(p[k], d, (q[k] * c).neg()).store_slice(mut out, 8 * (31 - 2 * n))
+        }
+    }
+    for i in 0..16u64 {
+        let a = vec(out, 8 * i)
+        let b = vec(out, 8 * (31 - i))
+        (a - b).store_slice(mut v.past, i * PAST + 16 + t)
+        (a + b).store_slice(mut v.past, (16 + i) * PAST + 16 + t)
+    }
+}
+
+@inline(always)
+priv fn pick(a: simd<f32, 8>, b: simd<f32, 8>, how: u64) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    match how {
+        0 => std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[4], y[4], x[5], y[5]])
+        1 => std.simd.f32x8.from_array([x[2], y[2], x[3], y[3], x[6], y[6], x[7], y[7]])
+        2 => std.simd.f32x8.from_array([x[0], x[1], y[0], y[1], x[4], x[5], y[4], y[5]])
+        3 => std.simd.f32x8.from_array([x[2], x[3], y[2], y[3], x[6], x[7], y[6], y[7]])
+        4 => std.simd.f32x8.from_array([x[0], x[1], x[2], x[3], y[0], y[1], y[2], y[3]])
+        _ => std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], y[4], y[5], y[6], y[7]])
+    }
+}
+
+/// Eight rows of eight, one after the other in `x`, become eight columns: row k goes to `to` + 32 k.
+@inline(always)
+@overflow(wrap)
+priv fn turn(x: [f32; 256], from: u64, mut out: [f32; 4096], to: u64) {
+    let r: [simd<f32, 8>; 8] = [all(0.0); 8]
+    for k in 0..8u64 { r[k] = vec(x, from + 8 * k) }
+    let a: [simd<f32, 8>; 8] = [all(0.0); 8]
+    for k in 0..4u64 {
+        a[2 * k] = pick(r[2 * k], r[2 * k + 1], 0)
+        a[2 * k + 1] = pick(r[2 * k], r[2 * k + 1], 1)
+    }
+    let b: [simd<f32, 8>; 8] = [all(0.0); 8]
+    for k in 0..2u64 {
+        b[4 * k] = pick(a[4 * k], a[4 * k + 2], 2)
+        b[4 * k + 1] = pick(a[4 * k], a[4 * k + 2], 3)
+        b[4 * k + 2] = pick(a[4 * k + 1], a[4 * k + 3], 2)
+        b[4 * k + 3] = pick(a[4 * k + 1], a[4 * k + 3], 3)
+    }
+    for k in 0..4u64 {
+        pick(b[k], b[k + 4], 4).store_slice(mut out, to + 32 * k)
+        pick(b[k], b[k + 4], 5).store_slice(mut out, to + 32 * (k + 4))
+    }
+}
+
+/// The filter for steps `t` to `t` + 7.
+@inline(never)
+@overflow(wrap)
+priv fn filter(s: Shapes, kind: u64, mut v: Voice, t: u64) {
+    let rows: [f32; 256] = [0.0; 256]
+    for i in 0..16u64 {
+        let a = all(0.0)
+        let b = all(0.0)
+        let taps = kind * 512 + i * 32
+        let even = i * PAST + 16 + t
+        let odd = (16 + i) * PAST + 16 + t
+        for k in 0..8u64 {
+            let x = vec(v.past, even - 2 * k)
+            let y = vec(v.past, odd - 2 * k - 1)
+            a = fma(all(s.taps[taps + 2 * k]), x, a)
+            b = fma(all(s.taps[taps + 16 + 2 * k]), x, b)
+            a = fma(all(s.taps[taps + 2 * k + 1]), y, a)
+            b = fma(all(s.taps[taps + 16 + 2 * k + 1]), y, b)
+        }
+        a.store_slice(mut rows, 8 * i)
+        b.store_slice(mut rows, 8 * (31 - i))
+    }
+    for g in 0..4u64 { turn(rows, 64 * g, mut v.out, 32 * t + 8 * g) }
+}
+
+/// Turns `steps` time steps, a multiple of 8, into `v.out`. With `quiet` only the memory of the filter is brought up to date.
+pub fn synthesis(s: Shapes, perfect: bool, mut v: Voice, steps: u64, quiet: bool) requires steps <= STEPS && steps % 8 == 0 {
+    for k in 0..steps / 8 { transform(s, mut v, 8 * k) }
+    if !quiet { for k in 0..steps / 8 { filter(s, if perfect { 1 } else { 0 }, mut v, 8 * k) } }
+    for i in 0..32u64 {
+        let row = i * PAST
+        let a = vec(v.past, row + steps)
+        let b = vec(v.past, row + steps + 8)
+        a.store_slice(mut v.past, row)
+        b.store_slice(mut v.past, row + 8)
+    }
+}

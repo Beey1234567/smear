@@ -1,0 +1,257 @@
+namespace hls
+
+/// The file is read in pieces of about this size, several at a time.
+priv const PIECE: u64 = 4 * 1024 * 1024
+/// The first packet must be this close to the start.
+priv const GRID_WITHIN: u64 = 16384
+/// The byte that starts every packet.
+priv const SYNC: u8 = 0x47
+
+/// Where reading goes on, and everything that the packets before this place decide.
+@derive(Eq)
+priv struct Spot {
+    at: u64
+    /// How far apart the packets are, and where in this distance they start. Blu-ray discs have a time code
+    /// of four bytes in front of each, and some receivers put 16 bytes behind it.
+    stride: u64 = PACKET
+    offset: u64 = 0
+    /// Whether the start of the next packet is not known.
+    lost: bool = false
+    map: Map
+    /// The starts of tables that go on.
+    programs: Vec<u8> = []
+    streams: Vec<u8> = []
+}
+
+/// Where a PES packet starts in the bytes of a lane, and where its transport packet is in the file.
+@derive(Copy)
+priv struct Mark { at: u64, pos: u64 }
+
+/// What one stream has in a piece of the file.
+priv struct Lane {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    marks: Vec<Mark> = []
+    /// The number of the first and the last packet; 255 without one.
+    first: u8 = 255
+    last: u8 = 255
+    /// Bytes that the first and the last packet brought.
+    lead: u64 = 0
+    tail: u64 = 0
+    /// Whether a jump of the numbers is announced in the first packet.
+    jumps: bool = false
+    /// How often a number was missing.
+    holes: u64 = 0
+}
+
+pub fn Lane.clear(mut x: Lane) {
+    x.bytes.clear()
+    x.marks.clear()
+    x.first = 255
+    x.last = 255
+    x.lead = 0
+    x.tail = 0
+    x.jumps = false
+    x.holes = 0
+}
+
+/// One piece of the file on its way through a worker.
+priv struct Load {
+    path: str = ""
+    /// The first load of a file, and one where times start anew.
+    opens: bool = false
+    breaks: bool = false
+    /// See [[Piece.hole]].
+    hole: u64 = 0
+    from: Spot
+    /// Packets that start before this place belong to the load; `size` is where the file or its part ends.
+    limit: u64 = 0
+    size: u64 = 0
+    to: Spot
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    video: Lane = Lane {}
+    audio: Lane = Lane {}
+    /// Where start codes are in the bytes of the picture.
+    codes: Vec<u32> = []
+    skipped: u64 = 0
+    scrambled: bool = false
+    fault: Option<str> = .None
+}
+
+/// The distance between packets and the place of the first one.
+priv fn find_grid(d: [u8]) -> Option<(u64, u64, u64)> {
+    let most = std.num.min(d.len(), GRID_WITHIN)
+    let q = std.bytes.find_byte(d, 0, most, SYNC)
+    while q < most {
+        for x in [(188u64, 0u64), (192, 4), (204, 0)] {
+            if q < x.1 { continue }
+            let n: u64 = 0
+            while n < 6 && q + n * x.0 < d.len() && d[q + n * x.0] == SYNC { n += 1 }
+            // Six packets in a row, or all packets of a short file.
+            if n == 6 || (n > 0 && q + PACKET <= d.len() && q + n * x.0 >= d.len()) { return .Some((x.0, x.1, q - x.1)) }
+        }
+        q = std.bytes.find_byte(d, q + 1, most, SYNC)
+    }
+    .None
+}
+
+/// The next place from `p` on where a packet starts that has others behind it.
+priv fn find_sync(d: [u8], p: u64, stop: u64, stride: u64, offset: u64) -> Option<u64> {
+    let top = std.num.min(stop + offset, d.len())
+    let q = p + offset
+    while q < top {
+        q = std.bytes.find_byte(d, q, top, SYNC)
+        if q >= top { return .None }
+        let good = true
+        for k in 1..4 { if q + k * stride < d.len() && d[q + k * stride] != SYNC { good = false } }
+        if good { return .Some(q - offset) }
+        q += 1
+    }
+    .None
+}
+
+/// Reads a piece of the file and sorts its packets.
+priv fn sift(mut x: Load) needs { std.sys.Fs } {
+    x.video.clear()
+    x.audio.clear()
+    x.codes.clear()
+    x.skipped = 0
+    x.scrambled = false
+    x.fault = .None
+    x.to = x.from.clone()
+    try { read_load(mut x)? } catch { std.sys.IoError { kind, path } => x.fault = .Some("${x.path}: $kind") }
+    if x.fault is .Some(_) { return }
+    let raw = std.mem.take(mut x.raw)
+    sort_packets(mut x, raw)
+    x.raw = move raw
+    if x.to.map.video != NO_PID { find_codes(x.video.bytes, mut x.codes) }
+}
+
+priv fn read_load(mut x: Load) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(x.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    // A little more than the load shows whether the packets go on.
+    let most = std.num.max(x.limit + 4 * 204, if x.opens { x.from.at + GRID_WITHIN + 6 * 204 } else { 0 })
+    let want = std.num.min(most, x.size) - x.from.at
+    x.raw.clear()
+    if std.sys.Fs.read_at(fd, x.from.at, want, mut x.raw)? != want { x.fault = .Some("${x.path} became shorter while it was read") }
+}
+
+priv fn sort_packets(mut x: Load, raw: std.bytes.Bytes) {
+    let d = raw.view_of()
+    let base = x.from.at
+    let spot = x.from.clone()
+    let p: u64 = 0
+    if x.opens {
+        let .Some(g) = find_grid(d) else {
+            x.fault = .Some("${x.path} is not a transport stream")
+            return
+        }
+        spot.stride = g.0
+        spot.offset = g.1
+        p = g.2
+        x.skipped += p
+    }
+    let stop = std.num.min(x.limit - base, d.len())
+    let tables: Vec<Vec<u8>> = []
+    while p < stop {
+        let b = p + spot.offset
+        if b + PACKET > d.len() {
+            // The file ends inside a packet.
+            x.skipped += d.len() - p
+            p = stop
+            break
+        }
+        if spot.lost || d[b] != SYNC {
+            let .Some(q) = find_sync(d, p, stop, spot.stride, spot.offset) else {
+                x.skipped += stop - p
+                p = stop
+                spot.lost = true
+                break
+            }
+            x.skipped += q - p
+            p = q
+            spot.lost = false
+            continue
+        }
+        let head = std.bytes.load_u32_be(d, b).to_u64()
+        let pid = (head >> 8) & 0x1FFF
+        let end = b + PACKET
+        p += spot.stride
+        let video = pid == spot.map.video
+        let wanted = video || pid == spot.map.audio
+        if !wanted && pid != 0 && pid != spot.map.pid { continue }
+        // Without a payload the packet has nothing for us.
+        if head & 0x10 == 0 { continue }
+        // The transport error bit says that the content is damaged.
+        if head & 0x80_0000 != 0 { continue }
+        let from = b + 4
+        let jumps = false
+        if head & 0x20 != 0 {
+            let n: u64 = d[from].to_u64()
+            from += 1 + n
+            if n > 0 { jumps = d[b + 5] & 0x80 != 0 }
+            if from >= end { continue }
+        }
+        if wanted {
+            if head & 0xC0 != 0 {
+                x.scrambled = true
+                continue
+            }
+            let mark: Option<u64> = if head & 0x40_0000 != 0 { .Some(base + p - spot.stride + spot.offset) } else { .None }
+            if video { take_payload(mut x.video, d[from..end], (head & 15).to_u8(), jumps, mark) } else {
+                take_payload(mut x.audio, d[from..end], (head & 15).to_u8(), jumps, mark)
+            }
+            continue
+        }
+        tables.clear()
+        if pid == 0 {
+            gather(mut spot.programs, d[from..end], head & 0x40_0000 != 0, mut tables)
+        } else {
+            gather(mut spot.streams, d[from..end], head & 0x40_0000 != 0, mut tables)
+        }
+        if !tables.is_empty() { follow_tables(mut spot.map, tables) }
+    }
+    spot.at = base + p
+    x.to = move spot
+}
+
+/// Adds the payload of a packet with the running number `number` to its lane.
+@inline
+priv fn take_payload(mut x: Lane, d: [u8], number: u8, jumps: bool, mark: Option<u64>) {
+    if x.last == 255 {
+        x.first = number
+        x.lead = d.len()
+        x.jumps = jumps
+    } else if !jumps && number != (x.last + 1) & 15 {
+        // A packet may come twice; the second one says nothing new.
+        let n = x.bytes.len()
+        if number == x.last && x.tail == d.len() && x.bytes.view_range(n - x.tail, n) == d { return }
+        x.holes += 1
+    }
+    x.last = number
+    x.tail = d.len()
+    if mark is .Some(pos) { x.marks.push(Mark { at: x.bytes.len(), pos }) }
+    x.bytes.push_bytes(d)
+}
+
+/// Lists all places in `b` where the bytes 0, 0, 1 start.
+priv fn find_codes(b: std.bytes.Bytes, mut out: Vec<u32>) {
+    let d = b.view_of()
+    let at: u64 = 0
+    while at + 64 <= d.len() {
+        let zeros = std.bytes.mask64(d, at, 0)
+        if zeros != 0 {
+            // Codes that start in the last two bytes are found in the next step.
+            let hits = zeros & (zeros >> 1) & (std.bytes.mask64(d, at, 1) >> 2)
+            while hits != 0 {
+                out.push((at + std.u64.trailing_zeros(hits)).to_u32())
+                hits &= hits - 1
+            }
+        }
+        at += 62
+    }
+    while at + 3 <= d.len() {
+        if d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1 { out.push(at.to_u32()) }
+        at += 1
+    }
+}

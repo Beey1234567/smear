@@ -1,0 +1,142 @@
+namespace ffv1
+
+/// A picture with soft areas, edges and noise, so that small and large differences occur. `seed` changes it.
+fn drawn(p: Picture, seed: u64) -> Vec<u8> {
+    let px = Vec.zeroed_u8(p.bytes())
+    let most = (1u64 << p.bits) - 1
+    let state = (seed * 7919 + 12345) & 0x7FFF_FFFF
+    let at: u64 = 0
+    for plane in 0..3u64 {
+        let w = if plane == 0 { p.width } else { p.chroma_width() }
+        let h = if plane == 0 { p.height } else { p.chroma_height() }
+        for y in 0..h {
+            for x in 0..w {
+                state = (state * 1_103_515_245 + 12345) & 0x7FFF_FFFF
+                let v = match (x / 16 + y / 8 + seed) % 5 {
+                    0 => most / 2,
+                    1 => (x * 3 + y * 2) & most,
+                    2 => (most / 3 + ((state >> 16) & 7)) & most,
+                    3 => (state >> 12) & most,
+                    _ => if (state >> 20) & 1 == 0 { 0 } else { most },
+                }
+                if p.bits == 8 {
+                    px[at] = v.to_u8()
+                    at += 1
+                } else {
+                    std.bytes.store_u16_le_slice(mut px, at, v.to_u16())
+                    at += 2
+                }
+            }
+        }
+    }
+    px
+}
+
+fn all_pictures() -> Vec<Picture> {
+    let out: Vec<Picture> = []
+    for bits in [8u64, 10] {
+        for size in [(1u64, 1u64), (2, 2), (17, 9), (33, 40), (130, 67), (352, 96)] {
+            out.push(Picture { width: size.0, height: size.1, bits, sx: 1, sy: 1 })
+            out.push(Picture { width: size.0, height: size.1, bits, sx: 1, sy: 0 })
+            out.push(Picture { width: size.0, height: size.1, bits, sx: 0, sy: 0 })
+        }
+    }
+    out
+}
+
+test "both decoders give back what was coded" {
+    for p in all_pictures() {
+        for cut in [(1u64, 1u64), (2, 2), (4, 4), (3, 5)] {
+            if cut.0 > p.chroma_width() || cut.1 > p.chroma_height() || !covers(p, cut.0, cut.1) { continue }
+            let px = drawn(p, p.width)
+            let e = Encoder.new(p, cut.0, cut.1)
+            let packet: Vec<u8> = []
+            e.frame(px, mut packet)?
+            // A second frame must not depend on the first.
+            let first = packet.clone()
+            packet = []
+            e.frame(px, mut packet)?
+            assert packet == first
+            let rec = read_record(write_record(p, cut.0, cut.1), p.width, p.height)?
+            assert rec.picture == p && rec.columns == cut.0 && rec.rows == cut.1 && rec.checksums && rec.intra
+            let k = read_packet(rec, packet, 0, packet.len())?
+            assert k.key && k.slices.len() == cut.0 * cut.1
+            let out = Vec.zeroed_u8(p.bytes())
+            let plain = Plain.new(p.width)
+            for s in k.slices { plain.slice(rec, packet, s, true, areas(p, cut.0, cut.1, s.cell, 0), mut out)? }
+            assert out == px
+            assert Lanes.fits(rec)
+            out = Vec.zeroed_u8(p.bytes())
+            let lanes = Lanes.new(rec)
+            let i: u64 = 0
+            while i < k.slices.len() {
+                let jobs: Vec<Job> = []
+                for j in i..std.num.min<u64>(i + 8, k.slices.len()) { jobs.push(Job { slice: k.slices[j], frame: 0, fresh: true, rest: false }) }
+                assert lanes.decode(rec, packet, jobs, mut out) == 0
+                i += 8
+            }
+            assert out == px
+        }
+    }
+}
+
+test "the fast range coder writes the same bytes as the plain one" {
+    // Many values with extreme states, to get long carries.
+    let states = Vec.zeroed_u8(LANES * SPAN)
+    let ones = Vec.zeroed_u8(LANES * SPAN)
+    let seen: Vec<RangeWriter> = []
+    for _ in 0..LANES { seen.push(RangeWriter {}) }
+    let c = Coders { low: [0; 8], range: [0xFF00; 8], at: [0; 8] }
+    let room: u64 = 65536
+    let out = Vec.zeroed_u8(LANES * room)
+    for k in 0..LANES { c.at[k] = k * room + 8 }
+    let x: u64 = 7
+    for round in 0..6u64 {
+        for k in 0..LANES {
+            for i in 0..BATCH {
+                x = (x * 1_103_515_245 + 12345) & 0x7FFF_FFFF
+                let state = ((x >> 8) % 245 + 6).to_u8()
+                // Lane 7 rests now and then; lane 0 stays at the upper end of its range.
+                if k == 7 && i % 5 == 0 { state = 0 }
+                let one = state != 0 && (if k == 0 { true } else { (x >> 20) & 1 == 1 })
+                states[k * SPAN + i] = state
+                ones[k * SPAN + i] = if one { 255 } else { 0 }
+                if state != 0 {
+                    let s = state
+                    seen[k].bit(OWN_NEXT, mut s, one)
+                }
+            }
+        }
+        code(states, ones, BATCH, mut c, mut out)
+        let _ = round
+    }
+    for k in 0..LANES {
+        out[c.at[k]] = (c.low[k] >> 8).to_u8()
+        out[c.at[k] + 1] = c.low[k].to_u8()
+        let want = seen[k].finish()
+        assert out[k * room + 8..c.at[k] + 2] == want[..]
+    }
+}
+
+test "the checksum is the remainder of the standard" {
+    // One byte at a time, straight from the definition.
+    let d: Vec<u8> = []
+    for i in 0..77u64 { d.push((i * 37 + 5).to_u8()) }
+    let want: u32 = 0
+    for b in d {
+        want = want ^ (b.to_u32() << 24)
+        for _ in 0..8 { want = if want >= 0x8000_0000 { ((want & 0x7FFF_FFFF) << 1) ^ 0x04C1_1DB7 } else { want << 1 } }
+    }
+    assert crc32(0, d) == want
+    d.push_u32_be(want)
+    assert crc32(0, d) == 0
+}
+
+test "the states stay in the range that the fast coder needs" {
+    for s in 256 - TOP.to_u64()..TOP.to_u64() + 1 {
+        for one in 0..2u64 {
+            let n = OWN_NEXT[one * 256 + s]
+            assert n >= 256 - TOP.to_u64() && n <= TOP
+        }
+    }
+}

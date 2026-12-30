@@ -1,0 +1,608 @@
+/// Choosing how to cut a superblock into blocks and how to predict each of them, by what they cost: squared differences, and bits times a price.
+///
+/// Costs count in 1/65536 of a squared difference. A superblock has at most 4096 * 65025 of them, so sums stay far below 2^63.
+namespace vp9enc
+
+/// A cost that nothing reaches.
+priv const NEVER: u64 = 1 << 62
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cost(w: Worker, squares: u64, bits: u64) -> u64 { (squares << 16) + bits * w.lambda }
+
+/// The block sizes of squares by the logarithm of their size in blocks of 8x8.
+priv const SQUARE: [u64; 4] = [BLOCK_8, BLOCK_16, BLOCK_32, BLOCK_64]
+
+/// What it costs to say how a square is cut: 0 not at all, 1 into two blocks one above the other, 2 side by side, 3 into four squares.
+@overflow(wrap)
+pub fn Worker.cut_price(w: Worker, row: u64, col: u64, log: u64, cut: u64) -> u64 {
+    let half = (1u64 << log) >> 1
+    let (has_rows, has_cols) = (row + half < w.size.rows, col + half < w.size.cols)
+    let at = w.cut_place(row, col, log)
+    if has_rows && has_cols {
+        let sum = w.prices.way_of(at, cut > 0)
+        if cut > 0 { sum += w.prices.way_of(at + 1, cut > 1) }
+        if cut > 1 { sum += w.prices.way_of(at + 2, cut > 2) }
+        return sum.to_u64()
+    }
+    if has_cols { w.prices.way_of(at + 1, cut == 3).to_u64() } else if has_rows { w.prices.way_of(at + 2, cut == 3).to_u64() } else { 0 }
+}
+
+/// Where the probabilities for cutting a square are.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.cut_place(w: Worker, row: u64, col: u64, log: u64) -> u64 {
+    let shift = (3 - log).to_u8()
+    let above = (w.around.above_cut[col - w.first] >> shift) & 1
+    let left = (w.around.left_cut[row & 7] >> shift) & 1
+    (if w.head.key { KF_PARTITION } else { PARTITION }) + (log * 4 + left.to_u64() * 2 + above.to_u64()) * 3
+}
+
+/// How large a block's transforms are is coded with these probabilities: the place of the first.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tx_place(w: Worker, row: u64, col: u64, size: u64) -> u64 {
+    let most = vp9.MOST_TX[size & 15].to_u64()
+    let (up, side) = w.near_ones(row, col)
+    let above = if up & vp9.TELLS_THERE != 0 && (up >> vp9.TELLS_SKIP) & 1 == 0 { ((up >> vp9.TELLS_TX) & 3).to_u64() } else { most }
+    let left = if side & vp9.TELLS_THERE != 0 && (side >> vp9.TELLS_SKIP) & 1 == 0 { ((side >> vp9.TELLS_TX) & 3).to_u64() } else { most }
+    if side & vp9.TELLS_THERE == 0 { left = above }
+    if up & vp9.TELLS_THERE == 0 { above = left }
+    TX + most * 6 + bit(above + left > most) * 3
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.tx_price(w: Worker, at: u64, most: u64, tx: u64) -> u64 {
+    let sum = w.prices.way_of(at, tx > 0)
+    if tx > 0 && most > 1 {
+        sum += w.prices.way_of(at + 1, tx > 1)
+        if tx > 1 && most > 2 { sum += w.prices.way_of(at + 2, tx > 2) }
+    }
+    sum.to_u64()
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.skip_place(w: Worker, row: u64, col: u64) -> u64 {
+    let (up, side) = w.near_ones(row, col)
+    SKIP + (((up >> vp9.TELLS_SKIP) & 1) + ((side >> vp9.TELLS_SKIP) & 1)).to_u64()
+}
+
+/// What coding the luma of a block costs.
+@derive(Copy)
+priv struct Luma { squares: u64 = 0, bits: u64 = 0, whole: u64 = 0, some: bool = false }
+
+/// Transforms and quantizes the luma of a block whose prediction lies in slot `guess` with transforms of size `tx`. The levels go to slot `to`.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.try_luma(mut w: Worker, row: u64, col: u64, size: u64, tx: u64, kind: u64, inter: bool, guess: u64, to: u64) -> Luma {
+    let (x0, y0) = ((col & 7) * 8, (row & 7) * 8)
+    let wide = std.num.min(vp9.WIDE_8[size & 15].to_u64(), w.size.cols - col) * 8
+    let high = std.num.min(vp9.HIGH_8[size & 15].to_u64(), w.size.rows - row) * 8
+    let step = 4u64 << tx
+    let strip: u64 = if tx == 3 { 32 } else { 16 }
+    let n = 16u64 << (2 * tx)
+    let order = scan_at(tx, kind)
+    let s = w.steps[bit(tx == 3)]
+    let shift: u64 = if tx == 3 { 4 } else { 6 }
+    let (a, l): ([u8; 16], [u8; 16]) = ([0; 16], [0; 16])
+    let ax = (col - w.first) * 2
+    for i in 0..vp9.WIDE_8[size & 15].to_u64() * 2 { a[i & 15] = w.around.above_full[0][ax + i] }
+    for i in 0..vp9.HIGH_8[size & 15].to_u64() * 2 { l[i & 15] = w.around.left_full[(y0 / 4 + i) & 63] }
+    let sum = Luma {}
+    let units = step / 4
+    let y: u64 = 0
+    while y < high {
+        let x: u64 = 0
+        while x < wide {
+            w.forward.run(w.now, w.guess.view_of()[guess * SLOT..], (y0 + y) * LINE + x0 + x, tx, kind, mut w.coefs, 0)
+            for k in 0..strip / step {
+                let bx = x + k * step
+                if bx >= wide { break }
+                let place = coef_place(x0 + bx, y0 + y)
+                let c = quantize(w.coefs, k * n, n, s, tx, w.scans, order, mut w.levels, to * SLOT + place)
+                let (ctx_a, ctx_l): (u8, u8) = (0, 0)
+                for i in 0..units {
+                    ctx_a |= a[(bx / 4 + i) & 15]
+                    ctx_l |= l[(y / 4 + i) & 15]
+                }
+                let t = w.prices.trim(w.coefs, k * n, mut w.levels, to * SLOT + place, tx, w.scans, order, s, c, shift, w.lambda, bit(inter), (ctx_a + ctx_l).to_u64(), w.effort.lower, kind, mut w.cache)
+                let (end, left, bits) = (t.end, t.left, t.bits)
+                let whole = c.whole >> shift
+                w.ends[to * 256 + place / 16] = end.to_u16()
+                sum.squares += left
+                sum.whole += whole
+                sum.bits += bits
+                if end > 0 { sum.some = true }
+                let full = bit(end > 0).to_u8()
+                for i in 0..units {
+                    a[(bx / 4 + i) & 15] = full
+                    l[(y / 4 + i) & 15] = full
+                }
+            }
+            x += strip
+        }
+        y += step
+    }
+    sum
+}
+
+/// Copies levels and ends of a block from one slot to another.
+@overflow(wrap)
+pub fn Worker.copy_levels(mut w: Worker, row: u64, col: u64, size: u64, from: u64, to: u64) {
+    // A block that is no square is two squares.
+    let (n8, high8) = (vp9.WIDE_8[size & 15].to_u64(), vp9.HIGH_8[size & 15].to_u64())
+    let side = std.num.min(n8, high8)
+    for k in 0..std.num.max(n8, high8) / side {
+        let (x, y) = ((col & 7) + (if n8 > high8 { k * side } else { 0 }), (row & 7) + (if n8 > high8 { 0 } else { k * side }))
+        let place = coef_place(x * 8, y * 8)
+        let n = side * side * 64
+        w.levels.copy_within(to * SLOT + place, from * SLOT + place, n)
+        w.ends.copy_within(to * 256 + place / 16, from * 256 + place / 16, n / 16)
+    }
+}
+
+/// Finds the best size of transforms for a block that lies predicted in slot `guess`, and leaves its levels in slot `to`. Sets skip and tx of the block and returns the cost of its luma.
+@overflow(wrap)
+pub fn Worker.best_luma(mut w: Worker, mut b: Block, row: u64, col: u64, kind: u64, guess: u64, to: u64) -> u64 {
+    let most = vp9.MOST_TX[b.size & 15].to_u64()
+    let at = w.tx_place(row, col, b.size)
+    let skip_at = w.skip_place(row, col)
+    let coded = w.prices.way_of(skip_at, false).to_u64()
+    let best = NEVER
+    let tx = most
+    let tries: u64 = 0
+    loop {
+        // Sine transforms exist up to 16x16.
+        let r = w.try_luma(row, col, b.size, tx, if tx == 3 { 0 } else { kind }, b.inter, guess, if tries == 0 { to } else { TRIAL })
+        let c = w.cost(r.squares, r.bits + coded + w.tx_price(at, most, tx))
+        if tries == 0 && b.inter {
+            let empty = w.cost(r.whole, w.prices.way_of(skip_at, true).to_u64())
+            if empty <= c || !r.some {
+                // Nothing worth coding; smaller transforms hardly change that.
+                b.skip = true
+                b.tx = most
+                return std.num.min(empty, if r.some { c } else { empty })
+            }
+        }
+        if c < best {
+            if tries > 0 { w.copy_levels(row, col, b.size, TRIAL, to) }
+            best = c
+            b.tx = tx
+            b.skip = !r.some
+        } else { break }
+        if tx == 0 || tries >= w.effort.less_tx { break }
+        tx -= 1
+        tries += 1
+    }
+    // The size of transforms that are not there is not written; a decoder takes the largest.
+    if b.skip && b.inter { b.tx = most }
+    best
+}
+
+// --- Pictures that refer to others ---
+
+/// Finds the cheapest way to code the square at `row` and `col` and all in it, and returns its cost. What is around is as if it was coded.
+@overflow(wrap)
+pub fn Worker.cut(mut w: Worker, refs: Refs, row: u64, col: u64, log: u64) -> u64 {
+    if row >= w.size.rows || col >= w.last { return 0 }
+    let n = 1u64 << log
+    let half = n >> 1
+    let (has_rows, has_cols) = (row + half < w.size.rows, col + half < w.size.cols)
+    let kept = w.keep(row, col, n)
+    let best = NEVER
+    let b = Block {}
+    let slot = 3 - log
+    if has_rows && has_cols {
+        best = w.cost(0, w.cut_price(row, col, log, 0)) + w.choose(refs, row, col, SQUARE[log], slot, slot, mut b)
+        if log == 0 || w.enough(b, log, best) || slot >= w.effort.deepest {
+            w.pick(b, row, col)
+            return best
+        }
+    }
+    if !(has_rows && has_cols) {
+        // A square that cannot stay whole has no vector of its own for the ones inside it.
+        for r in 0..3 { w.outer[r * 4 + slot] = if slot > 0 { w.outer[r * 4 + slot - 1] } else { 0 } }
+    }
+    // Four squares.
+    let whole = best
+    let parts = w.cost(0, w.cut_price(row, col, log, 3))
+    let tested: u64 = 0
+    for k in 0..4 {
+        tested = k
+        parts += w.cut(refs, row + (k >> 1) * half, col + (k & 1) * half, log - 1)
+        if parts >= best { break }
+    }
+    // Which way is the best so far: 0 whole, 1 or 2 halves, 3 squares.
+    let way: u64 = 0
+    if parts < best {
+        best = parts
+        way = 3
+    }
+    let pair = [b, b]
+    let tried = false
+    // Halves are between a whole square and four of them, so they are worth a try only when neither is much better than the other.
+    let between = whole == NEVER || (!b.skip && tested >= w.effort.half_tested && parts > whole - (whole >> 4) * w.effort.half_near)
+    if w.effort.halves && log >= w.effort.least_half && between {
+        for cut in 1..3 {
+            if (cut == 1 && !has_cols) || (cut == 2 && !has_rows) { continue }
+            let (r, c) = if cut == 1 { (row + half, col) } else { (row, col + half) }
+            tried = true
+            let old = w.keep(row, col, n)
+            w.put_back(row, col, n, kept)
+            let two = [b, b]
+            let sum = w.cost(0, w.cut_price(row, col, log, cut)) + w.choose(refs, row, col, SQUARE[log] - cut, HALVES, slot, mut two[0])
+            if sum < best && r < w.size.rows && c < w.size.cols {
+                w.settle(two[0], row, col, two[0].skip)
+                w.settle_full(two[0], row, col)
+                sum += w.choose(refs, r, c, SQUARE[log] - cut, HALVES, slot, mut two[1])
+            }
+            if sum < best {
+                best = sum
+                way = cut
+                pair = two
+                w.take_half(row, col, two[0], slot)
+                if r < w.size.rows && c < w.size.cols { w.take_half(r, c, two[1], slot) }
+            }
+            w.put_back(row, col, n, old)
+        }
+    }
+    if way == 3 {
+        // The halves have left their motion in the picture.
+        if tried { w.settle_again(row, col, log) }
+        return best
+    }
+    w.put_back(row, col, n, kept)
+    if way == 0 {
+        // The buffers of the whole square may have halves in them by now, but only if those were better.
+        w.pick(b, row, col)
+        return best
+    }
+    pair[0].slot = slot
+    pair[1].slot = slot
+    w.pick(pair[0], row, col)
+    let (r, c) = if way == 1 { (row + half, col) } else { (row, col + half) }
+    if r < w.size.rows && c < w.size.cols { w.pick(pair[1], r, c) }
+    best
+}
+
+/// Notes the motion of all blocks of a square as they are chosen.
+@overflow(wrap)
+pub fn Worker.settle_again(mut w: Worker, row: u64, col: u64, log: u64) {
+    if row >= w.size.rows || col >= w.last { return }
+    let b = w.picked[(row & 7) * 8 + (col & 7)]
+    let half = (1u64 << log) >> 1
+    let n = 1u64 << log
+    let (wide, high) = (vp9.WIDE_8[b.size].to_u64(), vp9.HIGH_8[b.size].to_u64())
+    if log > 0 && wide < n && high < n {
+        for k in 0..4 { w.settle_again(row + (k >> 1) * half, col + (k & 1) * half, log - 1) }
+        return
+    }
+    w.settle_motion(b, row, col)
+    if wide < n && col + half < w.size.cols { w.settle_motion(w.picked[(row & 7) * 8 + ((col + half) & 7)], row, col + half) }
+    if high < n && row + half < w.size.rows { w.settle_motion(w.picked[((row + half) & 7) * 8 + (col & 7)], row + half, col) }
+}
+
+/// Notes a block as chosen.
+@inline
+@overflow(wrap)
+pub fn Worker.pick(mut w: Worker, b: Block, row: u64, col: u64) {
+    w.picked[(row & 7) * 8 + (col & 7)] = b
+    w.settle(b, row, col, b.skip)
+    w.settle_full(b, row, col)
+}
+
+/// Copies what belongs to half a square from the slot for halves to the one for squares of its size.
+@overflow(wrap)
+pub fn Worker.take_half(mut w: Worker, row: u64, col: u64, b: Block, slot: u64) {
+    w.copy_levels(row, col, b.size, HALVES, slot)
+    w.copy_guess((row & 7) * 8 * LINE + (col & 7) * 8, vp9.WIDE_8[b.size].to_u64() * 8, vp9.HIGH_8[b.size].to_u64() * 8, HALVES, slot)
+}
+
+/// Whether a block is so good that smaller ones need not be tried.
+@inline
+@overflow(wrap)
+pub fn Worker.enough(w: Worker, b: Block, log: u64, cost: u64) -> bool {
+    // Without coefficients, and what is left is no more than the usual error of levels.
+    cost < (w.lambda * 64 * (if b.skip { w.effort.enough } else { w.effort.enough_coded })) << (2 * log)
+}
+
+/// Finds the best prediction for a block, leaves its levels in slot `slot`, and returns the cost of the block without that of cutting. `depth` is that of the square that
+/// it is, or is half of.
+@overflow(wrap)
+pub fn Worker.choose(mut w: Worker, refs: Refs, row: u64, col: u64, size: u64, slot: u64, depth: u64, mut out: Block) -> u64 {
+    let (bw, bn) = (vp9.WIDE_8[size].to_u64() * 8, vp9.HIGH_8[size].to_u64() * 8)
+    let (up, side) = w.near_ones(row, col)
+    let pair = vp9.pair_of(up, side)
+    let at = (row & 7) * 8 * LINE + (col & 7) * 8
+    let mode_at = INTER_MODE + w.mode_context(row, col, size) * 3
+    let modes = [
+        w.prices.way_of(mode_at, true) + w.prices.way_of(mode_at + 1, false),
+        w.prices.way_of(mode_at, true) + w.prices.way_of(mode_at + 1, true) + w.prices.way_of(mode_at + 2, false),
+        w.prices.way_of(mode_at, false),
+        w.prices.way_of(mode_at, true) + w.prices.way_of(mode_at + 1, true) + w.prices.way_of(mode_at + 2, true),
+    ]
+    let inter_at = IS_INTER + pair.inter_context()
+    let single = w.prices.way_of(inter_at, true) + (if w.both { w.prices.way_of(COMP_MODE + pair.both_context(w.fixed), false) } else { 0 })
+    let taps_at = INTERP + vp9.filter_context(up, side) * 2
+    let taps_price: [u32; 3] = if w.head.taps != EACH_TAPS { [0, 0, 0] } else {
+        [w.prices.way_of(taps_at, false), w.prices.way_of(taps_at, true) + w.prices.way_of(taps_at + 1, false), w.prices.way_of(taps_at, true) + w.prices.way_of(taps_at + 1, true)]
+    }
+    let best: u32 = 0xFFFF_FFFF
+    let b = Block { size, inter: true, slot }
+    // The best ones so far by the rough measure, the best first.
+    let few: [Rough; 4] = [Rough { cost: 0xFFFF_FFFF, b }; 4]
+    let news: [Found; 4] = [Found { v: 0, cost: 0xFFFF_FFFF }; 4]
+    let near: [[u32; 2]; 4] = [[0; 2]; 4]
+    let first = w.coarse_at(row, col, size)
+    // Sixteen times a sum of absolute differences that is less than this part of a step for each sample.
+    let calm = ((bw * bn * w.steps[0].q[1].to_u64() * w.effort.calm) >> 8).to_u32()
+    let line = w.own.stride
+    let home = (row * 8 * line + col * 8).to_i64()
+    for r in 1..refs.list.len() + 1 {
+        if (w.distinct >> (r - 1)) & 1 == 0 { continue }
+        let h = w.hints(r, row, col, size)
+        near[r & 3] = h
+        let base = single + w.single_price(pair, r) + taps_price[0]
+        let sought = Sought { size, row, col, w: bw, n: bn, at, best: h[0], home }
+        refs.list[r - 1].with { p =>
+            let k = (r - 1) * 4
+            // Vectors to begin with: those of the neighbours, no motion, that of the square around, and that of the look ahead.
+            let starts: [u32; 5] = [h[0], h[1], 0, if size == BLOCK_64 { 0 } else { w.outer[k + depth - bit(bw == bn)] }, first[(r - 1) & 3]]
+            let sums: [u32; 5] = [0xFFFF_FFFF; 5]
+            let f = Found { v: 0, cost: 0xFFFF_FFFF }
+            for m in 0..5 {
+                let v = starts[m]
+                let sum: u32 = 0xFFFF_FFFF
+                for i in 0..m { if starts[i] == v { sum = sums[i] } }
+                if sum == 0xFFFF_FFFF {
+                    let limit = if f.cost == 0xFFFF_FFFF { f.cost } else { (f.cost >> 4) + (f.cost >> 7) }
+                    sum = sad_spot(w.now, at, p, w.kept_spot(p, sought, v), bw, bn, limit)
+                    sums[m] = sum
+                }
+                if m < 3 {
+                    let total = sum * 16 + w.price_of(base + modes[m])
+                    if total < few[(w.effort.tries - 1) & 3].cost { note(mut few, total, Block { mode: [NEAREST, NEAR, ZERO][m], refs: [r, 0], v: [v, 0], best: [h[0], 0], ..b }) }
+                    best = few[0].cost
+                }
+                let cost = sum * 16 + w.price_16(v, h[0])
+                if cost < f.cost { f = Found { v, cost } }
+            }
+            // Nothing to gain where what is left is less than the levels can say, and little where another reference is far better.
+            if best > calm && f.cost <= best + (best >> 3) * w.effort.patience { f = w.seek(p, sought, f, if size == BLOCK_64 { 16 } else { 8 }) }
+            news[r & 3] = f
+            if bw == bn { w.outer[k + depth] = f.v }
+            if f.v != h[0] {
+                let total = f.cost + w.price_of(base + modes[3])
+                if total < few[(w.effort.tries - 1) & 3].cost { note(mut few, total, Block { mode: NEW, refs: [r, 0], v: [f.v, 0], best: [h[0], 0], ..b }) }
+                best = few[0].cost
+            }
+        }
+    }
+    if w.both && refs.list.len() == 3 { w.choose_both(refs, row, col, size, at, pair, modes, news, near, taps_price[0], mut few) }
+    let p = Around_prices { modes, taps: taps_price, one: single, two: w.prices.way_of(inter_at, true) + (if w.both { w.prices.way_of(COMP_MODE + pair.both_context(w.fixed), true) } else { 0 }) }
+    let total = NEVER
+    if w.effort.tries == 1 {
+        b = few[0].b
+        w.guess_luma(refs, b, row, col, at, slot)
+        total = w.cost(0, w.price_block(p, pair, b).to_u64()) + w.best_luma(mut b, row, col, 0, slot, slot)
+    } else {
+        for k in 0..w.effort.tries {
+            // One that is much worse by the rough measure will not be better by the real one.
+            if few[k & 3].cost == 0xFFFF_FFFF || few[k & 3].cost > best + (best >> 2) { break }
+            w.try_block(refs, p, pair, few[k & 3].b, row, col, at, mut total, mut b)
+        }
+        if w.effort.filters && ((b.v[0] | b.v[1]) & 0x0007_0007 != 0) {
+            let c = b
+            for t in 1..3 {
+                c.taps = t
+                w.try_block(refs, p, pair, c, row, col, at, mut total, mut b)
+            }
+        }
+        if w.effort.eighths && b.mode == NEW { w.try_eighths(refs, p, pair, row, col, at, mut total, mut b) }
+    }
+    if !b.skip && size <= BLOCK_32 && bw == bn { w.choose_inside(row, col, size, slot, at, inter_at, mut total, mut b) }
+    out = b
+    total
+}
+
+/// A candidate and its cost by absolute differences.
+@derive(Copy)
+priv struct Rough { cost: u32, b: Block }
+
+/// Puts a candidate into the list, which stays in order.
+@inline(always)
+@overflow(wrap)
+priv fn note(mut few: [Rough; 4], cost: u32, b: Block) {
+    let k: u64 = 3
+    while k > 0 && few[k - 1].cost > cost {
+        few[k] = few[k - 1]
+        k -= 1
+    }
+    if few[k].cost > cost { few[k] = Rough { cost, b } }
+}
+
+/// What the settings of a block cost where it is: the modes, the filters, and saying that it has one or two references.
+@derive(Copy)
+priv struct Around_prices { modes: [u32; 4], taps: [u32; 3], one: u32, two: u32 }
+
+@overflow(wrap)
+priv fn Worker.price_block(w: Worker, p: Around_prices, pair: vp9.Pair, b: Block) -> u32 {
+    let bits = if b.refs[1] == 0 { p.one + w.single_price(pair, b.refs[0]) } else { p.two + w.both_price(pair, b.refs) }
+    bits += p.modes[b.mode - NEAREST] + p.taps[b.taps & 3]
+    if b.mode == NEW { for l in 0..(if b.refs[1] == 0 { 1u64 } else { 2 }) { bits += w.vector_price(b.v[l], b.best[l]) } }
+    bits
+}
+
+/// Codes a candidate for real, and keeps it with its prediction and levels if it is better than `total`.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.try_block(mut w: Worker, refs: Refs, p: Around_prices, pair: vp9.Pair, b: Block, row: u64, col: u64, at: u64, mut total: u64, mut out: Block) {
+    let b = b
+    w.guess_luma(refs, b, row, col, at, TRIAL_2)
+    let c = w.cost(0, w.price_block(p, pair, b).to_u64()) + w.best_luma(mut b, row, col, 0, TRIAL_2, TRIAL_3)
+    if c >= total { return }
+    total = c
+    out = b
+    w.copy_guess(at, vp9.WIDE_8[b.size].to_u64() * 8, vp9.HIGH_8[b.size].to_u64() * 8, TRIAL_2, b.slot)
+    if !b.skip { w.copy_levels(row, col, b.size, TRIAL_3, b.slot) }
+}
+
+/// Looks for a better vector in steps of an eighth of a sample, where they can be coded.
+@inline(never)
+@overflow(wrap)
+priv fn Worker.try_eighths(mut w: Worker, refs: Refs, p: Around_prices, pair: vp9.Pair, row: u64, col: u64, at: u64, mut total: u64, mut b: Block) {
+    let (bw, bn) = (vp9.WIDE_8[b.size].to_u64() * 8, vp9.HIGH_8[b.size].to_u64() * 8)
+    for l in 0..(if b.refs[1] == 0 { 1u64 } else { 2 }) {
+        if !w.is_fine(b.best[l]) { continue }
+        let c = b
+        let best = rough_cost(w.now, at, LINE, w.guess, b.slot * SLOT + at, LINE, bw, bn) * 16 + w.price_of(w.price_block(p, pair, b))
+        for k in 0..4 {
+            let t = b
+            t.v[l] = vector(across(b.v[l]) + [1i32, -1, 0, 0][k], down(b.v[l]) + [0i32, 0, 1, -1][k])
+            w.guess_luma(refs, t, row, col, at, TRIAL_2)
+            let cost = rough_cost(w.now, at, LINE, w.guess, TRIAL_2 * SLOT + at, LINE, bw, bn) * 16 + w.price_of(w.price_block(p, pair, t))
+            if cost < best {
+                best = cost
+                c = t
+            }
+        }
+        if c.v[l] != b.v[l] { w.try_block(refs, p, pair, c, row, col, at, mut total, mut b) }
+    }
+}
+
+/// Tries to predict a block from the samples around it. Where those are not coded yet, the source stands for them; the block is coded with the real ones later.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.choose_inside(mut w: Worker, row: u64, col: u64, size: u64, slot: u64, at: u64, inter_at: u64, mut total: u64, mut out: Block) {
+    let side = vp9.WIDE_8[size].to_u64() * 8
+    let tx = vp9.MOST_TX[size].to_u64()
+    let place = w.mode_place(row, col, size)
+    let other = rough_cost(w.now, at, LINE, w.guess, slot * SLOT + at, LINE, side, side)
+    let (best, found) = (0xFFFF_FFFFu32, 0u64)
+    for m in [DC_PRED, V_PRED, H_PRED, TM_PRED] {
+        paint(w.own, w.first, 0, col * 8, row * 8, tx, m, false, mut w.rim, mut w.guess, TRIAL_2 * SLOT + at)
+        let c = rough_cost(w.now, at, LINE, w.guess, TRIAL_2 * SLOT + at, LINE, side, side) * 16 + w.price_of(w.mode_price(place, m))
+        if c < best {
+            best = c
+            found = m
+        }
+    }
+    if best >= other * 16 + other * 4 { return }
+    paint(w.own, w.first, 0, col * 8, row * 8, tx, found, false, mut w.rim, mut w.guess, TRIAL_2 * SLOT + at)
+    let b = Block { size, slot, mode: found }
+    // The mode of chroma costs about two bits more.
+    let bits = w.prices.way_of(inter_at, false) + w.mode_price(place, found) + 512
+    let c = w.cost(0, bits.to_u64()) + w.best_luma(mut b, row, col, vp9.MODE_TRANSFORM[found].to_u64(), TRIAL_2, TRIAL_3)
+    if c < total {
+        total = c
+        w.copy_levels(row, col, size, TRIAL_3, slot)
+        out = b
+    }
+}
+
+/// What the look ahead found for a block, for each reference.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.coarse_at(w: Worker, row: u64, col: u64, size: u64) -> [u32; 4] {
+    // For 64x64 the block of 32x32 behind its middle.
+    let far = if size == BLOCK_64 { 4 } else { 0 }
+    let (y, x) = (std.num.min(row + far, w.size.rows - 1) / 4, std.num.min(col + far, w.size.cols - 1) / 4)
+    let out: [u32; 4] = [0; 4]
+    for r in 0..3 { if !w.coarse[r].is_empty() { out[r] = w.coarse[r][y * w.size.wide * 2 + x] } }
+    out
+}
+
+/// Where the samples for a vector of a neighbour lie, kept as near to the picture as the decoder keeps it.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.kept_spot(w: Worker, p: Picture, b: Sought, v: u32) -> Spot {
+    let (x, y) = (b.col.to_i32() * 64, b.row.to_i32() * 64)
+    let sx = keep_in(across(v), 0 - x - b.w.to_i32() * 8 - 32, w.size.cols.to_i32() * 64 - x + 24)
+    let sy = keep_in(down(v), 0 - y - b.n.to_i32() * 8 - 32, w.size.rows.to_i32() * 64 - y + 24)
+    spot(p, b.home, sx, sy)
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.price_of(w: Worker, bits: u32) -> u32 { ((bits.to_u64() * w.lambda_sad) >> 8).to_u32() }
+
+/// Predicts the luma of a block into slot `slot`.
+@overflow(wrap)
+pub fn Worker.guess_luma(mut w: Worker, refs: Refs, b: Block, row: u64, col: u64, at: u64, slot: u64) {
+    let (bw, bn) = (vp9.WIDE_8[b.size].to_u64() * 8, vp9.HIGH_8[b.size].to_u64() * 8)
+    for l in 0..(if b.refs[1] == 0 { 1u64 } else { 2 }) {
+        refs.list[b.refs[l] - 1].with { p =>
+            Worker.predict(mut w.half, w.size, p, b.size, row, col, 0, col * 8, row * 8, bw, bn, b.v[l], b.taps, mut w.guess, slot * SLOT + at, LINE, l == 1)
+        }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn Worker.copy_guess(mut w: Worker, at: u64, wide: u64, n: u64, from: u64, slot: u64) {
+    for y in 0..n {
+        let k = at + y * LINE
+        if wide >= 32 {
+            std.simd.u8x32.load(w.guess, from * SLOT + k).store(mut w.guess, slot * SLOT + k)
+            if wide == 64 { std.simd.u8x32.load(w.guess, from * SLOT + k + 32).store(mut w.guess, slot * SLOT + k + 32) }
+        } else if wide == 16 {
+            std.simd.u8x16.load(w.guess, from * SLOT + k).store(mut w.guess, slot * SLOT + k)
+        } else {
+            let x = std.bytes.load_u64_le(w.guess, from * SLOT + k)
+            std.bytes.store_u64_le_slice(mut w.guess, slot * SLOT + k, x)
+        }
+    }
+}
+
+/// What it costs to name the only reference of a block.
+@overflow(wrap)
+pub fn Worker.single_price(w: Worker, pair: vp9.Pair, r: u64) -> u32 {
+    let one = SINGLE_REF + pair.last_context() * 2
+    if r == 1 { return w.prices.way_of(one, false) }
+    w.prices.way_of(one, true) + w.prices.way_of(SINGLE_REF + pair.golden_context() * 2 + 1, r == 3)
+}
+
+@overflow(wrap)
+pub fn Worker.both_place(w: Worker, pair: vp9.Pair) -> u64 {
+    COMP_REF + pair.varying_context(w.fixed, w.varying[0], w.varying[1], w.head.bias[(w.fixed - 1) & 3] == 0)
+}
+
+@overflow(wrap)
+pub fn Worker.both_price(w: Worker, pair: vp9.Pair, refs: [u64; 2]) -> u32 {
+    let v = if refs[0] == w.fixed { refs[1] } else { refs[0] }
+    w.prices.way_of(w.both_place(pair), v == w.varying[1])
+}
+
+/// Tries the mean of two pictures, with the vectors that were found for each alone or those of the neighbours.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.choose_both(mut w: Worker, refs: Refs, row: u64, col: u64, size: u64, at: u64, pair: vp9.Pair, modes: [u32; 4], news: [Found; 4], near: [[u32; 2]; 4], taps_price: u32, mut few: [Rough; 4]) {
+    let (bw, bn) = (vp9.WIDE_8[size].to_u64() * 8, vp9.HIGH_8[size].to_u64() * 8)
+    let base = w.prices.way_of(IS_INTER + pair.inter_context(), true) + w.prices.way_of(COMP_MODE + pair.both_context(w.fixed), true) + taps_price
+    let sought = Sought { size, row, col, w: bw, n: bn, at, best: 0, home: (row * 8 * w.own.stride + col * 8).to_i64() }
+    for k in 0..2 {
+        let other = w.varying[k]
+        if (w.distinct >> (other - 1)) & 1 == 0 || (w.distinct >> (w.fixed - 1)) & 1 == 0 { continue }
+        // The order in a block: the reference whose direction is 0 comes first.
+        let two = if w.head.bias[(w.fixed - 1) & 3] == 0 { [w.fixed, other] } else { [other, w.fixed] }
+        // Two that do not fit alone seldom fit together.
+        let best = few[0].cost
+        let fair = best + (best >> 3) * w.effort.patience_both
+        if news[two[0] & 3].cost > fair || news[two[1] & 3].cost > fair { continue }
+        let price = base + w.both_price(pair, two)
+        let nearest = [near[two[0] & 3][0], near[two[1] & 3][0]]
+        for m in 0..4 {
+            let v: [u32; 2] = match m { 0 => nearest, 1 => [near[two[0] & 3][1], near[two[1] & 3][1]], 2 => [0, 0], _ => [news[two[0] & 3].v, news[two[1] & 3].v] }
+            if m != 0 && v[0] == nearest[0] && v[1] == nearest[1] { continue }
+            let bits = price + modes[m]
+            if m == 3 { bits += w.vector_price(v[0], nearest[0]) + w.vector_price(v[1], nearest[1]) }
+            let c = refs.list[two[0] - 1].with { p =>
+                refs.list[two[1] - 1].with { q => sad_both(w.now, at, p, w.kept_spot(p, sought, v[0]), q, w.kept_spot(q, sought, v[1]), bw, bn) }
+            }
+            let total = c * 16 + w.price_of(bits)
+            if total < few[(w.effort.tries - 1) & 3].cost { note(mut few, total, Block { mode: [NEAREST, NEAR, ZERO, NEW][m], refs: two, v, best: nearest, ..few[0].b }) }
+        }
+    }
+}

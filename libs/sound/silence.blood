@@ -1,0 +1,226 @@
+/// Where a file is silent.
+///
+/// A frame is loud when any of its samples is further from 0 than the level; everything else is silent. The file is looked
+/// through in blocks on all cores, and the results are put together in order.
+namespace sound
+
+/// Frames `at` to `at + len` are silent.
+@derive(Copy, Eq)
+pub struct Gap { at: u64, len: u64 }
+
+/// What was found in a stretch: the first loud frame and the one after the last, and the silences of at least the wanted
+/// length between them. `last` is 0 when nothing is loud.
+pub struct Found { first: u64, last: u64, gaps: Vec<Gap> }
+
+/// Silences in one file at most, so that a hostile file cannot fill the memory.
+const MAX_GAPS: u64 = MAX_CLIPS - 1
+const SCAN_BYTES: u64 = 262144
+/// Blocks that are put together at a time.
+const GROUP: u64 = 4096
+/// The shortest silence inside that can be asked for, in frames. It must be longer than two vectors.
+pub const LEAST_GAP: u64 = 64
+
+pub fn Found.none() -> Found { Found { first: 0, last: 0, gaps: [] } }
+
+/// Joins what was found in the stretch behind.
+pub fn Found.join(mut f: Found, next: Found, least: u64) {
+    if next.last == 0 { return }
+    if f.last == 0 { f.first = next.first } else if next.first - f.last >= least { f.gaps.push(Gap { at: f.last, len: next.first - f.last }) }
+    for g in next.gaps { f.gaps.push(g) }
+    f.last = next.last
+}
+
+pub trait Ear {
+    /// One bit for each of the eight samples from `at` on, set where it is loud.
+    fn loud(x: [Self], at: u64, level: f64) -> u32
+}
+
+/// The highest f32 that is not above `x`: what is above `x` is then above it too, and the other way round.
+@inline(always)
+priv fn down(x: f64) -> f32 {
+    let y = x.to_f32()
+    if y.to_f64() > x { std.f32.from_bits(std.f32.to_bits(y) - 1) } else { y }
+}
+
+impl Ear for f32 {
+    @inline(always)
+    fn loud(x: [f32], at: u64, level: f64) -> u32 {
+        let m = std.simd.f32x8.load_slice(x, at).abs() > std.simd.f32x8.splat(down(level))
+        m.bitmask()
+    }
+}
+
+impl Ear for f64 {
+    @inline(always)
+    fn loud(x: [f64], at: u64, level: f64) -> u32 {
+        let l = std.simd.f64x4.splat(level)
+        let a = std.simd.f64x4.load_slice(x, at).abs() > l
+        let b = std.simd.f64x4.load_slice(x, at + 4).abs() > l
+        a.bitmask() | (b.bitmask() << 4)
+    }
+}
+
+/// Looks through interleaved samples; the first frame has the number `base`. Silences shorter than `least` are left out.
+/// `x` may be padded with silence to a multiple of eight samples.
+pub fn listen<T: Ear>(x: [T], channels: u64, base: u64, level: f64, least: u64, mut out: Found) {
+    assert least >= LEAST_GAP
+    out.first = 0
+    out.last = 0
+    out.gaps.clear()
+    // The last vector with something loud in it, and which samples those are.
+    let seen: u64 = 0
+    let bits: u32 = 0
+    let near = least * channels - 16
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let m = Ear.loud<T>(x, i, level)
+        if m != 0 {
+            if bits == 0 {
+                out.first = base + (i + m.trailing_zeros().to_u64()) / channels
+            } else if i - seen >= near {
+                let from = base + (seen + 31 - bits.leading_zeros().to_u64()) / channels + 1
+                let to = base + (i + m.trailing_zeros().to_u64()) / channels
+                if to > from && to - from >= least { out.gaps.push(Gap { at: from, len: to - from }) }
+            }
+            seen = i
+            bits = m
+        }
+        i += 8
+    }
+    if bits != 0 { out.last = base + (seen + 31 - bits.leading_zeros().to_u64()) / channels + 1 }
+}
+
+priv struct Hearer { raw: std.bytes.Bytes, small: Vec<f32>, fine: Vec<f64>, found: Vec<(u64, Found)>, fault: bool }
+
+priv fn hear(fd: std.os.Fd, wav: resample.Wav, from: u64, to: u64, level: f64, least: u64, mut w: Hearer) -> Found needs { std.sys.Fs } {
+    let out = Found.none()
+    if !fetch(fd, wav, from, to, mut w.raw) {
+        w.fault = true
+        return out
+    }
+    let n = (to - from) * wav.f.channels
+    // Filled up with silence to whole vectors.
+    let room = (n + 7) / 8 * 8
+    let flat = resample.Format { kind: wav.f.kind, channels: 1, rate: wav.f.rate, mask: 0 }
+    if wav.f.kind == .S32 {
+        size_to<f64>(mut w.fine, room)
+        for i in n..room { w.fine[i] = 0.0 }
+        resample.mix_in<f64>(flat, w.raw.view_of(), [1.0], mut w.fine.items.slice_mut(0, n))
+        listen<f64>(w.fine, wav.f.channels, from, level, least, mut out)
+    } else {
+        size_to<f32>(mut w.small, room)
+        for i in n..room { w.small[i] = 0.0 }
+        resample.mix_in<f32>(flat, w.raw.view_of(), [1.0], mut w.small.items.slice_mut(0, n))
+        listen<f32>(w.small, wav.f.channels, from, level, least, mut out)
+    }
+    out
+}
+
+pub struct Search { priv level: f64, priv least: u64, priv block: u64, priv hearers: Vec<Hearer> }
+
+pub fn Search.new(f: resample.Format, level: f64, least: u64, threads: u64) -> Search {
+    let hearers: Vec<Hearer> = []
+    for _ in 0..threads { hearers.push(Hearer { raw: std.bytes.Bytes.new(), small: [], fine: [], found: [], fault: false }) }
+    Search { level, least: if least < LEAST_GAP { LEAST_GAP } else { least }, block: SCAN_BYTES / f.frame(), hearers }
+}
+
+/// Looks through blocks `lo` to `hi`, at most `GROUP` of them.
+priv fn Search.group(mut s: Search, fd: std.os.Fd, wav: resample.Wav, lo: u64, hi: u64) -> Found needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    let next = std.sync.Atomic.new(lo)
+    let (block, level, least) = (s.block, s.level, s.least)
+    std.tasks.par_for_chunks_mut(mut s.hearers, 1) { _, me =>
+        me[0].found.clear()
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= hi { break }
+            let from = k * block
+            let to = if wav.frames - from < block { wav.frames } else { from + block }
+            let f = hear(fd, wav, from, to, level, least, mut me[0])
+            if me[0].fault { break }
+            if f.last != 0 { me[0].found.push((k, move f)) }
+        }
+    }
+    // Each thread has its blocks in order; take the lowest again and again.
+    let at: Vec<u64> = Vec.filled(s.hearers.len(), 0)
+    let all = Found.none()
+    for h in s.hearers { if h.fault { fail resample.Bad { why: "cannot read an input" } } }
+    loop {
+        let best: Option<u64> = .None
+        let low = std.u64.MAX
+        for i in 0..s.hearers.len() {
+            if at[i] < s.hearers[i].found.len() && s.hearers[i].found[at[i]].0 < low {
+                low = s.hearers[i].found[at[i]].0
+                best = .Some(i)
+            }
+        }
+        let .Some(i) = best else { break }
+        all.join(s.hearers[i].found[at[i]].1, s.least)
+        if all.gaps.len() > MAX_GAPS { fail resample.Bad { why: "more than $MAX_GAPS silences; ask for longer ones with --min" } }
+        at[i] += 1
+    }
+    all
+}
+
+/// The whole file, with the silences inside.
+pub fn Search.all(mut s: Search, fd: std.os.Fd, wav: resample.Wav) -> Found needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    let blocks = (wav.frames + s.block - 1) / s.block
+    let out = Found.none()
+    let k: u64 = 0
+    while k < blocks {
+        let to = if blocks - k < GROUP { blocks } else { k + GROUP }
+        let f = s.group(fd, wav, k, to)?
+        out.join(f, s.least)
+        if out.gaps.len() > MAX_GAPS { fail resample.Bad { why: "more than $MAX_GAPS silences; ask for longer ones with --min" } }
+        k = to
+    }
+    out
+}
+
+/// Only the first loud frame and the one after the last, looked for from both ends.
+pub fn Search.ends(mut s: Search, fd: std.os.Fd, wav: resample.Wav) -> (u64, u64) needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    let blocks = (wav.frames + s.block - 1) / s.block
+    // Few at first, then more and more: most files begin with a short silence.
+    let some = s.hearers.len()
+    let k: u64 = 0
+    let first: u64 = 0
+    loop {
+        if k >= blocks { return (0, 0) }
+        let to = if blocks - k < some { blocks } else { k + some }
+        let f = s.group(fd, wav, k, to)?
+        if f.last != 0 {
+            first = f.first
+            break
+        }
+        k = to
+        some = if some * 2 > GROUP { GROUP } else { some * 2 }
+    }
+    some = s.hearers.len()
+    let end = blocks
+    loop {
+        // The loud frame found above ends this at the latest.
+        let from = if end > some { end - some } else { 0 }
+        let f = s.group(fd, wav, from, end)?
+        if f.last != 0 { return (first, f.last) }
+        if from == 0 { return (0, 0) }
+        end = from
+        some = if some * 2 > GROUP { GROUP } else { some * 2 }
+    }
+}
+
+/// The stretches (start and length) to keep of `frames` frames. At both ends `keep` frames of silence stay, as far as
+/// there are any; of each silence in `f.gaps` that is longer than `keep`, half of `keep` stays after the sound before it
+/// and half before the next one.
+pub fn kept(f: Found, frames: u64, keep: u64) -> Vec<Gap> {
+    let out: Vec<Gap> = []
+    if f.last == 0 { return out }
+    let from = if f.first > keep { f.first - keep } else { 0 }
+    let end = if frames - f.last > keep { f.last + keep } else { frames }
+    for g in f.gaps {
+        if g.len <= keep { continue }
+        let to = g.at + (keep + 1) / 2
+        out.push(Gap { at: from, len: to - from })
+        from = g.at + g.len - keep / 2
+    }
+    out.push(Gap { at: from, len: end - from })
+    out
+}

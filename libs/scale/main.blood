@@ -1,0 +1,200 @@
+namespace scale
+
+const USAGE: str = """
+    bbscale --size WxH [options] IN.y4m -o OUT.y4m
+    bbscale --in-size WxH --size WxH [--format KIND] [options] IN.raw -o OUT.raw
+
+    Makes the frames of a video smaller or larger. The input is Y4M, or raw frames one after another if --in-size is
+    given; the output is of the same kind. - stands for standard input and output. The bytes of the output do not depend on the
+    number of threads.
+
+      --size WxH       size of the output in pixels; -2 for one of them keeps the shape, with an even number
+      -o OUT           the file to write, or -
+
+      --in-size WxH    size of raw frames
+      --format KIND    samples of raw frames: yuv420p (default), yuv422p10le, rgb24 or gray;
+                       also yuv422p, yuv444p, yuv420p10le, yuv444p10le and gray10le
+
+      --filter NAME    lanczos (default), bicubic or bilinear; all are widened when a picture gets smaller
+      --chroma PLACE   where halved chroma sits: left, as in H.264, centre, as in JPEG, or topleft, as in much HDR video;
+                       left for raw frames, for Y4M what the file says
+      --threads N      threads; default and maximum: the number of processors
+      --stats          print the number of frames to standard error
+    """
+
+priv struct Asked { input: str, output: str, in_size: Option<(u64, u64)>, size: Option<(Option<u64>, Option<u64>)>, format: Option<Format>, filter: Filter, place: Option<Place>, threads: u64, stats: bool }
+
+priv fn whole(flag: str, v: str, most: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs whole numbers, not '$v'" } }
+    if n < 1 || n > most { fail Bad { why: "$flag must be from 1 to $most" } }
+    n
+}
+
+priv fn side(flag: str, v: str) -> Option<u64> fails { Bad } { if v == "-2" { .None } else { .Some(whole(flag, v, MOST_SIDE)?) } }
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let q = Asked { input: "", output: "", in_size: .None, size: .None, format: .None, filter: .Lanczos, place: .None, threads: width, stats: false }
+    let i: u64 = 0
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--stats" {
+            q.stats = true
+            continue
+        }
+        if !f.starts_with("-") || f == "-" {
+            if !q.input.is_empty() { fail Bad { why: "more than one input: '${q.input}' and '$f'" } }
+            if f.is_empty() { fail Bad { why: "the name of the input is empty" } }
+            q.input = move f
+            continue
+        }
+        if i == a.len() { fail Bad { why: "$f needs a value, or is unknown" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--in-size" || f == "--size" {
+            let p = v.split("x")
+            if p.len() != 2 { fail Bad { why: "$f must look like 1280x720" } }
+            if f == "--size" { q.size = .Some((side(f, p[0])?, side(f, p[1])?)) } else { q.in_size = .Some((whole(f, p[0], MOST_SIDE)?, whole(f, p[1], MOST_SIDE)?)) }
+        } else if f == "--format" {
+            let .Some(k) = Format.named(v) else { fail Bad { why: "--format $v is not supported; it is one of ${std.text.join([k.name() for k in FORMATS], ", ")}" } }
+            q.format = .Some(k)
+        } else if f == "--filter" {
+            q.filter = if v == "bilinear" { .Bilinear } else if v == "bicubic" { .Bicubic } else if v == "lanczos" { .Lanczos } else { fail Bad { why: "--filter is bilinear, bicubic or lanczos" } }
+        } else if f == "--chroma" {
+            q.place = .Some(if v == "left" { .Left } else if v == "centre" || v == "center" { .Centre } else if v == "topleft" { .TopLeft } else { fail Bad { why: "--chroma is left, centre or topleft" } })
+        } else if f == "--threads" {
+            q.threads = std.num.min(whole(f, v, 4096)?, width)
+        } else if f == "-o" {
+            q.output = move v
+        } else {
+            fail Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail Bad { why: "the input is missing: a file, or - for standard input" } }
+    if q.output.is_empty() { fail Bad { why: "-o is missing" } }
+    if q.size is .None { fail Bad { why: "--size is missing" } }
+    if q.in_size is .None && q.format is .Some(_) { fail Bad { why: "--format is for raw frames, with --in-size" } }
+    move q
+}
+
+/// The first line of a Y4M input, without its line feed, and the bytes after it that were read with it.
+priv fn split_line(b: [u8]) -> (u64, bool) {
+    for i in 0..b.len { if b[i] == 10 { return (i, true) } }
+    (b.len, false)
+}
+
+/// Opens the input. A file is read at any place, everything else once from its beginning to its end.
+priv fn open_input(name: str) -> Input needs { std.sys.Fs } fails { Bad } {
+    if name == "-" { return .Stdin }
+    let fd = std.sys.Fs.open(name, .Read) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot open $name: ${kind.message()}" } }
+    let st: Result<std.sys.Stat, str> = try { .Ok(std.sys.Fs.stat_fd(fd)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot read $name: ${kind.message()}") }
+    if st is .Ok(x) {
+        if x.kind == .File { return .File { fd: move fd, size: x.len, at: 0 } }
+        if x.kind != .Dir { return .Pipe { fd: move fd } }
+    }
+    std.sys.Fs.close(move fd) ?? ()
+    fail Bad { why: if st is .Err(why) { why.clone() } else { "$name is a folder" } }
+}
+
+priv fn close_input(move s: Input) needs { std.sys.Fs } {
+    match move s {
+        .File { fd, .. } | .Pipe { fd } => std.sys.Fs.close(move fd) ?? ()
+        .Stdin => ()
+    }
+}
+
+/// Whether the output can be written at any place and removed: a file, or a name that is still free.
+priv fn is_plain(name: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(name))?.kind == .File } catch { std.sys.IoError { .. } => true }
+}
+
+/// Reads the header, if there is one, makes the plan and does the work.
+priv fn scale_all(q: Asked, mut from: Input, to: Output) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let .Some((w, h)) = q.size else { fail Bad { why: "--size is missing" } }
+    let b = std.bytes.Bytes.with_capacity(MOST_LINE)
+    match from {
+        .File { fd, size, .. } => { let _ = std.sys.Fs.read_at(fd, 0, std.num.min(size, MOST_LINE), mut b) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read ${q.input}: ${kind.message()}" } } }
+        .Pipe { .. } | .Stdin => from.fill(MOST_LINE, mut b)?
+    }
+    let begun: Vec<u8> = []
+    if q.in_size is .Some(size) {
+        if b.view_of()[0..std.num.min(b.len(), 10)] == b"YUV4MPEG2 " { fail Bad { why: "this is a Y4M file; it needs no --in-size" } }
+        if !(from is .File { .. }) { begun.push_bytes(b.view_of()) }
+        let s = Scaler.new(q.format ?? .Yuv420p, size, size_for(size, w, h)?, q.filter, q.place ?? .Left)?
+        return Task { scaler: move s, header: [], frame: [], lines: false, threads: q.threads }.run(from, to, move begun)?
+    }
+    if b.is_empty() { fail Bad { why: "the input is empty" } }
+    let (n, whole) = split_line(b.view_of())
+    if !whole { fail Bad { why: if b.view_of()[0..std.num.min(b.len(), 10)] == b"YUV4MPEG2 " { "the Y4M header has no end" } else { "this is not a Y4M file; raw frames need --in-size" } } }
+    let a = Header.parse(b.view_of()[0..n])?
+    let size = size_for((a.w, a.h), w, h)?
+    let s = Scaler.new(a.format, (a.w, a.h), size, q.filter, q.place ?? a.place)?
+    let line = a.line(size.0, size.1)
+    match move from {
+        .File { fd, size, .. } => from = .File { fd: move fd, size, at: n + 1 }
+        .Pipe { fd } => {
+            begun.push_bytes(b.view_of()[n + 1..b.len()])
+            from = .Pipe { fd: move fd }
+        }
+        .Stdin => {
+            begun.push_bytes(b.view_of()[n + 1..b.len()])
+            from = .Stdin
+        }
+    }
+    Task { scaler: move s, header: std.bytes.of_str(line), frame: std.bytes.of_str("FRAME\n"), lines: true, threads: q.threads }.run(from, to, move begun)?
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+    let q = read_flags(a, std.tasks.Tasks.width())?
+    let from = open_input(q.input)?
+    // A file gets its name only when it is complete.
+    let plain = q.output != "-" && is_plain(q.output)
+    let part = if plain { "${q.output}.part" } else { q.output.clone() }
+    let to: Result<Output, str> = if q.output == "-" { .Ok(.Stdout) } else {
+        try {
+            let fd = std.sys.Fs.open(part, if plain { .ReadWriteCreateTrunc } else { .WriteOnly })?
+            .Ok(if plain { .File { fd: move fd } } else { .Pipe { fd: move fd } })
+        } catch { std.sys.IoError { kind, .. } => .Err("cannot create $part: ${kind.message()}") }
+    }
+    let frames: Result<u64, str> = match move to {
+        .Err(why) => .Err(move why)
+        .Ok(o) => {
+            let done: Result<u64, str> = try { .Ok(scale_all(q, mut from, o)?) } catch { Bad { why } => .Err(why) }
+            match move o {
+                .File { fd } | .Pipe { fd } => {
+                    try { std.sys.Fs.close(move fd)? } catch { std.sys.IoError { kind, .. } => if done is .Ok(_) { done = .Err("cannot write the output: ${kind.message()}") } }
+                }
+                .Stdout => ()
+            }
+            if plain {
+                if done is .Ok(_) { try { std.sys.Fs.rename(part, q.output)? } catch { std.sys.IoError { kind, .. } => { done = .Err("cannot name ${q.output}: ${kind.message()}") } } }
+                if done is .Err(_) { std.sys.Fs.remove(part) ?? () }
+            }
+            move done
+        }
+    }
+    close_input(move from)
+    match move frames {
+        .Ok(n) => if q.stats { std.sys.Stdio.eprintln("frames $n") }
+        .Err(why) => fail Bad { why }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.is_empty() || a[0] == "--help" || a[0] == "-h" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            run(a)?
+            0
+        } catch {
+            Bad { why } => {
+                std.sys.Stdio.eprintln("bbscale: $why")
+                1
+            }
+        }
+    }
+}

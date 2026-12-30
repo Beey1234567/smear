@@ -1,0 +1,29 @@
+name: Bug or compatibility issue
+description: Report a crash, unexpected fallback, output difference or slowdown.
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Expected and actual behavior
+      description: Describe what happened and how it compares with FFmpeg.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction
+      description: Include the command and a way to generate a small input. Remove tokens and private paths.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Platform and versions
+      description: Include the OS, CPU, smear commit, Blood and FFmpeg versions.
+  - type: textarea
+    id: trace
+    attributes:
+      label: Route and diagnostic output
+      description: Run again with SMEAR_SAY=1 and paste the relevant lines.
+      render: text

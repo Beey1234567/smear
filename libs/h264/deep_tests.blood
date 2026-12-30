@@ -1,0 +1,332 @@
+/// The vector code for samples of two bytes and for 4:2:2 against the formulas of the standard, one sample at a time, also at extreme values.
+namespace h264
+
+/// Samples from 0 to 1023 that look random, or in every third set only the extremes; two bytes each.
+@overflow(wrap)
+priv fn some_samples(seed: u64) -> [u8; 2048] {
+    let (a, b) = (some_bytes(seed), some_bytes(seed + 7000))
+    let out: [u8; 2048] = [0; 2048]
+    for i in 0..1024 {
+        let v = if seed % 3 == 0 { if a[i] == 0 { 0u64 } else { 1023 } } else { (a[i].to_u64() << 2) | (b[i].to_u64() & 3) }
+        std.bytes.store_u16_le_slice(mut out, 2 * i, v.to_u16())
+    }
+    out
+}
+
+@inline(always)
+priv fn at_1024(s: [u8; 2048], i: u64) -> i32 { std.bytes.load_u16_le(s, 2 * i).to_i32() }
+
+/// a - 5b + 20c + 20d - 5e + f over the samples around `i`, `step` apart.
+@overflow(wrap)
+priv fn six_around(s: [u8; 2048], i: u64, step: u64) -> i32 {
+    at_1024(s, i - 2 * step) - 5 * at_1024(s, i - step) + 20 * at_1024(s, i) + 20 * at_1024(s, i + step) - 5 * at_1024(s, i + 2 * step) + at_1024(s, i + 3 * step)
+}
+
+@overflow(wrap)
+priv fn cut_1023(v: i32) -> i32 { std.num.clamp(v, 0, 1023) }
+
+/// The half position behind the sample `i`, between two that are `step` apart.
+@overflow(wrap)
+priv fn half_of(s: [u8; 2048], step: u64, i: u64) -> i32 { cut_1023((six_around(s, i, step) + 16) >> 5) }
+
+/// Luma at quarter positions (8.4.2.2.1), as [[plain_luma]].
+@overflow(wrap)
+priv fn plain_deep_luma(s: [u8; 2048], fx: u64, fy: u64, at: u64) -> i32 {
+    if fy == 0 {
+        let b = half_of(s, 1, at)
+        return if fx == 2 { b } else { (b + at_1024(s, at + fx / 2) + 1) >> 1 }
+    }
+    if fx == 0 {
+        let h = half_of(s, LINE, at)
+        return if fy == 2 { h } else { (h + at_1024(s, at + fy / 2 * LINE) + 1) >> 1 }
+    }
+    if fx != 2 && fy != 2 { return (half_of(s, 1, at + fy / 2 * LINE) + half_of(s, LINE, at + fx / 2) + 1) >> 1 }
+    let r: [i32; 6] = [0; 6]
+    for i in 0..6 { r[i] = six_around(s, at + i * LINE - 2 * LINE, 1) }
+    let j = cut_1023((r[0] - 5 * r[1] + 20 * r[2] + 20 * r[3] - 5 * r[4] + r[5] + 512) >> 10)
+    if fx == 2 && fy == 2 { j } else if fx == 2 { (j + half_of(s, 1, at + fy / 2 * LINE) + 1) >> 1 } else { (j + half_of(s, LINE, at + fx / 2) + 1) >> 1 }
+}
+
+test "10 bits: luma at all quarter positions" {
+    for seed in 0..24 {
+        let s = some_samples(seed)
+        for fy in 0..4 {
+            for fx in 0..4 {
+                if fx + fy == 0 { continue }
+                let out: [u8; 2048] = [0; 2048]
+                deep_luma(s, fx, fy, 16, mut out, 0, LINE, 1023)
+                let wrong: u64 = 0
+                for y in 0..16 { for x in 0..16 { if at_1024(out, y * LINE + x) != plain_deep_luma(s, fx, fy, (y + 2) * LINE + x + 2) { wrong += 1 } } }
+                assert wrong == 0
+            }
+        }
+    }
+}
+
+/// Up to sixteen rows of chroma (8.4.2.2.2) of either depth.
+@overflow(wrap)
+priv fn check_chroma<F: Variant>(s: [u8; 2048], top: i16) {
+    for fy in 0..8 {
+        for fx in 0..8 {
+            let out: [u8; 2048] = [0; 2048]
+            free_chroma<F>(s, fx.to_i32(), fy.to_i32(), 16, mut out, top)
+            let wrong: u64 = 0
+            for y in 0..16 {
+                for x in 0..16 {
+                    let i = y * LINE + x
+                    let (a, b) = (one_sample<F>(s, i), one_sample<F>(s, i + 2))
+                    let (c, d) = (one_sample<F>(s, i + LINE), one_sample<F>(s, i + LINE + 2))
+                    let (p, q) = (fx.to_i32(), fy.to_i32())
+                    if one_sample<F>(out, (16 + y) * LINE + x) != ((8 - q) * ((8 - p) * a + p * b) + q * ((8 - p) * c + p * d) + 32) >> 6 { wrong += 1 }
+                }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "chroma of 4:2:2 at all eighth positions, with 8 and 10 bits" {
+    for seed in 0..6 {
+        check_chroma<Deep>(some_samples(seed), 1023)
+        let s: [u8; 2048] = [0; 2048]
+        let (a, b) = (some_bytes(seed), some_bytes(seed + 50))
+        for i in 0..1024 {
+            s[i] = a[i]
+            s[1024 + i] = b[i]
+        }
+        check_chroma<Loose>(s, 255)
+    }
+}
+
+@overflow(wrap)
+priv fn check_weights<F: Variant>(p: [u8; 2048], q: [u8; 2048], top: i16) {
+    let mean = p
+    free_mean<F>(mut mean, q, 0, 16)
+    for y in 0..16 { for x in 0..16 { assert one_sample<F>(mean, y * LINE + x) == (one_sample<F>(p, y * LINE + x) + one_sample<F>(q, y * LINE + x) + 1) >> 1 } }
+    let mixes = [
+        Mix { a: 128, b: -64, round: 32, shift: 6 }, Mix { a: 21, b: 43, round: 32, shift: 6 }, Mix { a: 127, b: 127, round: 128, shift: 8, offset: -512 },
+        Mix { a: -128, b: 127, round: 1, shift: 1, offset: 508 }, Mix { a: 127, round: 64, shift: 7, offset: 508 }, Mix { a: -128 }, Mix { a: 127 },
+    ]
+    for mix in mixes {
+        for part in 0..3 {
+            let r = p
+            free_blend<F>(mut r, q, 8, part, 8, mix, top)
+            let wrong: u64 = 0
+            for y in 0..16 {
+                for x in 0..16 {
+                    let i = y * LINE + x
+                    let on = y >= 8 && (part == 0 || x % 2 == part - 1)
+                    let v = ((one_sample<F>(p, i) * mix.a + one_sample<F>(q, i) * mix.b + mix.round) >> mix.shift) + mix.offset
+                    if one_sample<F>(r, i) != (if on { std.num.clamp(v, 0, top.to_i32()) } else { one_sample<F>(p, i) }) { wrong += 1 }
+                }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "weights with 8 and 10 bits" {
+    for seed in 0..9 {
+        check_weights<Deep>(some_samples(seed), some_samples(seed + 31), 1023)
+        let (p, q): ([u8; 2048], [u8; 2048]) = ([0; 2048], [0; 2048])
+        let (a, b) = (some_bytes(seed), some_bytes(seed + 31))
+        for i in 0..1024 {
+            p[i] = a[i]
+            q[i] = b[i]
+        }
+        check_weights<Loose>(p, q, 255)
+        for b in [-64i32, 1, 43, 128] {
+            let (r, t) = (p, p)
+            free_mix(mut r, q, b, 0, 16)
+            free_blend<Loose>(mut t, q, 0, 0, 16, Mix { a: 64 - b, b, round: 32, shift: 6 }, 255)
+            for i in 0..512 { assert r[i] == t[i] }
+        }
+    }
+}
+
+test "10 bits: the transforms" {
+    for seed in 0..200 {
+        let s = some_samples(seed)
+        let (a, b) = (some_bytes(seed + 1), some_bytes(seed + 900))
+        let levels: [i32; 64] = [0; 64]
+        // Up to 17 bits and a sign, as long as the sums stay in range; or few and small ones.
+        for i in 0..64 {
+            let v = (a[i].to_i32() * 256 + b[i].to_i32() - 32768) / 4
+            levels[i] = if seed % 4 == 0 { v } else if b[i] < 40 { v / 32 } else { 0 }
+        }
+        let small: Vec<i32> = levels[0..64].to_vec()
+        let large = small.clone()
+        let image: Vec<u8> = Vec.zeroed_u8(2048)
+        for i in 0..2048 { image[i] = s[i] }
+        // 4x4: rows of the coefficients first (8.5.12.2). They are stored column by column.
+        let t: [i32; 16] = [0; 16]
+        for y in 0..4 {
+            let (p, q, r, u) = (levels[y], levels[4 + y], levels[8 + y], levels[12 + y])
+            let (e, f, g, h) = (p + r, p - r, (q >> 1) - u, q + (u >> 1))
+            let row = [e + h, f + g, f - g, e - h]
+            for x in 0..4 { t[y * 4 + x] = row[x] }
+        }
+        let good = image.clone()
+        for x in 0..4 {
+            let (e, f, g, h) = (t[x] + t[8 + x], t[x] - t[8 + x], (t[4 + x] >> 1) - t[12 + x], t[4 + x] + (t[12 + x] >> 1))
+            let column = [e + h, f + g, f - g, e - h]
+            for y in 0..4 {
+                let to = 40 + y * 32 + x
+                let v = cut_1023(one_sample<Deep>(good, to) + ((column[y] + 32) >> 6))
+                put_sample<Deep>(mut good, to, v)
+            }
+        }
+        let made = image.clone()
+        add_deep_4x4(mut made, 40, 32, mut small.slice_mut(0, 16), 1023)
+        assert made == good
+        for i in 0..16 { assert small[i] == 0 }
+        // Only the first coefficient.
+        for i in 1..16 { small[i] = 0 }
+        let (one, two) = (image.clone(), image.clone())
+        small[0] = levels[0]
+        add_deep_flat(mut one, 40, 32, levels[0], 1023)
+        add_deep_4x4(mut two, 40, 32, mut small.slice_mut(0, 16), 1023)
+        assert one == two
+        // 8x8.
+        let w: [i32; 64] = [0; 64]
+        for y in 0..8 {
+            let row: [i32; 8] = [0; 8]
+            for x in 0..8 { row[x] = levels[x * 8 + y] }
+            let r = plain_pass_8(row)
+            for x in 0..8 { w[y * 8 + x] = r[x] }
+        }
+        good = image.clone()
+        for x in 0..8 {
+            let column: [i32; 8] = [0; 8]
+            for y in 0..8 { column[y] = w[y * 8 + x] }
+            let r = plain_pass_8(column)
+            for y in 0..8 {
+                let to = 40 + y * 32 + x
+                let v = cut_1023(one_sample<Deep>(good, to) + ((r[y] + 32) >> 6))
+                put_sample<Deep>(mut good, to, v)
+            }
+        }
+        made = image.clone()
+        add_deep_8x8(mut made, 40, 32, mut large, 1023)
+        assert made == good
+        for x in large { assert x == 0 }
+    }
+}
+
+/// [[plain_edge]] for samples of two bytes with 10 bits: every threshold is four times as large (8.7.2.2 and 8.7.2.3).
+@overflow(wrap)
+priv fn plain_deep_edge(mut d: [u8], at: u64, across: u64, along: u64, n: u64, strength: [u8; 4], qp: i64, f: Filter, tint: bool) {
+    let index_a = std.num.clamp(qp + f.alpha, 0, 51).to_u64()
+    let alpha = 4 * ALPHA[index_a].to_i32()
+    let beta = 4 * BETA[std.num.clamp(qp + f.beta, 0, 51).to_u64()].to_i32()
+    for i in 0..4 * n {
+        let s = strength[i / n].to_u64()
+        let q = at + i * along
+        let v: [i32; 8] = [0; 8]
+        for k in 0..8 { v[k] = one_sample<Deep>(d, q + k * across - 4 * across) }
+        let (p3, p2, p1, p0) = (v[0], v[1], v[2], v[3])
+        let (q0, q1, q2, q3) = (v[4], v[5], v[6], v[7])
+        if s == 0 || size(p0 - q0) >= alpha || size(p1 - p0) >= beta || size(q1 - q0) >= beta { continue }
+        let flat_p = !tint && size(p2 - p0) < beta
+        let flat_q = !tint && size(q2 - q0) < beta
+        let r = v
+        if s == 4 {
+            let close = size(p0 - q0) < (alpha >> 2) + 2
+            r[3] = (2 * p1 + p0 + q1 + 2) >> 2
+            r[4] = (2 * q1 + q0 + p1 + 2) >> 2
+            if flat_p && close {
+                r[3] = (p2 + 2 * p1 + 2 * p0 + 2 * q0 + q1 + 4) >> 3
+                r[2] = (p2 + p1 + p0 + q0 + 2) >> 2
+                r[1] = (2 * p3 + 3 * p2 + p1 + p0 + q0 + 4) >> 3
+            }
+            if flat_q && close {
+                r[4] = (p1 + 2 * p0 + 2 * q0 + 2 * q1 + q2 + 4) >> 3
+                r[5] = (p0 + q0 + q1 + q2 + 2) >> 2
+                r[6] = (2 * q3 + 3 * q2 + q1 + q0 + p0 + 4) >> 3
+            }
+        } else {
+            let c0 = 4 * CLIP_0[index_a * 4 + s].to_i32()
+            let most = if tint { c0 + 1 } else { c0 + (if flat_p { 1 } else { 0 }) + (if flat_q { 1 } else { 0 }) }
+            let step = std.num.clamp(((q0 - p0) * 4 + p1 - q1 + 4) >> 3, 0 - most, most)
+            r[3] = cut_1023(p0 + step)
+            r[4] = cut_1023(q0 - step)
+            let middle = (p0 + q0 + 1) >> 1
+            if flat_p { r[2] = p1 + std.num.clamp((p2 + middle - 2 * p1) >> 1, 0 - c0, c0) }
+            if flat_q { r[5] = q1 + std.num.clamp((q2 + middle - 2 * q1) >> 1, 0 - c0, c0) }
+        }
+        for k in 1..7 { put_sample<Deep>(mut d, q + k * across - 4 * across, r[k]) }
+    }
+}
+
+/// QPC for 10 bits (8.5.8); `qp` counts from 0 on, the result from -12.
+priv fn plain_tint_qp(qp: u64, offset: i64) -> i64 {
+    let i = std.num.clamp(qp.to_i64() - 12 + offset, -12, 51)
+    if i < 0 { i } else { CHROMA_QP[i.to_u64()].to_i64() }
+}
+
+test "10 bits: the edge filter" {
+    let stride: u64 = 32
+    let w = Worker.new()
+    w.extra = [12, 12]
+    w.tops = [1023, 1023]
+    for seed in 0..400 {
+        let s = some_bytes(seed)
+        let base: Vec<u8> = Vec.zeroed_u8(6144)
+        let span = [12i32, 48, 160, 1023][seed % 4]
+        for i in 0..3072 { put_sample<Deep>(mut base, i, cut_1023(400 + (s[(i * 7 + i / 1024) & 1023].to_i32() * 4 + i.to_i32() % 4) % (span + 1) - span / 2 + (i % 32).to_i32())) }
+        // QP from -12 to 51, counted from 0 on.
+        let (qp, near) = ((seed * 5) % 64, (seed * 11) % 64)
+        let f = Filter { mode: 0, alpha: ((seed % 13).to_i64() - 6) * 2, beta: ((seed % 11).to_i64() - 5) * 2, chroma: [3, -5] }
+        let word: u32 = if seed % 3 == 0 { 0x0404_0404 } else { (seed % 4 | (seed / 4 % 4) << 8 | (seed / 16 % 4) << 16 | (seed / 64 % 4) << 24).to_u32() }
+        let strength: [u8; 4] = [0; 4]
+        for i in 0..4 { strength[i] = (word >> (i * 8).to_u32()).to_u8() }
+        let mean = ((qp + near + 1) / 2).to_i64() - 12
+        let at: u64 = 8 * stride + 8
+        for down in [false, true] {
+            let (across, along) = if down { (stride, 1u64) } else { (1u64, stride) }
+            let (a, b) = (base.clone(), base.clone())
+            plain_deep_edge(mut a, at, across, along, 4, strength, mean, f, false)
+            let l = w.limits<Deep>(f, qp, near, word)
+            if l.on { if down { luma_across_row<Deep>(mut b, at, stride, l.limits) } else { luma_across_column<Deep>(mut b, at, stride, l.limits) } }
+            assert a == b
+            for c in 0..2 {
+                let mean = (plain_tint_qp(qp, f.chroma[c]) + plain_tint_qp(near, f.chroma[c]) + 1) >> 1
+                plain_deep_edge(mut a, at + c * 1536, across, along, 2, strength, mean, f, true)
+            }
+            let m = w.tint_limits<Deep>(f, qp, near, word)
+            if down { chroma_across_row<Deep>(mut b, at, at + 1536, stride, m) } else { chroma_across_column<Deep>(mut b, at, at + 1536, stride, m) }
+            assert a == b
+        }
+    }
+    w.close()
+}
+
+test "small blocks predicted with two bytes a sample as with one" {
+    // Samples below 256 give the same with both, because every formula is a mean.
+    for seed in 0..40 {
+        let s = some_bytes(seed * 3 + 1)
+        let long: Vec<u8> = Vec.zeroed_u8(2048)
+        for i in 0..1024 { long[2 * i] = s[i] }
+        for mode in 0..9 {
+            for has in 0..16 {
+                let (left, above, right, corner) = (has & 1 != 0, has & 2 != 0, has & 4 != 0, has & 8 != 0)
+                if !has_samples(mode.to_u8(), left, above, corner) || (mode == 2 && has & 3 == 0) || (corner && !(left && above)) { continue }
+                for eight in [false, true] {
+                    let at: u64 = 8 * 32 + 8
+                    let n: u64 = if eight { 8 } else { 4 }
+                    let short: Vec<u8> = Vec.zeroed_u8(1024)
+                    for i in 0..1024 { short[i] = s[i] }
+                    if eight { assert predict_8x8(mut short, at, 32, mode.to_u8(), left, above, right, corner) } else { assert predict_4x4(mut short, at, 32, mode.to_u8(), left, above, right, corner) }
+                    // The middle value differs, but no mode that is allowed here uses it.
+                    let p = deep_line(long, at - 32, long, at, 32, n, left, above, right, corner, 1023)
+                    if eight { p = smoothed(p, left, above, corner) }
+                    let made = long.clone()
+                    draw_deep(mut made, at, 32, n, p, mode.to_u8(), left, above, 1023)
+                    let wrong: u64 = 0
+                    for y in 0..n { for x in 0..n { if one_sample<Deep>(made, at + y * 32 + x) != short[at + y * 32 + x].to_i32() { wrong += 1 } } }
+                    assert wrong == 0
+                }
+            }
+        }
+    }
+}

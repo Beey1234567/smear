@@ -1,0 +1,159 @@
+/// Which title is where at what time: the titles of a file in groups, each group drawn at once on all cores.
+namespace titles
+
+/// Everything that is the same for all pictures.
+pub struct Show { fonts: Fonts, look: Look, space: Space, w: u64, h: u64, cues: Vec<Cue> }
+
+/// A title that is drawn, with the time when it is seen.
+pub struct Seen { from: u64, to: u64, stamp: Stamp, priv top: i64, priv bottom: i64, priv down: bool }
+
+/// Titles of a group, and the bytes that their stamps may take together. A group has one title at least.
+const GROUP: u64 = 64
+const GROUP_BYTES: u64 = 67108864
+
+/// Goes through the titles in the order of time.
+pub struct Stage { priv next: u64, seen: Vec<Seen> }
+
+pub fn Stage.new() -> Stage { Stage { next: 0, seen: [] } }
+
+/// Reads all titles once, so that a script or a letter that cannot be drawn is known before any picture is written.
+/// Returns the characters that no font has, at most ten.
+pub fn Show.check(s: Show) -> Vec<u32> fails { Bad } {
+    let missing: Vec<u32> = []
+    for i in 0..s.cues.len() {
+        let c = s.cues[i]
+        let m = read_markup(c.text, c.web) catch { Bad { why } => fail Bad { why: "title ${i + 1}, at ${show_time(c.from)}: $why" } }
+        s.fonts.missing(m.letters, mut missing)
+    }
+    missing
+}
+
+pub fn show_time(ms: u64) -> str {
+    let two = "${ms / 60000 % 60}"
+    let sec = "${ms / 1000 % 60}"
+    let part = "${ms % 1000}"
+    "${ms / 3600000}:${if two.len() < 2 { "0" } else { "" }}$two:${if sec.len() < 2 { "0" } else { "" }}$sec.${if part.len() < 2 { "00" } else if part.len() < 3 { "0" } else { "" }}$part"
+}
+
+priv struct Drawn { block: Option<Block>, corner: (i64, i64), shown: bool = false, stamp: Option<Stamp>, fault: Option<str> }
+
+/// Draws the next group. Returns the time up to which `seen` holds all titles, or nothing if that is for ever.
+/// Titles that begin while others are seen are moved away from them; once shown, a title stays where it is.
+pub fn Stage.advance(mut t: Stage, s: Show, threads: u64) -> Option<u64> needs { std.tasks.Tasks } fails { Bad } {
+    let first = t.next
+    if first >= s.cues.len() { return .None }
+    let begins = s.cues[first].from
+    let kept: Vec<Seen> = []
+    for x in move std.mem.take(mut t.seen) { if x.to > begins { kept.push(move x) } }
+    t.seen = move kept
+    let count = std.num.min(GROUP, s.cues.len() - first)
+    let drawn: Vec<Drawn> = []
+    for _ in 0..count { drawn.push(Drawn { block: .None, corner: (0, 0), stamp: .None, fault: .None }) }
+    let room = high(s.w.to_f64() - 2.0 * s.look.side, 1.0)
+    let each = (count + threads - 1) / threads
+    std.tasks.par_for_chunks_mut(mut drawn, each) { n, part =>
+        for i in 0..part.len() {
+            let c = s.cues[first + n * each + i]
+            let made: Result<Block, Bad> = try { .Ok(lay_out(read_markup(c.text, c.web)?, s.fonts, s.look, room)) } catch { Bad { why } => .Err(Bad { why }) }
+            match move made {
+                .Ok(b) => part[i].block = .Some(move b)
+                .Err(e) => part[i].fault = .Some(e.why.clone())
+            }
+        }
+    }
+    // Places depend on the titles before, so they are given in order.
+    let bytes: u64 = 0
+    let taken: u64 = 0
+    while taken < count {
+        if drawn[taken].fault is .Some(why) { fail Bad { why: why.clone() } }
+        let c = s.cues[first + taken]
+        let .Some(b) = drawn[taken].block else { break }
+        let wide = std.num.min(b.wide.to_u64() + s.look.size.to_u64() * 2, s.w)
+        let size = stamp_bytes(wide, std.num.min(b.high.to_u64() + s.look.size.to_u64() * 2, s.h))
+        if taken > 0 && bytes + size > GROUP_BYTES { break }
+        bytes += size
+        let (x, y) = b.corner(s.look, s.w, s.h)
+        // Rounding must not make a height of 24 pixels one of 25.
+        let high_ = std.f64.ceil(b.high - 0.001).to_i64()
+        let down = b.place > 6
+        // Outlines and boxes must not touch either.
+        let gap = 2 * std.f64.ceil(high(s.look.outline, if s.look.boxed { s.look.pad } else { 0.0 })).to_i64()
+        // Go on until no title that is seen at the same time is in the way. Every step passes one, so it ends.
+        for _ in 0..t.seen.len() {
+            let free = true
+            for o in t.seen {
+                if o.to <= c.from || o.down != down || y >= o.bottom + gap || y + high_ + gap <= o.top { continue }
+                y = if down { o.bottom + gap } else { o.top - high_ - gap }
+                free = false
+            }
+            if free { break }
+        }
+        drawn[taken].corner = (x, y)
+        taken += 1
+        // What found no room in the picture, or has nothing to show, is not kept. So the list never holds more titles than
+        // lines fit on a picture, below and above, whatever the file says.
+        if high_ <= 0 || y >= s.h.to_i64() || y + high_ <= 0 {
+            drawn[taken - 1].block = .None
+            continue
+        }
+        drawn[taken - 1].shown = true
+        t.seen.push(Seen { from: c.from, to: c.to, stamp: Stamp { planes: [] }, top: y, bottom: y + high_, down })
+    }
+    let most = std.num.max(MOST_WORK / taken, LEAST_WORK)
+    let each2 = (taken + threads - 1) / threads
+    drawn.truncate(taken)
+    std.tasks.par_for_chunks_mut(mut drawn, each2) { _, part =>
+        let paper = Paper.new()
+        for i in 0..part.len() {
+            if !part[i].shown { continue }
+            let made: Result<Stamp, str> = if part[i].block is .Some(b) {
+                let (x, y) = part[i].corner
+                try { .Ok(paper.stamp(b, s.fonts, s.look, s.space, x, y, s.w, s.h, most)?) } catch { Bad { why } => .Err(why) }
+            } else { .Err("") }
+            match move made {
+                .Ok(x) => part[i].stamp = .Some(move x)
+                .Err(why) => part[i].fault = .Some(why.clone())
+            }
+        }
+    }
+    let old: u64 = 0
+    for d in drawn { if d.shown { old += 1 } }
+    old = t.seen.len() - old
+    let i: u64 = 0
+    for d in move drawn {
+        let Drawn { stamp, fault, shown, .. } = move d
+        if fault is .Some(why) { fail Bad { why: "title ${first + i + 1}, at ${show_time(s.cues[first + i].from)}: $why" } }
+        i += 1
+        if !shown { continue }
+        if move stamp is .Some(x) { t.seen[old].stamp = move x }
+        old += 1
+    }
+    t.next = first + taken
+    if t.next < s.cues.len() { .Some(s.cues[t.next].from) } else { .None }
+}
+
+/// Draws all titles that are seen at the time `ms` into a piece of a picture in YUV 4:2:0 that begins at byte `first` of it.
+/// The time must lie before the one that `advance` gave.
+pub fn Stage.draw(t: Stage, mut piece: [u8], first: u64, w: u64, h: u64, ms: u64) {
+    for x in t.seen { if x.from <= ms && ms < x.to { x.stamp.lay_over(mut piece, first, w, h) } }
+}
+
+pub fn Stage.any(t: Stage, ms: u64) -> bool {
+    for x in t.seen { if x.from <= ms && ms < x.to { return true } }
+    false
+}
+
+/// For other packages: draws the titles for one picture after another, in the calling thread's own time. The times must not
+/// go back further than the titles that are kept.
+pub struct Burner { priv show: Show, priv stage: Stage, priv until: Option<u64> }
+
+pub fn Burner.new(move show: Show) -> Burner { Burner { show: move show, stage: Stage.new(), until: .Some(0) } }
+
+/// Draws what is seen at the time `ms` into `picture`: all of Y, then U and V with half the size, rounded up.
+pub fn Burner.picture(mut b: Burner, mut picture: [u8], ms: u64) needs { std.tasks.Tasks } fails { Bad } {
+    if picture.len() != picture_bytes(b.show.w, b.show.h) { fail Bad { why: "the picture has not the size that was agreed" } }
+    while b.until is .Some(end) && ms >= end { b.until = b.stage.advance(b.show, std.tasks.Tasks.width())? }
+    b.stage.draw(mut picture, 0, b.show.w, b.show.h, ms)
+}
+
+pub fn picture_bytes(w: u64, h: u64) -> u64 { w * h + (w + 1) / 2 * ((h + 1) / 2) * 2 }

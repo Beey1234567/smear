@@ -1,0 +1,337 @@
+namespace opus
+
+/// Packets that the program of RFC 6716 made from generated sound, and the state of its range coder behind them.
+const SILK_PACKET: [u8; 19] = b"\x08\xB5\x37\x12\x2E\x07\x90\xE4\xC6\x3B\xE5\xCA\xD9\x54\x64\x29\x13\xF0\x40"
+const HYBRID_PACKET: [u8; 65] = b"\x78\xA7\xB9\xD3\x33\x82\xFA\x75\xDA\xA5\x23\x11\x69\xE6\xF9\x99\xFC\x68\x0F\xEF\x4E\x83\x95\xC9\xBE\xB2\x41\x31\x6C\xE5\xF6\xAD\xE2\x2F\x1A\x2A\x8A\x1A\xBC\x3D\xA7\x4F\x0F\x96\xF3\x39\x99\x9F\x73\x85\xD1\xC7\xA2\x2D\x7A\x54\x1B\x1B\xCB\x5F\x26\x65\x96\xBF\xAB"
+const STEREO_PACKET: [u8; 57] = b"\x4C\x8B\xBE\xA2\x21\xB9\x0E\x76\x78\x79\xE4\xC6\x53\xC6\xB3\xBB\x18\x93\x96\xDF\x5E\xC0\x1F\xD4\xD1\x56\xAB\x97\x96\xFF\x7F\x77\x96\xC8\x6C\x68\xC2\x96\x65\x83\x76\x4D\xB0\xC5\x33\xFA\xBC\x1B\xAB\xB3\x02\xA4\xF8\x0E\xB6\xCF\x7A"
+const CELT_PACKET: [u8; 37] = b"\xD0\xD5\x9E\x1F\xE6\xA2\x1F\x4E\x1C\x7C\xEC\x38\x5E\x69\x09\xF0\xFA\x7F\x7D\x58\x4C\x9F\x84\xC9\x8F\xC1\x0E\xAD\xEC\x57\x87\xBE\x71\xBB\xFF\xB4\x56"
+
+test "packets of each mode end with the encoder's state" {
+    let t = Turns.new()
+    let one = Decoder.new(1)
+    let two = Decoder.new(2)
+    assert one.packet(t, SILK_PACKET)? == 960
+    assert one.scan.final_state() == 0x3DA7_9324
+    assert two.packet(t, SILK_PACKET)? == 960
+    assert two.scan.final_state() == 0x3DA7_9324
+    assert one.packet(t, HYBRID_PACKET)? == 960
+    assert one.scan.final_state() == 0x7F4F_2B00
+    assert two.packet(t, HYBRID_PACKET)? == 960
+    assert two.scan.final_state() == 0x7F4F_2B00
+    assert one.packet(t, STEREO_PACKET)? == 960
+    assert one.scan.final_state() == 0x01E4_F1AE
+    assert two.packet(t, STEREO_PACKET)? == 960
+    assert two.scan.final_state() == 0x01E4_F1AE
+    assert one.packet(t, CELT_PACKET)? == 480
+    assert one.scan.final_state() == 0x7B6D_1700
+    assert two.packet(t, CELT_PACKET)? == 480
+    assert two.scan.final_state() == 0x7B6D_1700
+}
+
+test "one decoder goes through all changes of the mode, and through gaps" {
+    let t = Turns.new()
+    let d = Decoder.new(2)
+    let sum: f64 = 0.0
+    for i in 0..64u64 {
+        let a = i % 4
+        let b = (i / 4) % 5
+        for k in [a, b] {
+            let made: u64 = 0
+            if k == 0 { made = d.packet(t, SILK_PACKET)? } else if k == 1 { made = d.packet(t, HYBRID_PACKET)? } else if k == 2 { made = d.packet(t, STEREO_PACKET)? } else if k == 3 { made = d.packet(t, CELT_PACKET)? } else {
+                made = SHORT * (1 + i % 48)
+                d.lost(t, made, if i % 2 == 0 { SILK_PACKET[0..] } else { SILK_PACKET[0..0] })
+            }
+            assert d.sheet.made == made
+            for n in 0..made {
+                assert d.sheet.left[n].abs() < 100000.0 && d.sheet.right[n].abs() < 100000.0
+                sum += d.sheet.left[n].abs().to_f64()
+            }
+        }
+    }
+    assert sum > 1000.0
+}
+
+/// The reason for a refusal, or how many frames there are.
+priv fn layout(p: [u8]) -> str { try { "${read_layout(p)?.count}" } catch { Bad { why } => why } }
+
+test "the rules for packets" {
+    assert layout(b"") == "the packet is empty"
+    assert layout(b"\x08") == "1"
+    assert layout(b"\x09\x01") == "two frames of equal length in an odd number of bytes"
+    assert layout(b"\x09\x01\x02") == "2"
+    assert layout(b"\x0A") == "a length is cut off"
+    assert layout(b"\x0A\xFC") == "a length is cut off"
+    assert layout(b"\x0A\x02\x01") == "a frame is longer than the packet"
+    assert layout(b"\x0A\x01\x01\x05\x06") == "2"
+    assert layout(b"\x0B") == "the number of frames is missing"
+    assert layout(b"\x0B\x00") == "0 frames of 20 ms in a packet"
+    assert layout(b"\x0B\x07") == "7 frames of 20 ms in a packet"
+    assert layout(b"\x0B\x06") == "6"
+    assert layout(b"\x0B\x02\x01") == "frames of equal length do not fill the packet"
+    assert layout(b"\x0B\x41") == "the padding is cut off"
+    assert layout(b"\x0B\x41\xFF") == "more padding than there is"
+    assert layout(b"\x0B\x41\x01") == "more padding than there is"
+    assert layout(b"\x0B\x41\x01\x00") == "1"
+    assert layout(b"\x0B\x82\x05\x00") == "a frame is longer than the packet"
+    let long: Vec<u8> = Vec.filled(1300, 0)
+    std.bytes.set_byte(mut long, 0, 8)
+    assert layout(long) == "a frame of 1299 bytes"
+    assert has_rest(b"\x78\x00", 2) && !has_rest(b"\x78\x00\x01", 3) && has_rest(b"\x7B\x82\x01\x00\x01\x02", 6)
+    assert !has_rest(b"\x7B\x82\x02\x00\x01\x02\x03", 7) && has_rest(b"\x7B\x82\x02", 7)
+    let l = read_layout(b"\x0B\xC2\x02\x01\xAA\xBB\xCC\x00\x00")?
+    assert l.at[0] == 4 && l.len[0] == 1 && l.at[1] == 5 && l.len[1] == 2
+    assert samples_of(0x0B, 6, 9) == 5760 && samples_of(0x0B, 7, 9) == 0 && samples_of(0xE0, 0, 3) == 120
+}
+
+/// Some seconds of a rising chord with noise and clicks, different on both sides, as WAV with 16 bits.
+priv fn sound(n: u64, channels: u64, rate: u64) -> Vec<u8> {
+    let out = mp3.wav_header(.S16, channels, rate, n * channels * 2)
+    let seed: u32 = 7
+    for i in 0..n {
+        let s = i.to_f64() / rate.to_f64()
+        for ch in 0..channels {
+            let x: f64 = 0.0
+            for k in 1..6u64 { x += std.f64.sin(6.283185 * (220.0 + 30.0 * s) * k.to_f64() * s + ch.to_f64()) * 2500.0 / k.to_f64() }
+            seed = dice(seed)
+            x += (seed.to_i32() >> 24).to_f64()
+            if i % 9000 < 40 { x += 9000.0 }
+            out.push_u16_le(x.to_i32().to_u16())
+        }
+    }
+    out
+}
+
+/// Runs the tool in memory; the exit status.
+priv fn tool(a: Vec<str>) -> u8 needs { std.sys.Fs, std.tasks.Tasks } { provide { std.sys.Stdio.Null, std.sys.Env.Empty } { run(a, 4) } }
+
+priv fn ratio(a: [u8], b: [u8]) -> f64 {
+    let s: f64 = 1.0
+    let e: f64 = 1.0
+    let i: u64 = 44
+    while i + 2 <= a.len() {
+        let x = std.bytes.load_u16_le(a, i).to_i16().to_f64()
+        let d = x - std.bytes.load_u16_le(b, i).to_i16().to_f64()
+        s += x * x
+        e += d * d
+        i += 2
+    }
+    s / e
+}
+
+test "there and back: the length, the sound, and the same bytes for any number of threads" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for channels in [1u64, 2] {
+            // Just over two parts, and lengths around the edge of a frame.
+            for n in [470000u64, 1, 839, 840, 841] {
+                let wav = sound(n, channels, 48000)
+                std.sys.Fs.write("a.wav", wav)?
+                assert tool(["encode", "a.wav", "--bitrate", "128k", "--threads", "1", "-o", "a.opus"]) == 0
+                assert tool(["encode", "a.wav", "--bitrate", "128k", "--threads", "3", "-o", "b.opus"]) == 0
+                assert std.sys.Fs.read("a.opus")? == std.sys.Fs.read("b.opus")?
+                assert tool(["decode", "a.opus", "--threads", "1", "-o", "b.wav"]) == 0
+                assert tool(["decode", "a.opus", "--threads", "3", "--cut", "96000,48000", "-o", "c.wav"]) == 0
+                let back = std.sys.Fs.read("b.wav")?
+                assert back.len() == wav.len()
+                assert back == std.sys.Fs.read("c.wav")?
+                if n > 1000 { assert ratio(wav, back) > 100.0 }
+            }
+        }
+    }
+}
+
+test "other sampling rates come out at 48 kHz with the right length" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.wav", sound(44100, 2, 44100))?
+        assert tool(["encode", "a.wav", "-o", "a.opus"]) == 0
+        assert tool(["decode", "a.opus", "-o", "b.wav"]) == 0
+        assert std.sys.Fs.read("b.wav")?.len() == 44 + 48000 * 4
+        std.sys.Fs.write("a.wav", sound(400, 1, 7999))?
+        assert tool(["encode", "a.wav", "-o", "x.opus"]) == 1
+        assert !std.sys.Fs.exists("x.opus")?
+    }
+}
+
+/// Places of the pages of an Ogg file.
+priv fn pages(b: [u8]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at < b.len() {
+        out.push(at)
+        let n: u64 = b[at + 26].to_u64()
+        at += 27 + n
+        for i in out[out.len() - 1] + 27..out[out.len() - 1] + 27 + n { at += b[i].to_u64() }
+    }
+    out
+}
+
+test "a damaged page becomes a gap, and the sound keeps its length" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let wav = sound(240000, 2, 48000)
+        std.sys.Fs.write("a.wav", wav)?
+        assert tool(["encode", "a.wav", "-o", "a.opus"]) == 0
+        let b = std.sys.Fs.read("a.opus")?
+        let p = pages(b)
+        assert p.len() > 5
+        std.bytes.set_byte(mut b, p[4] + 500, b[p[4] + 500] ^ 1)
+        std.sys.Fs.write("b.opus", b)?
+        assert tool(["decode", "b.opus", "-o", "b.wav"]) == 0
+        let back = std.sys.Fs.read("b.wav")?
+        assert back.len() == wav.len()
+        // The noise in the gap is as loud as the quietest sound so far. That does not depend on where the file is cut.
+        assert tool(["decode", "b.opus", "--threads", "3", "--cut", "96000,48000", "-o", "d.wav"]) == 0
+        assert std.sys.Fs.read("d.wav")? == back
+        // Before the page all is as it was: two pages of 40 frames.
+        assert tool(["decode", "a.opus", "-o", "c.wav"]) == 0
+        let good = std.sys.Fs.read("c.wav")?
+        let same = 44 + (80 * 960 - 120) * 4
+        assert back.view_of()[0..same] == good.view_of()[0..same]
+        assert back != good
+    }
+}
+
+test "gain and pre-skip of the header are followed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("a.wav", sound(48000, 1, 48000))?
+        assert tool(["encode", "a.wav", "--bitrate", "96k", "-o", "a.opus"]) == 0
+        assert tool(["decode", "a.opus", "--format", "f32", "-o", "a.f"]) == 0
+        let b = std.sys.Fs.read("a.opus")?
+        // The first page has 28 bytes before the header. 1120 samples more to skip, and 1541 / 256 dB less.
+        b.put_u16_le(28 + 10, 1240)
+        b.put_u16_le(28 + 16, 63995)
+        b.put_u32_le(22, 0)
+        b.put_u32_le(22, checksum(checksum_tables(), 0, b.view_of()[0..47]))
+        std.sys.Fs.write("b.opus", b)?
+        assert tool(["decode", "b.opus", "--format", "f32", "-o", "b.f"]) == 0
+        let x = std.sys.Fs.read("a.f")?
+        let y = std.sys.Fs.read("b.f")?
+        assert y.len() + 4 * 1120 == x.len()
+        for i in 0..1000u64 {
+            let u = std.f32.from_bits(std.bytes.load_u32_le(x, x.len() - 4 * i - 4))
+            let v = std.f32.from_bits(std.bytes.load_u32_le(y, y.len() - 4 * i - 4))
+            assert (u * 0.5 - v).abs() < 0.0001
+        }
+    }
+}
+
+test "what cannot be done is refused, and an output that is there stays" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.write("old", b"old")?
+        std.sys.Fs.write("text", b"this is no sound at all, only some words")?
+        for a in ["decode", "encode"] { assert tool([a.clone(), "text", "-o", "old"]) == 1 }
+        assert std.sys.Fs.read("old")? == b"old"
+        assert tool(["decode"]) == 1 && tool(["play"]) == 2
+        assert read_setup(b"OpusHead\x01\x02\x00\x00\x80\xBB\x00\x00\x00\x00\x00")?.channels == 2
+        let why = try { "${read_setup(b"OpusHead\x01\x06\x00\x00\x80\xBB\x00\x00\x00\x00\x01")?.channels}" } catch { Bad { why } => why }
+        assert why == "6 channels; one and two are supported"
+    }
+}
+
+/// What the packets sound like, one after another; an empty one is lost and stands for `gap` samples.
+priv fn played(packets: Vec<[u8]>, gap: u64) -> Vec<f32> fails { Bad } {
+    let t = Turns.new()
+    let d = Decoder.new(1)
+    let out: Vec<f32> = Vec.new()
+    for p in packets {
+        let made = gap
+        if p.is_empty() { d.lost(t, gap, p) } else { made = d.packet(t, p)? }
+        for i in 0..made { out.push(d.sheet.left[i]) }
+    }
+    out
+}
+
+/// A number that changes with every sample.
+@overflow(wrap)
+priv fn mark(x: Vec<f32>) -> u32 {
+    let h: u32 = 0
+    for s in x { h = h * 31 + s.to_i32().to_u32() }
+    h
+}
+
+/// Whether samples are where libopus 1.4 has them, to 1.5 steps: pairs of place and value.
+priv fn close(x: Vec<f32>, want: Vec<(u64, f32)>) -> bool {
+    for (i, v) in want { if (x[i] - v).abs() > 1.5 { return false } }
+    true
+}
+
+/// An encoder at a small constant rate sends frames of one byte when it has nothing to spend; they are made up here. The numbers
+/// are those of libopus 1.4 for these packets, which came from generated sound. The RFC leaves the sound of a gap open.
+test "made-up frames in SILK files at low constant rates are those of libopus" {
+    assert mark(played([b"\x08\xBD\x67\xC6\x81\x9F\x2A\xAE\xAE\x48\x8F\xE0\x8D\xE2\x78"[0..], b"\x08\x00"[0..], b"\x08\x00"[0..], b"\x08\x85\xFD\x00\x00\xCA\x6B\x90\xC0\xAC\xFC\x75\x44\x4A\xC0"[0..], b"\x08\x3F\x85\xD0\x01\xDC\x86\x22\x7D\xFF\x39\x20"[0..]], 960)?) == 0x79C605A8
+    assert mark(played([b"\x08\x3F\x6C\x17\x0F\x12\x12\xF0\xE9\x9D\xB2\x4E\xBA"[0..], b"\x08\x06\x6F\x2B\xE8\x11\x66\x97\xBC\x44\xC9\x78\x29"[0..], b"\x08\xBD\x59\xA1\x0A\x99\x93\x5F\x63\xDB\x7D\xA6\xBF\x92\xD0"[0..], b"\x08\x00"[0..], b"\x08\x00"[0..], b"\x08\x00"[0..], b"\x08\x00"[0..]], 960)?) == 0xA3C9F17E
+}
+
+/// The third packet ends with 5 ms of CELT, because the bandwidth changes; the fourth is lost.
+test "a gap behind the CELT frame of a joint goes on from it" {
+    let x = played([b"\x08\x0B\xE4\xB9\xA0\xBC\x88\xFF\xFE\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"[0..], b"\x08\x07\xC6\xB3\x0E\xC6"[0..], b"\x08\x07\xC6\xB3\x0E\xC5\x00\xFF\xFE\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"[0..], SILK_PACKET[0..0], b"\x28\xB7\x64\xEA\xDB\x82\x99\x6F\x0E\x69\x1F\x74\xE7\xA6\x59\xD0\x47\xE0\x44\x55\x8F\x4D\x62\x65\xCA\x43\x97\xDB\x93\xB8\x4C\x17\x8B\x51\x74\x97\xFF\x7F\x97\x17\x0F\x34\x1C"[0..], b"\x28\xAB\x34\xA2\x82\x8C\x01\x33\x1D\xCC\x18\xD8\xE4\x2A\x74\x75\x95\xF2\x8D\xAE\xC6\xB4\x40\x97\x90\xB5\x96\x80"[0..]], 960)?
+    assert close(x, [(4050, 16578.9), (4092, -15241.0), (4191, -15350.0), (4238, 15868.0), (4285, -15379.0), (4332, 15292.0)])
+}
+
+/// The fifth packet starts with 5 ms of CELT, but the packet that ended with the other half is lost.
+test "a CELT frame for a joint without its other half is left out" {
+    let x = played([b"\x28\x0A\x71\xE0\xC0\x60\x18\x7B\x0F\x89\xF2\x73\x57\xD3"[0..], b"\x28\x0A\x75\xA0\xA4\xDB\x66\x00\xFF\xCB\x0A\x1F\xA4\xFC\xE0"[0..], b"\x28\x0A\x76\xF4\xA8\xFA\x70\xA9\x26\x74\x66\xC0\x36\x80"[0..], SILK_PACKET[0..0], b"\x08\x81\x83\x93\x99\x52\x2A\x29\x52\x2C\x03\xDD\x46\x7B\xCF\x6B\x42\xB8\xEC\xD7\x05\x0D\x69\x29\xF2\xC2\x94\x7E\x6B\xD3\x9E\xAB\xF1\x99\x67\xC9\x91\x4A\x5C\x33\x28\x73\xA8\xB3\x10\x42"[0..], b"\x08\xA3\x0F\xCD\xB9\x06\x52\x87\x57\x40\x7D\xBC\x81\xE9\x6E\x23\x5C\x99\x0E\xFC\x1D\xE7\x14\x48"[0..]], 960)?
+    assert close(x, [(0, 0.0), (3885, -1.0), (3926, -35.0), (3975, 50.0), (4015, 60.0), (4055, -49.0)])
+}
+
+/// Two lost frames, one good, one lost: the pitch goes on, then noise comes, because one frame is too little to go on from.
+test "gaps in CELT files are those of libopus" {
+    let x = played([b"\xA8\x48\xEF\xEE\xF3\x7C\x40"[0..], b"\xA8\x7A\xFA\xC0\x9C\xFF\x1A\x3C\x93\x2F\x84"[0..], b"\xA8\x23\x21\xCB\xDA\x49\x00"[0..], SILK_PACKET[0..0], SILK_PACKET[0..0], b"\xA8\x7D\x71\x43\x7C\xD9\x28\x0F\xD6\x6A\x95"[0..], SILK_PACKET[0..0], b"\xA8\x7D\x06\x14\xE7\x2E\x68\x7D\x9A\xDE\x91\x98"[0..], b"\xA8\x50\xC4\x28\x1A\x16\x45\xD6\x99\x61"[0..]], 240)?
+    assert close(x, [(1478, -3345.4), (1553, 232.3), (1596, -772.5), (1666, -75.6), (1709, -1416.7), (1752, -3092.3)])
+}
+
+test "the 96k stereo settings preserve length, thread independence and a narrow sweep" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        // Cross the 4.8 s part boundary and end with a partial packet.
+        let n: u64 = 235733
+        let wav = mp3.wav_header(.S16, 2, 48000, n * 4)
+        for i in 0..n {
+            let t = i.to_f64() / 48000.0
+            for ch in 0..2u64 {
+                let phase = 6.283185307179586 * (t * (75.0 + 1400.0 * t) + 0.213 * ch.to_f64())
+                wav.push_u16_le((std.f64.sin(phase) * 25000.0).to_i32().to_u16())
+            }
+        }
+        std.sys.Fs.write("a.wav", wav)?
+        for threads in [1u64, 3] {
+            assert run_with_knobs(["encode", "a.wav", "--bitrate", "96k", "-o", "$threads.opus"], threads, Knobs.stereo_96()) == 0
+        }
+        let packets = std.sys.Fs.read("1.opus")?
+        assert packets == std.sys.Fs.read("3.opus")?
+        assert packets.len() < 85000
+        assert run_with_knobs(["decode", "1.opus", "-o", "back.wav"], 1, Knobs {}) == 0
+        let back = std.sys.Fs.read("back.wav")?
+        assert back.len() == wav.len()
+        assert ratio(wav, back) > 32.0
+    }
+}
+
+test "tonal allocation gives high peaks enough bits without starving dense bands" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, std.sys.Stdio.Null } {
+        let n: u64 = 24000
+        for dense in [false, true] {
+            let wav = mp3.wav_header(.S16, 2, 48000, n * 4)
+            for i in 0..n {
+                let step = 6.283185307179586 * i.to_f64() / 48000.0
+                for ch in 0..2u64 {
+                    let x: f64 = 0.0
+                    if dense {
+                        // Independent simultaneous peaks in several wide bands.
+                        for freq in [2213.0f64, 3157.0, 5093.0, 7253.0, 9517.0, 11941.0] {
+                            x += 4600.0 * std.f64.sin(step * (freq + ch.to_f64() * 307.0))
+                        }
+                    } else {
+                        x = 28000.0 * std.f64.sin(step * (6201.0 + ch.to_f64() * 804.0))
+                    }
+                    wav.push_u16_le(x.to_i32().to_u16())
+                }
+            }
+            std.sys.Fs.write("in.wav", wav)?
+            let knobs = Knobs.stereo_96()
+            assert run_with_knobs(["encode", "in.wav", "--bitrate", "96k", "-o", "a.opus"], 1, knobs) == 0
+            assert run_with_knobs(["decode", "a.opus", "-o", "out.wav"], 1, knobs) == 0
+            let back = std.sys.Fs.read("out.wav")?
+            assert back.len() == wav.len()
+            let floor: f64 = if dense { 20.0 } else { 1000.0 }
+            assert ratio(wav, back) > floor
+        }
+    }
+}

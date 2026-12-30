@@ -1,0 +1,113 @@
+/// The kernels alone, for raw pictures from a file to a file: no decoder and no encoder, so CUDA is enough. Noise reduction takes and gives
+/// planar 4:2:0 with 8 bits (yuv420p), HDR to SDR takes 4:2:0 with 10 bits and mixed chroma (p010le) and gives 8 bits (nv12), all without
+/// gaps between lines or pictures. These are the forms that ffmpeg's OpenCL filters take.
+namespace nvidia
+
+@derive(Copy)
+pub struct RawOptions {
+    pub width: u64
+    pub height: u64
+    pub out_width: u64
+    pub out_height: u64
+    /// How often the pictures of the file are gone through.
+    pub repeat: u64 = 1
+    /// Pictures under way at the same time, each with its own thread.
+    pub lanes: u64 = 4
+}
+
+/// The most bytes that a result may have.
+priv const LARGEST: u64 = 1_099_511_627_776
+
+/// Returns how many pictures were made.
+pub fn convert_raw(g: Gpu, input: str, output: str, task: Task, o: RawOptions) -> u64 needs { Driver, std.sys.Fs, std.tasks.Tasks } fails { Bad, mp4.Bad, std.sys.IoError } {
+    if same_file(input, output) { fail Bad { why: "input and output are the same file" } }
+    let sdr = task is .Sdr { .. }
+    // Checked here, so that no product below can be large. The chain checks the rest.
+    for side in [o.width, o.height, o.out_width, o.out_height] {
+        if side < 48 || side > 8192 || side % 2 != 0 { fail Bad { why: "raw pictures must have even sides from 48 to 8192" } }
+    }
+    if o.width % 8 != 0 || o.out_width % 8 != 0 { fail Bad { why: "the width of raw pictures must be a multiple of 8" } }
+    if o.lanes < 1 || o.lanes > 32 || o.repeat < 1 || o.repeat > 100_000 { fail Bad { why: "from 1 to 32 lanes and from 1 to 100000 turns are possible" } }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(input))?
+    defer std.ReadMap.close(move map) ?? ()
+    let d = map.view_of()
+    let bytes = o.width * o.height * (if sdr { 3 } else { 1 }) + (if sdr { 0 } else { o.width * o.height / 2 })
+    let count = d.len() / bytes
+    if count == 0 || d.len() % bytes != 0 { fail Bad { why: "the file has ${d.len()} bytes, which is not a whole number of pictures of $bytes bytes" } }
+    let made = o.out_width * o.out_height * 3 / 2
+    if count > LARGEST / made / o.repeat { fail Bad { why: "the result would be larger than 1 TiB" } }
+    let total = count * o.repeat
+
+    // A failed run removes only what it made itself: the output may also be a device or a file in memory of another program.
+    let fresh = !std.sys.Fs.exists(output)?
+    let fd = std.sys.Fs.open(output, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    errdefer { if fresh { std.sys.Fs.remove(output) ?? () } }
+    let next = std.sync.Atomic.new<u64>(0)
+    let why: Option<str> = .None
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Option<str>, std.tasks.NoError>>()
+        for _ in 0..std.num.min(o.lanes, total) { tasks.push_linear(fork { raw_lane(g.handle, d, fd, task, o, bytes, made, count, total, next) }) }
+        tasks.drain_with { move t => if t.join_ok() is .Some(text) { why = .Some(text) } }
+    }
+    if why is .Some(text) { fail Bad { why: "$text (${task.text()}, ${o.width}x${o.height} to ${o.out_width}x${o.out_height})" } }
+    total
+}
+
+/// One thread: takes the next picture that nobody has, until there is none. Returns what went wrong.
+priv fn raw_lane(card: CardHandle, d: [u8], fd: std.os.Fd, task: Task, o: RawOptions, bytes: u64, made: u64, count: u64, total: u64, next: std.sync.Atomic<u64>) -> Option<str> needs { Driver, std.sys.Fs } {
+    try {
+        raw_work(card, d, fd, task, o, bytes, made, count, total, next)?
+        return .None
+    } catch {
+        Bad { why } => {
+            // Nobody needs to begin another picture.
+            next.store(total, .Release)
+            .Some(why.clone())
+        }
+        mp4.Bad { why } => {
+            next.store(total, .Release)
+            .Some(why.clone())
+        }
+        std.sys.IoError { kind, .. } => {
+            next.store(total, .Release)
+            .Some("the result cannot be written: $kind")
+        }
+    }
+}
+
+priv fn raw_work(card: CardHandle, d: [u8], fd: std.os.Fd, task: Task, o: RawOptions, bytes: u64, made: u64, count: u64, total: u64, next: std.sync.Atomic<u64>) needs { Driver, std.sys.Fs } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let .Some(lane) = Driver.lane_open(card) else { fail driver_error() }
+    let store = Store.new(card)
+    let chain: Option<Chain> = .None
+    defer {
+        Driver.lane_close(lane)
+        if chain is .Some(c) { c.close() }
+        store.close()
+    }
+    let sdr = task is .Sdr { .. }
+    let shape = Shape {
+        width: o.width, height: o.height, pitch: if sdr { 2 * o.width } else { o.width }, lines: o.height,
+        out_width: o.out_width, out_height: o.out_height, out_pitch: o.out_width, out_lines: o.out_height, planar: !sdr,
+    }
+    let made_chain = match task {
+        .Denoise { strength, patch, range } => Chain.denoise(card, shape, strength, patch, range)?
+        // Raw pictures do not say what their numbers mean: BT.2020 with PQ and video range, 1000 cd/m2 unless the user says otherwise.
+        .Sdr { peak } => Chain.sdr(card, shape, Light { primaries: 9, transfer: 16, matrix: 9, full: false, max_cll: 0.0, mastering: 0.0, peak })?
+    }
+    chain = .Some(move made_chain)
+    let source = store.room(bytes)?
+    let target = store.room(made)?
+    let result: Vec<u8> = Vec.filled<u8>(made, 0)
+    let .Some(c) = chain else { fail Bad { why: "there are no kernels" } }
+    loop {
+        // Lanes add 1 each after the end, so this stays far from wrapping.
+        let i = next.fetch_add(1, .AcqRel)
+        if i >= total { break }
+        let from = i % count * bytes
+        check(Driver.lane_put(lane, source, d[from..from + bytes]))?
+        provide { std.mem.Arena } { c.run(lane, source, target)? }
+        check(Driver.lane_get(lane, target, mut result))?
+        mp4.write_whole(fd, i * made, result)?
+    }
+}

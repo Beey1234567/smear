@@ -1,0 +1,174 @@
+/// What the first pass over a frame finds out: its blocks and coefficients. The second pass makes pictures of them.
+namespace av1
+
+/// A motion vector in 1/8 samples. Both numbers are kept in one, because the processor loses time when what was written in parts is read at once.
+@derive(Copy, Eq)
+pub struct Mv { v: u32 = 0 }
+
+/// Both numbers have to fit into 16 bits.
+@inline(always)
+pub fn mv(y: i64, x: i64) -> Mv { Mv { v: (y.to_u32() << 16) | (x.to_u32() & 0xFFFF) } }
+
+@inline(always)
+pub fn Mv.y(m: Mv) -> i16 { (m.v >> 16).to_i16() }
+
+@inline(always)
+pub fn Mv.x(m: Mv) -> i16 { m.v.to_i16() }
+
+// How a block is predicted (YMode). 0 to 12 are the intra modes, 13 is chroma from luma.
+priv const DC: u8 = 0
+priv const VERTICAL: u8 = 1
+priv const HORIZONTAL: u8 = 2
+priv const LEAN_67: u8 = 8
+priv const SMOOTH_BOTH: u8 = 9
+priv const SMOOTH_DOWN: u8 = 10
+priv const SMOOTH_ACROSS: u8 = 11
+priv const PAETH: u8 = 12
+priv const FROM_LUMA: u8 = 13
+priv const NEAREST: u8 = 14
+priv const NEAR: u8 = 15
+priv const GLOBAL: u8 = 16
+priv const NEW: u8 = 17
+priv const NEAREST_NEAREST: u8 = 18
+priv const NEAR_NEAR: u8 = 19
+priv const NEAREST_NEW: u8 = 20
+priv const NEW_NEAREST: u8 = 21
+priv const NEAR_NEW: u8 = 22
+priv const NEW_NEAR: u8 = 23
+priv const GLOBAL_GLOBAL: u8 = 24
+priv const NEW_NEW: u8 = 25
+
+// How two predictions become one (compound_type).
+priv const WEDGE: u8 = 0
+priv const DIFFERENCE: u8 = 1
+priv const AVERAGE: u8 = 2
+priv const BLEND: u8 = 3
+priv const DISTANCE: u8 = 4
+
+// How the motion of a block is used (motion_mode).
+priv const SIMPLE: u8 = 0
+priv const OVERLAPPED: u8 = 1
+priv const WARPED: u8 = 2
+
+/// Nothing is known about a place yet.
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+/// No filter-intra mode.
+priv const NO_FILTER: u8 = 255
+
+/// A block of the picture that is predicted in one way.
+@derive(Copy)
+pub struct Block {
+    /// Its place in units of 4 samples, and its size (BLOCK_*).
+    pub row: u32 = 0
+    pub col: u32 = 0
+    pub size: u8 = 0
+    pub segment: u8 = 0
+    /// Whether it has no coefficients.
+    pub skip: bool = false
+    pub skip_mode: bool = false
+    /// Whether it copies samples: from other pictures, or with `copy` from this one.
+    pub inter: bool = false
+    pub copy: bool = false
+    /// Whether it has chroma: the last of the blocks that share 4 x 4 samples of it does.
+    pub colour: bool = false
+    pub lossless: bool = false
+    pub mode: u8 = 0
+    pub uv_mode: u8 = 0
+    /// The changes of the angles, -3 to 3.
+    pub angle: i8 = 0
+    pub uv_angle: i8 = 0
+    pub cfl_u: i8 = 0
+    pub cfl_v: i8 = 0
+    pub filter_intra: u8 = 255
+    pub palette: u8 = 0
+    pub uv_palette: u8 = 0
+    /// The transform size of luma, when all of its blocks have the same, and of chroma.
+    pub tx: u8 = 0
+    pub uv_tx: u8 = 0
+    /// The references: 0 is this picture, 1 to 7 are others, -1 is none.
+    pub ref0: i8 = 0
+    pub ref1: i8 = -1
+    /// The filters: down, across.
+    pub filter_y: u8 = 0
+    pub filter_x: u8 = 0
+    pub motion: u8 = 0
+    pub pair: u8 = 2
+    /// wedge_index; wedge_sign or mask_type; interintra_mode, and whether that uses a wedge.
+    pub wedge: u8 = 0
+    pub sign: u8 = 0
+    pub blend_mode: u8 = 0
+    pub blend_wedge: bool = false
+    /// comp_group_idx and compound_idx, which only later blocks look at.
+    pub group: u8 = 0
+    pub near_pair: u8 = 0
+    /// How strong its edges are filtered: vertical and horizontal ones of luma, U, V. The first pass leaves how much this block changes that.
+    pub level: [i8; 4] = [0; 4]
+    pub mv0: Mv = Mv {}
+    pub mv1: Mv = Mv {}
+    /// Where its palettes and coefficients begin in [[Plan.words]].
+    pub at: u32 = 0
+    /// How many transform blocks are described there.
+    pub count: u32 = 0
+    /// Its place in [[Plan.warps]].
+    pub warp: u32 = 0
+}
+
+/// A unit of loop restoration.
+@derive(Copy)
+pub struct Unit {
+    /// 0 none, 1 Wiener, 2 self guided.
+    pub kind: u8 = 0
+    pub set: u8 = 0
+    /// Wiener: three coefficients down, three across. Self guided: the two weights.
+    pub v: [i16; 6] = [0; 6]
+}
+
+pub struct Plan {
+    pub blocks: Vec<Block> = []
+    /// Which block covers each 4 x 4 luma samples.
+    pub grid: Vec<u32> = []
+    /// Coefficients and palettes. For each transform block inside the picture one word: plane (2 bits), size (5), type (4), the place in the block in units of
+    /// 4 samples, x (5) and y (5), and whether there are coefficients (1). For each of those a word: the place by columns of 32 (10 bits), whether
+    /// it is the last (1 bit), and from bit 11 on its dequantized value.
+    ///
+    /// A palette has one word for each colour of Y, U and V, and then the indexes of Y and of U and V, eight in a word, each row beginning anew.
+    pub words: Vec<u32> = []
+    /// The transform size at each 4 x 4 luma samples, and at each 4 x 4 chroma samples.
+    pub tx: Vec<u8> = []
+    pub uv_tx: Vec<u8> = []
+    /// For each 8 x 8 luma samples whether a block there is not skipped.
+    pub busy: Vec<u8> = []
+    /// cdef_idx of each 64 x 64 luma samples.
+    pub cdef: Vec<i8> = []
+    /// The restoration units of each plane, and how many there are across and down.
+    pub units: [Vec<Unit>; 3] = [[], [], []]
+    pub units_wide: [u64; 3] = [0; 3]
+    pub units_high: [u64; 3] = [0; 3]
+    pub warps: Vec<Warp> = []
+    /// For each tile and row of superblocks in it, where its blocks begin; one more for the end.
+    pub starts: Vec<u32> = []
+}
+
+/// What later frames need of the first pass besides the probabilities.
+pub struct Kept {
+    /// The segment of each 4 x 4 luma samples; empty when all are 0.
+    pub segments: Vec<u8> = []
+    /// The motion of each row of 8 x 8 luma samples, as runs of places that move alike, and where the runs of each row begin.
+    pub runs: Vec<Run> = []
+    pub rows: Vec<u32> = []
+}
+
+/// Places beside each other with the same motion: their number and first one, in units of 8 samples, the vector, and the order hint distance that it covers.
+@derive(Copy)
+pub struct Run { pub x: u16, pub n: u16, pub motion: Mv, pub far: i8 }
+
+/// Sets a rectangle in a map with rows of `line` numbers.
+@inline
+@overflow(wrap)
+pub fn mark_area(mut g: [u8], line: u64, row: u64, to_row: u64, col: u64, to_col: u64, x: u8) {
+    for y in row..to_row { for i in y * line + col..y * line + to_col { g[i] = x } }
+}
+
+/// The value of a coefficient's word.
+@inline(always)
+pub fn word_value(w: u32) -> i32 { w.to_i32() >> 11 }

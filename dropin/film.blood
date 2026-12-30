@@ -1,0 +1,548 @@
+/// Walks through the pictures of a film in MP4 or MOV and gives those that are wanted to several threads, which make files of them.
+///
+/// Three kinds of threads, as in libs/convert/: some decode, some make files, and the one that began everything passes pictures on in the order in which they are
+/// shown. At most [[WAITING]] pictures wait between them, so memory stays bounded.
+namespace dropin
+
+/// A film that is open: which track, what its pictures are like, and when they are shown.
+pub struct Film {
+    pub movie: mp4.Movie
+    pub track: u64
+    pub sheet: Sheet
+    /// What the headers say about the pictures.
+    pub looks: Looks
+    /// Seconds between two pictures as a fraction, when it is always the same.
+    pub step: Option<(u64, u64)>
+    pub scale: u64
+    /// The length in units of the track.
+    pub end: i64
+    /// Mean compressed bytes per frame, excluding sound and container headers.
+    pub frame_bytes: u64
+    /// The input counts in Matroska's way, and a jump goes by the times to show at.
+    pub shown: bool = false
+    /// The file has other streams beside the pictures.
+    pub sounding: bool
+    /// What makes a time of the track one of the presentation: this is added.
+    pub shift: i64
+}
+
+/// The headers of a film, and the number of its one track of pictures. The tables with the packets are not read yet.
+/// `told` says that a text about the input will be wanted.
+pub fn look_at_film(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Fs } fails { Hand } {
+    if container_of(path)? == .Matroska {
+        let x = open_matroska(path, told, r)?
+        let _ = Coded.of(x.movie.tracks[0].codec)?
+        return x
+    }
+    let (m, input) = open_movie(path)?
+    let found: Option<u64> = .None
+    for i in 0..m.tracks.len() {
+        if kind_of(m.tracks[i]) != .Video { continue }
+        if found is .Some(_) { fail hand("$path has several tracks of pictures") }
+        found = .Some(i)
+    }
+    let .Some(k) = found else { fail hand("$path has no pictures") }
+    if tags_of_movie(m).cover { fail hand("$path has a cover") }
+    check_movie(m, [k], false)?
+    let codec = Coded.of(m.tracks[k].codec)?
+    if r is .Some(x) {
+        let looks: Option<Looks> = .None
+        // The samples of VP9 are not in the headers, and no rule asks for them.
+        if codec != .Vp9 {
+            let (l, _, _) = looks_of_track(m, k, []) catch {
+                mp4.Bad { why } => fail hand("$path: $why")
+                _ => ?
+            }
+            looks = .Some(move l)
+        }
+        x.ask(codec, looks)?
+    }
+    if start_of(m)? != 0.0 { fail hand("$path does not begin at zero") }
+    Opened { others: m.tracks.len() - 1, movie: move m, input: move input, track: k, number: k }
+}
+
+/// Everything about a film that its headers tell.
+pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -> Film needs { std.sys.Fs } fails { Hand } {
+    let l = lane_of(m, Stream { input: 0, number: k })?
+    let (sheet, looks) = sheet_of(path, m, k, l.packets[0].pos) catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        Hand { why } => fail hand(why)
+    }
+    // The order of the times is what counts for steps.
+    let times: Vec<i64> = [q.pts for q in l.packets]
+    times.sort()
+    let step: Option<(u64, u64)> = .None
+    if times.len() > 1 {
+        let d = times[1] - times[0]
+        let even = d > 0
+        for i in 1..times.len() { if times[i] - times[i - 1] != d { even = false } }
+        if even { step = .Some((d.to_u64(), l.scale)) }
+    }
+    if told > 0 {
+        // Matroska says how long a picture is, and rounds the times: even is what never strays by more than a unit.
+        step = .None
+        let even = true
+        for i in 0..times.len() { if ((times[i] - times[0]) * (1_000_000_000 / l.scale).to_i64() - (i * told).to_i64()).abs() * l.scale.to_i64() > 1_000_000_001 { even = false } }
+        if even { step = .Some(step_of(told)) }
+    }
+    // Sound may begin a little before the first picture, as with Opus and with films that ffmpeg turned from MP4 into Matroska. What less than a picture changes says [[Film.check_part]].
+    if l.begin != 0 {
+        let .Some((d, s)) = step else { fail hand("the pictures of $path begin later") }
+        if l.begin < 0 || l.begin > 1 << 40 || l.begin.to_u64() * s > d * l.scale { fail hand("the pictures of $path begin later") }
+    }
+    // A Matroska file that tells no shape means square pixels.
+    if told > 0 && sheet.pixel == [0u64; 2] { sheet.pixel = [1, 1] }
+    let end = std.i64.MIN
+    let bytes: u64 = 0
+    for q in l.packets {
+        end = std.num.max(end, q.pts + q.duration.to_i64() + l.shift)
+        bytes += q.size
+    }
+    Film { movie: move m, track: k, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks, step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0 }
+}
+
+/// Whether a picture begins exactly at this time, in millionths of a second. Without a filter for the rate ffmpeg fills a steady rate from the start of the part on. When the first picture
+/// comes a little later, it may show one twice or leave one out, by rules that are not in its manual.
+pub fn Film.begins_at(f: Film, us: u64) -> bool fails { Hand } {
+    let want = ticks(us.to_i64(), f.scale)?
+    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
+    for q in l.packets { if q.pts + l.shift == want { return true } }
+    false
+}
+
+/// Whether a jump to this time ends at a key picture that is shown later, with pictures behind it in the file that are shown before it. ffmpeg goes by the times of decoding and
+/// begins there; those pictures lean on what was skipped, and it leaves them out (HEVC with open groups of pictures, RASL in ITU-T H.265, 3.115).
+fn Film.leans(f: Film, us: u64) -> bool fails { Hand } {
+    if f.shown { return false }
+    let want = ticks(us.to_i64(), f.scale)?
+    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
+    for i in 0..l.packets.len() {
+        let k = l.packets[i]
+        if !k.key || k.pts + l.shift <= want || k.dts + l.shift > want { continue }
+        // Pictures that are shown before the key picture come soon behind it.
+        for j in i + 1..std.num.min(i + 1 + MOST_AHEAD, l.packets.len()) { if l.packets[j].pts < k.pts { return true } }
+    }
+    false
+}
+
+/// No decoder keeps more pictures than 16 waiting (ITU-T H.264, A.3.1, and H.265, A.4.2), so a picture can be that far from its place.
+priv const MOST_AHEAD: u64 = 32
+
+/// What is common to pictures and GIF files: a part that is counted in a way that is the same here.
+///
+/// With the filter fps, an end in front of the input stops the pictures that go into the filter, and the last one is shown for its whole time. An end behind the input counts itself.
+pub fn Film.check_part(f: Film, part: Span, mut w: Wanted, gif: bool) fails { Hand } {
+    if part.seek is .Some(_) && f.leans(w.from)? { fail hand("the part begins just before a key picture on which earlier ones lean") }
+    if part.skip is .Some(_) && w.rate is .Some(_) { fail hand("-ss behind the input together with the filter fps") }
+    if w.rate is .Some((num, den)) {
+        if w.long is .Some(_) && f.step is .None { fail hand("a part of pictures at uneven times goes through the filter fps") }
+        w.late = part.late
+        // When the first picture belongs to a later place than the first, ffmpeg fills the beginning by rules that are not in its manual. When it only comes a little later,
+        // the end of a part may be a picture later too.
+        if w.from > 0 || !f.begins_at(0)? {
+            let want = ticks(w.from.to_i64(), f.scale)?
+            let first = f.first_from(want)?
+            if first == std.i64.MAX || place_of(first - want, num, den, f.scale) != 0 { fail hand("the part begins long before its first picture") }
+            if w.long is .Some(_) && first != want { fail hand("the part begins between two pictures") }
+        }
+    }
+    if w.rate is .None && !f.begins_at(w.from)? {
+        let one = w.most == .Some(1)
+        let want = ticks(w.from.to_i64(), f.scale)?
+        let first = f.first_from(want)?
+        let .Some((d, s)) = f.step else {
+            if one { return }
+            fail hand("the part begins between two pictures")
+        }
+        if gif || (w.long is .Some(_) && !one) || first == std.i64.MAX || first - want > 1 << 40 { fail hand("the part begins between two pictures") }
+        // Then the first picture belongs to the second place. When the file has other streams too, wanted or not, ffmpeg fills the first place with it as well; when it has only this one, the
+        // places begin with the second. So it was with 14 films at 40 places each (docs/dropin.md, "The first picture of a part").
+        if 2 * (first - want).to_u64() * s >= d * f.scale { if f.sounding { w.twice = true } else { w.moved = true } }
+    }
+}
+
+/// When the first picture at or behind a time is shown, or the largest number.
+fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
+    let first = std.i64.MAX
+    for q in lane_of(f.movie, Stream { input: 0, number: f.track })?.packets { if q.pts + f.shift >= want { first = std.num.min(first, q.pts + f.shift) } }
+    first
+}
+
+/// What the pictures of a track are like in memory. `place` is where its first packet lies.
+priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64) -> (Sheet, Looks) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+    if turn_of(m, m.tracks[k])? != "" { fail hand("the pictures of $path are turned") }
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = if m.tracks[k].codec == "vp9" { piece(fd, place, 64)?.view_of().to_vec() } else { Vec<u8>.new() }
+    let (x, pixel, _) = looks_of_track(m, k, start)?
+    let (across, down) = pixel ?? (x.across, x.down)
+    if across != down && across != 0 { fail hand("the pixels of $path are not square") }
+    let space = match x.matrix { 1 => "bt709", 5 => "bt470bg", 6 => "smpte170m", 9 => "bt2020nc", 2 => "unknown", _ => fail hand("$path has colours of the kind ${x.matrix}") }
+    let (depth, tall) = x.depth()?
+    (Sheet { w: x.width, h: x.height, grain: .Planar, space, full: x.full ?? false, depth, tall, pixel: [across, down] }, move x)
+}
+
+/// How many places lie in front of the last picture.
+pub fn Wanted.behind(w: Wanted, n: u64) -> u64 { if w.moved { n } else { n - 1 } }
+
+/// Which pictures are wanted.
+pub struct Wanted {
+    /// From when on, in millionths of a second, and how long.
+    pub from: u64 = 0
+    pub long: Option<u64> = .None
+    /// So many pictures in a second, as a fraction; every one when it is not given.
+    pub rate: Option<(u64, u64)> = .None
+    /// At most so many.
+    pub most: Option<u64> = .None
+    /// An explicit input -threads value for the decoder. Zero is automatic.
+    pub decoding: u64 = 0
+    /// The first picture stands for two.
+    pub twice: bool = false
+    /// The places begin with the second.
+    pub moved: bool = false
+    /// The end was given behind the input.
+    pub late: bool = false
+}
+
+/// A picture on its way to a file: the numbers of the files, from 0, and the picture. It takes more than one when pictures are repeated.
+struct Order {
+    first: u64
+    count: u64
+    frame: Shot
+    /// The number of the order itself, and what stands in front of the first picture in one stream.
+    turn: u64
+    front: str
+}
+
+priv const WAITING: u64 = 6
+
+/// More than can wait and be worked on together.
+priv const TURNS: u64 = 1024
+
+/// How trouble begins that is about the output of a [[Door]]; the number of the error stands behind it.
+pub const SHUT: str = "shut "
+
+/// Makes all files, called 0, 1 and so on, in `folder`; or one after the other in the file `raw` there, which has to exist. Returns how many there are.
+///
+/// With a `door` the pictures go one behind the other through it, and `front` in front of them, where [[ORDER]] stands for the letter of the fields.
+pub fn Film.make(f: Film, input: mp4.Input, w: Wanted, to: Finish, folder: str, front: str, door: Option<Door>, mut pulse: Pulse) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    // The edges of blocks stay unsmoothed in pictures that no other refers to, when they are made smaller for a table of 256 colours: about 50 dB lie between both
+    // (docs/convert.md), and a GIF is 33 to 42 dB from the film anyway. Files with all colours get every picture as the standard says.
+    let quick = to.paper == .Raw && to.w * 2 <= f.sheet.w
+    let none = Vec.new_linear<Tray>()
+    let r = try f.run(input, w, quick, front, to, folder, door, none, mut pulse)
+    none.drain_with { move t => t.close() }
+    r?
+}
+
+/// Takes all pictures through the filters of the one tray and hands them to the encoder there. Returns how many there are.
+pub fn Film.paint(f: Film, input: mp4.Input, w: Wanted, trays: [Tray], mut pulse: Pulse) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    f.run(input, w, false, "", Finish { paper: .Plain, w: f.sheet.w, h: f.sheet.h }, "", .None, trays, mut pulse)?
+}
+
+/// One thread that paints until there are no more pictures.
+priv fn paint_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, tray: Tray, trouble: std.sync.Mutex<str>) {
+    let r = try {
+        let easel = Easel.new(tray.chain, s.w, s.h)?
+        // A single crop can be folded into the decoder's planar copy.
+        let crop = tray.chain.steps.len() == 1 && tray.chain.steps[0].deed == .Cut
+        let box = if crop { tray.chain.steps[0] } else { Step { deed: .Cut, w: s.w, h: s.h } }
+        loop {
+            let got = try queue.recv()
+            let o = match move got { .Ok(o) => move o, .Err(_) => break }
+            let Order { first, count, frame, .. } = move o
+            let fits = frame.form() == (s.w, s.h, s.depth, s.tall)
+            let px = tray.sheet()
+            let direct = false
+            if fits {
+                if frame is .A(f) { direct = f.planar_rect(box.x.to_u64(), box.y.to_u64(), box.w, box.h, mut px) }
+                if !direct {
+                    let raw = std.bytes.Bytes.from_vec(move px)
+                    raw.clear()
+                    frame.write(mut raw)
+                    px = raw.into_vec()
+                }
+            }
+            crew.give_back(move frame)
+            if !fits { fail hand("the pictures change their size") }
+            if !direct || !crop { easel.paint(tray.chain, s.w, s.h, mut px)? }
+            if tray.canvases.send(Canvas { first, count, px: move px }) is .Err(_) { fail hand("the encoder ended early") }
+        }
+    }
+    if r is .Err(Hand { why }) {
+        trouble.with { mut t => if t == "" { t = why.clone() } }
+        // The decoder may be blocked sending an order as the encoder exits.
+        std.sync.Channel.close(queue)
+    }
+}
+
+/// Decodes what is wanted and gives it to threads that make files, or that fill the tray when there is one.
+priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, to: Finish, folder: str, door: Option<Door>, trays: [Tray], mut pulse: Pulse) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
+    // Decoding begins at the last key picture that is not later than the first picture that is wanted.
+    let from = ticks(w.from.to_i64(), f.scale)?
+    let first: u64 = 0
+    for i in 0..l.packets.len() { if l.packets[i].key && l.packets[i].pts + l.shift <= from { first = i } }
+    let zero = l.numbers + first
+    // Of a film on a server only what is needed is brought, into a local file with holes. Behind it the film ends.
+    let last = l.packets.len()
+    let near: Option<Partly> = .None
+    if net.is_address(input.path) {
+        last = f.last_needed(l, first, from, w)?
+        near = .Some(fetch_pictures(input.path, f.movie, [(l.packets[i].pos, l.packets[i].size) for i in first..last])?)
+    }
+    defer if near is .Some(p) { p.forget() }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(if near is .Some(p) { p.path } else { input.path })) catch { _ => fail hand("${input.path} cannot be read") }
+    defer std.ReadMap.close(move map) ?? ()
+    let d = map.view_of()
+    let part = mp4.Part { first: zero, last: l.numbers + last, shift: l.shift, from: from - l.shift, to: f.end - l.shift }
+    let threads = std.tasks.Tasks.width()
+    let coded = Coded.of(f.movie.tracks[f.track].codec)?
+    // When every H.264 frame becomes a PNG, the PNG workers can keep the
+    // processors busy while decoders wait for references. Extra decoder
+    // slots then hold more full-size pictures in memory. Sparse sampling
+    // still benefits from decoding further ahead.
+    let every_png = trays.is_empty() && coded == .H264 && !f.sheet.rare() && to.paper == .Png && w.rate is .None
+    // When encoding H.264 every picture goes on to another pool of workers.
+    // Keep enough pictures in flight for references and scaling, without
+    // pinning two decoded, full-sized frames per core alongside the encoder.
+    let sharing = !trays.is_empty() && coded == .H264
+    let many = if w.decoding != 0 { std.num.min(w.decoding, threads) }
+        else if sharing { std.num.min(threads, std.num.max(4u64, (threads + 1) / 2)) }
+        else if threads == 1 || w.most == .Some(1) || every_png { threads } else { 2 * threads }
+    let v = Eyes.of(coded, f.movie, f.track, part, many, quick)?
+    let crew = Crew.new(coded)
+    // Only whole local runs: a limit could stop the filter before the next picture.
+    let v = match move v {
+        .A(video) => {
+            if w.rate is .Some((num, den)) {
+                if !sharing && w.from == 0 && w.long is .None && w.most is .None && near is .None && place_of(f.end, num, den, f.scale) < last {
+                    let scale = f.scale
+                    video.coalesce(crew.a[0], d) { t => place_of(t, num, den, scale) }
+                }
+            }
+            Eyes.A(move video)
+        }
+        other => move other
+    }
+    // A list with one entry: the film goes out of it and back for every picture.
+    let eyes = Vec.new_linear<Eyes>()
+    eyes.push_linear(move v)
+    // The other decoders count from the start of the part.
+    let late = if coded == .H264 { 0i64 } else { from }
+    let queue = std.sync.Channel<Order>.new(WAITING)
+    let trouble = std.sync.Mutex.new("")
+    // One for each order that can be under way: it opens when the order before is written.
+    let turns: Vec<std.sync.Semaphore> = [std.sync.Semaphore.new(if i == 0 { 1 } else { 0 }) for i in 0..TURNS]
+    let lead = front.replace(ORDER, "p").len()
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if many > 1 { for _ in 0..many { tasks.push_linear(fork { crew.work(d) }) } }
+        let painting = if sharing { std.num.min(threads, std.num.max(2u64, (threads + 2) / 3)) } else { threads }
+        let makers = std.num.min(painting, w.most ?? painting)
+        for _ in 0..makers { tasks.push_linear(fork { if trays.len() == 0 { print_orders(crew, queue, f.sheet, to, folder, lead, door, turns, trouble) } else { paint_orders(crew, queue, f.sheet, trays[0], trouble) } }) }
+        let r = try pass_on(f, w, from, crew, mut eyes, late, d, queue, trouble, front, trays, mut pulse)
+        std.sync.Channel.close(queue)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    std.sync.Channel.close_drain(move queue) { move o =>
+        let Order { frame, .. } = move o
+        crew.give_back(move frame)
+    }
+    eyes.drain_with { move v => v.close(crew) }
+    crew.close()
+    let why = std.sync.Mutex.into_inner(move trouble)
+    let n = r?
+    if why != "" { fail hand(why) }
+    n
+}
+
+/// The packet behind the last one that is needed: by the end of the part or by the number of pictures, whichever comes first, and then as many as a decoder may want to see before it lets a picture
+/// go.
+priv fn Film.last_needed(f: Film, l: Lane, first: u64, from: i64, w: Wanted) -> u64 fails { Hand } {
+    let stop: i64 = if w.long is .Some(us) { from + ticks(us.to_i64(), f.scale)? } else { std.i64.MAX }
+    if w.most is .Some(n) {
+        if w.rate is .Some((num, den)) {
+            // Lengths are below 2^50 by the checks of the command line; the picture for the last place can be the one behind it.
+            let long = std.num.min(n, 1 << 30) * den * f.scale / num
+            stop = std.num.min(stop, from + long.to_i64() + 2 * f.scale.to_i64())
+        } else {
+            let times: Vec<i64> = [q.pts + l.shift for q in l.packets if q.pts + l.shift >= from]
+            times.sort()
+            if n < times.len() { stop = std.num.min(stop, times[n]) }
+        }
+    }
+    let last = first
+    for i in first..l.packets.len() { if l.packets[i].pts + l.shift <= stop { last = i } }
+    std.num.min(last + 1 + MOST_AHEAD, l.packets.len())
+}
+
+/// Each worker owns a distinct file in the batch folder. Batch.keep
+/// publishes it only after every write and close succeeds. A second
+/// rename and a durable file and directory sync per frame are redundant.
+fn stage_picture(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close(move fd)?
+    std.sys.Fs.write_all(fd, data)?
+}
+
+/// One thread that makes files until there are no more pictures.
+priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
+    let r = try {
+        let press = Press.new(s, to)?
+        let (raw, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        loop {
+            let got = try queue.recv()
+            let o = match move got { .Ok(o) => move o, .Err(_) => break }
+            let Order { first, count, frame, turn, front } = move o
+            raw.clear()
+            let fits = frame.form() == (s.w, s.h, s.depth, s.tall)
+            if fits { frame.write(mut raw) }
+            crew.give_back(move frame)
+            if !fits { fail hand("the pictures change their size") }
+            press.make(raw.view_of(), mut out)?
+            if door is .Some(x) {
+                let (mine, next) = (turn % TURNS, (turn + 1) % TURNS)
+                turns[mine].acquire(1)
+                // Whatever happened, the one behind must not wait for ever. It sees the trouble.
+                let code = if trouble.with({ mut t => t != "" }) { 0i32 } else { x.put(front, first, count, out.view_of()) }
+                if code != 0 { trouble.with { mut t => if t == "" { t = "$SHUT$code" } } }
+                turns[next].release(1)
+                if code != 0 { break }
+                continue
+            }
+            for i in first..first + count {
+                try {
+                    if to.paper == .Plain {
+                        let fd = std.sys.Fs.open(folder, .WriteOnly)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        // The line in front has the same length whatever the first picture is.
+                        if i == 0 && front != "" { let _ = std.sys.Fs.write_at(fd, 0, std.bytes.of_str(front).view_of())? }
+                        let _ = std.sys.Fs.write_at(fd, lead + i * out.len(), out.view_of())?
+                        continue
+                    }
+                    if to.paper == .Raw {
+                        let fd = std.sys.Fs.open("$folder/raw", .WriteOnly)?
+                        defer std.sys.Fs.close_quiet(move fd)
+                        let _ = std.sys.Fs.write_at(fd, i * out.len(), out.view_of())?
+                    } else { stage_picture("$folder/$i", out.view_of())? }
+                } catch { std.sys.IoError { .. } => fail hand("the output cannot be written") }
+            }
+        }
+    }
+    if r is .Err(Hand { why }) { trouble.with { mut t => if t == "" { t = why.clone() } } }
+}
+
+/// Takes pictures from the decoder, chooses, and passes them on. Returns the number of files.
+///
+/// With a rate it does what ffmpeg's filter fps does: the picture at the time t belongs to the place t * rate, rounded to the nearest, and a place is filled by the
+/// last picture that belongs to it or to one before it. The end of the last picture is rounded in the same way.
+priv fn pass_on(f: Film, w: Wanted, from: i64, crew: Crew, mut eyes: Vec<Eyes>, late: i64, d: [u8], queue: std.sync.Channel<Order>, trouble: std.sync.Mutex<str>, front: str, trays: [Tray], mut pulse: Pulse) -> u64 needs { std.sys.Stdio } fails { Hand } {
+    let stop: i64 = if w.long is .Some(us) { from + ticks(us.to_i64(), f.scale)? } else { f.end }
+    let most = w.most ?? std.u64.MAX
+    let (n, turn): (u64, u64) = (0, 0)
+    let head = front.clone()
+    // The picture that waits until it is known how many places it fills.
+    let held: Option<(Shot, u64)> = .None
+    let last = from
+    let top: Option<bool> = .None
+    let r = try {
+        while n < most {
+            if trouble.with({ mut t => t != "" }) { break }
+            let v = eyes.pop_linear() catch { std.NotFound { .. } => break }
+            let (after, next, why) = v.next(crew, d)
+            eyes.push_linear(move after)
+            let .Some(p) = move next else {
+                if why != "" { fail hand(why) }
+                break
+            }
+            let t = (p.time() ?? 0) + late
+            if n == 0 && held is .None {
+                top = p.first_field()
+                head = head.replace(ORDER, match top { .None => "p", .Some(true) => "t", .Some(false) => "b" })
+            }
+            if t < from {
+                crew.give_back(move p)
+                continue
+            }
+            if t >= stop {
+                crew.give_back(move p)
+                break
+            }
+            last = t
+            pulse.beat(n, mp4.scale((t - from).to_u64(), 1_000_000, f.scale) ?? 0, if trays.len() == 0 { [0u64; 2] } else { trays[0].gauge.with { mut g => g } })
+            let .Some((num, den)) = w.rate else {
+                pulse.speak(top)
+                let count: u64 = if w.twice && n == 0 { std.num.min(2, most) } else { 1 }
+                send(queue, crew, Order { first: n, count, frame: move p, turn, front: std.mem.take(mut head) })
+                turn += 1
+                n += count
+                continue
+            }
+            let place = place_of(t - from, num, den, f.scale)
+            let before = std.mem.replace(mut held, .Some((move p, place)))
+            if move before is .Some((old, at)) {
+                let count = std.num.min(std.num.max(place, at) - at, most - n)
+                if count > MOST_REPEATS {
+                    crew.give_back(move old)
+                    fail hand("a picture would be repeated $count times")
+                }
+                if count > 0 {
+                    pulse.speak(top)
+                    send(queue, crew, Order { first: n, count, frame: move old, turn, front: std.mem.take(mut head) })
+                    turn += 1
+                    n += count
+                } else { crew.give_back(move old) }
+            }
+        }
+        ()
+    }
+    if move held is .Some((old, at)) {
+        // The end of the last picture that went in, also when the part ends before that.
+        let end = if w.long is .None { f.end } else if w.late { std.num.min(stop, f.end) } else if f.step is .Some((d, s)) { std.num.min(last + (mp4.scale(d, f.scale, s) ?? 0).to_i64(), f.end) } else { f.end }
+        let (num, den) = w.rate ?? (1, 1)
+        let place = place_of(end - from, num, den, f.scale)
+        let count = if r.is_ok() && n < most { std.num.min(std.num.max(place, at) - at, most - n) } else { 0 }
+        if count > MOST_REPEATS {
+            crew.give_back(move old)
+            fail hand("a picture would be repeated $count times")
+        }
+        if count > 0 {
+            pulse.speak(top)
+            send(queue, crew, Order { first: n, count, frame: move old, turn, front: std.mem.take(mut head) })
+            n += count
+        } else { crew.give_back(move old) }
+    }
+    r?
+    if n == 0 { fail hand("there is no picture in this part") }
+    n
+}
+
+/// One picture that stands still for longer than this many files is left to ffmpeg. A damaged time can ask for hundreds of thousands.
+priv const MOST_REPEATS: u64 = 10_000
+
+/// Puts a picture into the queue, which waits when it is full. A queue that is closed gives it back to the decoder.
+priv fn send(queue: std.sync.Channel<Order>, crew: Crew, move o: Order) {
+    match queue.send(move o) {
+        .Ok(_) => ()
+        .Err(e) => match move e {
+            .Closed { item } => {
+                let Order { frame, .. } = move item
+                crew.give_back(move frame)
+            }
+            .Full { item } => {
+                let Order { frame, .. } = move item
+                crew.give_back(move frame)
+            }
+        }
+    }
+}
+
+/// `t * num / den` seconds, rounded to the nearest, half away from zero.
+priv fn place_of(t: i64, num: u64, den: u64, scale: u64) -> u64 {
+    // Times are below 2^50 units and rates below 2^20 by the checks of the command line, so twice the product stays below 2^127; the parts are taken one by one.
+    let (a, b) = (std.num.max(t, 0).to_u64(), scale * den)
+    a / b * num + (a % b * num * 2 + b) / (2 * b)
+}

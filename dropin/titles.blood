@@ -1,0 +1,453 @@
+/// Subtitles: between text files, out of films, and into MP4 as `mov_text`.
+///
+/// ffmpeg turns every title into a line of ASS and that into the new form. What comes out follows from the few tags that the format knows, and for titles with only those it is written here byte for
+/// byte in the same way. A title with anything else (places on the screen, classes, other fonts, a backslash) goes to ffmpeg with the whole file.
+namespace dropin
+
+/// The forms of text. ASS is written, and never read: its styles change what comes out.
+@derive(Copy, Eq)
+pub enum Script { Srt, Vtt, Ass, Mov }
+
+pub fn Script.of_format(f: str) -> Option<Script> { match f { "srt" => .Some(.Srt), "webvtt" => .Some(.Vtt), "ass" => .Some(.Ass), _ => .None } }
+
+/// The codec as ffmpeg names it, and with the program that writes it.
+priv fn Script.codec(s: Script) -> str { match s { .Srt => "subrip", .Vtt => "webvtt", .Ass => "ass", .Mov => "mov_text" } }
+priv fn Script.writer(s: Script) -> str { match s { .Srt => "srt", .Vtt => "webvtt", .Ass => "ssa", .Mov => "mov_text" } }
+
+/// A piece of a title.
+@derive(Eq)
+pub enum Bit {
+    Words { text: str }
+    Line
+    /// `i`, `b` or `u`.
+    On { tag: u8 }
+    Off { tag: u8 }
+    /// Red, green and blue.
+    Paint { colour: u64 }
+    Plain
+}
+
+/// One title with its times in thousandths of a second.
+pub struct Words { pub from: i64, pub to: i64, pub bits: Vec<Bit> }
+
+/// Takes the tags of a title apart. Fails for whatever is not among the few that are the same everywhere.
+fn bits_of(text: str, web: bool) -> Vec<Bit> fails { Hand } {
+    let odd = hand("a title has more in it than italic, bold, underlined and coloured letters")
+    let b: [u8] = text
+    if b.is_empty() || b.len() > 2000 { fail hand("a title is empty or very long") }
+    if b[0] <= ' ' || b[b.len() - 1] <= ' ' { fail odd }
+    let out: Vec<Bit> = []
+    // What is open, the last one last; the letter f stands for a colour.
+    let open: Vec<u8> = []
+    let (at, from) = (0u64, 0u64)
+    while at <= b.len() {
+        let c = if at < b.len() { b[at] } else { 0u8 }
+        if at < b.len() && c != 10 && c != '<' {
+            // ffmpeg has rules of its own for these.
+            if c == '{' || c == '\\' || c == '}' || c < 32 || c == 127 || (web && (c == '&' || c == '>')) { fail odd }
+            at += 1
+            continue
+        }
+        if at > from { out.push(.Words { text: text[from..at].clone() }) }
+        if at == b.len() { break }
+        if c == 10 {
+            // Blanks at the ends of lines, and lines without anything.
+            if at > 0 && b[at - 1] <= ' ' || at + 1 < b.len() && b[at + 1] <= ' ' { fail odd }
+            out.push(.Line)
+            at += 1
+            from = at
+            continue
+        }
+        let end = std.bytes.find_byte(b, at, b.len(), '>')
+        if end == b.len() || end - at > 40 { fail odd }
+        let tag = text[at + 1..end].clone()
+        if tag == "i" || tag == "b" || tag == "u" {
+            out.push(.On { tag: tag.byte(0) })
+            open.push(tag.byte(0))
+        } else if tag == "/i" || tag == "/b" || tag == "/u" {
+            if (open.pop() ?? 0) != tag.byte(1) { fail odd }
+            out.push(.Off { tag: tag.byte(1) })
+        } else if tag == "/font" && !web {
+            if (open.pop() ?? 0) != 'f' { fail odd }
+            out.push(.Plain)
+        } else if tag.len() == 20 && tag.starts_with("font color=\"#") && tag.ends_with("\"") && !web {
+            out.push(.Paint { colour: hex_colour(tag[13..19]) ?? fail odd })
+            // A colour inside of another one: what is behind it is told in several ways.
+            for x in open { if x == 'f' { fail odd } }
+            open.push('f')
+        } else { fail odd }
+        at = end + 1
+        from = at
+    }
+    if !open.is_empty() { fail odd }
+    out
+}
+
+priv fn hex_colour(s: str) -> Option<u64> {
+    let v: u64 = 0
+    let b: [u8] = s
+    for c in b { v = v * 16 + (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }).to_u64() }
+    .Some(v)
+}
+
+priv fn hex_text(v: u64, digits: u64) -> str {
+    let (out, x) = ("", v)
+    while x > 0 || out.len() < digits {
+        out = "${"0123456789abcdef"[x % 16..x % 16 + 1]}$out"
+        x /= 16
+    }
+    out
+}
+
+/// A title in one of the forms.
+fn written(all: Vec<Bit>, to: Script) -> str {
+    let out = ""
+    for x in all {
+        out.push(match x {
+            .Words { text } => text.clone()
+            .Line => match to { .Srt => "\r\n", .Ass => "\\N", _ => "\n" }
+            .On { tag } => { let t = std.text.from_utf8_lossy([tag]); if to == .Ass { "{\\${t}1}" } else { "<$t>" } }
+            .Off { tag } => { let t = std.text.from_utf8_lossy([tag]); if to == .Ass { "{\\${t}0}" } else { "</$t>" } }
+            .Paint { colour } => match to {
+                .Srt => "<font color=\"#${hex_text(colour, 6)}\">"
+                // Blue comes first there, and zeros in front are left out.
+                .Ass => "{\\c&H${hex_text((colour & 255) << 16 | colour & 0xFF00 | colour >> 16, 1).upper()}&}"
+                _ => ""
+            }
+            .Plain => match to { .Srt => "</font>", .Ass => "{\\c}", _ => "" }
+        })
+    }
+    out
+}
+
+/// A time as `00:01:02,345`; WebVTT leaves the hours out when there are none, and ASS has hundredths and one digit for hours.
+fn stamp(ms: i64, to: Script) -> str {
+    let t = ms.to_u64()
+    let (h, m, s) = (t / 3_600_000, two(t / 60_000 % 60), two(t / 1000 % 60))
+    let part = "${t % 1000 + 1000}"[1..].clone()
+    match to {
+        .Ass => "$h:$m:$s.${part[..2]}"
+        .Vtt => if h == 0 { "$m:$s.$part" } else { "${two(h)}:$m:$s.$part" }
+        _ => "${two(h)}:$m:$s,$part"
+    }
+}
+
+/// What stands in front of the titles of ASS. A player shows them in the lower middle.
+priv const ASS_HEAD: str = "[Script Info]\r\n; Script generated by smear\r\nScriptType: v4.00+\r\nPlayResX: 384\r\nPlayResY: 288\r\nScaledBorderAndShadow: yes\r\nYCbCr Matrix: None\r\n\r\n[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\r\nStyle: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1\r\n\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\n"
+
+/// The whole file, and how many bytes of it are text.
+fn script_of(all: Vec<Words>, to: Script) -> (str, u64) {
+    let out = match to { .Vtt => "WEBVTT\n", .Ass => ASS_HEAD.clone(), _ => "" }
+    let text: u64 = 0
+    for i in 0..all.len() {
+        let x = all[i]
+        let words = written(x.bits, to)
+        // In ASS the fields in front of the text count too: the number of the title, the layer, the style and what is empty.
+        text += words.len() + (if to == .Ass { "$i,0,Default,,0,0,0,,".len() } else { 0 })
+        // In ASS there are hundredths: ffmpeg rounds the begin and the length, and the end is their sum.
+        let near = (x.from + 5) / 10 * 10
+        let (from, end) = if to == .Ass { (near, near + (x.to - x.from + 5) / 10 * 10) } else { (x.from, x.to) }
+        let (a, b) = (stamp(from, to), stamp(end, to))
+        out.push(match to {
+            .Vtt => "\n$a --> $b\n$words\n"
+            .Ass => "Dialogue: 0,$a,$b,Default,,0,0,0,,$words\r\n"
+            _ => "${i + 1}\n$a --> $b\n$words\n\n"
+        })
+    }
+    (move out, text)
+}
+
+/// Titles that were read, with what the text about the input says.
+pub struct Titles { pub all: Vec<Words>, pub page: Option<Page>, pub line: u64, pub codec: Script }
+
+/// The largest file with subtitles that is read. A long film has 100 KB.
+priv const MOST_WORDS: u64 = 20_000_000
+
+/// Titles of a script that was read, moved by `late` thousandths of a second.
+priv fn words_of(s: subs.Script, late: i64) -> Vec<Words> fails { Hand } {
+    if !s.notes.is_empty() { fail hand("the titles had to be repaired: ${s.notes[0]}") }
+    let web = s.format == .Vtt
+    if s.format != .Srt && !web { fail hand("subtitles of the kind ${s.format.name()}") }
+    if s.tail.trim() != "" || (web && s.head.trim() != "WEBVTT" && s.head.trim() != "") { fail hand("the subtitles have more in them than titles") }
+    let out: Vec<Words> = []
+    let last = std.i64.MIN
+    for c in s.cues {
+        if c.silent || c.notes != "" || (!web && c.settings != "") { fail hand("the subtitles have more in them than titles") }
+        let (from, to) = (subs.units(c.from, subs.MS).to_i64() + late, subs.units(c.to, subs.MS).to_i64() + late)
+        if c.from < 0 || from < last || to <= from || from < 0 || to > 356_400_000 { fail hand("titles in no order, or without a length") }
+        last = from
+        out.push(Words { from, to, bits: bits_of(c.text, web)? })
+    }
+    if out.is_empty() { fail hand("there are no titles") }
+    out
+}
+
+/// Whether the name says that a file has subtitles. ffmpeg goes by what is in the file and by the name; where both agree there is no doubt.
+pub fn is_script(name: str) -> bool { match ending_of(name) { "srt" | "vtt" => true, _ => false } }
+
+/// Reads a file with subtitles.
+pub fn read_script(path: str) -> Titles needs { std.sys.Fs } fails { Hand } {
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if input.size > MOST_WORDS { fail hand("$path is very large") }
+    let b = piece(fd, 0, input.size)?
+    let d = b.view_of()
+    if d.len() < 10 || d[0] == 0xEF { fail hand("$path is empty or begins with a mark for its letters") }
+    let text = std.text.from_utf8_slice(d) catch { _ => fail hand("$path is not in UTF-8") }
+    let web = ending_of(path) == "vtt"
+    if subs.find_format(text) != (if web { subs.Format.Vtt } else { subs.Format.Srt }) { fail hand("$path is of another kind than its name says") }
+    // Lines of the other kind of system.
+    let plain = if text.contains("\r") { text.replace("\r\n", "\n") } else { text.clone() }
+    if web && !plain.starts_with("WEBVTT\n\n") { fail hand("the subtitles have more in them than titles") }
+    // Text on the line of the times is lost in ffmpeg.
+    for l in plain.split("\n") {
+        if web || !l.contains("-->") { continue }
+        if l.len() != 29 || l[12..17] != " --> " { fail hand("a line with times has a form of its own") }
+    }
+    let s = subs.read(plain) catch { mp4.Bad { why } => fail hand("$path: $why") }
+    let codec: Script = if web { .Vtt } else { .Srt }
+    let l = Line { kind: .Text, codec: codec.codec() }
+    let page = Page { format: if web { "webvtt" } else { "srt" }, name: path.clone(), long: long_text(.None, .None, .None), lines: [move l] }
+    Titles { all: words_of(s, 0)?, page: .Some(move page), line: 0, codec }
+}
+
+/// Reads one track with subtitles out of a film. `wanted` is its place among those with subtitles, or among all streams.
+pub fn read_track(path: str, wanted: Option<u64>, by_number: bool, told: bool) -> Titles needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        let film = subs.film.open(fd)?
+        let found: Option<u64> = .None
+        for i in 0..film.tracks.len() {
+            let here = if wanted is .Some(n) { (if by_number { film.tracks[i].index } else { i }) == n } else { true }
+            if !here { continue }
+            if found is .Some(_) { fail hand("there are several tracks with subtitles to choose from") }
+            found = .Some(i)
+        }
+        let .Some(k) = found else { fail hand("no such track with subtitles") }
+        let t = film.tracks[k].clone()
+        let codec: Script = match t.codec { "subrip" => .Srt, "webvtt" => .Vtt, "mov_text" => .Mov, _ => fail hand("subtitles of the kind ${t.codec}") }
+        if t.closed != "" { fail hand(t.closed) }
+        let lost = subs.Losses.new()
+        let index = t.index
+        let got = subs.film.read_text(fd, film, index, mut lost)?
+        if !lost.lines().is_empty() { fail hand("the subtitles have more in them than titles") }
+        let page: Option<Page> = .None
+        // Titles count from where the film begins; ffmpeg counts from the first packet of all streams.
+        let late: i64 = 0
+        if film.movie is .Some(m) {
+            if start_of(m)? != 0.0 { fail hand("$path does not begin at zero") }
+            if told { page = .Some(page_of_movie(path, m, input.size)?) }
+        } else {
+            let f = mkv.File.read(fd, .Storable)?
+            if f.incomplete || f.damaged > 0 || f.another || f.chapters || !f.attachments.is_empty() { fail hand("the input is damaged or has more in it than streams") }
+            late = subs.units(got.start, subs.MS).to_i64() - start_of_matroska(f)?
+            if told { page = .Some(page_of_matroska(path, f, fd, input.size)?) }
+        }
+        Titles { all: words_of(got.script, late)?, page: move page, line: index, codec }
+    } catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+        _ => ?
+    }
+}
+
+/// When the first packet of all streams with picture and sound begins, in thousandths of a second on the clock of the file.
+priv fn start_of_matroska(f: mkv.File) -> i64 fails { Hand } {
+    let start = std.i64.MAX
+    for t in f.tracks {
+        if (t.kind != 1 && t.kind != 2) || t.packets.is_empty() { continue }
+        if t.delay > 10_000_000_000 || t.packets[0].begin().abs() > 1 << 40 { fail hand("the input tells an impossible time") }
+        start = std.num.min(start, t.packets[0].begin() - ((t.delay + f.tick / 2) / std.num.max(f.tick, 1)).to_i64())
+    }
+    if start == std.i64.MAX || f.tick != 1_000_000 { fail hand("the input counts time in an unusual way") }
+    start + (f.begin ?? 0).to_i64()
+}
+
+/// One file with subtitles out of another one or out of a film.
+pub fn titles_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+    if c.inputs.len() != 1 { fail hand("subtitles are made from one input only") }
+    let .Some(to) = Script.of_format(format) else { fail hand("subtitles of the kind $format") }
+    // Some codecs have two programs that write them: the usual one, and one with the plain name.
+    let writer = to.writer()
+    if c.outputs[0].take_for("c", "s") is .Some(x) {
+        if x != to.writer() && x != to.codec() { fail hand("the codec $x for subtitles") }
+        writer = x.clone()
+    }
+    for k in ["an", "vn", "dn"] { let _ = c.outputs[0].take(k, "") }
+    let maps = c.outputs[0].take_all("map")
+    if maps.len() > 1 { fail hand("several streams go into one file with subtitles") }
+    let (wanted, by_number): (Option<u64>, bool) = (.None, false)
+    if maps.len() == 1 && maps[0] != "0:s" {
+        let m = maps[0].clone()
+        if m.starts_with("0:s:") { wanted = .Some(whole_of(m[4..], "the stream in -map")?) } else if m.starts_with("0:") {
+            wanted = .Some(whole_of(m[2..], "the stream in -map")?)
+            by_number = true
+        } else { fail hand("-map $m for subtitles") }
+    }
+    if c.leftover() is .Some(z) { fail hand("$z is not used for subtitles here") }
+    ask(w, "subtitles")?
+    let name = c.inputs[0].name.clone()
+    let t = if is_script(name) {
+        if wanted is .Some(n) { if n != 0 { fail hand("there is no such stream") } }
+        read_script(name)?
+    } else {
+        let kind = container_of(name)?
+        if kind != .Movie && kind != .Matroska { fail hand("$name is neither a film nor a file with subtitles that is read here") }
+        read_track(name, wanted, by_number, p.m.info)?
+    }
+    what = "${t.codec.codec()} to ${to.codec()}"
+    let (text, inside) = script_of(t.all, to)
+    std.sys.Fs.write(place, std.bytes.of_str(text).view_of().to_vec()) catch { _ => fail hand("the output cannot be written") }
+    let last = t.all[t.all.len() - 1].from
+    let told = Told { format: format.clone(), size: .Some(text.len()), titles: inside, until: .Some(last.to_u64() * 1000), heads: if to == .Ass { ASS_HEAD.len() } else { 0 } }
+    if t.page is .Some(page) {
+        let from = page.lines[t.line].clone()
+        let l = Line { kind: .Text, codec: to.codec(), language: from.language.clone(), main: from.main, tags: stream_tags_for(from.tags, writer) }
+        let map: Vec<str> = ["#0:${t.line} -> #0:0 (${t.codec.reader()} -> ${to.codec()} (${if writer == to.codec() { "native" } else { writer }}))"]
+        let output = Page { format: format.clone(), name: c.outputs[0].name.clone(), tags: tags_for(page.tags, format), lines: [move l] }
+        // Here the output stands in front of the mapping.
+        Speech { inputs: [page.clone()], output: move output, map: move map, copied: true }.say(p.m)
+    }
+    told
+}
+
+/// The decoder as the mapping names it.
+pub fn Script.reader(s: Script) -> str { match s { .Srt => "subrip (srt)", _ => "${s.codec()} (native)" } }
+
+/// Titles on their way into MP4, with the language of the track in the packed form of ISO/IEC 14496-12, 8.4.2.
+pub struct Track { pub all: Vec<Words>, pub language: u64, pub codec: Script }
+
+/// The settings of a track with text as ffmpeg writes them (3GPP TS 26.245, 5.16): white letters of size 16, in the middle, at the lower border.
+priv fn text_entry(rate: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x01\xff\x00\x00\x00\xff\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x10\xff\xff\xff\xff\x00\x00\x00\x12ftab\x00\x01\x00\x01\x05Arial\x00\x00\x00\x14btrt\x00\x00\x00\x00")
+    b.push_u32_be(rate.to_u32())
+    b.push_u32_be(rate.to_u32())
+    mp4.boxed("tx3g", b)
+}
+
+/// One title as a sample: the length of the text, the text, and which letters are bold, italic or underlined (5.17.1.1). Colours are not kept by ffmpeg.
+fn sample_of(all: Vec<Bit>) -> Vec<u8> fails { Hand } {
+    let (text, marks) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (chars, from, style, n) = (0u64, 0u64, 0u8, 0u64)
+    for x in all {
+        let new = style
+        match x {
+            .Words { text: t } => {
+                text.push_str(t)
+                let b: [u8] = t
+                for c in b { if c & 0xC0 != 0x80 { chars += 1 } }
+            }
+            .Line => {
+                text.push_byte(10)
+                chars += 1
+            }
+            .On { tag } => {
+                // ffmpeg forgets the outer one there, and the letters behind the inner one are plain.
+                if style != 0 { fail hand("a title has letters that are of two kinds at once") }
+                new = if tag == 'b' { 1 } else if tag == 'i' { 2 } else { 4 }
+            }
+            .Off { .. } => new = 0
+            _ => ()
+        }
+        if new == style { continue }
+        if style != 0 && chars > from { n += 1; put_mark(mut marks, from, chars, style) }
+        style = new
+        from = chars
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u16_be(text.len().to_u16())
+    out.push_bytes(text)
+    if n > 0 {
+        out.push_u32_be((marks.len() + 10).to_u32())
+        out.push_str("styl")
+        out.push_u16_be(n.to_u16())
+        out.push_bytes(marks)
+    }
+    out.into_vec()
+}
+
+priv fn put_mark(mut b: std.bytes.Bytes, from: u64, to: u64, style: u8) {
+    b.push_u16_be(from.to_u16())
+    b.push_u16_be(to.to_u16())
+    b.push_u16_be(1)
+    b.push_byte(style)
+    b.push_byte(16)
+    b.push_u32_be(0xFFFF_FFFF)
+}
+
+/// Puts titles into a movie as a new track. Gives the packets, which lie one behind the other in memory as input number `input`, and their bytes. Between two titles stands an empty one.
+pub fn add_track(mut m: mp4.Movie, t: Track, first: bool, input: u64) -> (mp4.Take, Vec<u8>) fails { Hand } {
+    let (held, packets): (Vec<u8>, Vec<mp4.Packet>) = ([], [])
+    let now: i64 = 0
+    for i in 0..t.all.len() {
+        let x = t.all[i]
+        if x.from < now { fail hand("titles that are seen at the same time") }
+        for part in 0..2u64 {
+            let end = if part == 0 { x.from } else { x.to }
+            if end == now { continue }
+            let b: Vec<u8> = if part == 0 { [0u8, 0] } else { sample_of(x.bits)? }
+            packets.push(mp4.Packet { dts: now * 1000, pts: now * 1000, duration: ((end - now) * 1000).to_u64(), size: b.len(), pos: held.len(), key: true, entry: 1 })
+            held.push_bytes(b)
+            now = end
+        }
+    }
+    packets.push(mp4.Packet { dts: now * 1000, pts: now * 1000, duration: 0, size: 2, pos: held.len(), key: true, entry: 1 })
+    held.push_bytes([0u8, 0])
+    try {
+        let rate = mp4.scale(held.len() * 8, 1000, std.num.max(now, 1).to_u64())?
+        let extra = mp4.Extra { handler: mp4.tag("sbtl"), entry: text_entry(rate), name: "SubtitleHandler", language: t.language, on: first, rate: 1_000_000 }
+        let track = m.add_text(extra)?
+        // The name stands in the track once, not twice.
+        m.tracks[track].user = mp4.Span {}
+        let n = packets.len()
+        (mp4.Take { track, packets: move packets, origins: [mp4.Origin { input, until: n }], edits: [mp4.Edit { length: now.to_u64(), start: 0, rate: 0x10000 }] }, move held)
+    } catch { mp4.Bad { why } => fail hand(why) }
+}
+
+/// Three small letters in the packed form.
+pub fn packed(language: str) -> u64 fails { Hand } {
+    if language == "" { return 0x55C4 }
+    let b: [u8] = language
+    if b.len() != 3 { fail hand("the language $language") }
+    let v: u64 = 0
+    for c in b {
+        if c < 'a' || c > 'z' { fail hand("the language $language") }
+        v = v << 5 | (c - 0x60).to_u64()
+    }
+    v
+}
+
+/// Takes `-metadata:s:s:0 language=eng`: the languages that the command gives to the subtitles of the output, by their place.
+pub fn languages_of(mut out: Part, n: u64) -> Vec<Option<str>> fails { Hand } {
+    let list: Vec<Option<str>> = [Option<str>.None for _ in 0..n]
+    for g in mut out.given {
+        if g.name != "metadata" { continue }
+        let (key, value) = split_at(g.value, "=")
+        if key != "language" || !g.streams.starts_with("s:s") { fail hand("${g.written} ${g.value}") }
+        let _ = packed(value)?
+        g.used = true
+        if g.streams == "s:s" {
+            for x in mut list { x = .Some(value.clone()) }
+            continue
+        }
+        let k = whole_of(g.streams[4..], "the stream in ${g.written}")?
+        if k >= n { fail hand("${g.written} names a stream that is not there") }
+        list[k] = .Some(value.clone())
+    }
+    list
+}
+
+/// What ffmpeg says when a codec for subtitles stands beside one for all streams.
+pub fn double_codec(out: Part, streams: Vec<u64>) -> str {
+    let (all, own) = (false, "")
+    for g in out.given {
+        if g.name != "c" { continue }
+        if g.streams == "" { all = true } else if g.streams.starts_with("s") { own = "${g.written} ${g.value}" }
+    }
+    if !all || own == "" { return "" }
+    let t = ""
+    for i in streams { t.push("Multiple -c, -codec, -acodec, -vcodec, -scodec or -dcodec options specified for stream $i, only the last option '$own' will be used.\n") }
+    t
+}

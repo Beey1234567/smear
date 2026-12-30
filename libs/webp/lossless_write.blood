@@ -1,0 +1,239 @@
+/// Writing the lossless format (RFC 9649, section 3): header, changes, codes, and the parts of the picture one after another.
+namespace webp
+
+/// Everything one thread needs to write lossless pictures, kept from picture to picture.
+pub struct Exact {
+    priv parts: Vec<Part>
+    priv counts: Vec<[u32; 2048]>
+    priv codes: Vec<[u32; 2048]>
+    priv lens: Vec<u8>
+    priv sorter: frames.Sorter
+    priv map: Vec<u8>
+    out: Vec<u8>
+    priv bits: BitWriter
+}
+
+pub fn Exact.new() -> Exact {
+    Exact {
+        parts: [], counts: Vec.filled(KINDS, [0; 2048]), codes: Vec.filled(KINDS, [0; 2048]), lens: Vec.filled(GROUP, 0),
+        sorter: frames.Sorter.new(), map: [], out: [], bits: BitWriter { at: 0, acc: 0, used: 0 },
+    }
+}
+
+pub fn parts_of(s: Shape) -> u64 { (s.h + PART - 1) / PART }
+
+/// Writes one code with the lengths `lens` (3.7.2.1) and turns `codes` into what the symbols are written with.
+priv fn Exact.put_code(mut e: Exact, counts: [u32], at: u64, size: u64, mut codes: [u32]) {
+    let used: u64 = 0
+    let some: [u64; 2] = [0; 2]
+    for i in 0..size {
+        if counts[at + i] > 0 {
+            if used < 2 { some[used] = i }
+            used += 1
+        }
+    }
+    if used <= 2 && some[0] < 256 && some[1] < 256 {
+        e.put(1, 1)
+        e.put(if used == 2 { 1 } else { 0 }, 1)
+        e.put(if some[0] > 1 { 1 } else { 0 }, 1)
+        e.put(some[0], if some[0] > 1 { 8 } else { 1 })
+        if used == 2 { e.put(some[1], 8) }
+        for i in 0..size { codes[at + i] = 0 }
+        if used == 2 {
+            codes[at + some[0]] = 1
+            codes[at + some[1]] = 0x101
+        }
+        return
+    }
+    let lens: Vec<u8> = Vec.filled(size, 0)
+    frames.code_lengths(counts[at..at + size], MOST, 1, mut e.sorter, mut lens)
+    e.put_lengths(lens)
+    // A single symbol takes no bits.
+    if used == 1 { lens[some[0]] = 0 }
+    frames.codes_of(lens, mut codes[at..at + size])
+}
+
+/// The lengths of a code, packed with runs (3.7.2.1.2).
+priv fn Exact.put_lengths(mut e: Exact, lens: [u8]) {
+    let items: Vec<u64> = []
+    let counts: Vec<u32> = Vec.filled(19, 0)
+    let i: u64 = 0
+    while i < lens.len() {
+        let v = lens[i].to_u64()
+        let n: u64 = 1
+        while i + n < lens.len() && lens[i + n].to_u64() == v { n += 1 }
+        i += n
+        if v > 0 {
+            items.push(v)
+            n -= 1
+        }
+        while n > 0 {
+            let (s, k) = if v == 0 && n >= 11 { (18u64, std.num.min(n, 138)) } else if v == 0 && n >= 3 { (17u64, n) } else if v > 0 && n >= 3 { (16u64, std.num.min(n, 6)) } else { (v, 1u64) }
+            items.push(s | (if s == 18 { k - 11 } else if s >= 16 { k - 3 } else { 0 }) << 8)
+            n -= k
+        }
+    }
+    for x in items { counts[x & 255] += 1 }
+    let few: Vec<u8> = Vec.filled(19, 0)
+    let codes: Vec<u32> = Vec.filled(19, 0)
+    frames.code_lengths(counts, 7, 2, mut e.sorter, mut few)
+    frames.codes_of(few, mut codes)
+    let n: u64 = 19
+    while n > 4 && few[LENGTH_ORDER[n - 1].to_u64()] == 0 { n -= 1 }
+    e.put(0, 1)
+    e.put(n - 4, 4)
+    for k in 0..n { e.put(few[LENGTH_ORDER[k].to_u64()].to_u64(), 3) }
+    // All symbols are listed.
+    e.put(0, 1)
+    for x in items {
+        let s = x & 255
+        e.put((codes[s] >> 8).to_u64(), (codes[s] & 255).to_u64())
+        if s >= 16 { e.put(x >> 8, if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
+    }
+}
+
+priv fn Exact.put(mut e: Exact, v: u64, n: u64) { e.bits.put(mut e.out, v, n) }
+
+/// Writes a small image of numbers below 256, which are the green of its pixels.
+priv fn Exact.put_map(mut e: Exact) {
+    let counts: Vec<u32> = Vec.filled(GROUP, 0)
+    let codes: Vec<u32> = Vec.filled(GROUP, 0)
+    let map = std.mem.take(mut e.map)
+    // First what will be written, then that: runs of equal numbers from four on.
+    for turn in 0..2 {
+        let i: u64 = 0
+        while i < map.len() {
+            let n: u64 = 0
+            while i > 0 && i + n < map.len() && n < 4096 && map[i + n] == map[i - 1] { n += 1 }
+            if n >= 4 {
+                let (code, bits, extra) = prefix_of(n)
+                if turn == 0 {
+                    counts[256 + code] += 1
+                    counts[FAR_AT + LEFT] += 1
+                } else {
+                    e.put((codes[256 + code] >> 8).to_u64(), (codes[256 + code] & 255).to_u64())
+                    e.put(extra, bits)
+                    e.put((codes[FAR_AT + LEFT] >> 8).to_u64(), (codes[FAR_AT + LEFT] & 255).to_u64())
+                }
+                i += n
+            } else {
+                let v = map[i].to_u64()
+                if turn == 0 { counts[v] += 1 } else { e.put((codes[v] >> 8).to_u64(), (codes[v] & 255).to_u64()) }
+                i += 1
+            }
+        }
+        if turn == 0 {
+            // No cache of colours.
+            e.put(0, 1)
+            e.put_group(counts, 280, mut codes)
+        }
+    }
+    e.map = move map
+}
+
+/// Writes the five codes of a group.
+priv fn Exact.put_group(mut e: Exact, counts: [u32], greens: u64, mut codes: [u32]) {
+    e.put_code(counts, 0, greens, mut codes)
+    e.put_code(counts, RED_AT, 256, mut codes)
+    e.put_code(counts, BLUE_AT, 256, mut codes)
+    e.put_code(counts, ALPHA_AT, 256, mut codes)
+    e.put_code(counts, FAR_AT, 40, mut codes)
+    for i in 256..272u64 {
+        codes[RED_AT + i] = 0
+        codes[BLUE_AT + i] = 0
+        codes[ALPHA_AT + i] = 0
+    }
+}
+
+/// Writes a picture, the data of a VP8L chunk, to `out`. Returns its length. With `bare` the header is left out, as in an ALPH chunk.
+/// The bytes do not depend on `threads`.
+pub fn Exact.write(mut e: Exact, px: [u8], s: Shape, bare: bool, threads: u64) -> u64 needs { std.tasks.Tasks } {
+    let n = parts_of(s)
+    while e.parts.len() < n { e.parts.push(Part.new()) }
+    let many = threads > 1 && n > 1
+    let share = (n + threads - 1) / threads
+    if many {
+        std.tasks.par_for_chunks_mut(mut e.parts.slice_mut(0, n), share) { i, mut p => for k in 0..p.len() { p[k].look(px, s, i * share + k) } }
+    } else { for i in 0..n { e.parts[i].look(px, s, i) } }
+    let across = (s.w + TILE - 1) / TILE
+    let room = n * part_room(s) + KINDS * 8192 + across * ((s.h + TILE - 1) / TILE) * 4 + 1024
+    if e.out.len() < room { e.out = Vec.zeroed_u8(room) }
+    e.bits = BitWriter { at: 0, acc: 0, used: 0 }
+    for k in 0..KINDS {
+        e.counts[k] = [0; 2048]
+        for i in 0..n { add_counts(mut e.counts[k], e.parts[i].counts[k]) }
+    }
+    // Groups without a pixel are left out.
+    let names: [u8; 12] = [0; 12]
+    let groups: u8 = 0
+    for k in 0..KINDS {
+        let any: u32 = 0
+        for i in 0..GREENS { any |= e.counts[k][i] }
+        if any > 0 {
+            names[k] = groups
+            groups += 1
+        }
+    }
+    if !bare {
+        e.put(0x2f, 8)
+        e.put(s.w - 1, 14)
+        e.put(s.h - 1, 14)
+        e.put(if s.colours == .Rgba { 1 } else { 0 }, 1)
+        e.put(0, 3)
+    }
+    // Green is taken from red and blue, then the predictions follow.
+    if s.colours != .One { e.put(1 | (2 << 1), 3) }
+    e.put(1 | (0 << 1), 3)
+    e.put(4 - 2, 3)
+    e.map.clear()
+    for i in 0..n { for t in e.parts[i].tiles(s) { e.map.push(e.parts[i].modes[t]) } }
+    e.put_map()
+    e.put(0, 1)
+    e.put(1 | (CACHE_BITS << 1), 5)
+    if groups > 1 {
+        e.put(1, 1)
+        e.put(4 - 2, 3)
+        e.map.clear()
+        for i in 0..n { for t in e.parts[i].tiles(s) { e.map.push(names[e.parts[i].kinds[t].to_u64()]) } }
+        e.put_map()
+    } else { e.put(0, 1) }
+    let codes = std.mem.take(mut e.codes)
+    let counts = std.mem.take(mut e.counts)
+    for k in 0..KINDS {
+        let any: u32 = 0
+        for i in 0..GREENS { any |= counts[k][i] }
+        if any > 0 { e.put_group(counts[k], GREENS, mut codes[k]) }
+    }
+    let b = e.bits
+    if many {
+        std.tasks.par_for_chunks_mut(mut e.parts.slice_mut(0, n), share) { _, mut p => for k in 0..p.len() { p[k].write_apart(s, codes) } }
+        for i in 0..n { join(e.parts[i].out, e.parts[i].bits, mut b, mut e.out) }
+    } else { for i in 0..n { e.parts[i].write(s, codes, mut b, mut e.out) } }
+    b.align(mut e.out)
+    e.codes = move codes
+    e.counts = move counts
+    b.at
+}
+
+/// Puts bits behind others.
+@overflow(wrap)
+priv fn join(from: [u8], bits: BitWriter, mut to: BitWriter, mut out: [u8]) {
+    let b = to
+    let i: u64 = 0
+    while i + 6 <= bits.at {
+        b.put(mut out, std.bytes.load_u64_le(from, i) & 0xffff_ffff_ffff, 48)
+        i += 6
+    }
+    while i < bits.at {
+        b.put(mut out, from[i].to_u64(), 8)
+        i += 1
+    }
+    b.put(mut out, bits.acc & 255, bits.used)
+    to = b
+}
+
+/// The numbers of the part's tiles.
+priv fn Part.tiles(p: Part, s: Shape) -> std.Range { 0..(p.y1 - p.y0 + TILE - 1) / TILE * ((s.w + TILE - 1) / TILE) }
+
+@overflow(wrap)
+priv fn add_counts(mut a: [u32; 2048], b: [u32; 2048]) { for i in 0..2048 { a[i] += b[i] } }

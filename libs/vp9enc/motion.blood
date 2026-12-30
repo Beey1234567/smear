@@ -1,0 +1,244 @@
+/// Vectors: which ones the neighbours suggest (the rules of libs/vp9/motion.blood), what they cost, prediction with them, and the search for new ones.
+namespace vp9enc
+
+// A vector is y * 65536 + x in eighths of a sample, as in the decoder.
+
+@inline(always)
+@overflow(wrap)
+priv fn across(v: u32) -> i32 { (v << 16).to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn down(v: u32) -> i32 { v.to_i32() >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn vector(x: i32, y: i32) -> u32 { (x.to_u32() & 0xFFFF) | (y.to_u32() << 16) }
+
+/// Up to two different vectors.
+@derive(Copy)
+priv struct Hint { n: u64 = 0, v: [u32; 2] = [0; 2] }
+
+@inline(always)
+@overflow(wrap)
+priv fn add_hint(mut g: Hint, v: u32) {
+    if g.n == 0 {
+        g.v[0] = v
+        g.n = 1
+    } else if g.n == 1 && v != g.v[0] {
+        g.v[1] = v
+        g.n = 2
+    }
+}
+
+@inline(always)
+priv fn keep_in(x: i32, lo: i32, hi: i32) -> i32 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+/// The two vectors that the neighbours suggest for reference `r`, as they are used. The picture before never takes part, because it is never a shown one.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.hints(w: Worker, r: u64, row: u64, col: u64, size: u64) -> [u32; 2] {
+    let g = Hint {}
+    w.look_around(mut g, r, row, col, size)
+    let (y, x) = (row.to_i32() * 64, col.to_i32() * 64)
+    let right = (w.size.cols.to_i32() - vp9.WIDE_8[size & 15].to_i32()) * 64 - x
+    let low = (w.size.rows.to_i32() - vp9.HIGH_8[size & 15].to_i32()) * 64 - y
+    let out: [u32; 2] = [0; 2]
+    for i in 0..2 {
+        // Kept near the picture twice: once as found, once when it is used, with the last bit away unless it counts.
+        let (vx, vy) = (keep_in(across(g.v[i]), 0 - x - 128, right + 128), keep_in(down(g.v[i]), 0 - y - 128, low + 128))
+        let short = vx > -64 && vx < 64 && vy > -64 && vy < 64
+        if !w.head.fine || !short {
+            if vx & 1 != 0 { vx += if vx > 0 { -1 } else { 1 } }
+            if vy & 1 != 0 { vy += if vy > 0 { -1 } else { 1 } }
+        }
+        out[i] = vector(vx, vy)
+    }
+    out
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.look_around(w: Worker, mut g: Hint, r: u64, row: u64, col: u64, size: u64) {
+    let line = w.size.cols + 8
+    let at: [u64; 8] = [0; 8]
+    let n: u64 = 0
+    let want = r.to_u8()
+    for i in 0..8 {
+        let k = (size * 16 + 2 * i) & 255
+        let ny = row.to_i64() + vp9.NEAR_PLACES[k].to_i64()
+        let nx = col.to_i64() + vp9.NEAR_PLACES[k + 1].to_i64()
+        if ny < 0 || ny >= w.size.rows.to_i64() || nx < w.first.to_i64() || nx >= w.last.to_i64() { continue }
+        let p = ny.to_u64() * line + nx.to_u64()
+        at[n & 7] = p
+        n += 1
+        let refs = w.own.refs[p]
+        if refs & 3 == want { add_hint(mut g, w.own.motion[0][p]) } else if (refs >> 2) & 3 == want { add_hint(mut g, w.own.motion[1][p]) }
+        if g.n == 2 { return }
+    }
+    for i in 0..n {
+        let p = at[i & 7]
+        let refs = w.own.refs[p]
+        let (r0, r1) = ((refs & 3).to_u64(), ((refs >> 2) & 3).to_u64())
+        let (v0, v1) = (w.own.motion[0][p], w.own.motion[1][p])
+        if r0 != 0 && r0 != r { add_hint(mut g, w.turned_around(v0, r0, r)) }
+        if r1 != 0 && r1 != r && v0 != v1 { add_hint(mut g, w.turned_around(v1, r1, r)) }
+        if g.n == 2 { return }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.turned_around(w: Worker, v: u32, from: u64, to: u64) -> u32 {
+    if w.head.bias[(from - 1) & 3] == w.head.bias[(to - 1) & 3] { v } else { vector(0 - across(v), 0 - down(v)) }
+}
+
+/// The context for the mode of a block.
+@inline
+@overflow(wrap)
+pub fn Worker.mode_context(w: Worker, row: u64, col: u64, size: u64) -> u64 {
+    let sum: u32 = 0
+    for i in 0..2 {
+        let k = (size * 16 + 2 * i) & 255
+        let (dy, dx) = (vp9.NEAR_PLACES[k].to_i64(), vp9.NEAR_PLACES[k + 1].to_i64())
+        if dy < 0 {
+            let x = col - w.first + dx.to_u64()
+            if row > 0 && x < w.last - w.first { sum += (w.around.above[x] >> vp9.TELLS_COUNTER) & 15 }
+        } else if col > w.first && row + dy.to_u64() < w.size.rows {
+            sum += (w.around.left[(row + dy.to_u64()) & 7] >> vp9.TELLS_COUNTER) & 15
+        }
+    }
+    vp9.MODE_CONTEXT[std.num.min(sum.to_u64(), 18)].to_u64()
+}
+
+/// Whether the last bit of a vector counts when it is coded against `best`.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.is_fine(w: Worker, best: u32) -> bool {
+    let (x, y) = (across(best), down(best))
+    w.head.fine && x > -64 && x < 64 && y > -64 && y < 64
+}
+
+/// About what a new vector costs in 1/256 bits.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.vector_price(w: Worker, v: u32, best: u32) -> u32 {
+    let (dx, dy) = (across(v) - across(best), down(v) - down(best))
+    let joint = (if dx != 0 { 1u64 } else { 0 }) + (if dy != 0 { 2 } else { 0 })
+    let sum = w.prices.way_of(MV_JOINT, joint > 0)
+    if joint > 0 { sum += w.prices.way_of(MV_JOINT + 1, joint > 1) }
+    if joint > 1 { sum += w.prices.way_of(MV_JOINT + 2, joint > 2) }
+    if dy != 0 { sum += w.class_price[class_of(dy)] }
+    if dx != 0 { sum += w.class_price[16 + class_of(dx)] }
+    sum
+}
+
+/// The class of the difference `d`, which is not 0.
+@inline(always)
+@overflow(wrap)
+priv fn class_of(d: i32) -> u64 {
+    let n = ((if d < 0 { 0 - d } else { d }) - 1).to_u32() >> 3
+    if n < 2 { 0 } else { std.num.min(31 - std.u32.leading_zeros(n), 10).to_u64() }
+}
+
+// --- Prediction ---
+
+/// Predicts `bw` x `bn` samples of plane `c` at `x`, `y` of that plane from the picture `from`, into `out` at `to` with rows of [[LINE]]. With `mix` it is the mean with
+/// what is there. The vector is kept near the picture as the decoder does it; `col`, `row` and `size` are those of the block.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.predict(mut half: Vec<u8>, s: Size, from: Picture, size: u64, row: u64, col: u64, c: u64, x: u64, y: u64, bw: u64, bn: u64, v: u32, taps: u64, mut out: [u8], to: u64, line: u64, mix: bool) {
+    let sub: i64 = if c == 0 { 0 } else { 1 }
+    let (w8, n8) = (vp9.WIDE_8[size & 15].to_i64(), vp9.HIGH_8[size & 15].to_i64())
+    let (room_x, room_y) = ((4 + ((w8 * 8) >> sub)) << 4, (4 + ((n8 * 8) >> sub)) << 4)
+    let (cl, rw, cols, rows) = (col.to_i64(), row.to_i64(), s.cols.to_i64(), s.rows.to_i64())
+    let mx = keep_64((2 * across(v).to_i64()) >> sub, ((0 - cl * 128) >> sub) - room_x, (((cols - w8 - cl) * 128) >> sub) + room_x - 16)
+    let my = keep_64((2 * down(v).to_i64()) >> sub, ((0 - rw * 128) >> sub) - room_y, (((rows - n8 - rw) * 128) >> sub) + room_y - 16)
+    let stride = from.line(c)
+    let at = from.place[c].to_i64() + (y.to_i64() + (my >> 4)) * stride.to_i64() + x.to_i64() + (mx >> 4)
+    interpolate(from.samples, at.to_u64(), stride, taps, (mx & 15).to_u64(), (my & 15).to_u64(), mut half, mut out, to, line, bw, bn, mix)
+}
+
+@inline(always)
+priv fn keep_64(x: i64, lo: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+
+// --- The search ---
+
+/// The longest way that is looked for, in eighths of a sample.
+priv const FARTHEST: i32 = 8000
+
+/// A vector and its cost: sixteen times the sum of absolute differences, and its price.
+@derive(Copy)
+pub struct Found { v: u32, cost: u32 }
+
+/// A block to look for: its place and size, where it is in the buffer for the superblock, what vectors are coded against, and its distance from the first sample of luma.
+@derive(Copy)
+pub struct Sought { size: u64, row: u64, col: u64, w: u64, n: u64, at: u64, best: u32, home: i64 }
+
+@inline(always)
+@overflow(wrap)
+pub fn Worker.price_16(w: Worker, v: u32, best: u32) -> u32 { ((w.vector_price(v, best).to_u64() * w.lambda_sad) >> 8).to_u32() }
+
+/// The cost of a vector, to a quarter of a sample; if it is above `most` it may be too low, but not below `most`.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.rough(w: Worker, from: Picture, b: Sought, x: i32, y: i32, most: u32) -> u32 {
+    let price = w.price_16(vector(x, y), b.best)
+    if price >= most { return price }
+    sad_spot(w.now, b.at, from, spot(from, b.home, x, y), b.w, b.n, (most - price) >> 4) * 16 + price
+}
+
+/// Looks for a block in `from`: downhill from `start` with steps from `step` down to a quarter of a sample. Steps and vectors count in eighths.
+@inline(never)
+@overflow(wrap)
+pub fn Worker.seek(w: Worker, from: Picture, b: Sought, start: Found, step: i32) -> Found {
+    let (x, y) = (b.col.to_i32() * 64, b.row.to_i32() * 64)
+    // Not further out than prediction can reach, and not so far that a difference of two vectors could not be coded.
+    let (left, right) = (std.num.max(0 - x - b.w.to_i32() * 8, -FARTHEST), std.num.min(w.size.cols.to_i32() * 64 - x, FARTHEST))
+    let (up, low) = (std.num.max(0 - y - b.n.to_i32() * 8, -FARTHEST), std.num.min(w.size.rows.to_i32() * 64 - y, FARTHEST))
+    // A quarter of a sample is the smallest step.
+    let best = Found { v: vector(keep_in(across(start.v) & -2, left, right), keep_in(down(start.v) & -2, up, low)), cost: start.cost }
+    if best.v != start.v { best.cost = w.rough(from, b, across(best.v), down(best.v), 0xFFFF_FFFF) }
+    let step = step
+    while step >= 8 {
+        let rounds: u64 = 0
+        let came: u64 = 4
+        while rounds < 16 {
+            let (ox, oy) = (across(best.v), down(best.v))
+            let to: u64 = 4
+            for k in 0..4 {
+                // Not back to where it came from.
+                if k ^ 1 == came { continue }
+                let sx = keep_in(ox + [step, 0 - step, 0, 0][k], left, right)
+                let sy = keep_in(oy + [0i32, 0, step, 0 - step][k], up, low)
+                let cost = w.rough(from, b, sx, sy, best.cost)
+                if cost < best.cost {
+                    best = Found { v: vector(sx, sy), cost }
+                    to = k
+                }
+            }
+            if to == 4 { break }
+            came = to
+            rounds += 1
+        }
+        step >>= 1
+    }
+    // Between the samples: along one direction, then along the other from there; if one side is better the other one is not tried.
+    step = 4
+    while step >= 2 {
+        for d in 0..2 {
+            for side in 0..2 {
+                let by = if side == 0 { step } else { 0 - step }
+                let sx = keep_in(across(best.v) + (if d == 0 { by } else { 0 }), left, right)
+                let sy = keep_in(down(best.v) + (if d == 0 { 0 } else { by }), up, low)
+                let cost = w.rough(from, b, sx, sy, best.cost)
+                if cost < best.cost {
+                    best = Found { v: vector(sx, sy), cost }
+                    break
+                }
+            }
+        }
+        step >>= 1
+    }
+    best
+}

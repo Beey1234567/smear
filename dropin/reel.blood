@@ -1,0 +1,144 @@
+/// The pictures of a Matroska or WebM film as if they lay in MP4: the same tables, made in memory, that point into the file. So everything behind it knows one kind of film only.
+///
+/// Times stay those of the file, in whole ticks (mostly thousandths of a second), because ffmpeg counts with them too. They begin where the file begins.
+namespace dropin
+
+/// An open film, whatever it lies in.
+pub struct Opened {
+    pub movie: mp4.Movie
+    pub input: mp4.Input
+    pub track: u64
+    /// What the text says about the input, when the movie was made here and cannot tell it.
+    pub page: Option<Page> = .None
+    /// The number of the pictures among all streams of the input.
+    pub number: u64
+    /// How many other streams there are.
+    pub others: u64
+    /// Nanoseconds of a picture as Matroska tells them; 0 otherwise.
+    pub step: u64 = 0
+}
+
+/// The usual rates of films are so many pictures in 1001 or 1000 thousandths; Matroska has them in whole nanoseconds.
+pub fn step_of(ns: u64) -> (u64, u64) {
+    for n in [24u64, 30, 48, 60, 120] { if (1_001_000_000 + n / 2) / n == ns || 1_001_000_000 / n == ns { return (1001, n * 1000) } }
+    let g = mp4.gcd(ns, 1_000_000_000)
+    (ns / g, 1_000_000_000 / g)
+}
+
+pub fn open_matroska(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Fs } fails { Hand } {
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        if r is .Some(x) {
+            let h = mkv.File.read_headers(fd)?
+            for t in h.tracks {
+                if t.kind != 1 { continue }
+                let settings = h.head.view_of()[t.settings.at..t.settings.at + t.settings.len]
+                match t.codec {
+                    .H264 => x.ask(.H264, .Some(looks_of_settings(settings, false)?))?
+                    .Hevc => x.ask(.Hevc, .Some(looks_of_settings(settings, true)?))?
+                    .Vp9 => x.ask(.Vp9, .None)?
+                    .Av1 => x.ask(.Av1, .None)?
+                    _ => ()
+                }
+                break
+            }
+        }
+        let f = mkv.File.read(fd, .Storable)?
+        if f.incomplete || f.damaged > 0 || f.another { fail hand("the input is damaged or cut off") }
+        if f.chapters || !f.attachments.is_empty() { fail hand("the input has chapters or attached files") }
+        let found: Option<u64> = .None
+        for i in 0..f.tracks.len() {
+            if f.tracks[i].kind != 1 { continue }
+            if found is .Some(_) { fail hand("$path has several tracks of pictures") }
+            found = .Some(i)
+        }
+        let .Some(k) = found else { fail hand("$path has no pictures") }
+        let page: Option<Page> = if told { .Some(page_of_matroska(path, f, fd, input.size)?) } else { .None }
+        let tick = f.tick
+        if tick == 0 || 1_000_000_000 % tick != 0 { fail hand("the input counts time in an unusual way") }
+        // The first packet of all streams is the start; sound has a part in front that is not heard, and it counts.
+        let start = std.i64.MAX
+        for t in f.tracks {
+            if t.kind == 17 { continue }
+            if t.packets.is_empty() { fail hand("a track of the input is empty") }
+            if t.delay > 10_000_000_000 { fail hand("the input tells an impossible time") }
+            start = std.num.min(start, t.packets[0].begin() - ((t.delay + tick / 2) / tick).to_i64())
+        }
+        let others = f.tracks.len() - 1
+        let t = f.tracks[k]
+        if t.front.len > 0 || t.closed != "" || t.stretch != 1.0 { fail hand("the pictures of $path are packed in a rare way") }
+        if t.crop != [0u64; 4] || t.roll != 0.0 || t.mirrored != [false; 2] || t.round || t.stereo || t.alpha { fail hand("the pictures of $path are cut, turned or of a rare kind") }
+        let (codec, format) = match t.codec { .H264 => ("h264", "avc1"), .Hevc => ("hevc", "hvc1"), .Vp9 => ("vp9", "vp09"), .Av1 => ("av1", "av01"), _ => fail hand("the pictures of $path are ${t.codec_id}") }
+        let step = t.step
+        if step == 0 { fail hand("$path does not say how long a picture is shown") }
+        let times: Vec<i64> = [p.begin() - start for p in t.packets]
+        let some: Vec<mkv.Track> = [std.mem.replace(mut f.tracks[k], mkv.Track {})]
+        f.tracks = move some
+        let new = mkv.convert(mut f)?
+        let packets = std.mem.take(mut new.takes[0].packets)
+        if packets.len() != times.len() || packets.is_empty() { fail hand("the pictures of $path are packed in a rare way") }
+        let m = std.mem.replace(mut new.movie, mp4.Movie { size: 0, brand: 0, head: std.bytes.Bytes.new() })
+        m.size = input.size
+        m.timescale = 1_000_000_000 / tick
+        m.tracks[0].codec = codec
+        m.tracks[0].format = mp4.tag(format)
+        lay_tables(mut m, times, packets, (step + tick / 2) / tick)?
+        Opened { movie: move m, input: move input, track: 0, page: move page, number: k, others, step }
+    } catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+        _ => ?
+    }
+}
+
+/// Puts the tables of ISO/IEC 14496-12, 8.6 and 8.7, behind the headers of a movie with one track: a chunk for each packet. The times to decode at are those to show at, sorted.
+priv fn lay_tables(mut m: mp4.Movie, times: Vec<i64>, packets: Vec<mp4.Packet>, last: u64) fails { Hand } {
+    let n = packets.len()
+    let order = times.clone()
+    order.sort()
+    if order[0] < 0 || order[n - 1] >= 1 << 31 { fail hand("the input tells an impossible time") }
+    let b = std.bytes.Bytes.new()
+    let base = m.head.len()
+    let sizes = mp4.Table { at: base, count: n }
+    for p in packets { b.push_u32_be(std.num.min(p.size, std.u32.MAX_U64).to_u32()) }
+    let steps = mp4.Table { at: base + b.len(), count: n }
+    for i in 0..n {
+        b.push_u32_be(1)
+        // The times fit in 31 bits, as was just seen.
+        b.push_u32_be(if i + 1 < n { (order[i + 1] - order[i]).to_u32() } else { last.to_u32() })
+    }
+    let shifts = mp4.Table { at: base + b.len(), count: n }
+    // Decoding begins at zero, so a pause in front goes into the shifts.
+    for i in 0..n {
+        b.push_u32_be(1)
+        b.push_u32_be(((times[i] - order[i] + order[0]) & 0xFFFF_FFFF).to_u32())
+    }
+    let syncs = mp4.Table { at: base + b.len(), count: 0 }
+    for i in 0..n {
+        if !packets[i].key { continue }
+        b.push_u32_be((i + 1).to_u32())
+        syncs.count += 1
+    }
+    let groups = mp4.Table { at: base + b.len(), count: 1 }
+    for x in [1u32, 1, 1] { b.push_u32_be(x) }
+    let chunks = mp4.Table { at: base + b.len(), count: n }
+    for p in packets { b.push_u64_be(p.pos) }
+    m.head.push_bytes(b)
+    let t = m.tracks[0].clone()
+    t.timescale = m.timescale
+    t.duration = (order[n - 1] - order[0]).to_u64() + last
+    t.samples = n
+    t.present = n
+    t.sizes = sizes
+    t.times = steps
+    t.shifts = shifts
+    t.syncs = syncs
+    t.has_syncs = true
+    t.groups = groups
+    t.chunks = chunks
+    t.wide = true
+    t.edits = []
+    m.tracks[0] = move t
+    m.duration = m.tracks[0].duration
+}

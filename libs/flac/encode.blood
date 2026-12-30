@@ -1,0 +1,398 @@
+/// One frame of sound into the bits of a FLAC frame.
+namespace flac
+
+/// What a level does.
+@derive(Copy)
+pub struct Effort {
+    /// Samples of each channel in a frame.
+    block: u64,
+    /// The highest order of the linear predictor; 0 for the fixed ones alone.
+    order: u64,
+    /// How many windows are tried.
+    windows: u64,
+    /// At most 2 to this power partitions.
+    parts: u64,
+    /// How many orders are tried with the exact length, for each window.
+    orders: u64,
+    /// Two channels: 0 as they are, 1 also as sum and difference by estimate, 2 by the exact length of all four.
+    pairs: u64,
+}
+
+pub fn effort(level: u64) -> Effort {
+    match level {
+        0 => Effort { block: 4096, order: 0, windows: 0, parts: 3, orders: 1, pairs: 0 }
+        1 => Effort { block: 4096, order: 0, windows: 0, parts: 4, orders: 1, pairs: 1 }
+        2 => Effort { block: 4096, order: 6, windows: 1, parts: 4, orders: 1, pairs: 0 }
+        3 => Effort { block: 4096, order: 6, windows: 1, parts: 4, orders: 1, pairs: 1 }
+        4 => Effort { block: 4096, order: 8, windows: 1, parts: 5, orders: 1, pairs: 1 }
+        5 => Effort { block: 4096, order: 8, windows: 1, parts: 6, orders: 1, pairs: 1 }
+        6 => Effort { block: 4096, order: 12, windows: 1, parts: 6, orders: 1, pairs: 1 }
+        7 => Effort { block: 4096, order: 12, windows: 3, parts: 6, orders: 1, pairs: 1 }
+        _ => Effort { block: 4096, order: 12, windows: 5, parts: 6, orders: 3, pairs: 2 }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Way { Constant, Verbatim, Fixed, Linear }
+
+/// How one channel will be written. `bits` is its exact length with the header.
+priv struct Choice { way: Way, waste: u64, order: u64, p: Predictor, parts: Parts, left: Vec<i32>, bits: u64 }
+
+priv fn no_predictor() -> Predictor { Predictor { order: 0, shift: 0, bits: 0, c: [0; 32] } }
+
+priv fn new_choice(block: u64) -> Choice {
+    Choice { way: .Verbatim, waste: 0, order: 0, p: no_predictor(), parts: Parts.new(), left: Vec.filled(block, 0), bits: 0 }
+}
+
+/// Room for the work on one frame. A thread keeps one.
+pub struct Desk {
+    e: Effort,
+    crc: Crc,
+    /// The channels of the frame, and behind them the half sum and the difference of two channels.
+    plane: Vec<Vec<i32>>,
+    /// How many low bits were taken off each of them because they are zero in all samples, and whether all samples are the same.
+    waste: Vec<u64>,
+    flat: Vec<bool>,
+    fit: Vec<Fits>,
+    won: Vec<Choice>,
+    trial: Choice,
+    /// One list for each window, for frames of `wide` samples.
+    windows: Vec<Vec<f64>>,
+    wide: u64,
+    weighed: Vec<f64>,
+    /// The frames that are done.
+    out: Put,
+}
+
+pub fn Desk.new(e: Effort, channels: u64) -> Desk {
+    let count = if channels == 2 && e.pairs > 0 { 4 } else { channels }
+    let plane: Vec<Vec<i32>> = []
+    let waste: Vec<u64> = []
+    let flat: Vec<bool> = []
+    let fit: Vec<Fits> = []
+    let won: Vec<Choice> = []
+    for _ in 0..count {
+        plane.push(Vec.filled(e.block, 0))
+        waste.push(0)
+        flat.push(false)
+        fit.push(Fits.new())
+        won.push(new_choice(e.block))
+    }
+    Desk { e, crc: Crc.new(), plane, waste, flat, fit, won, trial: new_choice(e.block), windows: [], wide: 0, weighed: Vec.filled(e.block + 32, 0.0), out: Put.new() }
+}
+
+/// The windows, all for the whole frame. The later ones look at one part of it more than at the rest.
+priv fn Desk.shape(mut d: Desk, n: u64) {
+    if d.wide == n { return }
+    d.wide = n
+    d.windows.clear()
+    for k in 0..d.e.windows {
+        let w: Vec<f64> = []
+        tukey(n, if k == 0 { 0.5 } else { 0.2 }, mut w)
+        if k > 0 {
+            // Sound that changes within the frame: listen to one stretch only.
+            let (from, to): (f64, f64) = match k {
+                1 => (0.0, 0.5)
+                2 => (0.5, 1.0)
+                3 => (0.0, 0.34)
+                _ => (0.66, 1.0)
+            }
+            let a = (from * n.to_f64()).to_u64()
+            let b = (to * n.to_f64()).to_u64()
+            let part: Vec<f64> = []
+            tukey(b - a, 0.4, mut part)
+            for i in 0..n { w[i] = if i >= a && i < b { part[i - a] } else { 0.0 } }
+        }
+        d.windows.push(move w)
+    }
+}
+
+/// How many low bits are zero in all samples; 0 when all samples are zero.
+@overflow(wrap)
+priv fn waste_of(x: [i32]) -> u64 {
+    let all: i32 = 0
+    for v in x { all = all | v }
+    if all == 0 { 0 } else { std.u32.trailing_zeros(all.to_u32()).to_u64() }
+}
+
+/// Whether all samples are the same.
+@overflow(wrap)
+priv fn is_flat(x: [i32]) -> bool {
+    let all: i32 = 0
+    let first = x[0]
+    for v in x { all = all | (v ^ first) }
+    all == 0
+}
+
+/// `waste` is below 32.
+@overflow(wrap)
+priv fn shift_down(mut x: [i32], waste: u64) {
+    let s = waste.to_i32()
+    for i in 0..x.len() { x[i] = x[i] >> s }
+}
+
+/// Bits for the header of a subframe.
+priv fn head_bits(waste: u64) -> u64 { 8 + waste }
+
+/// Takes the low bits off that are zero in all samples of a channel.
+priv fn Desk.trim(mut d: Desk, c: u64, n: u64) {
+    d.flat[c] = is_flat(d.plane[c].view_of()[0..n])
+    d.waste[c] = if d.flat[c] { 0 } else { waste_of(d.plane[c].view_of()[0..n]) }
+    if d.waste[c] > 0 { shift_down(mut d.plane[c].items.slice_mut(0, n), d.waste[c]) }
+}
+
+/// Correlates the channel under window `k` and solves for its predictors.
+priv fn Desk.look(mut d: Desk, c: u64, n: u64, k: u64) {
+    let order = if n > 4 * d.e.order { d.e.order } else { 0 }
+    d.fit[c].top = 0
+    if order == 0 || d.flat[c] { return }
+    weigh(d.plane[c].view_of()[0..n], d.windows[k].view_of(), mut d.weighed.items.slice_mut(0, n))
+    for i in n..n + 32 { d.weighed[i] = 0.0 }
+    let r: [f64; 33] = [0.0; 33]
+    correlate(d.weighed.view_of(), n, order, mut r)
+    d.fit[c].solve(r, order)
+}
+
+/// The number of bits for each coefficient. Sums in 32 bits are quicker, so sound with 16 bits gets as many as they allow.
+priv fn places(depth: u64, order: u64) -> u64 { if depth <= 16 { 14 } else if depth == 17 { if order > 8 { 12 } else { 13 } } else { 15 } }
+
+/// Tries one predictor and keeps it when it is better than what is there.
+priv fn Desk.try_linear(mut d: Desk, c: u64, n: u64, depth: u64, waste: u64, order: u64) {
+    if order == 0 { return }
+    let .Some(p) = d.fit[c].rounded(order, places(depth, order)) else { return }
+    let x = d.plane[c].view_of()[0..n]
+    if !leave(x, p, depth, mut d.trial.left.items.slice_mut(0, n)) { return }
+    d.trial.parts.plan(d.trial.left.view_of()[0..n], order, d.e.parts)
+    d.trial.bits = head_bits(waste) + order * depth + 9 + order * p.bits + d.trial.parts.bits
+    if d.trial.bits < d.won[c].bits {
+        d.trial.way = .Linear
+        d.trial.order = order
+        d.trial.p = p
+        d.trial.waste = waste
+        std.mem.swap(mut d.trial, mut d.won[c])
+    }
+}
+
+priv fn Desk.try_fixed(mut d: Desk, c: u64, n: u64, depth: u64, waste: u64, order: u64) {
+    if !leave_fixed(d.plane[c].view_of()[0..n], order, mut d.trial.left.items.slice_mut(0, n)) { return }
+    d.trial.parts.plan(d.trial.left.view_of()[0..n], order, d.e.parts)
+    d.trial.bits = head_bits(waste) + order * depth + d.trial.parts.bits
+    if d.trial.bits < d.won[c].bits {
+        d.trial.way = .Fixed
+        d.trial.order = order
+        d.trial.waste = waste
+        std.mem.swap(mut d.trial, mut d.won[c])
+    }
+}
+
+/// Decides how channel `c` with `depth` bits is written. [[Desk.trim]] and [[Desk.look]] with window 0 have been there.
+priv fn Desk.decide(mut d: Desk, c: u64, n: u64, depth: u64) {
+    let waste = d.waste[c]
+    let depth = depth - waste
+    d.won[c].waste = waste
+    if d.flat[c] {
+        d.won[c].way = .Constant
+        d.won[c].bits = 8 + depth
+        return
+    }
+    d.won[c].way = .Verbatim
+    d.won[c].bits = head_bits(waste) + n * depth
+    if n < 8 { return }
+    // The best of the fixed ones.
+    let s = sums_for(d.plane[c].view_of()[0..n], depth)
+    let order: u64 = 0
+    for k in 1u64..5 { if s[k] < s[order] { order = k } }
+    let price = (places(depth, d.e.order)).to_f64() + depth.to_f64()
+    let (best, bits) = d.fit[c].best(n, price)
+    if best == 0 {
+        d.try_fixed(c, n, depth, waste, order)
+        return
+    }
+    // The fixed one is worth a try only when it may come close; a folded number is twice the plain one.
+    let mean = 2.0 * s[order].to_f64() / n.to_f64()
+    let guess = (if mean > 1.0 { mean.log2() + 1.5 } else { 1.0 + mean }) * n.to_f64()
+    if guess < bits { d.try_fixed(c, n, depth, waste, order) }
+    d.try_linear(c, n, depth, waste, best)
+    for k in 1..d.e.orders {
+        if best > k { d.try_linear(c, n, depth, waste, best - k) }
+        if best + k <= d.fit[c].top { d.try_linear(c, n, depth, waste, best + k) }
+    }
+    for k in 1..d.windows.len() {
+        d.look(c, n, k)
+        let (best, _) = d.fit[c].best(n, price)
+        d.try_linear(c, n, depth, waste, best)
+    }
+}
+
+/// Half the sum, and the difference. Samples have at most 24 bits here, so the sums need 25.
+@overflow(wrap)
+priv fn mix(l: [i32], r: [i32], mut mid: [i32], mut side: [i32]) requires r.len() == l.len() && mid.len() == l.len() && side.len() == l.len() {
+    let n = l.len()
+    for i in 0..n {
+        mid[i] = (l[i] + r[i]) >> 1
+        side[i] = l[i] - r[i]
+    }
+}
+
+/// Writes channel `c` as [[Desk.decide]] wants it.
+priv fn Desk.put_channel(mut d: Desk, c: u64, n: u64, depth: u64) {
+    let w = d.won[c].way
+    let waste = d.won[c].waste
+    let order = d.won[c].order
+    let code: u64 = match w {
+        .Constant => 0
+        .Verbatim => 1
+        .Fixed => 8 + order
+        .Linear => 31 + order
+    }
+    d.out.bits(code << 1 | (if waste > 0 { 1 } else { 0 }), 8)
+    if waste > 0 { d.out.bits(1, waste) }
+    let depth = depth - waste
+    let x = d.plane[c].view_of()[0..n]
+    let plain = match w {
+        .Constant => 1
+        .Verbatim => n
+        _ => order
+    }
+    for i in 0..plain { d.out.signed(x[i].to_i64(), depth) }
+    if w == .Constant || w == .Verbatim { return }
+    if w == .Linear {
+        d.out.bits(d.won[c].p.bits - 1, 4)
+        d.out.bits(d.won[c].p.shift, 5)
+        for j in 0..order { d.out.signed(d.won[c].p.c[j].to_i64(), d.won[c].p.bits) }
+    }
+    d.won[c].parts.write(d.won[c].left.view_of()[0..n], order, mut d.out)
+}
+
+/// A number in the longer form of UTF-8 (RFC 9639, table 18), below 2^36.
+priv fn put_number(mut out: Put, v: u64) {
+    if v < 0x80 { return out.bits(v, 8) }
+    let more: u64 = 1
+    while more < 6 && v >= 1u64 << (5 * more + 6) { more += 1 }
+    let lead = (0xFF00u64 >> (more + 1)) & 0xFF
+    out.bits(lead | (v >> (6 * more)), 8)
+    let k = more
+    while k > 0 {
+        k -= 1
+        out.bits(0x80 | ((v >> (6 * k)) & 63), 8)
+    }
+}
+
+/// Four bits for the length of a frame, and how many bits follow the number for lengths without a code of their own.
+priv fn length_code(n: u64) -> (u64, u64) {
+    let k: u64 = 8
+    while k < 16 {
+        if n == 1u64 << k { return (k, 0) }
+        k += 1
+    }
+    if n == 192 { return (1, 0) }
+    for k in 2u64..6 { if n == 144u64 << k { return (k, 0) } }
+    if n <= 256 { (6, 8) } else { (7, 16) }
+}
+
+const RATES: [u32; 12] = [0, 88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000]
+
+/// The same for the rate: its code, how many bits follow, and those bits.
+priv fn rate_code(rate: u64) -> (u64, u64, u64) {
+    for k in 1u64..12 { if RATES[k].to_u64() == rate { return (k, 0, 0) } }
+    if rate % 1000 == 0 && rate / 1000 < 256 { return (12, 8, rate / 1000) }
+    if rate < 65536 { return (13, 16, rate) }
+    if rate % 10 == 0 && rate / 10 < 65536 { return (14, 16, rate / 10) }
+    (0, 0, 0)
+}
+
+priv fn depth_code(depth: u64) -> u64 {
+    match depth {
+        8 => 1
+        12 => 2
+        16 => 4
+        20 => 5
+        24 => 6
+        32 => 7
+        _ => 0
+    }
+}
+
+/// The code of the first of two channels stored as difference, and which planes go into the frame.
+@derive(Copy)
+priv struct Layout { code: u64, a: u64, b: u64 }
+
+/// Codes `n` samples of each channel, which lie in `plane`, as frame `number` and appends it to `out`. Returns its length in bytes.
+pub fn Desk.frame(mut d: Desk, n: u64, channels: u64, depth: u64, rate: u64, number: u64) -> u64 {
+    d.shape(n)
+    let lay = Layout { code: channels - 1, a: 0, b: 1 }
+    // The difference of two samples of 32 bits does not fit into 32.
+    let pair = channels == 2 && d.e.pairs > 0 && depth < 32
+    if pair {
+        let left = std.mem.take(mut d.plane[0])
+        let right = std.mem.take(mut d.plane[1])
+        let mid = std.mem.take(mut d.plane[2])
+        mix(left.view_of()[0..n], right.view_of()[0..n], mut mid.items.slice_mut(0, n), mut d.plane[3].items.slice_mut(0, n))
+        d.plane[0] = move left
+        d.plane[1] = move right
+        d.plane[2] = move mid
+        let bits: [f64; 4] = [0.0; 4]
+        for c in 0u64..4 {
+            let own = if c == 3 { depth + 1 } else { depth }
+            d.trim(c, n)
+            d.look(c, n, 0)
+            if d.e.pairs == 2 {
+                d.decide(c, n, own)
+                bits[c] = d.won[c].bits.to_f64()
+            } else if d.flat[c] {
+                bits[c] = 0.0
+            } else if d.fit[c].top > 0 {
+                let (_, b) = d.fit[c].best(n, 0.0)
+                bits[c] = b
+            } else {
+                bits[c] = rough(d.plane[c].view_of()[0..n], own)
+            }
+        }
+        // As they are, left and difference, difference and right, half sum and difference.
+        let ways = [Layout { code: 1, a: 0, b: 1 }, Layout { code: 8, a: 0, b: 3 }, Layout { code: 9, a: 3, b: 1 }, Layout { code: 10, a: 2, b: 3 }]
+        lay = ways[0]
+        for w in ways { if bits[w.a] + bits[w.b] < bits[lay.a] + bits[lay.b] { lay = w } }
+        if d.e.pairs == 1 {
+            d.decide(lay.a, n, if lay.a == 3 { depth + 1 } else { depth })
+            d.decide(lay.b, n, if lay.b == 3 { depth + 1 } else { depth })
+        }
+    } else {
+        for c in 0..channels {
+            d.trim(c, n)
+            d.look(c, n, 0)
+            d.decide(c, n, depth)
+        }
+    }
+    // Exact lengths are known, and none is above the plain samples.
+    let from = d.out.at
+    d.out.room(64 + channels * (n * (depth + 1) / 8 + 64))
+    let (nc, nb) = length_code(n)
+    let (rc, rb, rv) = rate_code(rate)
+    d.out.bits(0xFFF8, 16)
+    d.out.bits(nc << 4 | rc, 8)
+    d.out.bits(lay.code << 4 | depth_code(depth) << 1, 8)
+    put_number(mut d.out, number)
+    d.out.bits(n - 1 & (1u64 << nb) - 1, nb)
+    d.out.bits(rv, rb)
+    let c = d.crc.of_header(d.out.b.view_of()[from..d.out.at])
+    d.out.bits(c.to_u64(), 8)
+    if channels == 2 {
+        d.put_channel(lay.a, n, if lay.a == 3 { depth + 1 } else { depth })
+        d.put_channel(lay.b, n, if lay.b == 3 { depth + 1 } else { depth })
+    } else {
+        for c in 0..channels { d.put_channel(c, n, depth) }
+    }
+    d.out.align()
+    let c = d.crc.of_frame(d.out.b.view_of()[from..d.out.at])
+    d.out.bits(c.to_u64(), 16)
+    d.out.at - from
+}
+
+/// About how many bits the channel takes with the best fixed predictor.
+priv fn rough(x: [i32], depth: u64) -> f64 {
+    let s = sums_for(x, depth)
+    let least = s[0]
+    for v in s { if v < least { least = v } }
+    let mean = 2.0 * least.to_f64() / x.len().to_f64()
+    (if mean > 1.0 { mean.log2() + 1.5 } else { 1.0 + mean }) * x.len().to_f64()
+}

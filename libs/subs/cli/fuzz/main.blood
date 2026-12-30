@@ -1,0 +1,259 @@
+/// Feeds damaged files to the tool: films, and subtitles as text. Every input depends only on its number, so a failure
+/// can be repeated: `fuzz SEEDS_DIR FIRST COUNT`. SEEDS_DIR holds small films and files with subtitles.
+namespace subs.cli.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that upset size and time arithmetic.
+priv const EDGES: [u64; 22] = [
+    0, 1, 2, 7, 8, 15, 16, 255, 256, 65535, 65536, 0x10000, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001,
+    0xFFFF_FFF0, 0xFFFF_FFFE, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
+]
+
+/// What the readers of text look for.
+priv const WORDS: [str; 64] = [
+    "-->", " --> ", "\n", "\n\n", "\r", "\r\n", "<", ">", "</", "<i>", "</i>", "<b>", "</b>", "<u>", "<s>", "<font color=\"#", "<font size=", "<font face=\"", "</font>", "<c.red>",
+    "</c>", "<v Bob>", "<ruby>", "<rt>", "</rt>", "</ruby>", "<00:00:01.500>", "&amp;", "&#x", "&#1114111;", "&lt", "{", "}", "{\\", "{\\an8}", "{\\pos(1,2)}", "{\\r}", "{\\p1}", "{\\fs", "{\\c&H", "\\N", "\\n",
+    "\\h", "\\{", "WEBVTT", "STYLE", "REGION", "NOTE", "[Events]", "[V4+ Styles]", "[V4 Styles]", "Format:", "Dialogue: ", "Comment: ", "Style: ", ",", ":", "00:00:00,000", "99999:59:59,999", "-1:00:00.00",
+    "999999999", "\0", "line:0", "align:start position:",
+]
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Where boxes or elements start, at every depth; nothing for text.
+    boxes: Vec<u64>
+}
+
+/// Finds the boxes of MP4 between `from` and `end`.
+priv fn find_atoms(d: [u8], from: u64, end: u64, mut out: Vec<u64>) {
+    let at = from
+    while end - at >= 8 {
+        let size: u64 = std.bytes.load_u32_be(d, at).to_u64()
+        let kind = std.bytes.load_u32_be(d, at + 4)
+        if size < 8 || size > end - at { return }
+        out.push(at)
+        for x in ["moov", "trak", "mdia", "minf", "stbl", "edts", "udta", "tref"] { if kind == mp4.tag(x) { find_atoms(d, at + 8, at + size, mut out) } }
+        if kind == mp4.tag("stsd") && size > 16 { find_atoms(d, at + 16, at + size, mut out) }
+        at += size
+    }
+}
+
+/// Finds the elements of Matroska between `from` and `end`.
+priv fn find_elements(d: [u8], from: u64, end: u64, mut out: Vec<u64>) {
+    let at = from
+    while at < end {
+        let .Some(e) = mkv.element_at(d, at) else { return }
+        let stop = if e.fits(end) { e.end() } else { end }
+        out.push(at)
+        match e.id {
+            0x1A45DFA3 | 0x18538067 | 0x1549A966 | 0x1654AE6B | 0x1F43B675 | 0xAE | 0x6D80 | 0x6240 | 0x5034 | 0xA0 | 0x75A1 | 0xA6 | 0x1C53BB6B | 0xBB | 0xB7 | 0x114D9B74 | 0x4DBB
+                => find_elements(d, e.at, stop, mut out),
+            _ => {}
+        }
+        if stop <= at { return }
+        at = stop
+    }
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, width: u64) {
+    for i in 0..width { if at + i < b.len() { std.bytes.set_byte(mut b, at + i, ((value >> (8 * (width - 1 - i))) & 255).to_u8()) } }
+}
+
+/// Puts bytes in at a place.
+priv fn insert(mut b: Vec<u8>, at: u64, x: [u8]) {
+    let tail = b.view_of()[at..].to_vec()
+    b.truncate(at)
+    b.push_bytes(x)
+    b.push_bytes(tail)
+}
+
+/// Damages a copy of the seed in one to eight places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    let text = s.boxes.is_empty()
+    for _ in 0..1 + r.below(8) {
+        if b.is_empty() { return b }
+        let at = if !text && r.below(10) < 9 { s.boxes[r.below(s.boxes.len())] + (if r.below(4) == 0 { r.below(200) } else { r.below(24) }) } else { r.below(b.len()) }
+        if at >= b.len() { continue }
+        let what = r.below(16)
+        if text && what < 9 {
+            let w: [u8] = WORDS[r.below(64)]
+            if what < 6 { insert(mut b, at, w) } else {
+                // A long row of one word.
+                let row: Vec<u8> = []
+                for _ in 0..1 + r.below(300) { row.push_bytes(w) }
+                insert(mut b, at, row)
+            }
+        } else if what < 4 { put(mut b, at, EDGES[r.below(22)], 1 + r.below(4)) } else if what < 6 { put(mut b, at, EDGES[r.below(22)], 8) } else if what < 9 {
+            // Mostly in the first bytes of a box: a number near the one that is there.
+            if at + 4 <= b.len() {
+                let old: u64 = std.bytes.load_u32_be(b, at).to_u64()
+                put(mut b, at, (old + 0x1_0000_0000 + r.below(9) - 4) & 0xFFFF_FFFF, 4)
+            }
+        } else if what < 11 {
+            let old = b[at]
+            put(mut b, at, (old ^ (1u8 << r.below(8).to_u8())).to_u64(), 1)
+        } else if what < 12 { put(mut b, at, r.next(), 1 + r.below(8)) } else if what < 13 {
+            // Bytes from elsewhere.
+            let from = r.below(b.len())
+            let part = b.view_of()[from..std.num.min(from + 4 + r.below(200), b.len())].to_vec()
+            if r.below(2) == 0 { insert(mut b, at, part) } else { for i in 0..part.len() { if at + i < b.len() { std.bytes.set_byte(mut b, at + i, part[i]) } } }
+        } else if what < 14 { if r.below(3) == 0 { b.truncate(at) } } else if what < 15 {
+            let tail = b.view_of()[std.num.min(at + 1 + r.below(8), b.len())..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+        } else {
+            let x = r.next()
+            insert(mut b, at, [(x & 255).to_u8(), ((x >> 8) & 255).to_u8(), ((x >> 16) & 255).to_u8()])
+        }
+    }
+    b
+}
+
+/// Runs commands on one input; gives how many accepted it. A film that was written must itself be readable to the last
+/// packet, and the titles of Matroska must not depend on where the reading is cut.
+priv fn try_input(film: bool, data: Vec<u8>, base: Vec<u8>, mut r: Dice) -> u64 fails { mp4.Bad, std.sys.IoError } {
+    let accepted: u64 = 0
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        std.sys.Fs.write("in", data)?
+        std.sys.Fs.write("base.mp4", base)?
+        std.sys.Fs.write("good.srt", std.bytes.of_str("1\n00:00:00,100 --> 00:00:00,300\n<i>x</i>\n\n"))?
+        let to = ["srt", "vtt", "ass"][r.below(3)].clone()
+        if film {
+            if subs.cli.run(["list", "in"]) == 0 { accepted += 1 }
+            if subs.cli.run(["extract", "in", "--all", "-o", "all"]) == 0 { accepted += 1 }
+            if subs.cli.run(["convert", "in", "-o", "text.$to"]) == 0 { accepted += 1 }
+            if subs.cli.run(["add", "in", "good.srt", "--as", if r.below(2) == 0 { "wvtt" } else { "tx3g" }, "-o", "out.mp4"]) == 0 {
+                accepted += 1
+                let _ = read_again("out.mp4")?
+            }
+            if data.len() > 4 && std.bytes.load_u32_be(data, 0) == 0x1A45DFA3 { compare_cuts(1 + r.below(400))? } else if subs.cli.run(["add", "in", "good.srt", "--in-place"]) == 0 {
+                accepted += 1
+                let _ = read_again("in")?
+                // Once more: the last track must be the one that was added last.
+                std.sys.Fs.write("last.srt", std.bytes.of_str("1\n00:00:00,200 --> 00:00:00,400\nlast\n\n"))?
+                if subs.cli.run(["add", "in", "last.srt", "--in-place"]) != 0 { fail mp4.Bad { why: "a film that was changed cannot be changed again" } }
+                let n = read_again("in")?
+                if subs.cli.run(["extract", "in", "--track", "${n - 1}", "-o", "got.srt"]) != 0 || std.sys.Fs.read("got.srt")? != std.sys.Fs.read("last.srt")? { fail mp4.Bad { why: "the last track, number ${n - 1}, is not the one that was added last" } }
+            }
+        } else {
+            if subs.cli.run(["convert", "in", "-o", "text.$to"]) == 0 {
+                accepted += 1
+                // What was written must be readable.
+                if subs.cli.run(["convert", "text.$to", "--to", "srt", "-o", "again.srt"]) != 0 && std.sys.Fs.read("text.$to")?.len() > 700 { fail mp4.Bad { why: "text.$to cannot be read again" } }
+            }
+            if subs.cli.run(["shift", "in", "--by", "-0.5", "--stretch", "25/24", "-o", "moved.$to"]) == 0 { accepted += 1 }
+            if subs.cli.run(["add", "base.mp4", "in", "--as", if r.below(2) == 0 { "wvtt" } else { "tx3g" }, "-o", "out.mp4"]) == 0 {
+                accepted += 1
+                let _ = read_again("out.mp4")?
+                if subs.cli.run(["extract", "out.mp4", "-o", "back.$to"]) != 0 { fail mp4.Bad { why: "the new track cannot be read" } }
+            }
+        }
+    }
+    accepted
+}
+
+/// Reads a film to the last packet and gives the number of its tracks.
+priv fn read_again(path: str) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    if m.incomplete { fail mp4.Bad { why: "$path is incomplete" } }
+    for i in 0..m.tracks.len() { let _ = mp4.plan(m, i)? }
+    m.tracks.len()
+}
+
+/// The subtitles of the file "in", read in one piece and in stretches of `least` bytes.
+priv fn compare_cuts(least: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open("in", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let a = described(fd, std.u64.MAX)?
+    let b = described(fd, least)?
+    if a != b { fail mp4.Bad { why: "stretches of $least bytes give other titles" } }
+}
+
+priv fn described(fd: std.os.Fd, least: u64) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let f = mkv.File.read_titles_by(fd, .None, least) catch {
+        mp4.Bad { why } => return why.clone()
+        _ => ?
+    }
+    let out = "${f.damaged} ${f.places} ${f.incomplete} ${f.another} ${f.chapters}"
+    for t in f.tracks {
+        out.push(" ${t.titles.len()} ${t.packets.len()} ${t.first ?? -1}")
+        for w in t.titles { out.push(" ${w.time} ${w.length ?? 77} ${w.text.len()} ${w.more.len()}") }
+        for p in t.packets { out.push(" ${p.pos} ${p.time} ${p.size}") }
+    }
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let seeds: Vec<Seed> = []
+        let base: Vec<u8> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let boxes: Vec<u64> = []
+            if name == "base.mp4" { base = bytes.clone() }
+            if name.ends_with(".mkv") { find_elements(bytes, 0, bytes.len(), mut boxes) }
+            if name.ends_with(".mp4") { find_atoms(bytes, 0, bytes.len(), mut boxes) }
+            seeds.push(Seed { name: name.clone(), bytes: move bytes, boxes: move boxes })
+        }
+        let slowest: u64 = 0
+        let largest: u64 = 0
+        let accepted: u64 = 0
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+            let start = std.perf.now_ns()
+            let heap = std.perf.heap_bytes()
+            try { accepted += try_input(!s.boxes.is_empty(), data, base, mut r)? } catch {
+                mp4.Bad { why } => {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: $why")
+                    return 3
+                }
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: $path: $kind")
+                    return 3
+                }
+            }
+            slowest = std.num.max(slowest, std.perf.now_ns() - start)
+            largest = std.num.max(largest, std.perf.heap_bytes() - heap)
+            if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                std.sys.Stdio.write_out("${i + 1} slowest_us=${slowest / 1000} most_allocated=$largest accepted=$accepted\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

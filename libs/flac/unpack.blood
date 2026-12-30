@@ -1,0 +1,421 @@
+/// FLAC to WAV on all cores.
+///
+/// Nothing in a FLAC file says where its frames lie. The file is cut into parts of equal length; a thread searches the first frame
+/// in its part, decodes from there, and goes on until a frame begins in the next part. Bytes in the middle of a frame can look
+/// like the beginning of one, so nothing found this way is believed at first: parts are joined in order, and a part counts
+/// only if it begins exactly where the last one ended. Otherwise its place is decoded again from there. The result is
+/// therefore what one thread would get that goes from frame to frame, whatever the file holds.
+namespace flac
+
+/// Bytes of the file in a part.
+pub const SPAN: u64 = 262144
+/// Bytes of sound at most that a part may grow to, besides its last frame. What does not fit is decoded later.
+const MOST_SOUND: u64 = 2097152
+/// Bytes that are read beyond a part at first, for its last frame.
+const BEYOND: u64 = 65536
+/// A frame that is longer is refused: the first block has 24 bits for it.
+const MOST_FRAME: u64 = 16777216
+/// Places in a part with a good frame header but without a good frame, before the search is given up. By chance there is one in
+/// a billion bytes, so more than a few are there on purpose.
+const MOST_WRONG: u64 = 3
+/// Bytes beyond a part at most while its first frame is searched. A longer one is found when the parts are joined.
+const MOST_SEARCH: u64 = 1048576
+const ORDER: str = "frames are missing or in the wrong order"
+const LATE: str = "the file ends inside of a frame, or a frame is longer than $MOST_FRAME bytes"
+
+@derive(Copy, Eq)
+pub enum End {
+    /// Up to the first frame that begins in the next part, or to the end of the file.
+    Whole
+    /// There is more in this part, but the sound got too long.
+    Full
+    /// No frame was found.
+    Nothing
+    /// The frame after the last good one is wrong.
+    Wrong
+}
+
+/// Sound of frames that follow each other in the file from byte `from` to byte `to`.
+pub struct Piece {
+    from: u64,
+    to: u64,
+    pcm: std.bytes.Bytes,
+    samples: u64,
+    /// Samples and bytes of each frame.
+    frames: Vec<(u32, u32)>,
+    /// The number in the first frame, and the last one.
+    first: u64,
+    last: Mark,
+    end: End,
+    why: str,
+}
+
+/// What a frame says about its place: its number, and its length, which is what the numbers grow by in some files.
+@derive(Copy)
+pub struct Mark { number: u64, n: u64, by_sample: bool }
+
+const NO_MARK: Mark = Mark { number: 0, n: 0, by_sample: false }
+
+/// Whether a frame with `number` can come next. Files with frames of different length count samples, others frames; before the
+/// format was settled, the first kind did not say so in its frames, but only in the first block (RFC 9639, B.1).
+pub fn Mark.before(m: Mark, number: u64, i: Info) -> bool {
+    if !m.by_sample && number == m.number + 1 { return true }
+    (m.by_sample || i.least_block != i.most_block) && number == m.number + m.n
+}
+
+pub fn Piece.new() -> Piece { Piece { from: 0, to: 0, pcm: std.bytes.Bytes.new(), samples: 0, frames: [], first: 0, last: NO_MARK, end: .Nothing, why: "" } }
+
+/// What does not change while a file is decoded.
+@derive(Copy)
+pub struct Task { info: Info, shape: Shape, size: u64 }
+
+/// Decodes frame after frame. `d` holds the bytes of the file from `base` on and `len` of them, and then [[PAD]] zeros.
+/// With `search` the first frame is searched, otherwise it begins at `at`. Frames that begin at `stop` or later are left alone.
+/// `prior` is the frame before, when it is known. Fails when a frame goes on behind the data, unless that is `all` there will be.
+pub fn decode_run(d: [u8], len: u64, base: u64, at: u64, stop: u64, search: bool, all: bool, prior: Option<Mark>, j: Task, mut t: Bench, mut p: Piece) fails { Short } {
+    p.pcm.clear()
+    p.samples = 0
+    p.frames.clear()
+    p.end = .Nothing
+    let i = at - base
+    let last = std.num.min(stop - base, len)
+    let frame_bytes = j.shape.kind.bytes() * j.info.channels
+    let found = !search
+    let wrong: u64 = 0
+    p.from = at
+    p.to = at
+    while i < last {
+        if !found {
+            // Two bytes: 0xFF, then 0xF8 or 0xF9.
+            i = std.bytes.find_byte(d, i, last, 0xFF)
+            if i >= last { return }
+            if d[i + 1] & 0xFE != 0xF8 {
+                i += 1
+                continue
+            }
+        }
+        let head: Result<Head, Wrong> = try {
+            let h = read_head(d, i, len, t.crc, j.info)?
+            h.fits(j.info)?
+            if p.samples > 0 && !p.last.before(h.number, j.info) { fail Wrong { why: ORDER.clone() } }
+            if p.samples == 0 && prior is .Some(l) && !l.before(h.number, j.info) { fail Wrong { why: ORDER.clone() } }
+            .Ok(h)
+        } catch {
+            Wrong { why } => .Err(Wrong { why })
+            Short {} => {
+                if !all { fail Short {} }
+                .Err(Wrong { why: LATE.clone() })
+            }
+        }
+        if !found && head.is_err() {
+            i += 1
+            continue
+        }
+        let r: Result<(Head, u64), Wrong> = try {
+            let h = head?
+            .Ok((h, t.frame(d, i, len, h)?))
+        } catch {
+            Wrong { why } => .Err(Wrong { why })
+            Short {} => {
+                if !all { fail Short {} }
+                .Err(Wrong { why: LATE.clone() })
+            }
+        }
+        match r {
+            .Err(e) => {
+                if found {
+                    p.end = .Wrong
+                    p.why = e.why.clone()
+                    return
+                }
+                wrong += 1
+                if wrong > MOST_WRONG { return }
+                i += 1
+            }
+            .Ok(x) => {
+                let (h, to) = x
+                if !found {
+                    found = true
+                    p.from = base + i
+                }
+                if p.samples == 0 { p.first = h.number }
+                p.last = Mark { number: h.number, n: h.n, by_sample: h.by_sample }
+                let old = p.pcm.len()
+                p.pcm.resize(old + h.n * frame_bytes, 0)
+                write_channels(t.plane, h.n, j.info.channels, j.shape, mut p.pcm.slice_mut(old, old + h.n * frame_bytes))
+                p.samples += h.n
+                p.frames.push((h.n.to_u32(), (to - i).to_u32()))
+                i = to
+                p.to = base + to
+                p.end = .Whole
+                if p.pcm.len() >= MOST_SOUND && i < last {
+                    p.end = .Full
+                    return
+                }
+            }
+        }
+    }
+    if found { p.end = .Whole }
+}
+
+/// Reads the file from `at` on and decodes what begins before `stop`; reads more when the last frame needs it.
+priv fn decode_piece(input: std.os.Fd, at: u64, stop: u64, search: bool, prior: Option<Mark>, j: Task, mut t: Bench, mut buf: std.bytes.Bytes, mut p: Piece) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let beyond = BEYOND
+    let most = if search { MOST_SEARCH } else { MOST_FRAME }
+    loop {
+        let to = std.num.min(stop + beyond, j.size)
+        read_piece(input, at, to - at, mut buf)?
+        let len = buf.len()
+        for _ in 0..PAD { buf.push_byte(0) }
+        let all = at + len >= j.size || beyond >= most || at + len < to
+        let done = try {
+            decode_run(buf.view_of(), len, at, at, stop, search, all, prior, j, mut t, mut p)?
+            true
+        } catch { Short {} => false }
+        if done { return }
+        beyond *= 4
+    }
+}
+
+/// What the threads share. Pieces of parts wait in `made` until all before them are joined; sound that is joined waits in
+/// `ready` until it is written, and in `raw` until it is in the MD5.
+priv struct Meeting {
+    /// The next part to be decoded, and the next to be joined.
+    next: u64,
+    joined: u64,
+    made: Vec<Option<Piece>>,
+    /// Where the next frame must begin, the one before it, and the sound so far.
+    at: u64,
+    last: Option<Mark>,
+    samples: u64,
+    /// The piece that was made of the part to be joined is used up; what is still missing must be decoded from `at` on, which a
+    /// thread should do (`mend`) or is doing (`mending`).
+    used: bool,
+    mend: bool,
+    mending: bool,
+    over: bool,
+    /// Joined pieces are counted anew, because a part may give several or none.
+    count: u64,
+    ready: Vec<(std.bytes.Bytes, u64)>,
+    raw: Vec<Option<std.bytes.Bytes>>,
+    md5: Option<Md5>,
+    summed: u64,
+    spare: Vec<Piece>,
+    fault: Option<str>,
+}
+
+priv enum Step {
+    Sum { md5: Md5, raw: std.bytes.Bytes }
+    Write { pcm: std.bytes.Bytes, k: u64, at: u64 }
+    Decode { k: u64, p: Piece }
+    Mend { at: u64, last: Option<Mark>, p: Piece }
+    Wait
+    Stop
+}
+
+/// How the file is cut and where the sound goes.
+@derive(Copy)
+priv struct Plan { j: Task, span: u64, begin: u64, parts: u64, data_at: u64, frame_bytes: u64 }
+
+priv fn Plan.start(m: Plan, k: u64) -> u64 { std.num.min(m.begin + k * m.span, m.j.size) }
+
+/// Leaves only the first `n` samples. False when no frame ends there.
+priv fn Piece.shorten(mut p: Piece, n: u64, frame_bytes: u64) -> bool {
+    let samples: u64 = 0
+    let bytes: u64 = 0
+    for f in p.frames {
+        if samples >= n { break }
+        samples += f.0.to_u64()
+        bytes += f.1.to_u64()
+    }
+    if samples != n { return false }
+    p.samples = n
+    p.to = p.from + bytes
+    p.pcm.truncate(n * frame_bytes)
+    true
+}
+
+/// Joins a piece that begins at the right place. The sound is over where the first block says so; what the file has behind
+/// that is not looked at, even if it is another frame.
+priv fn Meeting.take(mut s: Meeting, move p: Piece, m: Plan) {
+    let p = move p
+    let total = m.j.info.total
+    if p.samples > 0 {
+        if s.last is .Some(l) { if !l.before(p.first, m.j.info) {
+            s.fault = .Some("$ORDER (byte ${s.at})")
+            return
+        } }
+        if total > 0 && p.samples > total - s.samples && !p.shorten(total - s.samples, m.frame_bytes) {
+            s.fault = .Some("there is more sound than the $total samples that the first block tells")
+            return
+        }
+        if p.samples > MAX_FRAMES - s.samples {
+            s.fault = .Some("more than $MAX_FRAMES samples")
+            return
+        }
+        s.last = .Some(p.last)
+        s.samples += p.samples
+        s.at = p.to
+        s.ready.push((std.mem.take(mut p.pcm), (s.samples - p.samples) * m.frame_bytes))
+        s.count += 1
+    }
+    let end = p.end
+    if s.at >= m.j.size || (total > 0 && s.samples == total) {
+        s.over = true
+    } else if end == .Wrong || end == .Nothing {
+        s.fault = .Some("${if end == .Wrong { p.why.clone() } else { "no frame begins where one should" }} (byte ${s.at})")
+    }
+    s.spare.push(move p)
+}
+
+/// Joins all pieces that can be joined. Stops where a part has to be decoded again.
+priv fn Meeting.join(mut s: Meeting, m: Plan) {
+    let room = s.made.len()
+    while !s.over && !s.mending && !s.mend && s.fault is .None && s.joined < m.parts && s.count < s.summed + room {
+        let k = s.joined
+        if s.used {
+            if s.at < m.start(k + 1) {
+                s.mend = true
+                return
+            }
+            s.joined += 1
+            s.used = false
+            continue
+        }
+        if s.at >= m.start(k + 1) && s.next <= k {
+            // A frame of an earlier part reaches over all of this one.
+            s.next = k + 1
+            s.joined += 1
+            continue
+        }
+        let old = std.mem.replace(mut s.made[k % room], .None)
+        // Not decoded yet.
+        if old is .None { return }
+        if move old is .Some(p) {
+            s.used = true
+            if p.samples > 0 && p.from == s.at { s.take(move p, m) } else { s.spare.push(move p) }
+        }
+    }
+}
+
+priv fn Meeting.choose(mut s: Meeting, m: Plan) -> Step {
+    s.join(m)
+    if s.fault is .Some(_) { return .Stop }
+    let room = s.made.len()
+    let k = s.summed % room
+    if s.summed < s.count && s.md5 is .Some(_) && s.raw[k] is .Some(_) {
+        let md5 = std.mem.replace(mut s.md5, .None)
+        let raw = std.mem.replace(mut s.raw[k], .None)
+        if move md5 is .Some(md5) { if move raw is .Some(raw) { return .Sum { md5: move md5, raw: move raw } } }
+        return .Stop
+    }
+    if !s.ready.is_empty() {
+        // The oldest first: the MD5 waits for it.
+        let k = s.count - s.ready.len()
+        let x = s.ready.remove(0) catch { std.NotFound {} => return .Stop }
+        let (pcm, at) = move x
+        return .Write { pcm: move pcm, k, at }
+    }
+    if s.over { return if s.summed == s.count { .Stop } else { .Wait } }
+    if s.mend && s.count < s.summed + room {
+        s.mend = false
+        s.mending = true
+        return .Mend { at: s.at, last: s.last, p: s.spare.pop() ?? Piece.new() }
+    }
+    if s.next < m.parts && s.next < s.joined + room {
+        let k = s.next
+        s.next += 1
+        return .Decode { k, p: s.spare.pop() ?? Piece.new() }
+    }
+    .Wait
+}
+
+priv fn work_back(input: std.os.Fd, output: std.os.Fd, m: Plan, shared: std.sync.Mutex<Meeting>, mut t: Bench) needs { std.sys.Fs, std.tasks.Tasks } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let step = shared.with { mut s => s.choose(m) }
+        match move step {
+            .Stop => { return }
+            .Wait => pause()
+            .Sum { md5, raw } => {
+                let x = move md5
+                x.add(raw.view_of())
+                shared.with { mut s =>
+                    s.md5 = .Some(move x)
+                    s.summed += 1
+                    // The buffer goes back to a piece that has none.
+                    for p in mut s.spare { if p.pcm.cap() == 0 {
+                        p.pcm = move raw
+                        break
+                    } }
+                }
+            }
+            .Write { pcm, k, at } => {
+                let b = move pcm
+                if !write_piece(output, m.data_at + at, b.view_of()) {
+                    shared.with { mut s => s.fault = .Some("cannot write the output") }
+                    return
+                }
+                let len = b.len()
+                if m.j.shape.kind == .U8 || m.j.shape.pad > 0 { for_md5(mut b.slice_mut(0, len), m.j.shape) }
+                shared.with { mut s =>
+                    let room = s.raw.len()
+                    s.raw[k % room] = .Some(move b)
+                }
+            }
+            .Decode { k, p } => {
+                let q = move p
+                let good = try {
+                    decode_piece(input, m.start(k), m.start(k + 1), k > 0, .None, m.j, mut t, mut buf, mut q)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                shared.with { mut s =>
+                    if !good { s.fault = .Some("cannot read the file") }
+                    let room = s.made.len()
+                    s.made[k % room] = .Some(move q)
+                }
+            }
+            .Mend { at, last, p } => {
+                let q = move p
+                // To the end of the part in which it begins.
+                let stop = m.start((at - m.begin) / m.span + 1)
+                let good = try {
+                    decode_piece(input, at, stop, false, last, m.j, mut t, mut buf, mut q)?
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                shared.with { mut s =>
+                    s.mending = false
+                    if good { s.take(move q, m) } else { s.fault = .Some("cannot read the file") }
+                }
+            }
+        }
+    }
+}
+
+/// Decodes the frames of `input`, which begin at byte `begin`, into `output` from byte `data_at` on. The file is cut into parts of
+/// `span` bytes. Returns the number of samples, the MD5 of the sound, and how many bytes
+/// follow the last frame.
+pub fn unpack(input: std.os.Fd, i: Info, begin: u64, output: std.os.Fd, data_at: u64, span: u64, threads: u64) -> (u64, [u8; 16], u64) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(input)?
+    let shape = shape_of(i.depth)
+    let m = Plan { j: Task { info: i, shape, size }, span, begin, parts: (size - begin + span - 1) / span, data_at, frame_bytes: shape.kind.bytes() * i.channels }
+    let made: Vec<Option<Piece>> = []
+    let raw: Vec<Option<std.bytes.Bytes>> = []
+    for _ in 0..ahead(threads) {
+        made.push(.None)
+        raw.push(.None)
+    }
+    let shared = std.sync.Mutex.new(Meeting {
+        next: 0, joined: 0, made: move made, at: begin, last: .None, samples: 0, used: false, mend: false, mending: false, over: begin >= size,
+        count: 0, ready: [], raw: move raw, md5: .Some(Md5.new()), summed: 0, spare: [], fault: .None,
+    })
+    let benches: Vec<Bench> = []
+    for _ in 0..threads { benches.push(Bench.new(i.channels)) }
+    std.tasks.par_for_chunks_mut(mut benches, 1) { _, t => work_back(input, output, m, shared, mut t[0]) }
+    let s = std.sync.Mutex.into_inner(move shared)
+    if s.fault is .Some(why) { fail Bad { why: why.clone() } }
+    if i.total > 0 && s.samples < i.total { fail Bad { why: "the file is cut off: it has ${s.samples} of ${i.total} samples" } }
+    let sum: [u8; 16] = [0; 16]
+    if move s.md5 is .Some(x) { sum = x.sum() }
+    (s.samples, sum, size - s.at)
+}

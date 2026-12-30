@@ -1,0 +1,161 @@
+namespace hls
+
+/// A packet identifier that no packet has.
+pub const NO_PID: u64 = 0x2000
+/// Tables are not larger than this (H.222.0, 2.4.4).
+priv const TABLE_LIMIT: u64 = 1024
+
+/// Where the streams that count are in a transport stream.
+@derive(Copy, Eq)
+pub struct Map {
+    program: u64 = 0
+    /// The packets with the table of the program.
+    pid: u64 = NO_PID
+    video: u64 = NO_PID
+    audio: u64 = NO_PID
+    hevc: bool = false
+    /// The language of the sound, packed as in MP4.
+    language: u64 = 0x55C4
+}
+
+/// One entry of a program's table.
+@derive(Copy)
+pub struct Listed { kind: u64, pid: u64, language: u64 }
+
+/// Takes the payload of a packet with tables. `rest` is the start of a table that goes on in later packets.
+/// Every complete table goes to `use`.
+pub fn gather(mut rest: Vec<u8>, payload: [u8], first: bool, mut done: Vec<Vec<u8>>) {
+    let from: u64 = 0
+    if first {
+        // The number of bytes that still belong to the table before.
+        let left = payload[0].to_u64()
+        if 1 + left > payload.len() {
+            rest.clear()
+            return
+        }
+        if !rest.is_empty() { rest.push_bytes(payload[1..1 + left]) }
+        split_tables(mut rest, mut done)
+        rest.clear()
+        from = 1 + left
+    } else if rest.is_empty() {
+        return
+    }
+    rest.push_bytes(payload[from..])
+    split_tables(mut rest, mut done)
+    if rest.len() > TABLE_LIMIT + 3 { rest.clear() }
+}
+
+/// Moves complete tables from the start of `rest` to `done`.
+priv fn split_tables(mut rest: Vec<u8>, mut done: Vec<Vec<u8>>) {
+    let at: u64 = 0
+    while rest.len() - at >= 3 {
+        // Stuffing follows the last table.
+        if rest[at] == 0xFF {
+            at = rest.len()
+            break
+        }
+        let len = (rest[at + 1].to_u64() & 15) << 8 | rest[at + 2].to_u64()
+        if len + 3 > rest.len() - at { break }
+        // The checksum over a whole table with its checksum is zero.
+        let table = rest[at..at + 3 + len]
+        if len >= 9 && crc(table) == 0 { done.push(table.to_vec()) }
+        at += 3 + len
+    }
+    if at > 0 { rest = rest[at..].to_vec() }
+}
+
+/// The programs in a program association table: number and packets of the table of each.
+pub fn read_programs(t: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    // A table that is not valid yet has the last bit of byte 5 unset.
+    if t[0] != 0 || t[5] & 1 == 0 { return out }
+    let at: u64 = 8
+    while at + 8 <= t.len() {
+        let number: u64 = std.bytes.load_u16_be(t, at).to_u64()
+        if number != 0 { out.push((number, std.bytes.load_u16_be(t, at + 2).to_u64() & 0x1FFF)) }
+        at += 4
+    }
+    out
+}
+
+/// The streams in a program map table, or nothing if it is another kind of table.
+pub fn read_streams(t: [u8]) -> Option<(u64, Vec<Listed>)> {
+    if t[0] != 2 || t[5] & 1 == 0 || t.len() < 16 { return .None }
+    let out: Vec<Listed> = []
+    let end = t.len() - 4
+    let at: u64 = 12 + (std.bytes.load_u16_be(t, 10).to_u64() & 0xFFF)
+    while at + 5 <= end {
+        let x = Listed { kind: t[at].to_u64(), pid: std.bytes.load_u16_be(t, at + 1).to_u64() & 0x1FFF, language: 0x55C4 }
+        let more: u64 = std.bytes.load_u16_be(t, at + 3).to_u64() & 0xFFF
+        at += 5
+        let stop = std.num.min(at + more, end)
+        let d = at
+        while d + 2 <= stop {
+            let n = t[d + 1].to_u64()
+            // Descriptor 10 names the language in three letters.
+            if t[d] == 10 && n >= 3 && d + 5 <= stop {
+                let code: u64 = 0
+                for i in 0..3 {
+                    let c = t[d + 2 + i].to_u64()
+                    if c >= 'a' && c <= 'z' && code != 1 << 20 { code = code << 5 | (c - 96) } else { code = 1 << 20 }
+                }
+                if code < 1 << 15 { x.language = code }
+            }
+            d += 2 + n
+        }
+        at += more
+        out.push(x)
+    }
+    .Some((std.bytes.load_u16_be(t, 3).to_u64(), out))
+}
+
+/// Picks the first picture and the first sound that can be used.
+pub fn choose_streams(mut m: Map, list: Vec<Listed>) {
+    m.video = NO_PID
+    m.audio = NO_PID
+    for x in list {
+        if (x.kind == 0x1B || x.kind == 0x24) && m.video == NO_PID {
+            m.video = x.pid
+            m.hevc = x.kind == 0x24
+        } else if x.kind == 0x0F && m.audio == NO_PID && x.pid != m.video {
+            m.audio = x.pid
+            m.language = x.language
+        }
+    }
+}
+
+/// Applies tables that came with the stream.
+pub fn follow_tables(mut m: Map, tables: Vec<Vec<u8>>) {
+    for t in tables {
+        if t[0] == 0 {
+            let programs = read_programs(t)
+            let same: Option<u64> = .None
+            for p in programs { if p.0 == m.program { same = .Some(p.1) } }
+            if same is .Some(pid) {
+                m.pid = pid
+            } else if !programs.is_empty() {
+                m = Map { program: programs[0].0, pid: programs[0].1, hevc: m.hevc }
+            }
+        } else if read_streams(t) is .Some(s) {
+            if s.0 == m.program { choose_streams(mut m, s.1) }
+        }
+    }
+}
+
+/// What a stream type means (H.222.0, table 2-34, and common private use).
+pub fn stream_name(kind: u64) -> str {
+    if kind == 0x1B { return "h264" }
+    if kind == 0x24 { return "hevc" }
+    if kind == 0x0F { return "aac" }
+    if kind == 0x01 || kind == 0x02 { return "mpeg video" }
+    if kind == 0x03 || kind == 0x04 { return "mpeg audio" }
+    if kind == 0x10 { return "mpeg4 video" }
+    if kind == 0x11 { return "aac in LATM form" }
+    if kind == 0x15 { return "timed metadata" }
+    if kind == 0x33 { return "vvc" }
+    if kind == 0x81 { return "ac3" }
+    if kind == 0x87 { return "eac3" }
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(kind, 2, .Lower)
+    "type 0x${digits.to_str() ?? "?"}"
+}

@@ -1,0 +1,347 @@
+/// One Opus stream: packets, their frames, and the change between the two layers (RFC 6716, sections 3, 4.4 and 4.5).
+///
+/// What happens at a change of the mode is fixed by the RFC and follows its source listing (opus_decoder.c; copyright notice
+/// in tables.blood) with the change of RFC 8251, section 4.
+namespace opus
+
+pub struct Bad { why: str }
+
+@derive(Copy, Eq)
+pub enum Mode { None, Silk, Hybrid, Celt }
+
+/// What the first byte of a packet says (section 3.1).
+@derive(Copy, Eq)
+pub struct Head {
+    pub mode: Mode = .None
+    /// The last band of the CELT layer.
+    end: u64 = 21
+    /// Thousands of samples in a second of the SILK layer.
+    rate: u64 = 16
+    pub channels: u64 = 1
+    /// Samples of one frame at 48 kHz.
+    pub size: u64 = 960
+}
+
+@overflow(wrap)
+pub fn read_head(b: u8) -> Head {
+    let x: u64 = b.to_u64()
+    let channels: u64 = if x & 4 != 0 { 2 } else { 1 }
+    let two = (x >> 3) & 3
+    if x & 0x80 != 0 { return Head { mode: .Celt, end: [13u64, 17, 19, 21][(x >> 5) & 3], channels, size: SHORT << two } }
+    if x & 0x60 == 0x60 { return Head { mode: .Hybrid, end: if x & 0x10 != 0 { 21 } else { 19 }, channels, size: if x & 8 != 0 { 960 } else { 480 } } }
+    let band = (x >> 5) & 3
+    Head { mode: .Silk, end: if band == 0 { 13 } else { 17 }, rate: 8 + 4 * band, channels, size: if two == 3 { 2880 } else { 480 << two } }
+}
+
+/// The most frames in a packet, and the most samples: 120 ms.
+pub const MOST_FRAMES: u64 = 48
+pub const MOST_SAMPLES: u64 = 5760
+
+/// Where the frames of a packet are.
+@derive(Copy)
+pub struct Layout { pub head: Head, pub count: u64 = 0, pub at: [u32; 48] = [0; 48], pub len: [u32; 48] = [0; 48] }
+
+/// Samples of a packet at 48 kHz, from its first two bytes; 0 when it cannot be right.
+pub fn samples_of(a: u8, b: u8, len: u64) -> u64 {
+    if len == 0 { return 0 }
+    let count: u64 = match a & 3 {
+        0 => 1
+        1 | 2 => 2
+        _ => if len < 2 { 0 } else { b.to_u64() & 63 }
+    }
+    let n = count * read_head(a).size
+    if n > MOST_SAMPLES { 0 } else { n }
+}
+
+/// One or two bytes that hold a length.
+priv fn read_length(p: [u8], mut at: u64) -> u64 fails { Bad } {
+    if at >= p.len() { fail Bad { why: "a length is cut off" } }
+    let a: u64 = p[at].to_u64()
+    at += 1
+    if a < 252 { return a }
+    if at >= p.len() { fail Bad { why: "a length is cut off" } }
+    let b: u64 = p[at].to_u64()
+    at += 1
+    a + 4 * b
+}
+
+/// Finds the frames in a packet (section 3.2). Fails when one of the rules R1 to R7 is broken.
+pub fn read_layout(p: [u8]) -> Layout fails { Bad } {
+    if p.is_empty() { fail Bad { why: "the packet is empty" } }
+    let l = Layout { head: read_head(p[0]) }
+    let at: u64 = 1
+    let end = p.len()
+    let code = p[0] & 3
+    if code == 0 {
+        l.count = 1
+    } else if code == 1 {
+        if (end - at) % 2 != 0 { fail Bad { why: "two frames of equal length in an odd number of bytes" } }
+        l.count = 2
+        l.len[0] = ((end - at) / 2).to_u32()
+    } else if code == 2 {
+        l.count = 2
+        l.len[0] = read_length(p, mut at)?.to_u32()
+    } else {
+        if end < 2 { fail Bad { why: "the number of frames is missing" } }
+        let b = p[1]
+        at = 2
+        l.count = (b & 63).to_u64()
+        if l.count == 0 || l.count * l.head.size > MOST_SAMPLES { fail Bad { why: "${l.count} frames of ${l.head.size / 48} ms in a packet" } }
+        if b & 0x40 != 0 {
+            loop {
+                if at >= end { fail Bad { why: "the padding is cut off" } }
+                let x: u64 = p[at].to_u64()
+                at += 1
+                let n = if x == 255 { 254 } else { x }
+                if n > end - at { fail Bad { why: "more padding than there is" } }
+                end -= n
+                if x != 255 { break }
+            }
+        }
+        if b & 0x80 != 0 {
+            for i in 0..l.count - 1 { l.len[i] = read_length(p, mut at)?.to_u32() }
+        } else {
+            if (end - at) % l.count != 0 { fail Bad { why: "frames of equal length do not fill the packet" } }
+            for i in 0..l.count - 1 { l.len[i] = ((end - at) / l.count).to_u32() }
+        }
+    }
+    for i in 0..l.count {
+        if at > end { fail Bad { why: "a frame is longer than the packet" } }
+        l.at[i] = at.to_u32()
+        if i == l.count - 1 { l.len[i] = (end - at).to_u32() }
+        if l.len[i].to_u64() > end - at { fail Bad { why: "a frame is longer than the packet" } }
+        if l.len[i].to_u64() > MOST_BYTES { fail Bad { why: "a frame of ${l.len[i]} bytes" } }
+        at += l.len[i].to_u64()
+    }
+    l
+}
+
+/// Reads packets: the symbols of both layers, and the whole CELT layer. What is left to do for the SILK layer goes into a sheet.
+pub struct Scan {
+    outs: u64
+    r: Reader
+    silk: Reading = Reading {}
+    celt: Celt
+    head: Head = Head {}
+    /// The mode of the last frame, and whether it brought a CELT frame of its own for the change to CELT.
+    mode: Mode = .None
+    bridged: bool = false
+    /// The highest band of the last frame that was not empty. Gaps keep to it, whatever an empty packet says.
+    end: u64 = 0
+    side: Reader
+    state: u32 = 0
+}
+
+pub fn Scan.new(outs: u64) -> Scan { Scan { outs, r: Reader.new(), celt: Celt.new(), side: Reader.new() } }
+
+/// Forgets all packets.
+pub fn Scan.reset(mut d: Scan) {
+    d.celt.reset()
+    d.head = Head {}
+    d.mode = .None
+    d.bridged = false
+    d.end = 0
+}
+
+/// The range coder's state at the end of the last frame, for tests against the encoder's.
+pub fn Scan.final_state(d: Scan) -> u32 { d.state }
+
+/// Reads a packet; returns the number of its samples. After a failure nothing has changed.
+pub fn Scan.packet(mut d: Scan, t: Turns, p: [u8], mut s: Sheet) -> u64 fails { Bad } {
+    let l = read_layout(p)?
+    d.head = l.head
+    for i in 0..l.count {
+        let from = l.at[i].to_u64()
+        d.frame(t, p[from..from + l.len[i].to_u64()], mut s)
+    }
+    l.count * l.head.size
+}
+
+/// Makes up `n` samples for lost packets, a multiple of 120. If the packet behind the gap is given and has a spare copy of the
+/// frame before it, that is used.
+pub fn Scan.lost(mut d: Scan, t: Turns, n: u64, next: [u8], mut s: Sheet) {
+    let l = Layout { head: Head {} }
+    if !next.is_empty() { l = read_layout(next) catch { Bad { .. } => Layout { head: Head {} } } }
+    // Only the SILK layer has such copies, and the frame needs a neighbour before it.
+    let spare: u64 = if l.count > 0 && l.head.mode != .Celt && d.mode != .Celt && d.mode != .None && l.head.size <= n && l.len[0] > 1 { l.head.size } else { 0 }
+    d.gap(t, n - spare, mut s)
+    if spare == 0 { return }
+    d.head = l.head
+    let from = l.at[0].to_u64()
+    d.r.start(next[from..from + l.len[0].to_u64()])
+    let at = s.grow(spare)
+    d.silk.packet(mut d.r, .Spare, false, spare / 48, d.head.rate, d.head.channels, at, mut s)
+    if d.head.mode == .Hybrid {
+        if d.mode != .Hybrid && !d.bridged { d.celt.reset() }
+        d.celt.conceal(t, 17, d.head.end, d.outs, log_of(spare), mut s.left, mut s.right, at)
+    }
+    d.mode = d.head.mode
+    d.bridged = false
+}
+
+/// The logarithm of the length of a frame in short blocks.
+@inline(always)
+priv fn log_of(size: u64) -> u64 { if size >= 960 { 3 } else if size >= 480 { 2 } else if size >= 240 { 1 } else { 0 } }
+
+/// Makes up `n` samples in the mode of the last frame.
+@overflow(wrap)
+priv fn Scan.gap(mut d: Scan, t: Turns, n: u64, mut s: Sheet) {
+    // The last packet ended with a CELT frame of 5 ms for the joint: that is the newest sound, and libopus 1.4 goes on from it.
+    if d.bridged && n > 0 { d.mode = .Celt }
+    let done: u64 = 0
+    while done < n {
+        let rest = n - done
+        let size: u64 = if rest >= 960 { 960 } else if rest >= 480 { 480 } else if rest >= 240 { 240 } else { 120 }
+        let at = s.grow(size)
+        if d.mode == .Celt || d.mode == .Hybrid { d.conceal_celt(t, size, mut s.left, mut s.right, at) }
+        if d.mode == .Silk || d.mode == .Hybrid { s.steps.push(invented(at, size, false)) }
+        d.bridged = false
+        done += size
+    }
+}
+
+/// A frame of the SILK layer that must be made up. It has 10 ms at least, of which `size` samples are used.
+priv fn invented(at: u64, size: u64, bridge: bool) -> Step { Step { task: .Conceal, index: 0, ms: if size == 960 { 20 } else { 10 }, rate: 16, coded: 1, at, most: size, bridge } }
+
+priv fn Scan.conceal_celt(mut d: Scan, t: Turns, size: u64, mut left: [f32], mut right: [f32], at: u64) {
+    let start: u64 = if d.mode == .Hybrid { 17 } else { 0 }
+    d.celt.conceal(t, start, std.num.max(d.end, start), d.outs, log_of(size), mut left, mut right, at)
+}
+
+/// A new bridge with this sound; returns its number.
+priv fn push_bridge(mut s: Sheet, l: [f32; 240], r: [f32; 240]) -> u64 {
+    let b: [f32; 480] = [0.0; 480]
+    for i in 0..240u64 {
+        b[i] = l[i]
+        b[240 + i] = r[i]
+    }
+    s.bridges.push(b)
+    s.bridges.len() - 1
+}
+
+/// How the last mode would have gone on, for up to 5 ms, as a bridge.
+priv fn Scan.go_on(mut d: Scan, t: Turns, size: u64, mut s: Sheet) -> u64 {
+    let l: [f32; 240] = [0.0; 240]
+    let r: [f32; 240] = [0.0; 240]
+    if d.mode != .Silk { d.conceal_celt(t, size, mut l, mut r, 0) }
+    let n = push_bridge(mut s, l, r)
+    if d.mode != .Celt { s.steps.push(invented(n, size, true)) }
+    d.bridged = false
+    n
+}
+
+/// The CELT frame of 5 ms in the packet, as a bridge.
+priv fn Scan.read_bridge(mut d: Scan, t: Turns, size: u64, mut s: Sheet) -> u64 {
+    let l: [f32; 240] = [0.0; 240]
+    let r: [f32; 240] = [0.0; 240]
+    if size <= 1 { d.celt.conceal(t, 0, d.head.end, d.outs, 1, mut l, mut r, 0) } else { d.celt.decode(t, mut d.side, size, 0, d.head.end, d.head.channels, d.outs, 1, mut l, mut r, 0) }
+    push_bridge(mut s, l, r)
+}
+
+/// Reads one frame.
+@overflow(wrap)
+priv fn Scan.frame(mut d: Scan, t: Turns, b: [u8], mut s: Sheet) {
+    let h = d.head
+    let size = h.size
+    if b.len() <= 1 {
+        // The encoder had nothing to say, or the frame was lost before it was put into the packet.
+        d.gap(t, size, mut s)
+        d.state = 0
+        return
+    }
+    d.r.start(b)
+    let at = s.grow(size)
+    let len = b.len()
+    let change = d.mode != .None && ((h.mode == .Celt && d.mode != .Celt && !d.bridged) || (h.mode != .Celt && d.mode == .Celt))
+    let bridge: u64 = 0
+    if change && h.mode == .Celt { bridge = d.go_on(t, std.num.min(240, size), mut s) }
+    if h.mode != .Celt { d.silk.packet(mut d.r, .Decode, d.mode == .Celt, size / 48, h.rate, h.channels, at, mut s) }
+    // There can be a CELT frame of 5 ms at the end of the packet for the change of the mode (section 4.5.1).
+    let extra: u64 = 0
+    let at_start = false
+    if h.mode != .Celt && d.r.tell() + 17 + (if h.mode == .Hybrid { 20 } else { 0 }) <= (8 * len).to_i32() && (h.mode == .Silk || d.r.flag(12)) {
+        at_start = d.r.flag(1)
+        extra = if h.mode == .Hybrid { d.r.even(256).to_u64() + 2 } else { len - ((d.r.tell() + 7) >> 3).to_u64() }
+        if extra > len || (8 * (len - extra)).to_i32() < d.r.tell() {
+            len = 0
+            extra = 0
+        } else {
+            len -= extra
+            d.side.start(b[len..len + extra])
+            d.r.give_up(extra)
+        }
+    }
+    if extra > 0 { change = false }
+    if change && h.mode != .Celt { bridge = d.go_on(t, std.num.min(240, size), mut s) }
+    d.end = h.end
+    let side_state: u32 = 0
+    if extra > 0 && at_start {
+        bridge = d.read_bridge(t, extra, mut s)
+        side_state = d.side.state()
+    }
+    if h.mode != .Silk {
+        let start: u64 = if h.mode == .Celt { 0 } else { 17 }
+        if h.mode != d.mode && d.mode != .None && !d.bridged { d.celt.reset() }
+        if len <= 1 {
+            d.celt.conceal(t, start, h.end, d.outs, log_of(size), mut s.left, mut s.right, at)
+        } else {
+            d.celt.decode(t, mut d.r, len, start, h.end, h.channels, d.outs, log_of(size), mut s.left, mut s.right, at)
+        }
+    } else if d.mode == .Hybrid && !(extra > 0 && at_start && d.bridged) {
+        // The CELT layer fades out: a silent frame of 2.5 ms.
+        let still = Reader.new()
+        still.start(b"\xff\xff")
+        d.celt.decode(t, mut still, 2, 0, h.end, h.channels, d.outs, 0, mut s.left, mut s.right, at)
+    }
+    if extra > 0 && !at_start {
+        d.celt.reset()
+        bridge = d.read_bridge(t, extra, mut s)
+        side_state = d.side.state()
+        s.joins.push(Join { joint: .End, at: at + size - SHORT, bridge })
+    }
+    // The CELT frame at the start fits the one at the end of the packet before. If that one was lost, SILK alone was made up, and
+    // there is nothing to join; the RFC's listing joins all the same, libopus 1.4 does not.
+    let fits = d.mode != .Silk || d.bridged
+    if extra > 0 && at_start && fits || change { s.joins.push(Join { joint: if size >= 240 { .Start } else { .Short }, at, bridge }) }
+    d.state = if len <= 1 { 0 } else { d.r.state() ^ side_state }
+    d.mode = h.mode
+    d.bridged = extra > 0 && !at_start
+}
+
+/// The SILK layer's memory between packets.
+pub struct Memory { voices: Voices, blend: Blend = Blend {} }
+
+pub fn Memory.new() -> Memory { Memory { voices: Voices.new() } }
+
+/// All steps for one packet after another.
+pub struct Decoder { pub scan: Scan, memory: Memory, pub sheet: Sheet = Sheet {} }
+
+pub fn Decoder.new(outs: u64) -> Decoder { Decoder { scan: Scan.new(outs), memory: Memory.new() } }
+
+/// Forgets all packets.
+pub fn Decoder.reset(mut d: Decoder) {
+    d.scan.reset()
+    d.memory = Memory.new()
+    d.sheet.clear()
+}
+
+/// Decodes a packet into `sheet`; returns the number of samples.
+pub fn Decoder.packet(mut d: Decoder, t: Turns, p: [u8]) -> u64 fails { Bad } {
+    d.sheet.clear()
+    let n = d.scan.packet(t, p, mut d.sheet)?
+    d.finish(t)
+    n
+}
+
+/// Makes up `n` samples, see [[Scan.lost]].
+pub fn Decoder.lost(mut d: Decoder, t: Turns, n: u64, next: [u8]) {
+    d.sheet.clear()
+    d.scan.lost(t, n, next, mut d.sheet)
+    d.finish(t)
+}
+
+priv fn Decoder.finish(mut d: Decoder, t: Turns) {
+    d.memory.voices.run(mut d.sheet)
+    d.memory.blend.run(d.scan.outs, mut d.sheet)
+    d.sheet.mix(t, d.scan.outs)
+}

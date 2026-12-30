@@ -1,0 +1,435 @@
+/// Every rule of the readers and writers has a small case of its own here. No test touches a real network.
+namespace net
+
+priv fn world(files: Vec<(str, Vec<u8>)>) -> fuzz.World { fuzz.World { dice: fuzz.Dice { state: 1 }, role: .Web, files: files.clone() } }
+
+priv fn why(r: Result<Place, Bad>) -> str { if r is .Err(Bad { why }) { why.clone() } else { "" } }
+
+test "an address is read and shown without its secrets" {
+    let p = Place.parse("https://user:pa%20ss@Example.com:8443/a/b.mp4?key=1#x")?
+    assert p.secure && p.host == "example.com" && p.port == 8443 && p.path == "/a/b.mp4?key=1"
+    assert p.login == "Basic dXNlcjpwYSBzcw=="
+    assert p.shown() == "https://example.com:8443/a/b.mp4?..."
+    assert Place.parse("http://a")?.path == "/"
+    assert is_address("HTTP://a") && !is_address("httpx://a") && !is_address("a.mp4") && !is_address("")
+    for bad in ["file:///etc/passwd", "ftp://a/b", "http://", "http://a:0/", "x", "http://[::1", "data:,x"] { assert (try Place.parse(bad)).is_err() }
+}
+
+test "an address in a file is taken from that file's place, and secrets stay with their server" {
+    let p = Place.parse("https://u:p@a.example/x/list.m3u8?t=1")?
+    assert p.join("seg.ts")?.path == "/x/seg.ts"
+    assert p.join("../seg.ts?z=2")?.path == "/seg.ts?z=2"
+    assert p.join("seg.ts")?.login == p.login
+    assert p.join("//b.example/s.ts")?.host == "b.example" && p.join("//b.example/s.ts")?.login == ""
+    assert p.join("https://a.example:444/s.ts")?.login == ""
+    assert why(try p.join("http://a.example/s.ts")).contains("from https to http")
+    assert why(try p.join("file:///etc/passwd")).contains("refused")
+    // Ends of lines never reach a server: the parser takes them out.
+    assert !p.join("https://a/\r\nX: y")?.path.contains("\r")
+}
+
+test "addresses inside a network are told from those outside" {
+    for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fd00::1", "::ffff:10.0.0.1", "ff02::1"] {
+        assert is_local(std.sys.IpAddr.parse(s)?)
+    }
+    for s in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2001:4860:4860::8888", "::ffff:8.8.8.8"] { assert !is_local(std.sys.IpAddr.parse(s)?) }
+}
+
+test "a range and a size are read from an answer" {
+    let a = Answer {}
+    read_part(b"bytes 10-19/100", mut a)?
+    assert a.part == .Some((10, 19)) && a.total == .Some(100)
+    let b = Answer {}
+    read_part(b"bytes */0", mut b)?
+    assert b.part == .None && b.total == .Some(0)
+    for bad in ["bytes 5-4/9", "bytes 0-9/9", "bytes 0-9", "octets 0-1/2", "bytes -1/2", "bytes 0-99999999999999999999/*", ""] {
+        let c = Answer {}
+        assert (try read_part(std.bytes.of_str(bad), mut c)).is_err()
+    }
+}
+
+test "parts of a file are read over connections that break and come in pieces" {
+    let data: Vec<u8> = []
+    for i in 0..300_000 { data.push((i * 7 % 251).to_u8()) }
+    for seed in 1..40 {
+        let w = world([("f", data.clone())])
+        w.dice.state = seed
+        let s = std.sync.Shared.new_mutex(move w)
+        defer fuzz.let_go(move s)
+        let (a, b) = (s.share(), s.share())
+        provide { fuzz.Inside(move a), fuzz.Ready(move b), Secure.No, Pool.Live, Rules.Of(Limits {}) } {
+            let r = Remote.open(Place.parse("http://h/f")?, false)?
+            assert r.size == 300_000 && r.front.len() == FRONT
+            let out = std.bytes.Bytes.new()
+            r.read(60_000, 150_000, mut out)?
+            assert out.view_of() == data.view_of()[60_000..210_000]
+            assert (try r.read(299_999, 2, mut out)).is_err()
+        }
+    }
+}
+
+test "a file on a server is read through the file system, but only under a name that was given out" {
+    let w = world([("f", std.bytes.of_str("hello, world"))])
+    let s = std.sync.Shared.new_mutex(move w)
+    defer fuzz.let_go(move s)
+    let (a, b) = (s.share(), s.share())
+    provide { std.sys.MemFs, fuzz.Inside(move a), fuzz.Ready(move b), Secure.No, Pool.Live, Rules.Of(Limits {}) } {
+        provide { Far } {
+            assert !opens("http://h/f", .Read)
+            let name = Web.name("http://u:secret@h/f?key=1")?
+            assert name == "http://h/f?..."
+            let fd = std.sys.Fs.open(name, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            assert std.sys.Fs.size(fd)? == 12
+            let out = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, 7, 100, mut out)? == 5 && out.to_str()? == "world"
+            assert std.sys.Fs.read_at(fd, 12, 1, mut out)? == 0
+            assert !opens(name, .Truncate)
+        }
+    }
+}
+
+test "helpers go on when nobody reads the ends of the blocks" {
+    // One helper and five blocks of 100 bytes, of which a reader wants the first ten only.
+    let d = Desk { known: [Known { name: "f", remote: Remote { place: Place.parse("http://h/f")?, size: 500 } }] }
+    d.plan = Plan { on: true, blocks: [(i * 100, 100) for i in 0..5u64], ready: [Option<Vec<u8>>.None for _ in 0..5], helpers: 1 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..5u64 {
+        let turns: u64 = 0
+        loop {
+            match d.take(i * 100, 10, mut out) {
+                .Took { n } => {
+                    assert n == 10
+                    break
+                }
+                .Wait => ()
+                _ => fail std.NotFound {}
+            }
+            // The helper has to find the block that is waited for.
+            if d.job() is .Load { block, .. } { d.plan.ready[block] = .Some(Vec.filled(100, block.to_u8())) }
+            turns += 1
+            assert turns < 5
+        }
+    }
+    assert out.len() == 50 && out.view_of()[49] == 4
+}
+
+priv fn opens(name: str, how: std.sys.OpenHow) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(name, how) catch { _ => return false }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
+test "a playlist is read" {
+    let l = Listing.parse(b"#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:7\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"9@1\"\n#EXTINF:3.5,x\na.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-BYTERANGE:10@5\n#EXTINF:4\nb\n#EXT-X-BYTERANGE:6\n#EXTINF:1,\nb\n#EXT-X-GAP\n#EXTINF:1,\nc\n#EXT-X-ENDLIST\nignored\n")?
+    assert l.first == 7 && l.target == 4 && l.ended && l.parts.len() == 4
+    assert l.parts[0].length == 3500 && l.parts[0].start == .Some(Start { uri: "i.mp4", range: .Some((1, 9)) }) && !l.parts[0].breaks
+    assert l.parts[1].breaks && l.parts[1].range == .Some((5, 10)) && l.parts[2].range == .Some((15, 6)) && l.parts[3].gap
+}
+
+test "a master playlist is read, and the best allowed version is taken" {
+    let l = Listing.parse(b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"g\",URI=\"s.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=100,RESOLUTION=64x36,AUDIO=\"g\"\nlow\n#EXT-X-STREAM-INF:BANDWIDTH=900,CODECS=\"a,b\"\nhigh\n#EXT-X-STREAM-INF:BANDWIDTH=500\nmiddle\n")?
+    assert l.versions.len() == 3 && l.versions[0].sound == "g" && l.versions[0].width == 64 && l.sounds.len() == 1
+    assert choose(l.versions, std.u64.MAX) == 1 && choose(l.versions, 600) == 2 && choose(l.versions, 5) == 0
+}
+
+test "playlists that are wrong are refused" {
+    for s in [
+        "", "x", "#EXTM3U\na.ts\n", "#EXTM3U\n#EXTINF:1,\na.ts\n", "#EXTM3U\n#EXT-X-TARGETDURATION:x\n", "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128\n", "#EXTM3U\n#EXTINF:-1,\n", "#EXTM3U\n#EXTINF:nan,\n",
+        "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-BYTERANGE:5\n#EXTINF:1,\na\n", "#EXTM3U\n#EXT-X-BYTERANGE:0@0\n", "#EXTM3U\n#EXT-X-BYTERANGE:1@18446744073709551615\n", "#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:18446744073709551615\n",
+        "#EXTM3U\n#EXT-X-DEFINE:NAME=\"a\"\n", "#EXTM3U\n#EXT-X-MAP:BYTERANGE=\"1@1\"\n",
+    ] { assert (try Listing.parse(std.bytes.of_str(s))).is_err() }
+}
+
+test "values of commands come back as they were written" {
+    let list: Vec<Value> = [.Text("connect"), .Number(1.5), .Fields([("a", .Truth(true)), ("b", .List([.Null, .Text("x")]))]), .Null]
+    let back = read_values(values(list))?
+    assert back.len() == 4 && back[0].text() == .Some("connect") && back[1].number() == .Some(1.5)
+    let .Some(b) = back[2].field("b") else { fail std.NotFound {} }
+    assert b is .List { .. }
+    // Cut anywhere, it is refused or shorter, and never read beyond its end.
+    let d = values(list)
+    for n in 0..d.len() { let _ = try read_values(d.view_of()[0..n]) }
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..50 { deep.push_bytes(b"\x03\x00\x01a") }
+    assert (try read_values(deep)).is_err()
+}
+
+test "an RTMP address is taken apart" {
+    let c = Channel.parse("rtmp://host/live/sub/key?a=b/c")?
+    assert c.port == 1935 && c.app == "live/sub" && c.key == "key?a=b/c" && c.shown() == "rtmp://host:1935/live/sub/..."
+    assert Channel.parse("rtmps://host/a/k")?.port == 443 && Channel.parse("rtmp://h:80/a/k")?.port == 80
+    for bad in ["rtmp://host", "rtmp://host/app", "rtmp:///a/b", "http://h/a/b", "rtmp://u:p@h/a/b", "rtmp://h/a/b c"] { assert (try Channel.parse(bad)).is_err() }
+    let s = Spot.parse("udp://@239.1.2.3:5000")?
+    assert s.host == "239.1.2.3" && s.port == 5000
+    for bad in ["udp://h", "udp://h:5/x", "udp://h:0", "udp://h:70000"] { assert (try Spot.parse(bad)).is_err() }
+}
+
+test "times go on when the clock of 32 or 33 bits starts anew" {
+    let h = Hand {}
+    assert h.read(0xFFFF_FFF0) == 0xFFFF_FFF0 && h.read(0x10) == 0x1_0000_0010 && h.read(0xFFFF_FFFF) == 0xFFFF_FFFF
+    let w = hls.WRAP.to_i64()
+    assert clock_step(w - 10, 20) == 30 && clock_step(20, w - 10) == 0 - 30 && clock_step(5, 5) == 0
+}
+
+test "datagrams with and without a header of RTP are opened, and gaps are counted" {
+    let ts: Vec<u8> = Vec.filled(376, 0u8)
+    std.bytes.set_byte(mut ts, 0, 0x47)
+    let x = Intake {}
+    assert x.open(ts) == (0, 376) && x.open(ts.view_of()[0..300]) == (0, 188) && x.open(b"x") == (0, 0)
+    for (number, gap) in [(65_534u64, 0u64), (65_535, 0), (1, 1), (0, 1), (2, 1)] {
+        let d: Vec<u8> = [0x80u8, 33, (number >> 8).to_u8(), (number & 255).to_u8(), 0, 0, 0, 0, 0, 0, 0, 0]
+        d.push_bytes(ts)
+        let got = x.open(d)
+        // Number 0 comes after 1 and is left out.
+        assert got == (if number == 0 { (0u64, 0u64) } else { (12, 376) }) && x.missing == gap
+    }
+    // An extension that claims to be longer than the datagram.
+    assert x.open(b"\x90\x21\x00\x09\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFF\xFF") == (0, 0)
+}
+
+/// A transport stream of `n` pictures at 25 in a second with a key frame every ten, and sound.
+priv fn test_stream(n: u64, shift: i64) -> Vec<u8> fails { Bad } {
+    let w = Weave {}
+    let setup: Vec<u8> = [1, 0x42, 0, 0x1E, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0, 0x1E, 1, 0, 2, 0x68, 0x11]
+    w.picture_setup(setup)?
+    w.sound_setup([0x11, 0x90])?
+    let out = std.bytes.Bytes.new()
+    for i in 0..n {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_be(300)
+        b.push_byte(if i % 10 == 0 { 0x65 } else { 0x41 })
+        for k in 0..299 { b.push_byte((i * 31 + k * 7).to_u8() | 4) }
+        let t = shift + i.to_i64() * 3600
+        w.put(Frame { video: true, key: i % 10 == 0, pts: t, dts: t, body: move b }, mut out)?
+        let a = std.bytes.Bytes.new()
+        for k in 0..100 { a.push_byte((i + k).to_u8()) }
+        w.put(Frame { video: false, pts: t, dts: t, body: move a }, mut out)?
+    }
+    w.release(mut out)?
+    out.into_vec()
+}
+
+/// Writes a playlist from a stream that comes in pieces of `step` bytes. Returns the number of parts and of jumps.
+priv fn cut_all(path: str, w: Window, d: Vec<u8>, step: u64) -> (u64, u64) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let c = Cutter.open(path, w)?
+    let r = try {
+        let at: u64 = 0
+        while at < d.len() {
+            c.put(d.view_of()[at..std.num.min(at + step, d.len())])?
+            at += step
+        }
+        ""
+    } catch { Bad { why } => why, _ => "io" }
+    let jumps = c.jumps
+    let n = c.close()?
+    if !r.is_empty() { fail Bad { why: r } }
+    (n, jumps)
+}
+
+test "a stream is cut into parts at key frames, and the window slides" {
+    provide { std.sys.MemFs } {
+        let all = test_stream(100, 0)?
+        // Pieces of an odd size, as a socket brings them.
+        assert cut_all("d/live.m3u8", Window { length: 400, keep: 3 }, all, 1001)? == (10, 0)
+        let l = Listing.parse(std.sys.Fs.read("d/live.m3u8")?)?
+        assert l.first == 7 && l.parts.len() == 3 && l.ended && l.parts[0].uri == "live-000007.ts" && l.parts[2].length == 400
+        // Four older parts are still there for those who read an older playlist.
+        assert std.sys.Fs.exists("d/live-000003.ts")? && !std.sys.Fs.exists("d/live-000002.ts")?
+        // A second run goes on behind the first and says that times start anew.
+        assert cut_all("d/live.m3u8", Window { length: 400, keep: 3 }, all, 188)? == (20, 0)
+        assert Listing.parse(std.sys.Fs.read("d/live.m3u8")?)?.first == 17
+        // One break has left the window by then.
+        assert std.sys.Fs.read_text("d/live.m3u8")?.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n")
+        assert cut_all("d/live.m3u8", Window { length: 4000, keep: 3 }, all, 188)? == (21, 0)
+        let text = std.sys.Fs.read_text("d/live.m3u8")?
+        assert text.contains("#EXT-X-DISCONTINUITY\n") && text.contains("#EXT-X-DISCONTINUITY-SEQUENCE:1\n")
+    }
+}
+
+test "the parts together have every packet of the stream once" {
+    provide { std.sys.MemFs } {
+        let all = test_stream(60, 0)?
+        let (n, _) = cut_all("live.m3u8", Window { length: 400, keep: 0 }, all, 7777)?
+        let joined: Vec<u8> = []
+        for i in 0..n { joined.push_bytes(std.sys.Fs.read(part_name("live", i))?) }
+        assert without_tables(joined) == without_tables(all)
+    }
+}
+
+priv fn without_tables(d: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..d.len() / 188 {
+        let p = d.view_of()[i * 188..i * 188 + 188]
+        let pid = std.bytes.load_u16_be(p, 1) & 0x1FFF
+        if pid != 0 && pid != 0x1000 { out.push_bytes(p) }
+    }
+    out
+}
+
+test "a clock that jumps makes a break" {
+    provide { std.sys.MemFs } {
+        let two = test_stream(30, 0)?
+        two.push_bytes(test_stream(30, 90_000_000)?)
+        assert cut_all("live.m3u8", Window { length: 400, keep: 0 }, two, 4096)? == (6, 1)
+        let l = Listing.parse(std.sys.Fs.read("live.m3u8")?)?
+        assert l.parts.len() == 6 && l.parts[3].breaks && !l.parts[2].breaks && l.parts[2].length == 400
+        // Two seconds before 33 bits are used up, less the second that the writer adds.
+        assert cut_all("wrap.m3u8", Window { length: 400, keep: 0 }, test_stream(100, hls.WRAP.to_i64() - 270_000)?, 4096)? == (10, 0)
+    }
+}
+
+test "a playlist of somebody else is not overwritten" {
+    provide { std.sys.MemFs } {
+        let text = "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nother.ts\n"
+        std.sys.write_text("live.m3u8", text)?
+        let refused = false
+        try { let _ = cut_all("live.m3u8", Window {}, [], 1)? } catch { Bad { .. } => refused = true, std.sys.IoError { .. } => {} }
+        assert refused && std.sys.Fs.read_text("live.m3u8")? == text
+    }
+}
+
+test "a live playlist is followed without loss, whatever the sizes that come at once" {
+    let files: Vec<(str, Vec<u8>)> = []
+    let names: Vec<str> = []
+    let whole: Vec<u8> = []
+    for i in 0..12 {
+        let d = test_stream(25, i.to_i64() * 90_000)?
+        whole.push_bytes(d)
+        files.push(("p$i.ts", d))
+        names.push("p$i.ts")
+    }
+    for seed in 1..20 {
+        let w = world(files)
+        w.dice.state = seed
+        w.live = names.clone()
+        let s = std.sync.Shared.new_mutex(move w)
+        defer fuzz.let_go(move s)
+        let (a, b) = (s.share(), s.share())
+        provide { std.sys.MemFs, std.tasks.PoolTasks, fuzz.Inside(move a), fuzz.Ready(move b), Secure.No, Pool.Live, Rules.Of(Limits {}), Stop.Never } {
+            let t = follow("http://h/live.m3u8", "o.ts", Wanted { all: true, threads: 1 + seed % 3 })?
+            assert t.lost == 0 && t.parts == 12
+            assert std.sys.Fs.read("o.ts")? == whole
+        }
+    }
+}
+
+test "a silent answer costs no part while the playlist still shows it" {
+    let files: Vec<(str, Vec<u8>)> = []
+    let names: Vec<str> = []
+    let whole: Vec<u8> = []
+    for i in 0..16 {
+        let d = test_stream(25, i.to_i64() * 90_000)?
+        whole.push_bytes(d)
+        files.push(("p$i.ts", d))
+        names.push("p$i.ts")
+    }
+    for threads in [1u64, 4] {
+        let w = world(files)
+        w.live = names.clone()
+        w.shows = 6
+        // Parts of one second, six in the playlist, and a patience of 15 s if nothing else were said.
+        w.silent = [("p4.ts", 1), ("p9.ts", 1)]
+        let s = std.sync.Shared.new_mutex(move w)
+        defer fuzz.let_go(move s)
+        let (a, b) = (s.share(), s.share())
+        provide { std.sys.MemFs, std.tasks.PoolTasks, fuzz.Inside(move a), fuzz.Ready(move b), Secure.No, Pool.Live, Rules.Of(Limits {}), Stop.Never } {
+            let t = follow("http://h/live.m3u8", "o.ts", Wanted { all: true, threads })?
+            assert t.lost == 0 && std.sys.Fs.read("o.ts")? == whole
+        }
+    }
+}
+
+test "patience grows with the tries and never beyond what the caller allows" {
+    let l = Limits { patience: Patience { connect: 10 * SECOND, silence: 15 * SECOND } }
+    assert [hurried(l, 2 * SECOND, n).patience.silence / SECOND for n in 0..8] == [2u64, 2, 4, 4, 8, 8, 15, 15]
+    assert hurried(l, 2 * SECOND, 0).patience.connect == 2 * SECOND && hurried(l, 2 * SECOND, 12).patience.connect == 10 * SECOND
+    assert hurried(Limits { patience: Patience { connect: SECOND, silence: SECOND } }, 6 * SECOND, 0).patience.silence == SECOND
+    assert first_patience(0) == 2 * SECOND && first_patience(6) == 6 * SECOND
+}
+
+test "messages of RTMP are cut into pieces and put together again" {
+    let body: Vec<u8> = []
+    for i in 0..70_000 { body.push((i % 253).to_u8()) }
+    // What we write is what the other side of a second connection says.
+    let heard = write_messages(body)
+    let w = world([])
+    w.role = .Script { silent: false }
+    w.script = move heard
+    let s = std.sync.Shared.new_mutex(move w)
+    defer fuzz.let_go(move s)
+    let (a, b) = (s.share(), s.share())
+    provide { fuzz.Inside(move a), fuzz.Ready(move b), Secure.No } {
+        let r = Rtmp.of(dial(Target { host: "h", port: 1 }, Patience {})?)
+        defer r.close()
+        let over = false
+        let until = std.sys.Clock.now() + 100 * SECOND
+        let x = r.read(until, mut over)?
+        let y = r.read(until, mut over)?
+        let .Some(m) = x else { fail std.NotFound {} }
+        assert m.kind == PICTURE && m.time == 0x0100_0000 && m.stream == 1 && m.body.view_of() == body.view_of()
+        let .Some(m) = y else { fail std.NotFound {} }
+        assert m.kind == SOUND && m.time == 5 && m.body.len() == 3
+    }
+}
+
+/// The bytes of two messages as [[Rtmp.write]] sends them, by the rules of 5.3.1 with pieces of 128 bytes.
+priv fn write_messages(body: Vec<u8>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x06\xFF\xFF\xFF")
+    out.push_u24_be(body.len().to_u32())
+    out.push_byte(PICTURE)
+    out.push_u32_le(1)
+    out.push_u32_be(0x0100_0000)
+    let at: u64 = 0
+    while at < body.len() {
+        if at > 0 {
+            out.push_byte(0xC6)
+            out.push_u32_be(0x0100_0000)
+        }
+        let n = std.num.min(128, body.len() - at)
+        out.push_bytes(body.view_of()[at..at + n])
+        at += n
+    }
+    out.push_bytes(b"\x05\x00\x00\x05\x00\x00\x03\x08\x01\x00\x00\x00abc")
+    out.into_vec()
+}
+
+test "parts of a film are put in order and small gaps are closed" {
+    let k = mp4.Packet { dts: 0, pts: 0, duration: 1, size: 100, pos: 1000, key: true, entry: 1 }
+    let a = mp4.Take { track: 0, packets: [k, mp4.Packet { pos: 1100, ..k }, mp4.Packet { pos: 500_000, ..k }] }
+    let b = mp4.Take { track: 1, packets: [mp4.Packet { pos: 1300, ..k }, mp4.Packet { pos: 0, ..k }] }
+    assert parts_of([move a, move b]) == [(0u64, 1400u64), (500_000, 100)]
+    let blocks = cut_blocks([(0, 25_000_000), (30_000_000, 5)], 2)
+    let sum: u64 = 0
+    for x in blocks {
+        sum += x.1
+        assert x.1 <= BLOCK_MOST
+    }
+    assert sum == 25_000_005 && blocks[0].0 == 0
+    assert connections([(0, 5)], 4) == 1 && connections([(0, 90_000_000)], 4) == 3 && connections([(0, 9_000_000_000)], 4) == 4 && connections([], 4) == 1
+}
+
+/// Opens an address in a world with these redirects and the file "f". Returns what went wrong, or nothing.
+priv fn open_in(url: str) -> str needs { Online } {
+    let r = try Remote.open(Place.parse(url) catch { _ => return "address" }, false)
+    if r is .Err(Bad { why }) { why.clone() } else { "" }
+}
+
+test "data from outside cannot lead into the local network" {
+    let w = world([("f", std.bytes.of_str("hello"))])
+    w.moves = [("in", "http://inside/f"), ("on", "http://public2/f"), ("away", "/on"), ("loop", "/loop"), ("disk", "file:///f"), ("number", "http://127.0.0.1/f"), ("shown", "http://user:pw@public3/f")]
+    let s = std.sync.Shared.new_mutex(move w)
+    defer fuzz.let_go(move s)
+    let (a, b) = (s.share(), s.share())
+    provide { fuzz.Inside(move a), fuzz.Ready(move b), Secure.No, Pool.Live, Rules.Of(Limits {}) } {
+        assert open_in("http://public/f") == "" && open_in("http://inside/f") == "" && open_in("http://127.0.0.1/f") == ""
+        assert open_in("http://public/on") == "" && open_in("http://public/away") == "" && open_in("http://inside/in") == ""
+        for x in ["in", "number"] { assert open_in("http://public/$x").contains("may not name") }
+        assert open_in("http://public/loop").contains("more than 5 times")
+        assert open_in("http://public/disk").contains("refused")
+        assert open_in("https://public/f").contains("without TLS")
+        // The same after a connection to that server was kept from an open request.
+        assert open_in("http://public/in").contains("may not name")
+    }
+}

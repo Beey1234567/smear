@@ -1,0 +1,384 @@
+/// What the headers of a picture stream say about its pictures, in the words that ffprobe has for them: kind of samples, colours, shape. Nothing is decoded.
+///
+/// Began as a copy of `dropin/looks.blood`, which keeps only what the text of ffmpeg shows; here level, the order of decoding and the place of the samples of colour are read too.
+namespace probe
+
+/// So many in so many seconds.
+@derive(Copy)
+pub struct Rate { pub n: u64 = 0, pub per: u64 = 1 }
+
+/// The looks of a stream of pictures.
+pub struct Looks {
+    /// Such as "High".
+    pub profile: str = ""
+    /// Such as "yuv420p".
+    pub samples: str = ""
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The shape of a pixel, or zero when nothing is told.
+    pub across: u64 = 0
+    pub down: u64 = 0
+    /// Whether samples use the full range, if that is told.
+    pub full: Option<bool> = .None
+    /// Codes for primaries, transfer and matrix (ITU-T H.273); 2 is unknown.
+    pub primaries: u64 = 2
+    pub transfer: u64 = 2
+    pub matrix: u64 = 2
+    /// Pictures in a second, when H.264 tells it.
+    pub rate: Option<Rate> = .None
+    /// Every picture is a whole one, and that is told.
+    pub steady: bool = true
+    /// Pictures may be made of two fields. Which one comes first stands in the pictures.
+    pub fields: bool = false
+    /// Where the samples of colour lie between those of light, as the stream numbers it (H.264, E.2.1).
+    pub place: Option<u64> = .None
+    pub level: i64 = 0
+    /// How many pictures wait until one that comes later in the file was shown, if that is told.
+    pub waiting: Option<u64> = .None
+    /// The size with the rows and columns that are cut off, where ffprobe tells it.
+    pub coded: Option<(u64, u64)> = .None
+    /// Bits of a sample.
+    pub deep: u64 = 8
+}
+
+/// Reads bits from the first to the last. Behind the end there are zeros, and [[Bits.over]] tells.
+struct Bits { d: std.bytes.Bytes, at: u64 = 0 }
+
+/// The content of a NAL unit without the bytes that only keep start codes away (H.264, 7.4.1).
+fn Bits.of_unit(d: [u8]) -> Bits {
+    let out = std.bytes.Bytes.new()
+    let zeros: u64 = 0
+    for x in d {
+        if zeros >= 2 && x == 3 {
+            zeros = 0
+            continue
+        }
+        zeros = if x == 0 { zeros + 1 } else { 0 }
+        out.push_byte(x)
+    }
+    Bits { d: out }
+}
+
+fn Bits.over(b: Bits) -> bool { b.at > 8 * b.d.len() }
+
+fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n {
+        let one: u64 = if b.at / 8 < b.d.len() { (b.d.byte(b.at / 8) >> (7 - b.at % 8).to_u8() & 1).to_u64() } else { 0 }
+        x = x << 1 | one
+        b.at += 1
+    }
+    x
+}
+
+fn Bits.is_one(mut b: Bits) -> bool { b.take(1) == 1 }
+
+/// An Exp-Golomb code (H.264, 9.1).
+fn Bits.ue(mut b: Bits) -> u64 {
+    let n: u64 = 0
+    while n < 32 && !b.over() && b.take(1) == 0 { n += 1 }
+    (1 << n) - 1 + b.take(n)
+}
+
+/// Shapes of a pixel by number (H.264, table E-1; the same in HEVC).
+priv const PIXELS: [(u64, u64); 17] = [
+    (0, 0), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11), (15, 11), (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
+]
+
+/// The first part of the video usability information, which is the same in both standards (E.1.1): shape, overscan, range and colours.
+priv fn Looks.read_usage(mut l: Looks, mut b: Bits) {
+    if b.is_one() {
+        let n = b.take(8)
+        if n == 255 {
+            l.across = b.take(16)
+            l.down = b.take(16)
+        } else if n < 17 {
+            l.across = PIXELS[n].0
+            l.down = PIXELS[n].1
+        }
+        if l.across == 0 || l.down == 0 {
+            l.across = 0
+            l.down = 0
+        }
+    }
+    if b.is_one() { let _ = b.take(1) }
+    if b.is_one() {
+        let _ = b.take(3)
+        l.full = .Some(b.is_one())
+        if b.is_one() {
+            l.primaries = b.take(8)
+            l.transfer = b.take(8)
+            l.matrix = b.take(8)
+        }
+    }
+    if b.is_one() {
+        l.place = .Some(b.ue())
+        let _ = b.ue()
+    }
+}
+
+/// VP9 from the head of the first picture, which has to be a key picture (VP9 bitstream specification, 6.2 and 7.2.2).
+pub fn Looks.of_vp9(d: [u8]) -> Looks fails { Hand } {
+    let odd = hand("the pictures are of a rare kind of VP9")
+    if d.len() < 12 { fail odd }
+    let b = Bits { d: std.bytes.Bytes.from_vec(d[..12].to_vec()) }
+    if b.take(2) != 2 { fail odd }
+    let profile = b.take(1) + 2 * b.take(1)
+    // Only 4:2:0: profile 0 with 8 bits and profile 2 with more. No repetition; a key picture; shown or not; how errors are met.
+    if (profile != 0 && profile != 2) || b.take(1) != 0 || b.take(1) != 0 { fail odd }
+    let _ = b.take(2)
+    if b.take(24) != 0x498342 { fail odd }
+    let deep: u64 = if profile == 0 { 8 } else if b.is_one() { 12 } else { 10 }
+    if deep == 12 { fail odd }
+    let l = Looks { level: -99, waiting: .Some(0), profile: "Profile $profile", samples: if deep == 8 { "yuv420p" } else { "yuv420p10le" } }
+    l.matrix = match b.take(3) { 0 => 2, 1 => 5, 2 => 1, 3 => 6, 4 => 7, 5 => 9, _ => fail odd }
+    l.full = .Some(b.is_one())
+    l.width = b.take(16) + 1
+    l.height = b.take(16) + 1
+    l
+}
+
+/// AV1 from its settings, the box av1C: behind four bytes the header of the sequence.
+pub fn Looks.of_av1(d: [u8]) -> Looks fails { Hand } {
+    let odd = hand("the settings of the pictures are of a rare kind")
+    // A unit of the kind 1 with its size: 0x0A, then the length in groups of seven bits (AV1 specification, 5.3).
+    if d.len() < 8 || d[4] & 0xFB != 0x0A || d[5] >= 0x80 || d[4] & 4 != 0 { fail odd }
+    let r = av1.Reader.new(6, std.num.min(6 + d[5].to_u64(), d.len()))
+    let s = av1.Sequence.read(d, mut r) catch { av1.Bad { why } => fail hand(why) }
+    if s.grey || s.plain_colour || s.layers != 0 { fail odd }
+    Looks { level: (d[1] & 31).to_i64(), waiting: .Some(0), profile: "Main", samples: if s.depth == 8 { "yuv420p" } else { "yuv420p10le" }, width: s.wide, height: s.high, full: .Some(s.full), primaries: s.primaries, transfer: s.transfer, matrix: s.matrix }
+}
+
+priv fn sample_name(chroma: u64, deep: u64) -> str fails { Hand } {
+    let kind = match chroma { 1 => "yuv420p", 2 => "yuv422p", 3 => "yuv444p", _ => fail hand("the pictures have a rare kind of samples") }
+    match deep { 8 => kind.clone(), 10 => "${kind}10le", 12 => "${kind}12le", _ => fail hand("the pictures have samples of $deep bits") }
+}
+
+/// A sequence parameter set of H.264 with its header byte (7.3.2.1.1).
+pub fn Looks.of_h264(d: [u8]) -> Looks fails { Hand } {
+    let odd = hand("the settings of the pictures are of a rare kind")
+    if d.len() < 5 || d.len() > 4096 { fail odd }
+    let b = Bits.of_unit(d[1..])
+    let l = Looks {}
+    let profile = b.take(8)
+    let marks = b.take(8)
+    l.level = b.take(8).to_i64()
+    // Level 1b has a mark instead of a number of its own.
+    if l.level == 11 && marks & 0x10 != 0 && profile <= 88 { fail odd }
+    let _ = b.ue()
+    let (chroma, deep): (u64, u64) = (1, 8)
+    l.profile = match profile {
+        66 => if marks & 0x40 != 0 { "Constrained Baseline" } else { "Baseline" },
+        77 => "Main", 88 => "Extended", 100 => "High",
+        110 => if marks & 0x10 != 0 { "High 10 Intra" } else { "High 10" },
+        122 => if marks & 0x10 != 0 { "High 4:2:2 Intra" } else { "High 4:2:2" },
+        244 => if marks & 0x10 != 0 { "High 4:4:4 Intra" } else { "High 4:4:4 Predictive" },
+        _ => fail odd,
+    }
+    if profile >= 100 {
+        chroma = b.ue()
+        if chroma == 3 { if b.is_one() { fail odd } }
+        deep = 8 + b.ue()
+        if 8 + b.ue() != deep { fail odd }
+        if b.is_one() { fail odd }
+        // Scaling lists: a list says how each number differs from the one before.
+        if b.is_one() {
+            for i in 0..(if chroma == 3 { 12u64 } else { 8 }) {
+                if !b.is_one() { continue }
+                let (last, next): (i64, i64) = (8, 8)
+                for _ in 0..(if i < 6 { 16u64 } else { 64 }) {
+                    if next != 0 {
+                        let x = b.ue()
+                        let step: i64 = if x % 2 == 1 { (x / 2 + 1).to_i64() } else { - (x / 2).to_i64() }
+                        next = (last + step + 256) % 256
+                    }
+                    last = if next == 0 { last } else { next }
+                }
+            }
+        }
+    }
+    let _ = b.ue()
+    let order = b.ue()
+    // Pictures come in the order in which they are shown (7.4.2.1.1).
+    if order == 2 { l.waiting = .Some(0) }
+    if order == 0 { let _ = b.ue() } else if order == 1 {
+        let _ = b.take(1)
+        let _ = b.ue()
+        let _ = b.ue()
+        let n = b.ue()
+        if n > 255 { fail odd }
+        for _ in 0..n { let _ = b.ue() }
+    }
+    let _ = b.ue()
+    let _ = b.take(1)
+    let (wide, high) = (std.num.min(b.ue(), 65535) + 1, std.num.min(b.ue(), 65535) + 1)
+    if !b.is_one() {
+        // The height counts in rows of both fields.
+        l.fields = true
+        let _ = b.take(1)
+        high *= 2
+    }
+    let _ = b.take(1)
+    if wide > 1024 || high > 1024 { fail odd }
+    l.width = 16 * wide
+    l.height = 16 * high
+    if b.is_one() {
+        let (x, y): (u64, u64) = (if chroma == 1 || chroma == 2 { 2 } else { 1 }, (if chroma == 1 { 2u64 } else { 1 }) * (if l.fields { 2u64 } else { 1 }))
+        let sides = [b.ue(), b.ue(), b.ue(), b.ue()]
+        for s in sides { if s > 8192 { fail odd } }
+        if x * (sides[0] + sides[1]) >= l.width || y * (sides[2] + sides[3]) >= l.height { fail odd }
+        l.width -= x * (sides[0] + sides[1])
+        l.height -= y * (sides[2] + sides[3])
+    }
+    if b.is_one() {
+        l.read_usage(mut b)
+        // Times count in halves of a picture (E.2.1). The bit behind says whether the rate is steady; ffmpeg shows it in any case.
+        if b.is_one() {
+            let (units, scale) = (b.take(32), b.take(32))
+            let _ = b.take(1)
+            if units > 0 && scale > 0 {
+                let g = mp4.gcd(scale, 2 * units)
+                l.rate = .Some(Rate { n: scale / g, per: 2 * units / g })
+            }
+        }
+        // Two descriptions of a buffer for the decoder (E.1.2), which only have to be passed over.
+        let buffers = false
+        for _ in 0..2u64 {
+            if !b.is_one() { continue }
+            buffers = true
+            let n = b.ue() + 1
+            if n > 32 { fail odd }
+            let _ = b.take(8)
+            for _ in 0..n {
+                let _ = b.ue()
+                let _ = b.ue()
+                let _ = b.take(1)
+            }
+            let _ = b.take(20)
+        }
+        if buffers { let _ = b.take(1) }
+        let _ = b.take(1)
+        if b.is_one() {
+            let _ = b.take(1)
+            for _ in 0..4u64 { let _ = b.ue() }
+            let n = b.ue()
+            if n > 16 { fail odd }
+            l.waiting = .Some(n)
+        }
+    }
+    if b.over() { fail odd }
+    l.deep = deep
+    // The old name for samples of 8 bits in the full range.
+    l.samples = sample_name(chroma, deep)?
+    if l.full == .Some(true) && deep == 8 && chroma > 0 { l.samples = "yuvj${l.samples[3..]}" }
+    l
+}
+
+/// A sequence parameter set of HEVC with its two header bytes (7.3.2.2).
+pub fn Looks.of_hevc(d: [u8]) -> Looks fails { Hand } {
+    let odd = hand("the settings of the pictures are of a rare kind")
+    if d.len() < 16 || d.len() > 4096 { fail odd }
+    let b = Bits.of_unit(d[2..])
+    let l = Looks {}
+    let _ = b.take(4)
+    let layers = b.take(3)
+    let _ = b.take(1)
+    // The general part of profile, tier and level: 88 bits and 8.
+    let _ = b.take(3)
+    let profile = b.take(5)
+    let _ = b.take(32)
+    let (frames, fields) = (b.is_one(), b.is_one())
+    let _ = b.take(46)
+    l.level = b.take(8).to_i64()
+    if fields { fail hand("the pictures may be made of fields") }
+    let _ = frames
+    l.profile = match profile { 1 => "Main", 2 => "Main 10", 3 => "Main Still Picture", 4 => "Rext", _ => fail odd }
+    let there: Vec<u64> = [b.take(2) for _ in 0..(if layers > 0 { 8u64 } else { 0 })]
+    for i in 0..layers {
+        if there[i] & 2 != 0 { let _ = b.take(44); let _ = b.take(44) }
+        if there[i] & 1 != 0 { let _ = b.take(8) }
+    }
+    let _ = b.ue()
+    let chroma = b.ue()
+    if chroma == 3 { if b.is_one() { fail odd } }
+    l.width = b.ue()
+    l.height = b.ue()
+    if l.width > 16384 || l.height > 16384 { fail odd }
+    l.coded = .Some((l.width, l.height))
+    if b.is_one() {
+        let (x, y): (u64, u64) = (if chroma == 1 || chroma == 2 { 2 } else { 1 }, if chroma == 1 { 2 } else { 1 })
+        let sides = [b.ue(), b.ue(), b.ue(), b.ue()]
+        for s in sides { if s > 8192 { fail odd } }
+        if x * (sides[0] + sides[1]) >= l.width || y * (sides[2] + sides[3]) >= l.height { fail odd }
+        l.width -= x * (sides[0] + sides[1])
+        l.height -= y * (sides[2] + sides[3])
+    }
+    let deep = 8 + b.ue()
+    if 8 + b.ue() != deep { fail odd }
+    let order_bits = b.ue() + 4
+    if order_bits > 16 { fail odd }
+    let every = b.is_one()
+    for _ in (if every { 0u64 } else { layers })..layers + 1 {
+        let _ = b.ue()
+        l.waiting = .Some(b.ue())
+        let _ = b.ue()
+    }
+    for _ in 0..6 { let _ = b.ue() }
+    if b.is_one() { if b.is_one() { fail odd } }
+    let _ = b.take(2)
+    if b.is_one() {
+        let _ = b.take(8)
+        let _ = b.ue()
+        let _ = b.ue()
+        let _ = b.take(1)
+    }
+    // Sets of reference pictures (7.3.7): only how many bits they take matters, and for that how many pictures each one has.
+    let sets = b.ue()
+    if sets > 64 { fail odd }
+    let many: Vec<u64> = []
+    for i in 0..sets {
+        if i > 0 && b.is_one() {
+            let _ = b.take(1)
+            let _ = b.ue()
+            let n: u64 = 0
+            for _ in 0..many[i - 1] + 1 {
+                let used = b.is_one()
+                if used || b.is_one() { n += 1 }
+            }
+            many.push(n)
+        } else {
+            let (before, behind) = (b.ue(), b.ue())
+            if before > 16 || behind > 16 { fail odd }
+            for _ in 0..before + behind {
+                let _ = b.ue()
+                let _ = b.take(1)
+            }
+            many.push(before + behind)
+        }
+    }
+    if b.is_one() {
+        let n = b.ue()
+        if n > 32 { fail odd }
+        for _ in 0..n { let _ = b.take(order_bits + 1) }
+    }
+    let _ = b.take(2)
+    if b.is_one() { l.read_usage(mut b) }
+    if b.over() { fail odd }
+    l.deep = deep
+    l.samples = sample_name(chroma, deep)?
+    if l.full == .Some(true) && deep == 8 && chroma > 0 { l.samples = "yuvj${l.samples[3..]}" }
+    // The range is that of television unless something else is told.
+    if l.full is .None { l.full = .Some(false) }
+    l
+}
+
+/// Names of the colours, by the numbers of ITU-T H.273: matrix, primaries, transfer. Nothing for numbers that are reserved.
+pub fn colour_name(kind: u64, code: u64) -> str fails { Hand } {
+    let matrix: Vec<str> = ["gbr", "bt709", "unknown", "", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc", "bt2020c", "smpte2085", "chroma-derived-nc", "chroma-derived-c", "ictcp"]
+    let primaries: Vec<str> = ["", "bt709", "unknown", "", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020", "smpte428", "smpte431", "smpte432"]
+    let transfer: Vec<str> = ["", "bt709", "unknown", "", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "log100", "log316", "iec61966-2-4", "bt1361e", "iec61966-2-1", "bt2020-10", "bt2020-12", "smpte2084", "smpte428", "arib-std-b67"]
+    let all = match kind { 0 => matrix, 1 => primaries, _ => transfer }
+    if code >= all.len() || all[code] == "" { fail hand("the colours of the pictures have the code $code") }
+    all[code].clone()
+}
+

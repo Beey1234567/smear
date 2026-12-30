@@ -1,0 +1,97 @@
+/// The simple filter graph that can be folded into the film's paint step.
+namespace dropin
+
+test "film progress uses completed packets at the filtered frame rate" {
+    let p = Pulse.new(Manner {}, 0)
+    let stills = p.reading(40, 1_600_000, [0; 2])
+    assert stills.frames == .Some(40) && stills.until == .Some(1_600_000) && stills.size is .None
+    p.encoding = .Some(Rate { n: 30000, per: 1001 })
+    let waiting = p.reading(40, 1_600_000, [0; 2])
+    assert waiting.frames == .Some(0) && waiting.until == .Some(0)
+    let made = p.reading(41, 1_640_000, [31, 12345])
+    assert made.frames == .Some(31) && made.until == .Some(1_001_000) && made.size == .Some(12345)
+}
+
+test "an overlay needs exactly one film and one unambiguous still" {
+    let c = Command.read(["-i", "a.mov", "-i", "logo.png", "-filter_complex", "overlay=x=10:y=12", "a.mp4"])?
+    let node = film_overlay(mut c)?
+    assert node is .Some(n) && n.name == "overlay"
+    assert c.leftover() is .None
+    let film = Command.read(["-i", "a.mov", "a.mp4"])?
+    assert film_overlay(mut film)? is .None
+    for text in [
+        "-i a.mov -filter_complex overlay",
+        "-i a.mov -i logo.png",
+        "-i a.mov -i logo.png -i b.png -filter_complex overlay",
+        "-i a.mov -i b.mp4 -filter_complex overlay",
+        "-i a.mov -i slide%04d.png -filter_complex overlay",
+        "-i a.mov -i logo.png -map 0:v -filter_complex overlay",
+        "-i a.mov -i logo.png -vf hflip -filter_complex overlay",
+        "-i a.mov -i logo.png -filter_complex overlay,hflip",
+        "-i a.mov -i logo.png -filter_complex [1:v][0:v]overlay",
+    ] {
+        let command = Command.read([w.clone() for w in "$text a.mp4".split(" ")])?
+        let result = try film_overlay(mut command)
+        assert result is .Err(_)
+    }
+}
+
+test "a PNG stamp preserves transparent samples and lands on an even point" {
+    let chain = Chain.new(32, 24, [1, 1])
+    let logo: Vec<u8> = Vec.filled(4 * 4 * 4, 255u8)
+    logo[3] = 0
+    let stamp = Stamp.of(4, 4, logo, 4)?
+    let nodes = read_nodes("overlay=11:9")?
+    chain.lay(nodes[0], move stamp)?
+    let px: Vec<u8> = Vec.filled(32 * 24 * 3 / 2, 16u8)
+    let easel = Easel.new(chain, 32, 24)?
+    easel.paint(chain, 32, 24, mut px)?
+    for y in 0..24u64 { for x in 0..32u64 {
+        let inside = x >= 10 && x < 14 && y >= 8 && y < 12 && (x != 10 || y != 8)
+        assert px[y * 32 + x] == (if inside { 235u8 } else { 16u8 })
+    } }
+    for text in ["overlay=32:0", "overlay=shortest=1", "overlay=-1:0"] {
+        let bad = read_nodes(text)?
+        let extra = Stamp.of(4, 4, logo, 4)?
+        let result = try chain.lay(bad[0], move extra)
+        assert result is .Err(_)
+    }
+}
+
+test "writing accepts literal labels and local SRT files only" {
+    for filter in ["drawtext=text='Hello world':x=10:y=10:fontsize=24:fontcolor=white",
+                   "drawtext=fontfile=abc.ttf:text=Plain", "subtitles=words.srt", "subtitles=filename='my words.srt'"] {
+        let n = read_nodes(filter)?
+        let _ = Writing.parse(n[0])?
+    }
+    for filter in ["drawtext=text=%{n}", "drawtext=text=A:x=t", "drawtext=text=A:fontsize=0", "drawtext=text=A:fontcolor=oops",
+                   "drawtext=textfile=words.txt", "drawtext=text=A:box=1", "subtitles=words.ass", "subtitles=words.srt:si=1"] {
+        let n = read_nodes(filter)?
+        let result = try Writing.parse(n[0])
+        assert result is .Err(_)
+    }
+}
+
+test "the HEVC quality mapping follows size and presentation rate" {
+    let normal = Rate { n: 30, per: 1 }
+    let fast = Rate { n: 50, per: 1 }
+    assert hevc_quality(28.0, normal, 1280 * 720) == 32.0
+    assert hevc_quality(28.0, fast, 540 * 960) > 34.0
+    assert hevc_quality(28.0, normal, 1920 * 1080) < 31.0
+    assert hevc_quality(46.0, fast, 320 * 240) == 51.0
+}
+
+test "a noisy input can use a larger H.264 frame without raising the level of quiet films" {
+    let rate = Rate { n: 30, per: 1 }
+    let pixels: u64 = 1280 * 720
+    let normal = h264_level_rate(20000, pixels, pixels, rate)
+    let noisy = h264_level_rate(500000, pixels, pixels, rate)
+    assert normal == 4800 && noisy == 120000
+    assert h264_level_rate(500000, pixels, pixels / 4, rate) == 30000
+    assert h264_level_rate(500000, pixels, pixels * 4, rate) == noisy
+    assert h264_level_rate(0, 0, pixels, rate) == 0
+    let ordinary = h264enc.Shape.new(1280, 720, 30, 1, normal)?
+    let detailed = h264enc.Shape.new(1280, 720, 30, 1, noisy)?
+    assert ordinary.level == 31 && ordinary.most == 345600
+    assert detailed.level >= 50 && detailed.most == 691200
+}

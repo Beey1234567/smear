@@ -1,0 +1,87 @@
+Trials while the encoder was built: by how many percent files became larger (+) or smaller (-) at equal quality, against the first line of each group. Mean over the tuning clips named
+behind it (65 pictures each, 3 or 4 qualities; from group "groups" on every third picture was measured). VMAF, SSIM, PSNR of luma. The settings are those of the state of the encoder at that time.
+
+Price of bits and rounding, first version   (glasshalf, skater, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   3 clips
+  price 0.20 instead of 0.11 of a squared step                     +8.1   +8.2   +5.8   3 clips
+
+Quantizer step follows from what later pictures take   (glasshalf, skater, wikipedia, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  exponent 0.63 instead of 0.48                                    +2.9   -0.5   +0.7   4 clips
+  exponent 0.78                                                    +5.6   -0.5   +1.5   4 clips
+
+Which predictions are tried   (glasshalf, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   2 clips
+  references up to twice as bad are searched, not only 1.25 times   -3.0   -3.6   -3.9   2 clips
+  blocks with two references tried more often                      -0.3   -0.7   -0.5   2 clips
+  no blocks with two references                                    +0.8   +6.4   +3.5   2 clips
+  without the choice of filters by a rough measure                 -1.5   +0.2   +2.8   2 clips
+
+How deep squares are cut   (glasshalf, skater, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   3 clips
+  no halves (36 % less time)                                       +1.7   +2.6   +2.5   3 clips
+  no blocks of 8x8 (30 % less time)                               +14.3   +9.8  +12.9   3 clips
+  only the largest transform (12 % less time)                      +4.9   +3.1   +4.6   3 clips
+  squares below 4 bits for each 8x8 are not cut                    +1.5   +3.0   +1.8   3 clips
+
+Length of groups (pyramids)   (glasshalf, motorcycle, walking, wikipedia)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  at most 8 pictures                                               +3.5   +3.0   +2.7   4 clips
+  at most 4                                                        +3.5   +3.6   +3.3   4 clips
+  at most 2                                                        -2.4   +0.7   -0.0   4 clips
+  one after the other                                              -9.0   -0.1   +1.7   4 clips
+
+How far to look ahead   (glasshalf, walking, wikipedia, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  what is reused is assumed to go on, 1.5 times                    -0.9   -0.9   -1.3   4 clips
+  the same, 3 times                                                -1.9   -1.3   -2.0   4 clips
+  40 pictures behind a group instead of 24                         -6.1   -3.4   -4.2   4 clips
+
+Other steps in parts of a picture (segments)   (glasshalf, walking, wikipedia, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  by what depends on them, weak                                    +1.3   +2.9   +2.0   4 clips
+  medium                                                           +1.3   +4.4   +2.0   4 clips
+  strong                                                           +0.8   +6.3   +2.3   4 clips
+
+The same by how busy they are   (glasshalf, walking, wikipedia, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  weak                                                             +5.2   -0.6   +4.9   3 clips
+  stronger                                                         +8.1   +2.8   +9.8   1 clips
+
+Candidates that are coded for real   (glasshalf, skater, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   3 clips
+  2 candidates                                                     -2.7   -1.1   -2.7   3 clips
+  4 candidates                                                     -3.5   -1.5   -3.6   3 clips
+  2 candidates and all filters                                     -4.0   -1.3   -4.6   2 clips
+  2 candidates and vectors in eighths                              -2.5   +0.2   -1.9   1 clips
+
+Speeds   (glasshalf, skater, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   3 clips
+  speed 5                                                          -3.3   -2.2   -3.4   3 clips
+  speed 4                                                          -4.5   -3.4   -4.5   3 clips
+  speed 3                                                          -5.5   -5.0   -8.3   3 clips
+  speed 2                                                          -7.0   -7.5  -10.2   3 clips
+  speed 1                                                          -8.1   -7.9  -11.0   3 clips
+
+Two past references in the lowest pictures, level of the filter   (glasshalf, skater, wikipedia, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  two past references                                              +0.1   +0.0   +0.1   4 clips
+  filter level 40 % higher                                         +0.0   +0.0   -0.4   4 clips
+  40 % lower                                                       +0.0   -0.1   +0.7   4 clips
+
+Noise taken out of the lowest pictures   (glasshalf, motorcycle, skater, walking, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   5 clips
+  weak                                                             -0.4   -0.2   -0.3   4 clips
+  strong                                                           -0.0   -0.4   -0.5   3 clips
+
+Each level may become one less   (glasshalf, skater, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   3 clips
+  rounding as before, 0.375                                        +0.3   -0.4   -0.3   3 clips
+  rounding to the nearest                                          -3.7   -0.7   -0.6   3 clips
+
+Last numbers   (glasshalf, skater, walking, worldcup)
+  as it was                                                        +0.0   +0.0   +0.0   4 clips
+  exponent 0.62 instead of 0.5                                     +0.9   -0.8   -0.6   4 clips
+  exponent 0.38                                                    +1.3   +2.2   +2.3   3 clips
+  price by superblock 0.58 instead of 0.33                         +0.0   -0.2   -0.4   3 clips
+

@@ -1,0 +1,263 @@
+/// Which pictures of a film are taken: its key frames and the times asked for.
+namespace thumbs
+
+/// Why a film or a request was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// A key frame that is shown.
+@derive(Copy)
+pub struct Key {
+    /// When it is shown, in units of the track's time scale.
+    pub time: i64
+    pub pts: i64
+    pub pos: u64
+    pub size: u64
+    pub entry: u64
+}
+
+pub struct Film {
+    pub movie: mp4.Movie
+    pub track: u64
+    /// Units of time in a second.
+    pub scale: u64
+    parts: Vec<mp4.Part>
+    /// The key frames in the order in which they are shown.
+    pub keys: Vec<Key> = []
+    /// When the first picture begins and the last one ends.
+    pub start: i64 = 0
+    pub end: i64 = 0
+}
+
+/// More key frames than any film has. They are what takes memory here: 40 bytes each.
+priv const MOST_KEYS: u64 = 2_000_000
+/// Pictures times parts of the edit list that are looked at. Real films have one part, or a few.
+priv const MOST_STEPS: u64 = 500_000_000
+
+/// Reads the headers of the film that is open as `fd`.
+pub fn Film.open(fd: std.os.Fd) -> Film needs { std.sys.Fs } fails { Bad } {
+    let movie = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, .. } => fail Bad { why: "the file cannot be read: ${kind.message()}" }
+    }
+    let track = h264.track_of(movie) catch { h264.Bad { why } => fail Bad { why } }
+    if movie.tracks[track].outside { fail Bad { why: "the pictures of this film are in another file" } }
+    let total = mp4.count(movie, track)
+    if total > MOST_STEPS / std.num.max(movie.tracks[track].edits.len(), 1) { fail Bad { why: "the edit list has too many parts for so many pictures" } }
+    let plan = mp4.plan(movie, track) catch { mp4.Bad { why } => fail Bad { why } }
+    let mp4.Plan { parts, .. } = move plan
+    let f = Film { scale: movie.tracks[track].timescale, movie: move movie, track, parts: move parts }
+    f.look() catch { mp4.Bad { why } => fail Bad { why }, Bad { why } => fail Bad { why } }
+    move f
+}
+
+/// Finds the key frames and the length.
+priv fn Film.look(mut f: Film) fails { mp4.Bad, Bad } {
+    let walk = mp4.Samples.new(f.track)
+    let i: u64 = 0
+    let any = false
+    while walk.next(f.movie)? is .Some(p) {
+        for x in f.parts {
+            if i < x.first || i >= x.last || x.hides(p) { continue }
+            // An edit can begin or end inside a picture.
+            let t = std.num.max(p.pts, x.from) + x.shift
+            let end = std.num.min(p.pts + p.duration.to_i64(), x.to) + x.shift
+            if !any || t < f.start { f.start = t }
+            if !any || end > f.end { f.end = end }
+            any = true
+            if !p.key { continue }
+            if f.keys.len() == MOST_KEYS { fail Bad { why: "the film has more than $MOST_KEYS key frames" } }
+            f.keys.push(Key { time: t, pts: p.pts, pos: p.pos, size: p.size, entry: p.entry })
+        }
+        i += 1
+    }
+    if !any { fail Bad { why: "the film has no picture to show" } }
+    // One picture without a duration still is there at one time.
+    if f.end <= f.start { f.end = f.start + 1 }
+    let sorted = true
+    for k in 1..f.keys.len() { if f.keys[k].time < f.keys[k - 1].time { sorted = false } }
+    if !sorted { f.keys.sort_by { a, b => a.time.cmp(b.time) } }
+}
+
+/// What the command line asks for; times are in millionths of a second.
+pub enum Wish { Count { n: u64 }, Every { step: u64 }, At { times: Vec<u64> } }
+
+/// The most pictures of one run.
+pub const MOST_PICTURES: u64 = 100_000
+pub const SECOND: u64 = 1_000_000
+
+/// The times asked for, in units of the track's time scale: the middles of `n` equal parts of the film, or steps from its start.
+pub fn Film.times(f: Film, w: Wish) -> Vec<i64> fails { Bad } {
+    let span = (f.end - f.start).to_u64()
+    let out: Vec<i64> = []
+    match w {
+        .Count { n } => { for i in 0..n { out.push(f.start + ticks(span, 2 * i + 1, 2 * n)?) } }
+        .Every { step } => {
+            for i in 0..MOST_PICTURES + 1 {
+                // `i` and `step` are limited where they are read, so the product fits.
+                let t = ticks(i * step, f.scale, SECOND)?
+                if t.to_u64() >= span { break }
+                if i == MOST_PICTURES { fail Bad { why: "these are more than $MOST_PICTURES pictures" } }
+                out.push(f.start + t)
+            }
+        }
+        .At { times } => {
+            for x in times {
+                // Half of the last digit is added, so that a time as it is printed, rounded to six digits, finds its picture again.
+                let t = ticks(2 * x + 1, f.scale, 2 * SECOND)?
+                if t >= f.end { fail Bad { why: "the film ends at ${seconds(f.end, f.scale)} s, there is no picture at ${seconds(x.to_i64(), SECOND)} s" } }
+                out.push(t)
+            }
+        }
+    }
+    out
+}
+
+priv fn ticks(x: u64, to: u64, from: u64) -> i64 fails { Bad } {
+    // Rounded down, so that a time never falls on the next picture.
+    let wide = std.u64.mul_wide(x, to)
+    let q = std.u64.div_rem_wide(wide, from) catch { _ => fail Bad { why: "a time is too large" } }
+    mp4.time(q.0) catch { mp4.Bad { why } => fail Bad { why } }
+}
+
+/// A time as seconds with six digits, rounded.
+pub fn seconds(t: i64, scale: u64) -> str {
+    let size = if t < 0 { (0 - t).to_u64() } else { t.to_u64() }
+    let (whole, rest) = (size / scale, size % scale)
+    // A time scale has 32 bits.
+    let micros = (rest * SECOND + scale / 2) / scale
+    if micros == SECOND {
+        whole += 1
+        micros = 0
+    }
+    let digits = "${SECOND + micros}"
+    "${if t < 0 { "-" } else { "" }}$whole.${digits[1..7]}"
+}
+
+/// The number of the key frame nearest to `t`; of two equally near ones the earlier.
+pub fn nearest(keys: [Key], t: i64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, keys.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if keys[mid].time < t { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == keys.len() || (lo > 0 && t - keys[lo - 1].time <= keys[lo].time - t) { lo - 1 } else { lo }
+}
+
+/// How far another key frame may be from the nearest one to stand in for it: half of the shortest time between two pictures asked
+/// for, so that they stay in order. For a single picture ten seconds.
+pub fn reach(times: Vec<i64>, scale: u64) -> i64 {
+    let sorted = times.clone()
+    sorted.sort()
+    let least: Option<i64> = .None
+    for i in 1..sorted.len() {
+        let d = sorted[i] - sorted[i - 1]
+        if d > 0 && d < (least ?? std.i64.MAX) { least = .Some(d) }
+    }
+    if least is .Some(d) { d / 2 } else { 10 * scale.to_i64() }
+}
+
+/// A picture to decode from the key frame before it, both counted in decoding order.
+@derive(Copy)
+pub struct Pick {
+    pub time: i64
+    pub pts: i64
+    pub shift: i64
+    /// The key frame, as a place in the list of all key frames until [[Film.picks]] is done.
+    pub key: u64
+    pub packet: u64
+}
+
+/// The time that the decoder gives the picture. `time` is later when an edit begins inside it.
+pub fn Pick.begin(p: Pick) -> i64 { p.pts + p.shift }
+
+/// How many key frames are looked at in all to find those that stand alone.
+priv const MOST_LOOKS: u64 = 10_000
+
+/// This much of a packet has the header of its first slice, unless other data before it is larger than in any known film.
+priv const HEAD: u64 = 65_536
+
+/// The pictures that are on the screen at the `times`; before the first picture that is the first one. The answer has one entry for
+/// each time.
+pub fn Film.picks(f: Film, fd: std.os.Fd, times: Vec<i64>) -> Vec<Pick> needs { std.sys.Fs } fails { Bad } {
+    let order: Vec<u64> = [i for i in 0..times.len()]
+    order.sort_by { a, b => times[a].cmp(times[b]) }
+    // For each place in `order` the last picture that begins between the time before it and its own.
+    let found: Vec<Option<Pick>> = Vec.filled(times.len(), .None)
+    let first: Option<Pick> = .None
+    // All key frames, also those that are not shown: their numbers and packets.
+    let starts: Vec<(u64, Key)> = []
+    let walk = mp4.Samples.new(f.track)
+    let i: u64 = 0
+    loop {
+        let next = walk.next(f.movie) catch { mp4.Bad { why } => fail Bad { why } }
+        let .Some(p) = next else { break }
+        if p.key {
+            if starts.len() == MOST_KEYS { fail Bad { why: "the film has more than $MOST_KEYS key frames" } }
+            starts.push((i, Key { time: 0, pts: p.pts, pos: p.pos, size: p.size, entry: p.entry }))
+        }
+        for x in f.parts {
+            if i < x.first || i >= x.last || x.hides(p) { continue }
+            // Pictures that come after a key frame in the file but are shown before it need the older one.
+            let n = starts.len()
+            if n > 0 && starts[n - 1].1.pts > p.pts { n -= 1 }
+            if n == 0 { continue }
+            let pick = Pick { time: std.num.max(p.pts, x.from) + x.shift, pts: p.pts, shift: x.shift, key: n - 1, packet: i }
+            if (first is .None) || pick.time < (first ?? pick).time { first = .Some(pick) }
+            let (lo, hi): (u64, u64) = (0, order.len())
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if times[order[mid]] < pick.time { lo = mid + 1 } else { hi = mid }
+            }
+            if lo == order.len() { continue }
+            if (found[lo] is .None) || pick.time > (found[lo] ?? pick).time { found[lo] = .Some(pick) }
+        }
+        i += 1
+    }
+    let .Some(best) = first else { fail Bad { why: "the film does not begin with a key frame" } }
+    let out: Vec<Pick> = Vec.filled(times.len(), best)
+    for k in 0..order.len() {
+        if found[k] is .Some(x) { if x.time > best.time { best = x } }
+        out[order[k]] = best
+    }
+    f.settle(fd, starts, mut out)?
+    out
+}
+
+/// Goes back to a key frame that stands alone for each pick.
+priv fn Film.settle(f: Film, fd: std.os.Fd, starts: Vec<(u64, Key)>, mut picks: Vec<Pick>) needs { std.sys.Fs } fails { Bad } {
+    // What is known: 0 nothing, 1 it stands alone, 2 it does not.
+    let known: Vec<u8> = Vec.filled(starts.len(), 0)
+    let looks: u64 = 0
+    let bytes = std.bytes.Bytes.new()
+    for i in 0..picks.len() {
+        let k = picks[i].key
+        loop {
+            if known[k] == 0 {
+                looks += 1
+                if looks > MOST_LOOKS { fail Bad { why: "too many packets that are marked as key frames are none" } }
+                let start = starts[k].1
+                start.size = std.num.min(start.size, HEAD)
+                read_packet(fd, start, mut bytes)?
+                known[k] = if h264.stands_alone(f.movie, f.track, starts[k].1.packet(), bytes) { 1 } else { 2 }
+            }
+            // The first one is taken in any case, and the decoder says what is wrong with it.
+            if known[k] == 1 || k == 0 { break }
+            k -= 1
+        }
+        picks[i].key = starts[k].0
+    }
+}
+
+/// No packet of a picture can be larger: level 5.2 allows 36,864 macroblocks of 400 bytes, and the rest is generous.
+priv const MOST_PACKET: u64 = 33_554_432
+
+/// Reads the packet of a key frame.
+pub fn read_packet(fd: std.os.Fd, k: Key, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad } {
+    if k.size > MOST_PACKET { fail Bad { why: "its packet has ${k.size} bytes, more than any picture can have" } }
+    into.clear()
+    let got = std.sys.Fs.read_at(fd, k.pos, k.size, mut into) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read it: ${kind.message()}" } }
+    if got != k.size { fail Bad { why: "the file became shorter while it was read" } }
+}
+
+pub fn Key.packet(k: Key) -> mp4.Packet { mp4.Packet { dts: 0, pts: k.pts, duration: 0, size: k.size, pos: k.pos, key: true, entry: k.entry } }

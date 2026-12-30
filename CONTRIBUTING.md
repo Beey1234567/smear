@@ -1,0 +1,65 @@
+# Contributing to smear
+
+Small, reproducible examples are particularly useful. A command that fails,
+a slow conversion or an output that differs from FFmpeg can all make a good
+first issue. Include the exact arguments, a way to generate the input, the
+platform and versions, and the output of `SMEAR_SAY=1`. Remove private paths,
+credentials and media you cannot share.
+
+## Find the code
+
+| Area | Start here |
+| --- | --- |
+| CLI options, dispatch and fallback | [dropin](dropin/), especially [command.blood](dropin/command.blood) and [rules.blood](dropin/rules.blood) |
+| Media formats and filters | [libs](libs/) and the [tool reference](docs/tools.md) |
+| ffprobe compatibility | [probe](probe/) |
+| Apple GPU pipelines | [src](src/), [native](native/) and [scripts](scripts/) |
+| Comparisons | [everyday commands](dropin/tools/everyday.txt) and [output checks](dropin/tools/compat_check.md) |
+
+## Build and test
+
+Use [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), pinned
+in [workspace.blood](workspace.blood). From the repository root, build the CLI
+and run the relevant package tests.
+
+```sh
+mkdir -p build
+blood build dropin --release -o build/smear
+blood test dropin --release
+blood test libs/mp3 --release
+```
+
+For the library you changed, replace `libs/mp3` with its directory. MP4 tests use
+a debug build, so run `blood test libs/mp4`.
+The [Mac GPU tool](docs/mac-gpu.md#build) has a separate build and test path.
+
+## Check compatibility
+
+Use a separate FFmpeg and ffprobe installation for comparisons. This example
+generates its inputs locally in a fresh directory and checks MP3 encoding.
+
+```sh
+work=$(mktemp -d)
+python3 dropin/tools/media.py synthetic "$work/media"
+python3 dropin/tools/compat_check.py build/smear "$work/media" "$work/check.json" --cases 23 --runs 0
+```
+
+- Check both the native route and fallback. Keep unsupported combinations intact
+  so FFmpeg receives the full original command.
+- Test one successful example and at least one relevant boundary, such as a
+  missing stream, malformed file or unsupported option. Add regression coverage
+  with the change.
+- For performance work, record hardware, tool versions, arguments, raw times and
+  the output checks. Use identical inputs and alternate the execution order. For
+  lossy encodes, include size and quality differences alongside speed.
+- Write implementations from specifications and independent measurements. Use
+  FFmpeg as an external reference. Include source references for any new tables
+  or test fixtures.
+
+## Send a pull request
+
+Create a topic branch from `main`. Keep generated media, local binaries and
+profiling caches out of the change. Run `git diff --check`, describe the behavior
+before and after, and include the commands you tested. Note any platform you
+couldn’t test. The [Linux workflow](.github/workflows/test.yml) builds the CLI
+and tests the affected packages.

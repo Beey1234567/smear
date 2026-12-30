@@ -1,0 +1,190 @@
+/// The new file: finished pictures and the sound, in turns, and the headers in front of them.
+namespace convert
+
+pub struct Film {
+    pour: mp4.Pour = mp4.Pour.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    packets: Vec<mp4.Packet> = []
+    /// When each picture is shown, as the decoder says.
+    times: Vec<i64> = []
+    /// The packets of the sound with their places in the new file.
+    sound: Vec<mp4.Packet> = []
+    /// What is added to a time of the sound to get the time at which it is heard; it only decides where in the file it lies.
+    late: i64 = 0
+    /// Bytes of all pictures.
+    video: u64 = 0
+    /// The headers take about this many bytes.
+    guess: u64 = 65536
+    /// For final files, whose pictures come in the order in which they are coded.
+    final: bool = false
+    /// When each picture is shown in the new file.
+    shown: Vec<i64> = []
+}
+
+/// Picture and sound take turns in the file at least so often, in parts of a second. Players that read from a disk or a net then need little memory.
+priv const TURNS: u64 = 2
+
+pub fn Film.new(x: Input, s: h264enc.Shape) -> Film {
+    let f = Film {}
+    f.guess += 24 * x.picture.count
+    if x.sound is .Some(a) {
+        f.guess += 16 * a.packets.len()
+        if !a.pieces.is_empty() { f.late = a.pieces[0].at - a.pieces[0].from }
+    }
+    f
+}
+
+/// Works out when pictures up to number `n` are shown.
+priv fn Film.show(mut f: Film, n: u64, scale: u64) {
+    while f.shown.len() <= n {
+        let i = f.shown.len()
+        // The first one can begin before the part that is wanted. Two pictures at the same time are not possible.
+        let time = std.num.max(f.times[i], 0)
+        // What an unseen rest of another picture took is no reason to begin with a pause; see [[is_sliver]].
+        if i == 0 && is_sliver(time, scale) { time = 0 }
+        if i > 0 { time = std.num.max(time, f.shown[i - 1] + 1) }
+        f.shown.push(time)
+    }
+}
+
+/// When picture number `n` in the order of coding is decoded: when the picture is shown that is as many places further ahead as others may come before it.
+priv fn Film.decoded(f: Film, n: u64) -> i64 {
+    let late = if f.final { h264enc.DELAY } else { 0 }
+    if n >= late { return f.shown[n - late] }
+    let step = if f.shown.len() > 1 { f.shown[1] - f.shown[0] } else { 1 }
+    f.shown[0] - step * (late - n).to_i64()
+}
+
+/// Appends a picture, number `id` in the order in which they are shown, and before it the sound that is heard up to then.
+pub fn Film.add(mut f: Film, unit: [u8], key: bool, id: u64, x: Input, d: [u8], fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    if unit.len() > 0x7FFF_FFFF { fail bad("a picture is too large") }
+    let n = f.packets.len()
+    // The second one, too, if there is one: decode times in front of the first picture follow from how far they are apart.
+    f.show(std.num.max(std.num.max(n, id), std.num.min(f.times.len() - 1, if f.final { 1 } else { 0 })), x.picture.timescale)
+    let time = f.shown[n]
+    if x.sound is .Some(a) {
+        // Only at the start of each part of a second, so that pieces do not become too small.
+        let part = time.to_u64() * TURNS / x.picture.timescale
+        if n == 0 || f.shown[n - 1].to_u64() * TURNS / x.picture.timescale != part {
+            f.add_sound(a, .Some((part + 1) * a.timescale / TURNS), d, fd)?
+        }
+    }
+    f.packets.push(mp4.Packet { dts: f.decoded(n), pts: f.shown[id], duration: 0, size: unit.len() + 4, pos: f.pour.place(), key, entry: 1 })
+    f.pour.piece.push_u32_be(unit.len().to_u32())
+    f.pour.piece.push_bytes(unit)
+    f.video += unit.len() + 4
+    f.send(fd)?
+}
+
+/// Appends packets of the sound that are heard before `until`, or all that are left. `d` is the input.
+pub fn Film.add_sound(mut f: Film, a: Sound, until: Option<u64>, d: [u8], fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    while f.sound.len() < a.packets.len() {
+        let p = a.packets[f.sound.len()]
+        if until is .Some(t) { if p.pts + f.late >= t.to_i64() { break } }
+        let from: [u8] = if a.held.is_empty() { d } else { a.held }
+        if p.pos > from.len() || p.size > from.len() - p.pos { fail bad("the file ends inside a packet of the sound") }
+        let at = f.pour.place()
+        f.pour.piece.push_bytes(from[p.pos..p.pos + p.size])
+        p.pos = at
+        f.sound.push(p)
+        f.send(fd)?
+    }
+}
+
+/// Writes data that is final as soon as there is enough of it.
+priv fn Film.send(mut f: Film, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    let ready = f.pour.piece.len()
+    if f.pour.next(mut f.bytes, f.guess, ready) is .Some(at) {
+        mp4.write_whole(fd, at, f.bytes) catch {
+            mp4.Bad { why } => fail Bad { why }
+            std.sys.IoError { kind, path } => fail told(std.sys.IoError { kind, path })
+        }
+    }
+}
+
+/// Writes the rest of the sound and the headers.
+pub fn Film.finish(mut f: Film, fd: std.os.Fd, x: Input, d: [u8], s: h264enc.Shape, j: Job) -> Made needs { std.sys.Fs } fails { Bad } {
+    if f.packets.is_empty() { fail bad("the video has no pictures") }
+    if x.sound is .Some(a) { f.add_sound(a, .None, d, fd)? }
+    let n = f.packets.len()
+    for i in 0..n {
+        // The last picture lasts until the input ends.
+        let next = if i + 1 < n { f.packets[i + 1].dts } else { f.packets[i].dts + std.num.max(x.picture.end - f.shown[n - 1], 1) }
+        f.packets[i].duration = (next - f.packets[i].dts).to_u64()
+    }
+    let made = Made { pictures: n, video: f.video }
+    try {
+        f.put_headers(fd, x, s, j)?
+        made.size = std.sys.Fs.size(fd)?
+    } catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, path } => fail told(std.sys.IoError { kind, path })
+    }
+    made
+}
+
+priv fn Film.put_headers(mut f: Film, fd: std.os.Fd, x: Input, s: h264enc.Shape, j: Job) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let n = f.packets.len()
+    let scales: Vec<u64> = [x.picture.timescale]
+    let start = f.shown[0].to_u64()
+    let length = f.shown[n - 1].to_u64() + f.packets[n - 1].duration - start
+    if x.sound is .Some(a) { scales.push(a.timescale) }
+    let scale = mp4.common_scale(scales)
+    let shown = if j.across > 0 && j.down > 0 { std.num.clamp(j.width * j.across / j.down, 1, 65535) } else { j.width }
+    let boxes = if f.final { h264enc.film_box(s, true) } else { h264enc.setup_box(s) }
+    if x.picture.look.codes is .Some((a, b, c)) {
+        let full: u8 = if s.full_range { 0x80 } else { 0 }
+        boxes.push_bytes(mp4.boxed("colr", [0x6E, 0x63, 0x6C, 0x78, 0, a, 0, b, 0, c, full]))
+    }
+    let entry = mp4.video_entry("avc1", boxes, j.width, j.height, j.across, j.down)
+    let old = x.movie.tracks[x.picture.track]
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: x.picture.timescale, width: shown, height: j.height, language: old.language, entries: [move entry] }]
+    let edits: Vec<mp4.Edit> = []
+    let from = mp4.scale(start, scale, x.picture.timescale)?
+    if from > 0 { edits.push(mp4.Edit { length: from, start: -1, rate: 0x10000 }) }
+    edits.push(mp4.Edit { length: mp4.scale(start + length, scale, x.picture.timescale)? - from, start: f.shown[0] - f.packets[0].dts, rate: 0x10000 })
+    let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: std.mem.take(mut f.packets), edits: move edits }]
+    if x.sound is .Some(a) {
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: a.timescale, language: a.language, entries: a.entries.clone() })
+        takes.push(sound_take(a, std.mem.take(mut f.sound), scale)?)
+    }
+    let m = mp4.Movie.made(tracks)
+    // The matrix lies behind 40 bytes of the track header.
+    let place = m.tracks[0].track_header.at + 40
+    let matrix = moved(x.picture, j)
+    for i in 0..36 { m.head.set(place + i, matrix[i]) }
+    if x.movie.user.len > 0 {
+        let at = m.head.len()
+        m.head.push_bytes(x.movie.head.view_range(x.movie.user.at, x.movie.user.at + x.movie.user.len))
+        m.user = mp4.Span { at, len: x.movie.user.len }
+    }
+    f.pour.finish(fd, m, move takes, mp4.Look { timescale: scale, titles: true })?
+}
+
+/// The packets of the sound with an edit for each piece that is heard.
+priv fn sound_take(a: Sound, move packets: Vec<mp4.Packet>, scale: u64) -> mp4.Take fails { mp4.Bad } {
+    let zero = packets[0].dts
+    let bump: i64 = 0
+    for x in a.pieces { bump = std.num.max(bump, zero - x.from) }
+    let edits: Vec<mp4.Edit> = []
+    let at: u64 = 0
+    for x in a.pieces {
+        let from = std.num.max(at, mp4.scale(std.num.max(x.at, 0).to_u64(), scale, a.timescale)?)
+        let to = mp4.scale(std.num.max(x.at + x.to - x.from, 0).to_u64(), scale, a.timescale)?
+        if to <= from { continue }
+        if from > at { edits.push(mp4.Edit { length: from - at, start: -1, rate: 0x10000 }) }
+        edits.push(mp4.Edit { length: to - from, start: x.from - zero + bump, rate: 0x10000 })
+        at = to
+    }
+    mp4.Take { track: 1, packets: move packets, bump, edits: move edits }
+}
+
+/// The matrix of the input. The two numbers that move the picture back into view after a turn follow the new size.
+priv fn moved(p: Picture, j: Job) -> [u8; 36] {
+    let out = p.matrix
+    for (i, old, new) in [(6u64, if p.turned { p.height } else { p.width }, if p.turned { j.height } else { j.width }), (7, if p.turned { p.width } else { p.height }, if p.turned { j.width } else { j.height })] {
+        let x = number(p.matrix, i).to_i64() * new.to_i64() / old.to_i64()
+        std.bytes.store_u32_be_slice(mut out, 4 * i, std.num.clamp(x, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32().to_u32())
+    }
+    out
+}

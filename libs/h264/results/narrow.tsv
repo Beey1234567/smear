@@ -1,0 +1,438 @@
+x264 16x16 weightp=2:ref=3 slices=4 q28	equal
+x264 16x16 deblock=3,3 slice-max-mbs=5 q22	equal
+x264 16x16 constrained-intra=1 - q14	equal
+x264 16x18 keyint=1:cabac=0:8x8dct=0 slices=8 q22	equal
+x264 16x18 me=esa:subme=9:partitions=all slice-max-size=300 q22	equal
+x264 16x18 - - q28	equal
+x264 16x30 cabac=0 slices=4 q45	equal
+x264 16x30 bframes=3:b-adapt=0 slice-max-mbs=5 q14	equal
+x264 16x30 keyint=1 - q45	equal
+x264 16x32 cabac=0 slices=4 q45	equal
+x264 16x32 me=esa:subme=9:partitions=all slice-max-mbs=1 q14	equal
+x264 16x32 constrained-intra=1 - q36	equal
+x264 16x34 bframes=3:b-adapt=0 slices=4 q28	equal
+x264 16x34 keyint=1:cabac=0:8x8dct=0 slice-max-mbs=1 q36	equal
+x264 16x34 bframes=0:cabac=0:partitions=all - q28	equal
+x264 16x48 cqm=jvt slices=8 q22	equal
+x264 16x48 chroma-qp-offset=-6 slice-max-mbs=5 q28	equal
+x264 16x48 chroma-qp-offset=-6 - q14	equal
+x264 16x64 - slices=4 q45	equal
+x264 16x64 bframes=5:b-pyramid=normal:ref=4 slice-max-mbs=1 q22	equal
+x264 16x64 weightp=2:ref=3 - q22	equal
+x264 16x66 bframes=3:direct=temporal:b-adapt=0 slices=4 q36	equal
+x264 16x66 constrained-intra=1 slice-max-mbs=5 q14	equal
+x264 16x66 8x8dct=0 - q36	equal
+x264 16x80 weightp=2:ref=3 slices=2 q14	equal
+x264 16x80 weightp=2:ref=3 slice-max-mbs=5 q14	equal
+x264 16x80 constrained-intra=1 - q45	equal
+x264 16x98 me=esa:subme=9:partitions=all slices=2 q14	equal
+x264 16x98 cabac=0 slice-max-mbs=5 q22	equal
+x264 16x98 no-deblock=1 - q28	equal
+x264 16x112 bframes=0 slices=2 q36	equal
+x264 16x112 partitions=none slice-max-size=300 q28	equal
+x264 16x112 weightp=2:ref=3 - q45	equal
+x264 16x128 bframes=3:direct=temporal:b-adapt=0 slices=2 q14	equal
+x264 16x128 bframes=0:cabac=0:partitions=all slice-max-mbs=1 q45	equal
+x264 16x128 bframes=0:ref=4:8x8dct=1 - q22	equal
+x264 16x144 me=esa:subme=9:partitions=all slices=2 q14	equal
+x264 16x144 bframes=0:ref=4:8x8dct=1 slice-max-mbs=5 q14	equal
+x264 16x144 no-deblock=1 - q22	equal
+x264 16x160 8x8dct=0 slices=4 q45	equal
+x264 16x160 - slice-max-mbs=1 q22	equal
+x264 16x160 cqm=jvt - q22	equal
+x264 16x200 me=esa:subme=9:partitions=all slices=2 q22	equal
+x264 16x200 keyint=1:cabac=0:8x8dct=0 slice-max-mbs=1 q36	equal
+x264 16x200 deblock=3,3 - q14	equal
+x264 16x240 constrained-intra=1 slices=8 q36	equal
+x264 16x240 keyint=1:cabac=0:8x8dct=0 slice-max-mbs=5 q14	equal
+x264 16x240 bframes=0 - q14	equal
+x264 16x256 keyint=1:cabac=0:8x8dct=0 slices=3 q45	equal
+x264 16x256 no-deblock=1 slice-max-mbs=5 q14	equal
+x264 16x256 8x8dct=1:partitions=all - q14	equal
+x264 16x320 bframes=0:ref=4:8x8dct=1 slices=8 q28	equal
+x264 16x320 bframes=0:ref=4:8x8dct=1 slice-max-size=300 q36	equal
+x264 16x320 deblock=3,3 - q22	equal
+x264 16x368 cabac=0 slices=8 q22	equal
+x264 16x368 no-deblock=1 slice-max-mbs=1 q36	equal
+x264 16x368 cqm=jvt - q22	equal
+x264 16x480 bframes=5:b-pyramid=normal:ref=4 slices=8 q36	equal
+x264 16x480 8x8dct=0 slice-max-mbs=1 q36	equal
+x264 16x480 8x8dct=1:partitions=all - q36	equal
+x264 16x482 bframes=3:b-adapt=0 slices=2 q45	equal
+x264 16x482 bframes=3:b-adapt=0 slice-max-mbs=5 q14	equal
+x264 16x482 bframes=0:cabac=0:partitions=all - q28	equal
+x264 16x576 keyint=5:scenecut=0 slices=8 q36	equal
+x264 16x576 8x8dct=1:partitions=all slice-max-mbs=1 q45	equal
+x264 16x576 constrained-intra=1 - q45	equal
+x264 16x720 keyint=5:scenecut=0 slices=3 q14	equal
+x264 16x720 me=esa:subme=9:partitions=all slice-max-mbs=5 q14	equal
+x264 16x720 bframes=3:direct=temporal:b-adapt=0 - q14	equal
+x264 16x1000 weightp=2:ref=3 slices=8 q14	equal
+x264 16x1000 cqm=jvt slice-max-mbs=1 q28	equal
+x264 16x1000 keyint=5:scenecut=0 - q22	equal
+x264 16x1080 bframes=5:b-pyramid=normal:ref=4 slices=2 q36	equal
+x264 16x1080 bframes=3:b-adapt=0 slice-max-size=300 q36	equal
+x264 16x1080 bframes=0:cabac=0:partitions=all - q22	equal
+x264 16x1440 8x8dct=1:partitions=all slices=3 q14	equal
+x264 16x1440 me=esa:subme=9:partitions=all slice-max-mbs=5 q14	equal
+x264 16x1440 keyint=1 - q28	equal
+x264 16x2160 partitions=none slices=8 q22	equal
+x264 16x2160 bframes=0 slice-max-size=300 q28	equal
+x264 16x2160 me=esa:subme=9:partitions=all - q14	equal
+x264 32x16 bframes=0 slices=8 q22	equal
+x264 32x16 keyint=5:scenecut=0 slice-max-size=300 q22	equal
+x264 32x16 8x8dct=1:partitions=all - q45	equal
+x264 32x18 - slices=4 q45	equal
+x264 32x18 partitions=none slice-max-size=300 q45	equal
+x264 32x18 8x8dct=1:partitions=all - q36	equal
+x264 32x30 cabac=0 slices=8 q36	equal
+x264 32x30 8x8dct=0 slice-max-mbs=5 q14	equal
+x264 32x30 8x8dct=1:partitions=all - q14	equal
+x264 32x32 bframes=3:b-adapt=0 slices=2 q14	equal
+x264 32x32 cabac=0 slice-max-mbs=5 q14	equal
+x264 32x32 8x8dct=0 - q45	equal
+x264 32x34 keyint=1 slices=2 q28	equal
+x264 32x34 8x8dct=1:partitions=all slice-max-size=300 q45	equal
+x264 32x34 deblock=3,3 - q14	equal
+x264 32x48 constrained-intra=1 slices=3 q14	equal
+x264 32x48 bframes=0 slice-max-mbs=1 q45	equal
+x264 32x48 cabac=0 - q22	equal
+x264 32x64 deblock=3,3 slices=3 q14	equal
+x264 32x64 bframes=5:b-pyramid=normal:ref=4 slice-max-mbs=1 q14	equal
+x264 32x64 no-deblock=1 - q36	equal
+x264 32x66 partitions=none slices=4 q36	equal
+x264 32x66 partitions=none slice-max-mbs=1 q22	equal
+x264 32x66 bframes=5:b-pyramid=normal:ref=4 - q36	equal
+x264 32x80 - slices=4 q28	equal
+x264 32x80 8x8dct=1:partitions=all slice-max-mbs=5 q14	equal
+x264 32x80 8x8dct=1:partitions=all - q36	equal
+x264 32x98 chroma-qp-offset=-6 slices=8 q22	equal
+x264 32x98 deblock=3,3 slice-max-mbs=1 q45	equal
+x264 32x98 bframes=3:direct=temporal:b-adapt=0 - q14	equal
+x264 32x112 - slices=8 q22	equal
+x264 32x112 deblock=3,3 slice-max-mbs=5 q22	equal
+x264 32x112 bframes=3:direct=temporal:b-adapt=0 - q22	equal
+x264 32x128 no-deblock=1 slices=8 q14	equal
+x264 32x128 no-deblock=1 slice-max-mbs=1 q36	equal
+x264 32x128 me=esa:subme=9:partitions=all - q14	equal
+x264 32x144 8x8dct=0 slices=3 q22	equal
+x264 32x144 chroma-qp-offset=-6 slice-max-mbs=1 q28	equal
+x264 32x144 partitions=none - q45	equal
+x264 32x160 bframes=0 slices=8 q14	equal
+x264 32x160 cqm=jvt slice-max-mbs=1 q45	equal
+x264 32x160 - - q22	equal
+x264 32x200 partitions=none slices=4 q14	equal
+x264 32x200 chroma-qp-offset=-6 slice-max-size=300 q45	equal
+x264 32x200 bframes=3:b-adapt=0 - q36	equal
+x264 32x240 deblock=3,3 slices=3 q28	equal
+x264 32x240 chroma-qp-offset=-6 slice-max-size=300 q45	equal
+x264 32x240 deblock=3,3 - q45	equal
+x264 32x256 cabac=0 slices=2 q45	equal
+x264 32x256 bframes=0 slice-max-size=300 q28	equal
+x264 32x256 keyint=1:cabac=0:8x8dct=0 - q28	equal
+x264 32x320 bframes=3:direct=temporal:b-adapt=0 slices=8 q14	equal
+x264 32x320 me=esa:subme=9:partitions=all slice-max-size=300 q28	equal
+x264 32x320 no-deblock=1 - q28	equal
+x264 32x368 bframes=0:ref=4:8x8dct=1 slices=8 q14	equal
+x264 32x368 bframes=3:direct=temporal:b-adapt=0 slice-max-mbs=1 q36	equal
+x264 32x368 keyint=1:cabac=0:8x8dct=0 - q36	equal
+x264 32x480 keyint=1:cabac=0:8x8dct=0 slices=4 q14	equal
+x264 32x480 weightp=2:ref=3 slice-max-mbs=1 q14	equal
+x264 32x480 8x8dct=1:partitions=all - q14	equal
+x264 32x482 chroma-qp-offset=-6 slices=8 q22	equal
+x264 32x482 bframes=3:direct=temporal:b-adapt=0 slice-max-mbs=1 q36	equal
+x264 32x482 chroma-qp-offset=-6 - q14	equal
+x264 32x576 bframes=3:direct=temporal:b-adapt=0 slices=4 q22	equal
+x264 32x576 bframes=5:b-pyramid=normal:ref=4 slice-max-mbs=1 q36	equal
+x264 32x576 chroma-qp-offset=-6 - q28	equal
+x264 32x720 8x8dct=0 slices=4 q22	equal
+x264 32x720 cqm=jvt slice-max-mbs=1 q14	equal
+x264 32x720 keyint=5:scenecut=0 - q14	equal
+x264 32x1000 - slices=4 q45	equal
+x264 32x1000 bframes=0:ref=4:8x8dct=1 slice-max-mbs=1 q28	equal
+x264 32x1000 8x8dct=1:partitions=all - q14	equal
+x264 32x1080 weightp=2:ref=3 slices=2 q28	equal
+x264 32x1080 - slice-max-mbs=5 q14	equal
+x264 32x1080 bframes=0:cabac=0:partitions=all - q28	equal
+x264 32x1440 bframes=3:direct=temporal:b-adapt=0 slices=8 q36	equal
+x264 32x1440 partitions=none slice-max-mbs=1 q36	equal
+x264 32x1440 no-deblock=1 - q22	equal
+x264 32x2160 8x8dct=0 slices=3 q22	equal
+x264 32x2160 8x8dct=0 slice-max-mbs=5 q22	equal
+x264 32x2160 no-deblock=1 - q28	equal
+x264 16x66 - - q18	equal
+x264 32x66 - slices=2 q34	equal
+x264 30x48 - slices=3 q34	equal
+x264 32x144 - slices=4 q26	equal
+x264 18x160 - slices=8 q26	equal
+x264 32x160 - slice-max-mbs=1 q18	equal
+x264 34x32 - slice-max-mbs=5 q34	equal
+x264 16x200 - slice-max-size=300 q18	equal
+x264 34x482 bframes=0 - q26	equal
+x264 48x256 bframes=0 slices=2 q34	equal
+x264 16x480 bframes=0 slices=3 q18	equal
+x264 32x482 bframes=0 slices=4 q18	equal
+x264 16x80 bframes=0 slices=8 q18	equal
+x264 16x128 bframes=0 slice-max-mbs=1 q18	equal
+x264 18x368 bframes=0 slice-max-mbs=5 q18	equal
+x264 34x66 bframes=0 slice-max-size=300 q18	equal
+x264 18x368 bframes=0:cabac=0:partitions=all - q26	equal
+x264 18x160 bframes=0:cabac=0:partitions=all slices=2 q18	equal
+x264 32x256 bframes=0:cabac=0:partitions=all slices=3 q34	equal
+x264 16x256 bframes=0:cabac=0:partitions=all slices=4 q18	equal
+x264 32x1000 bframes=0:cabac=0:partitions=all slices=8 q34	equal
+x264 30x1000 bframes=0:cabac=0:partitions=all slice-max-mbs=1 q18	equal
+x264 16x98 bframes=0:cabac=0:partitions=all slice-max-mbs=5 q34	equal
+x264 16x32 bframes=0:cabac=0:partitions=all slice-max-size=300 q34	equal
+x264 16x480 bframes=0:ref=4:8x8dct=1 - q18	equal
+x264 32x240 bframes=0:ref=4:8x8dct=1 slices=2 q26	equal
+x264 16x320 bframes=0:ref=4:8x8dct=1 slices=3 q18	equal
+x264 18x144 bframes=0:ref=4:8x8dct=1 slices=4 q26	equal
+x264 18x112 bframes=0:ref=4:8x8dct=1 slices=8 q18	equal
+x264 16x480 bframes=0:ref=4:8x8dct=1 slice-max-mbs=1 q26	equal
+x264 16x128 bframes=0:ref=4:8x8dct=1 slice-max-mbs=5 q26	equal
+x264 18x64 bframes=0:ref=4:8x8dct=1 slice-max-size=300 q18	equal
+x264 16x368 cabac=0 - q18	equal
+x264 32x1000 cabac=0 slices=2 q18	equal
+x264 32x240 cabac=0 slices=3 q34	equal
+x264 16x144 cabac=0 slices=4 q34	equal
+x264 16x200 cabac=0 slices=8 q26	equal
+x264 16x98 cabac=0 slice-max-mbs=1 q26	equal
+x264 16x1080 cabac=0 slice-max-mbs=5 q26	equal
+x264 18x200 cabac=0 slice-max-size=300 q26	equal
+x264 48x144 8x8dct=0 - q18	equal
+x264 16x98 8x8dct=0 slices=2 q34	equal
+x264 16x576 8x8dct=0 slices=3 q18	equal
+x264 30x482 8x8dct=0 slices=4 q18	equal
+x264 48x720 8x8dct=0 slices=8 q18	equal
+x264 32x720 8x8dct=0 slice-max-mbs=1 q18	equal
+x264 32x720 8x8dct=0 slice-max-mbs=5 q26	equal
+x264 48x112 8x8dct=0 slice-max-size=300 q18	equal
+x264 16x256 8x8dct=1:partitions=all - q34	equal
+x264 32x34 8x8dct=1:partitions=all slices=2 q18	equal
+x264 32x1000 8x8dct=1:partitions=all slices=3 q26	equal
+x264 48x144 8x8dct=1:partitions=all slices=4 q18	equal
+x264 16x576 8x8dct=1:partitions=all slices=8 q18	equal
+x264 16x48 8x8dct=1:partitions=all slice-max-mbs=1 q34	equal
+x264 16x80 8x8dct=1:partitions=all slice-max-mbs=5 q18	equal
+x264 16x240 8x8dct=1:partitions=all slice-max-size=300 q26	equal
+x264 18x144 keyint=1 - q18	equal
+x264 48x80 keyint=1 slices=2 q18	equal
+x264 18x200 keyint=1 slices=3 q34	equal
+x264 30x576 keyint=1 slices=4 q26	equal
+x264 48x112 keyint=1 slices=8 q34	equal
+x264 32x256 keyint=1 slice-max-mbs=1 q34	equal
+x264 16x200 keyint=1 slice-max-mbs=5 q34	equal
+x264 16x256 keyint=1 slice-max-size=300 q26	equal
+x264 34x200 keyint=1:cabac=0:8x8dct=0 - q18	equal
+x264 30x112 keyint=1:cabac=0:8x8dct=0 slices=2 q26	equal
+x264 30x576 keyint=1:cabac=0:8x8dct=0 slices=3 q34	equal
+x264 16x98 keyint=1:cabac=0:8x8dct=0 slices=4 q26	equal
+x264 48x48 keyint=1:cabac=0:8x8dct=0 slices=8 q34	equal
+x264 30x482 keyint=1:cabac=0:8x8dct=0 slice-max-mbs=1 q26	equal
+x264 16x32 keyint=1:cabac=0:8x8dct=0 slice-max-mbs=5 q34	equal
+x264 32x320 keyint=1:cabac=0:8x8dct=0 slice-max-size=300 q34	equal
+x264 18x200 bframes=3:b-adapt=0 - q26	equal
+x264 16x720 bframes=3:b-adapt=0 slices=2 q34	equal
+x264 16x144 bframes=3:b-adapt=0 slices=3 q18	equal
+x264 16x720 bframes=3:b-adapt=0 slices=4 q26	equal
+x264 18x720 bframes=3:b-adapt=0 slices=8 q34	equal
+x264 32x720 bframes=3:b-adapt=0 slice-max-mbs=1 q18	equal
+x264 32x256 bframes=3:b-adapt=0 slice-max-mbs=5 q18	equal
+x264 32x256 bframes=3:b-adapt=0 slice-max-size=300 q18	equal
+x264 48x160 bframes=3:direct=temporal:b-adapt=0 - q18	equal
+x264 30x320 bframes=3:direct=temporal:b-adapt=0 slices=2 q18	equal
+x264 48x200 bframes=3:direct=temporal:b-adapt=0 slices=3 q26	equal
+x264 18x480 bframes=3:direct=temporal:b-adapt=0 slices=4 q26	equal
+x264 34x480 bframes=3:direct=temporal:b-adapt=0 slices=8 q18	equal
+x264 32x160 bframes=3:direct=temporal:b-adapt=0 slice-max-mbs=1 q34	equal
+x264 16x112 bframes=3:direct=temporal:b-adapt=0 slice-max-mbs=5 q18	equal
+x264 34x144 bframes=3:direct=temporal:b-adapt=0 slice-max-size=300 q34	equal
+x264 18x80 bframes=5:b-pyramid=normal:ref=4 - q34	equal
+x264 18x1080 bframes=5:b-pyramid=normal:ref=4 slices=2 q34	equal
+x264 16x240 bframes=5:b-pyramid=normal:ref=4 slices=3 q26	equal
+x264 34x66 bframes=5:b-pyramid=normal:ref=4 slices=4 q18	equal
+x264 16x200 bframes=5:b-pyramid=normal:ref=4 slices=8 q34	equal
+x264 48x240 bframes=5:b-pyramid=normal:ref=4 slice-max-mbs=1 q26	equal
+x264 32x34 bframes=5:b-pyramid=normal:ref=4 slice-max-mbs=5 q26	equal
+x264 32x576 bframes=5:b-pyramid=normal:ref=4 slice-max-size=300 q26	equal
+x264 16x200 no-deblock=1 - q34	equal
+x264 32x1000 no-deblock=1 slices=2 q26	equal
+x264 16x256 no-deblock=1 slices=3 q26	equal
+x264 30x32 no-deblock=1 slices=4 q26	equal
+x264 32x144 no-deblock=1 slices=8 q34	equal
+x264 34x200 no-deblock=1 slice-max-mbs=1 q26	equal
+x264 32x482 no-deblock=1 slice-max-mbs=5 q26	equal
+x264 18x576 no-deblock=1 slice-max-size=300 q26	equal
+x264 16x320 deblock=3,3 - q18	equal
+x264 34x482 deblock=3,3 slices=2 q26	equal
+x264 30x98 deblock=3,3 slices=3 q18	equal
+x264 16x160 deblock=3,3 slices=4 q26	equal
+x264 16x128 deblock=3,3 slices=8 q18	equal
+x264 34x368 deblock=3,3 slice-max-mbs=1 q34	equal
+x264 18x240 deblock=3,3 slice-max-mbs=5 q18	equal
+x264 32x1000 deblock=3,3 slice-max-size=300 q26	equal
+x264 18x240 constrained-intra=1 - q26	equal
+x264 18x128 constrained-intra=1 slices=2 q18	equal
+x264 16x98 constrained-intra=1 slices=3 q26	equal
+x264 32x80 constrained-intra=1 slices=4 q18	equal
+x264 48x32 constrained-intra=1 slices=8 q26	equal
+x264 32x368 constrained-intra=1 slice-max-mbs=1 q26	equal
+x264 18x98 constrained-intra=1 slice-max-mbs=5 q18	equal
+x264 30x80 constrained-intra=1 slice-max-size=300 q26	equal
+x264 32x48 weightp=2:ref=3 - q26	equal
+x264 34x98 weightp=2:ref=3 slices=2 q34	equal
+x264 34x576 weightp=2:ref=3 slices=3 q18	equal
+x264 32x1000 weightp=2:ref=3 slices=4 q34	equal
+x264 32x320 weightp=2:ref=3 slices=8 q18	equal
+x264 48x240 weightp=2:ref=3 slice-max-mbs=1 q34	equal
+x264 16x576 weightp=2:ref=3 slice-max-mbs=5 q18	equal
+x264 48x160 weightp=2:ref=3 slice-max-size=300 q18	equal
+x264 32x98 cqm=jvt - q26	equal
+x264 34x320 cqm=jvt slices=2 q18	equal
+x264 34x64 cqm=jvt slices=3 q18	equal
+x264 16x200 cqm=jvt slices=4 q34	equal
+x264 18x128 cqm=jvt slices=8 q34	equal
+x264 16x368 cqm=jvt slice-max-mbs=1 q26	equal
+x264 16x112 cqm=jvt slice-max-mbs=5 q26	equal
+x264 32x66 cqm=jvt slice-max-size=300 q26	equal
+x264 16x34 keyint=5:scenecut=0 - q26	equal
+x264 16x80 keyint=5:scenecut=0 slices=2 q18	equal
+x264 16x482 keyint=5:scenecut=0 slices=3 q18	equal
+x264 16x240 keyint=5:scenecut=0 slices=4 q26	equal
+x264 16x200 keyint=5:scenecut=0 slices=8 q18	equal
+x264 48x480 keyint=5:scenecut=0 slice-max-mbs=1 q18	equal
+x264 16x32 keyint=5:scenecut=0 slice-max-mbs=5 q18	equal
+x264 16x720 keyint=5:scenecut=0 slice-max-size=300 q34	equal
+x264 16x32 chroma-qp-offset=-6 - q26	equal
+x264 30x32 chroma-qp-offset=-6 slices=2 q26	equal
+x264 18x32 chroma-qp-offset=-6 slices=3 q26	equal
+x264 32x64 chroma-qp-offset=-6 slices=4 q18	equal
+x264 48x1080 chroma-qp-offset=-6 slices=8 q18	equal
+x264 16x576 chroma-qp-offset=-6 slice-max-mbs=1 q26	equal
+x264 32x48 chroma-qp-offset=-6 slice-max-mbs=5 q18	equal
+x264 16x720 chroma-qp-offset=-6 slice-max-size=300 q26	equal
+x264 32x48 partitions=none - q34	equal
+x264 18x32 partitions=none slices=2 q18	equal
+x264 48x34 partitions=none slices=3 q34	equal
+x264 32x98 partitions=none slices=4 q18	equal
+x264 32x256 partitions=none slices=8 q26	equal
+x264 32x480 partitions=none slice-max-mbs=1 q34	equal
+x264 34x240 partitions=none slice-max-mbs=5 q26	equal
+x264 34x144 partitions=none slice-max-size=300 q34	equal
+x264 16x80 me=esa:subme=9:partitions=all - q18	equal
+x264 48x160 me=esa:subme=9:partitions=all slices=2 q26	equal
+x264 32x1080 me=esa:subme=9:partitions=all slices=3 q26	equal
+x264 48x1080 me=esa:subme=9:partitions=all slices=4 q18	equal
+x264 30x480 me=esa:subme=9:partitions=all slices=8 q18	equal
+x264 16x368 me=esa:subme=9:partitions=all slice-max-mbs=1 q26	equal
+x264 30x80 me=esa:subme=9:partitions=all slice-max-mbs=5 q26	equal
+x264 48x112 me=esa:subme=9:partitions=all slice-max-size=300 q26	equal
+bbh264enc 16x16 --gop 2 --threads 1 q28	equal
+bbh264enc 16x18 --gop 4 --threads 1 q35	equal
+bbh264enc 16x30 --gop 250 --threads 1 q28	equal
+bbh264enc 16x32 --gop 4 --threads 1 q35	equal
+bbh264enc 16x34 --gop 4 --threads 4 q35	equal
+bbh264enc 16x48 --gop 1 --threads 1 q12	equal
+bbh264enc 16x64 --gop 4 --threads 4 q28	equal
+bbh264enc 16x66 --gop 2 --threads 4 q12	equal
+bbh264enc 16x80 --gop 4 --threads 1 q46	equal
+bbh264enc 16x98 --gop 250 --threads 4 q20	equal
+bbh264enc 16x112 --gop 4 --threads 1 q12	equal
+bbh264enc 16x128 --gop 2 --threads 1 q35	equal
+bbh264enc 16x144 --gop 250 --threads 1 q28	equal
+bbh264enc 16x160 --gop 1 --threads 1 q12	equal
+bbh264enc 16x200 --gop 4 --threads 1 q35	equal
+bbh264enc 16x240 --gop 4 --threads 1 q28	equal
+bbh264enc 16x256 --gop 250 --threads 4 q20	equal
+bbh264enc 16x320 --gop 2 --threads 4 q12	equal
+bbh264enc 16x368 --gop 4 --threads 1 q12	equal
+bbh264enc 16x480 --gop 2 --threads 1 q12	equal
+bbh264enc 16x482 --gop 250 --threads 4 q46	equal
+bbh264enc 16x576 --gop 2 --threads 1 q46	equal
+bbh264enc 16x720 --gop 2 --threads 4 q46	equal
+bbh264enc 16x1000 --gop 4 --threads 4 q20	equal
+bbh264enc 16x1080 --gop 2 --threads 4 q46	equal
+bbh264enc 16x1440 --gop 2 --threads 1 q28	equal
+bbh264enc 16x2160 --gop 4 --threads 1 q46	equal
+bbh264enc 32x16 --gop 2 --threads 1 q46	equal
+bbh264enc 32x18 --gop 250 --threads 4 q35	equal
+bbh264enc 32x30 --gop 4 --threads 4 q35	equal
+bbh264enc 32x32 --gop 4 --threads 4 q46	equal
+bbh264enc 32x34 --gop 2 --threads 4 q12	equal
+bbh264enc 32x48 --gop 250 --threads 4 q12	equal
+bbh264enc 32x64 --gop 4 --threads 1 q20	equal
+bbh264enc 32x66 --gop 1 --threads 4 q20	equal
+bbh264enc 32x80 --gop 1 --threads 4 q12	equal
+bbh264enc 32x98 --gop 1 --threads 1 q12	equal
+bbh264enc 32x112 --gop 4 --threads 4 q46	equal
+bbh264enc 32x128 --gop 2 --threads 1 q35	equal
+bbh264enc 32x144 --gop 1 --threads 1 q28	equal
+bbh264enc 32x160 --gop 250 --threads 4 q28	equal
+bbh264enc 32x200 --gop 1 --threads 1 q28	equal
+bbh264enc 32x240 --gop 2 --threads 4 q12	equal
+bbh264enc 32x256 --gop 4 --threads 1 q46	equal
+bbh264enc 32x320 --gop 250 --threads 1 q28	equal
+bbh264enc 32x368 --gop 2 --threads 4 q28	equal
+bbh264enc 32x480 --gop 250 --threads 4 q35	equal
+bbh264enc 32x482 --gop 250 --threads 4 q28	equal
+bbh264enc 32x576 --gop 250 --threads 4 q20	equal
+bbh264enc 32x720 --gop 4 --threads 1 q35	equal
+bbh264enc 32x1000 --gop 2 --threads 1 q28	equal
+bbh264enc 32x1080 --gop 4 --threads 4 q35	equal
+bbh264enc 32x1440 --gop 250 --threads 1 q35	equal
+bbh264enc 32x2160 --gop 2 --threads 4 q28	equal
+bbh264enc 18x16 --gop 250 --threads 1 q35	equal
+bbh264enc 18x18 --gop 4 --threads 4 q35	equal
+bbh264enc 18x30 --gop 1 --threads 4 q35	equal
+bbh264enc 18x32 --gop 250 --threads 4 q12	equal
+bbh264enc 18x34 --gop 2 --threads 4 q12	equal
+bbh264enc 18x48 --gop 1 --threads 4 q20	equal
+bbh264enc 18x64 --gop 250 --threads 1 q46	equal
+bbh264enc 18x66 --gop 1 --threads 1 q20	equal
+bbh264enc 18x80 --gop 2 --threads 1 q35	equal
+bbh264enc 18x98 --gop 250 --threads 4 q28	equal
+bbh264enc 18x112 --gop 1 --threads 1 q12	equal
+bbh264enc 18x128 --gop 1 --threads 1 q12	equal
+bbh264enc 18x144 --gop 4 --threads 1 q46	equal
+bbh264enc 18x160 --gop 1 --threads 4 q20	equal
+bbh264enc 18x200 --gop 250 --threads 1 q28	equal
+bbh264enc 18x240 --gop 1 --threads 1 q12	equal
+bbh264enc 18x256 --gop 250 --threads 4 q28	equal
+bbh264enc 18x320 --gop 4 --threads 4 q35	equal
+bbh264enc 18x368 --gop 250 --threads 4 q12	equal
+bbh264enc 18x480 --gop 4 --threads 1 q35	equal
+bbh264enc 18x482 --gop 2 --threads 4 q35	equal
+bbh264enc 18x576 --gop 1 --threads 4 q35	equal
+bbh264enc 18x720 --gop 1 --threads 1 q12	equal
+bbh264enc 18x1000 --gop 2 --threads 1 q46	equal
+bbh264enc 18x1080 --gop 250 --threads 1 q20	equal
+bbh264enc 18x1440 --gop 1 --threads 4 q12	equal
+bbh264enc 18x2160 --gop 4 --threads 4 q20	equal
+bbh264enc 30x16 --gop 1 --threads 4 q35	equal
+bbh264enc 30x18 --gop 2 --threads 1 q12	equal
+bbh264enc 30x30 --gop 4 --threads 4 q46	equal
+bbh264enc 30x32 --gop 250 --threads 4 q28	equal
+bbh264enc 30x34 --gop 1 --threads 1 q12	equal
+bbh264enc 30x48 --gop 250 --threads 4 q46	equal
+bbh264enc 30x64 --gop 1 --threads 4 q20	equal
+bbh264enc 30x66 --gop 1 --threads 1 q35	equal
+bbh264enc 30x80 --gop 2 --threads 1 q20	equal
+bbh264enc 30x98 --gop 4 --threads 4 q28	equal
+bbh264enc 30x112 --gop 2 --threads 4 q46	equal
+bbh264enc 30x128 --gop 250 --threads 4 q46	equal
+bbh264enc 30x144 --gop 250 --threads 1 q12	equal
+bbh264enc 30x160 --gop 250 --threads 4 q35	equal
+bbh264enc 30x200 --gop 4 --threads 1 q20	equal
+bbh264enc 30x240 --gop 2 --threads 1 q46	equal
+bbh264enc 30x256 --gop 1 --threads 4 q20	equal
+bbh264enc 30x320 --gop 4 --threads 1 q20	equal
+bbh264enc 30x368 --gop 1 --threads 4 q20	equal
+bbh264enc 30x480 --gop 4 --threads 1 q20	equal
+bbh264enc 30x482 --gop 2 --threads 1 q12	equal
+bbh264enc 30x576 --gop 4 --threads 4 q28	equal
+bbh264enc 30x720 --gop 2 --threads 1 q12	equal
+bbh264enc 30x1000 --gop 250 --threads 4 q12	equal
+bbh264enc 30x1080 --gop 4 --threads 4 q46	equal
+bbh264enc 30x1440 --gop 4 --threads 4 q35	equal
+bbh264enc 30x2160 --gop 4 --threads 1 q46	equal

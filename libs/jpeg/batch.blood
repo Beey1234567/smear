@@ -1,0 +1,57 @@
+/// Blocks on their way from samples to the coder.
+namespace jpeg
+
+/// How to divide by one table of steps: a factor for each coefficient, and what is added before.
+pub struct Divider { factor: [i16; 128], lift: [i16; 128], quick: bool }
+
+/// Places are column times 16 plus row, twice, as the transforms leave the coefficients of two blocks.
+/// The first coefficient is always rounded to the nearest number: errors there show as steps between blocks. So are coefficients with a step
+/// of one, and those with a step of two halfway.
+///
+/// Steps of [[QUICK_FROM]] and more are left to the quick transform, whose results still have a factor for each place. The factor is
+/// 65536 over 16 times the step, a whole number: at least 8, so the border between two results is off by 6 % of a step at most, and by
+/// less than 1 % for steps below 32.
+pub fn Divider.new(steps: [u8; 64]) -> Divider {
+    let quick = true
+    for q in steps { if q < QUICK_FROM { quick = false } }
+    let d = Divider { factor: [0; 128], lift: [0; 128], quick }
+    for v in 0..8u64 {
+        for u in 0..8u64 {
+            let q = steps[v * 8 + u]
+            let step = q.to_f64() * 16.0 * (if quick { SCALE[u] * SCALE[v] } else { 1.0 })
+            for k in [u * 16 + v, u * 16 + v + 8] {
+                d.factor[k] = (65536.0 / step + 0.5).to_i16()
+                d.lift[k] = (step * (if u + v == 0 || q <= 1 { 32u64 } else if q == 2 { (ROUND + 32) / 2 } else { ROUND }).to_f64() / 64.0 + 0.5).to_i16()
+            }
+        }
+    }
+    d
+}
+
+/// From this step on the errors of the quick transform are far below those of the quantizer.
+priv const QUICK_FROM: u8 = 2
+
+/// What the quick transform multiplies its results with in each direction: one, and the square root of two times the cosine
+/// of k * pi / 16.
+priv const SCALE: [f64; 8] = [1.0, 1.3870398453221475, 1.3065629648763766, 1.1758756024193588, 1.0, 0.7856949583871022, 0.5411961001461971, 0.2758993792829431]
+
+/// Samples of one component for sixteen units, in rows of [[TILE]] bytes.
+pub const TILE: u64 = 256
+
+/// Blocks that wait for the coder, with room for 128: coefficients cut to a byte in zigzag order, with a zero for the first; which of
+/// them are not zero; the first coefficients; and all coefficients in full for `wide` blocks: a byte is too small there or in the block
+/// of the same pair. Those have the highest bit of the mask set in any case. Sizes are powers of two, so that
+/// masked places need no check; `z` goes on for one more block of zeros.
+pub struct Batch { z: [u8; 8256], mask: [u64; 128], first: [i16; 128], wide: [bool; 128], full: Vec<i16>, pair: [i16; 128] }
+
+pub fn Batch.new() -> Batch { Batch { z: [0; 8256], mask: [0; 128], first: [0; 128], wide: [false; 128], full: Vec.filled(8192, 0), pair: [0; 128] } }
+
+/// Where pairs of blocks go in the batch, and where their samples are: the first pair takes the places `slot` and `slot` +
+/// `apart` and has its first sample at `at`; each further one lies `next` places and sixteen samples behind.
+@derive(Copy)
+pub struct Pairs { slot: u64, apart: u64, next: u64, at: u64, count: u64 }
+
+/// Transforms and divides pairs of blocks.
+pub fn Batch.fill(mut b: Batch, w: Pairs, px: [u8], stride: u64, d: Divider) {
+    if d.quick { jpeg.quick.fill(mut b, w, px, stride, d, false) } else { jpeg.exact.fill(mut b, w, px, stride, d) }
+}

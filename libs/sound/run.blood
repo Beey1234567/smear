@@ -1,0 +1,110 @@
+/// The plan on all cores, from files to a file.
+namespace sound
+
+/// What came out.
+pub struct Done {
+    frames: u64,
+    /// The highest point before the limiter, as a factor of full scale. Stretches that were only copied do not count.
+    top: f64,
+    /// The lowest gain of the limiter; 1 when it had nothing to do.
+    lowest: f64,
+    /// Samples cut off at full scale.
+    cut: u64,
+}
+
+priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+pub fn make_workers(threads: u64) -> Vec<Worker> {
+    let all: Vec<Worker> = []
+    for _ in 0..threads { all.push(Worker.new()) }
+    all
+}
+
+priv fn first_fault(workers: Vec<Worker>) fails { resample.Bad } {
+    for w in workers { if w.fault is .Some(why) { fail resample.Bad { why: why.clone() } } }
+}
+
+/// One block; false when the work must stop.
+priv fn one_block(p: Plan, inputs: [std.os.Fd], output: std.os.Fd, out_at: u64, k: u64, limit: bool, mut me: Worker) -> bool needs { std.sys.Fs } {
+    let from = k * p.block
+    let to = if p.frames - from < p.block { p.frames } else { from + p.block }
+    let ready = render(p, inputs, from, to, limit, mut me)
+    if me.fault is .Some(_) { return false }
+    if !ready {
+        me.hot.push(k)
+        return true
+    }
+    if !write_piece(output, out_at + from * p.to.frame(), me.made.view_of()) {
+        me.fault = .Some("cannot write the output")
+        return false
+    }
+    true
+}
+
+/// Makes the output of `p` from byte `out_at` of `output` on. `inputs` has one open file for each track.
+///
+/// Most sound never goes over full scale. So all blocks are first made without the limiter, and those with a peak that is
+/// too high, and their neighbours as far as the gain curve reaches, are made again with it.
+pub fn make(p: Plan, inputs: Vec<std.os.Fd>, output: std.os.Fd, out_at: u64, mut workers: Vec<Worker>) -> Done
+    needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad }
+{
+    let files = inputs.view_linear()
+    if files.len() != p.tracks.len() { fail resample.Bad { why: "not one file for each track" } }
+    let blocks = (p.frames + p.block - 1) / p.block
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= blocks { break }
+            if !one_block(p, files, output, out_at, k, false, mut me[0]) { break }
+        }
+    }
+    first_fault(workers)?
+    let again = reached(p, workers, blocks)
+    if !again.is_empty() {
+        let turn = std.sync.Atomic.new(0u64)
+        std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
+            loop {
+                let i = turn.fetch_add(1, .Relaxed)
+                if i >= again.len() { break }
+                if !one_block(p, files, output, out_at, again[i], true, mut me[0]) { break }
+            }
+        }
+        first_fault(workers)?
+    }
+    let done = Done { frames: p.frames, top: 0.0, lowest: 1.0, cut: 0 }
+    for w in workers {
+        if w.top > done.top { done.top = w.top }
+        let g = w.lowest.to_f64() / ONE.to_f64()
+        if g < done.lowest { done.lowest = g }
+        done.cut += w.cut
+    }
+    done
+}
+
+/// The blocks that the limiter can change, in order.
+priv fn reached(p: Plan, workers: Vec<Worker>, blocks: u64) -> Vec<u64> {
+    let hot: Vec<u64> = []
+    for w in workers { for k in w.hot { hot.push(k) } }
+    hot.sort()
+    let r = limiter(p.to.rate)
+    let back = (r.ahead + p.block - 1) / p.block
+    let on = (r.before() + p.block - 1) / p.block
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    for k in hot {
+        let a = if k > back { k - back } else { 0 }
+        let b = if blocks - k > on { k + on + 1 } else { blocks }
+        for i in (if a > from { a } else { from })..b { out.push(i) }
+        if b > from { from = b }
+    }
+    out
+}

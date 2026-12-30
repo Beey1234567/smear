@@ -1,0 +1,235 @@
+/// The whole way of the sound on all cores.
+///
+/// Every output sample is one sum over input samples around it and depends on nothing else. The output is cut into blocks
+/// at places that depend only on the formats, and each thread takes the next free block. The result is therefore the same
+/// for any number of threads.
+namespace resample
+
+/// A block takes in about this many bytes and gives at most this many numbers.
+const BLOCK_BYTES: u64 = 262144
+const BLOCK_SAMPLES: u64 = 131072
+/// Blocks for each thread that are read from a pipe at a time.
+const AHEAD: u64 = 4
+
+pub struct Plan {
+    from: Format,
+    to: Format,
+    shape: Shape,
+    /// The filter for output in 16 bit, or the one for all other output; the one that is not needed has no rows.
+    plain: Filter<f32>,
+    fine: Filter<f64>,
+    /// Channels that go through the filter: the fewer of input and output.
+    planes: u64,
+    /// Gains from input channels to planes, and from planes to output channels when there are more of those.
+    pre: Vec<f64>,
+    post: Vec<f64>,
+    dither: bool,
+    /// Output frames in a block.
+    block: u64,
+}
+
+pub fn Plan.new(from: Format, to: Format, dither: bool) -> Plan fails { Bad } {
+    let g = gains(from.mask, from.channels, to.mask, to.channels)?
+    let small = to.kind == .S16
+    let shape = Shape.new(from.rate, to.rate, if small { PLAIN } else { FINE })
+    let plain: Filter<f32> = if small { new_filter<f32>(shape, PLAIN) } else { Filter { halvers: [], rows: [] } }
+    let fine: Filter<f64> = if small { Filter { halvers: [], rows: [] } } else { new_filter<f64>(shape, FINE) }
+    let planes = if from.channels < to.channels { from.channels } else { to.channels }
+    let pre: Vec<f64> = Vec.filled(planes * from.channels, 0.0)
+    for i in 0..planes { pre[i * from.channels + i] = 1.0 }
+    let want = shape.count(BLOCK_BYTES / from.frame())
+    if want > BLOCK_SAMPLES / planes { want = BLOCK_SAMPLES / planes }
+    // Rows are used four times in a row.
+    let group = if shape.exact { 4 * shape.up } else { 1 }
+    let block = if want < group { group } else { want / group * group }
+    if from.channels < to.channels { return Plan { from, to, shape, plain, fine, planes, pre, post: g, dither, block } }
+    Plan { from, to, shape, plain, fine, planes, pre: g, post: [], dither, block }
+}
+
+/// Room for the numbers of one block.
+pub struct Desk<T> { plane: Vec<T>, out: Vec<Vec<T>>, mixed: Vec<T>, room: Room<T>, line: Vec<T> }
+
+/// What one thread needs. One of the two desks stays empty.
+pub struct Worker { raw: std.bytes.Bytes, made: std.bytes.Bytes, plain: Desk<f32>, fine: Desk<f64>, fault: Option<str> }
+
+priv fn new_desk<T: Real + std.Copy>(p: Plan, used: bool) -> Desk<T> {
+    let zero = Real.of<T>(0.0)
+    if !used { return Desk { plane: [], out: [], mixed: [], room: new_room<T>(p.shape, 0), line: [] } }
+    let (lo, hi) = p.shape.span(0, p.block)
+    // A little more, because blocks can start between two input samples.
+    let most = (hi - lo).to_u64() + (2u64 << p.shape.halvings.len())
+    let out: Vec<Vec<T>> = []
+    for _ in 0..p.planes { out.push(Vec.filled(p.block, zero)) }
+    Desk {
+        plane: Vec.filled(most, zero),
+        out,
+        mixed: Vec.filled(if p.post.is_empty() { 0 } else { p.block }, zero),
+        room: new_room<T>(p.shape, most),
+        line: Vec.filled(p.shape.taps, zero),
+    }
+}
+
+pub fn make_workers(p: Plan, threads: u64) -> Vec<Worker> {
+    let all: Vec<Worker> = []
+    let small = p.to.kind == .S16
+    for _ in 0..threads {
+        all.push(Worker { raw: std.bytes.Bytes.new(), made: std.bytes.Bytes.new(), plain: new_desk<f32>(p, small), fine: new_desk<f64>(p, !small), fault: .None })
+    }
+    all
+}
+
+/// The part of `lo` to `hi` that lies in `from` to `to`; empty when there is none.
+priv fn inside(lo: i64, hi: i64, from: u64, to: u64) -> (u64, u64) {
+    let a = if lo < from.to_i64() { from } else if lo > to.to_i64() { to } else { lo.to_u64() }
+    let b = if hi < a.to_i64() { a } else if hi > to.to_i64() { to } else { hi.to_u64() }
+    (a, b)
+}
+
+/// Turns block `k`, which has `count` output frames, into bytes. `b` holds input frames `base` and following; where there
+/// are none, the sound is silent.
+priv fn make_block(p: Plan, k: u64, count: u64, b: [u8], base: u64, mut w: Worker) {
+    let bytes = count * p.to.frame()
+    if w.made.len() != bytes { w.made.resize(bytes, 0) }
+    if p.to.kind == .S16 {
+        fill_block<f32, F8>(p, p.plain, k * p.block, count, b, base, mut w.plain, mut w.made.slice_mut(0, bytes))
+    } else {
+        fill_block<f64, D4>(p, p.fine, k * p.block, count, b, base, mut w.fine, mut w.made.slice_mut(0, bytes))
+    }
+}
+
+priv fn fill_block<T: Real + std.Copy, V: Wide<T> + std.Copy>(p: Plan, f: Filter<T>, first: u64, count: u64, b: [u8], base: u64, mut d: Desk<T>, mut made: [u8]) {
+    let zero = Real.of<T>(0.0)
+    let size = p.from.frame()
+    let (lo, hi) = p.shape.span(first, count)
+    let len = (hi - lo).to_u64()
+    let (from, to) = inside(lo, hi, base, base + b.len() / size)
+    let gap = if to > from { (from.to_i64() - lo).to_u64() } else { 0 }
+    let n = to - from
+    for c in 0..p.planes {
+        for i in 0..gap { d.plane[i] = zero }
+        for i in gap + n..len { d.plane[i] = zero }
+        mix_in<T>(p.from, b[(from - base) * size..(to - base) * size], p.pre[c * p.from.channels..(c + 1) * p.from.channels], mut d.plane.items.slice_mut(gap, gap + n))
+        run<T, V>(p.shape, f, first, mut d.plane.items.slice_mut(0, len), mut d.out[c].items.slice_mut(0, count), mut d.room, mut d.line)
+        if p.post.is_empty() { put<T>(p.to, d.out[c].view_of()[0..count], c, first, p.dither, mut made) }
+    }
+    if p.post.is_empty() { return }
+    for o in 0..p.to.channels {
+        for i in 0..count { d.mixed[i] = zero }
+        for c in 0..p.planes {
+            let g = Real.of<T>(p.post[o * p.planes + c])
+            for i in 0..count { d.mixed[i] = Real.fma<T>(g, d.out[c][i], d.mixed[i]) }
+        }
+        put<T>(p.to, d.mixed.view_of()[0..count], o, first, p.dither, mut made)
+    }
+}
+
+priv fn write_piece(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+const NOT_WRITTEN: str = "cannot write the output"
+
+priv fn first_fault(workers: Vec<Worker>) fails { Bad } {
+    for w in workers { if w.fault is .Some(why) { fail Bad { why: why.clone() } } }
+}
+
+priv fn block_count(p: Plan, k: u64, total: u64) -> u64 { if total - k * p.block < p.block { total - k * p.block } else { p.block } }
+
+priv fn file_block(p: Plan, input: std.os.Fd, w: Wav, output: std.os.Fd, out_at: u64, k: u64, total: u64, mut me: Worker) -> bool needs { std.sys.Fs } {
+    let count = block_count(p, k, total)
+    let (lo, hi) = p.shape.span(k * p.block, count)
+    let (from, to) = inside(lo, hi, 0, w.frames)
+    let size = p.from.frame()
+    let raw = std.mem.take(mut me.raw)
+    read_piece(input, w.data_at + from * size, (to - from) * size, mut raw) catch { std.sys.IoError { .. } => raw.clear() }
+    if raw.len() != (to - from) * size {
+        me.fault = .Some("cannot read the sound")
+        return false
+    }
+    make_block(p, k, count, raw.view_of(), from, mut me)
+    me.raw = move raw
+    if !write_piece(output, out_at + k * p.block * p.to.frame(), me.made.view_of()) {
+        me.fault = .Some(NOT_WRITTEN.clone())
+        return false
+    }
+    true
+}
+
+/// Converts the sound of `input` and writes it to `output` from byte `out_at` on. Returns the number of output frames.
+pub fn convert_file(p: Plan, input: std.os.Fd, w: Wav, output: std.os.Fd, out_at: u64, mut workers: Vec<Worker>) -> u64
+    needs { std.sys.Fs, std.tasks.Tasks } fails { Bad }
+{
+    let total = p.shape.count(w.frames)
+    let blocks = (total + p.block - 1) / p.block
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= blocks { break }
+            if !file_block(p, input, w, output, out_at, k, total, mut me[0]) { break }
+        }
+    }
+    first_fault(workers)?
+    total
+}
+
+/// The same for raw samples from standard input.
+pub fn convert_stream(p: Plan, output: std.os.Fd, out_at: u64, mut workers: Vec<Worker>) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, Bad }
+{
+    let size = p.from.frame()
+    let group = AHEAD * workers.len()
+    let (lo, hi) = p.shape.span(0, (group + 1) * p.block)
+    let want = (hi - lo).to_u64() * size
+    let buf = std.bytes.Bytes.with_capacity(want)
+    // `buf` starts with input frame `base`; blocks before `done` are written.
+    let base: u64 = 0
+    let done: u64 = 0
+    loop {
+        let over = false
+        while buf.len() < want {
+            if std.sys.Stdio.read_in_max(mut buf, want - buf.len())? == 0 {
+                over = true
+                break
+            }
+        }
+        let frames = base + buf.len() / size
+        // Before the end is known, only blocks are made that have all their input.
+        let total = p.shape.count(frames)
+        let stop = (total + p.block - 1) / p.block
+        if !over {
+            stop = done
+            loop {
+                let (_, hi) = p.shape.span(stop * p.block, p.block)
+                if hi > frames.to_i64() { break }
+                stop += 1
+            }
+        }
+        let next = std.sync.Atomic.new(done)
+        let b = buf.view_of()[0..buf.len() / size * size]
+        std.tasks.par_for_chunks_mut(mut workers, 1) { _, me =>
+            loop {
+                let k = next.fetch_add(1, .Relaxed)
+                if k >= stop { break }
+                make_block(p, k, if over { block_count(p, k, total) } else { p.block }, b, base, mut me[0])
+                if !write_piece(output, out_at + k * p.block * p.to.frame(), me[0].made.view_of()) {
+                    me[0].fault = .Some(NOT_WRITTEN.clone())
+                    break
+                }
+            }
+        }
+        first_fault(workers)?
+        if over { return total }
+        done = stop
+        let (lo, _) = p.shape.span(done * p.block, 1)
+        let keep = if lo < 0 { 0 } else { lo.to_u64() }
+        buf.consume((keep - base) * size)
+        base = keep
+    }
+}

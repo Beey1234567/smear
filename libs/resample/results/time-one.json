@@ -1,0 +1,432 @@
+{
+"commands": {
+"bbresample": "taskset -c 1 ./bbresample /dev/shm/m/hour.wav --rate 16000 --channels 1 -o /dev/shm/m/o.wav",
+"ffmpeg usual": "taskset -c 1 ffmpeg -v error -nostdin -y -i /dev/shm/m/hour.wav -ar 16000 -ac 1 /dev/shm/m/o.wav",
+"ffmpeg fastest": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000' /dev/shm/m/o.wav",
+"ffmpeg fastest, soxr": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:resampler=soxr' /dev/shm/m/o.wav",
+"ffmpeg fastest, soxr 16": "taskset -c 1 ffmpeg -v error -nostdin -y -max_size 65536 -i /dev/shm/m/hour.wav -af 'pan=mono|c0=0.5*c0+0.5*c1,aresample=16000:resampler=soxr:precision=16' /dev/shm/m/o.wav",
+"sox": "taskset -c 1 sox /dev/shm/m/hour.wav -c 1 -r 16000 /dev/shm/m/o.wav"
+},
+"runs": [
+{
+"name": "bbresample",
+"run": 1,
+"wall": 0.6066,
+"cpu": 0.6053,
+"mb": 12.7
+},
+{
+"name": "ffmpeg usual",
+"run": 1,
+"wall": 3.0058,
+"cpu": 3.0048,
+"mb": 51.5
+},
+{
+"name": "ffmpeg fastest",
+"run": 1,
+"wall": 0.7247,
+"cpu": 0.7241,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 1,
+"wall": 0.7545,
+"cpu": 0.7537,
+"mb": 54.5
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 1,
+"wall": 0.7735,
+"cpu": 0.773,
+"mb": 54.5
+},
+{
+"name": "sox",
+"run": 1,
+"wall": 2.573,
+"cpu": 2.5709,
+"mb": 12.7
+},
+{
+"name": "bbresample",
+"run": 2,
+"wall": 0.5263,
+"cpu": 0.5256,
+"mb": 12.7
+},
+{
+"name": "ffmpeg usual",
+"run": 2,
+"wall": 2.8745,
+"cpu": 2.8736,
+"mb": 51.4
+},
+{
+"name": "ffmpeg fastest",
+"run": 2,
+"wall": 0.6756,
+"cpu": 0.675,
+"mb": 54.7
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 2,
+"wall": 0.7563,
+"cpu": 0.7558,
+"mb": 54.7
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 2,
+"wall": 0.7541,
+"cpu": 0.7536,
+"mb": 55.0
+},
+{
+"name": "sox",
+"run": 2,
+"wall": 2.4594,
+"cpu": 2.4587,
+"mb": 12.7
+},
+{
+"name": "bbresample",
+"run": 3,
+"wall": 0.4543,
+"cpu": 0.4538,
+"mb": 12.7
+},
+{
+"name": "ffmpeg usual",
+"run": 3,
+"wall": 2.8275,
+"cpu": 2.8266,
+"mb": 51.3
+},
+{
+"name": "ffmpeg fastest",
+"run": 3,
+"wall": 0.6651,
+"cpu": 0.6645,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 3,
+"wall": 0.7996,
+"cpu": 0.7991,
+"mb": 54.7
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 3,
+"wall": 0.7946,
+"cpu": 0.7941,
+"mb": 54.8
+},
+{
+"name": "sox",
+"run": 3,
+"wall": 2.5063,
+"cpu": 2.505,
+"mb": 12.7
+},
+{
+"name": "bbresample",
+"run": 4,
+"wall": 0.509,
+"cpu": 0.5081,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 4,
+"wall": 3.1235,
+"cpu": 3.1226,
+"mb": 51.3
+},
+{
+"name": "ffmpeg fastest",
+"run": 4,
+"wall": 0.6577,
+"cpu": 0.657,
+"mb": 54.7
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 4,
+"wall": 0.7358,
+"cpu": 0.7351,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 4,
+"wall": 0.7522,
+"cpu": 0.7516,
+"mb": 54.7
+},
+{
+"name": "sox",
+"run": 4,
+"wall": 2.4633,
+"cpu": 2.4626,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 5,
+"wall": 0.515,
+"cpu": 0.5143,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 5,
+"wall": 3.0676,
+"cpu": 3.0667,
+"mb": 51.4
+},
+{
+"name": "ffmpeg fastest",
+"run": 5,
+"wall": 0.752,
+"cpu": 0.7513,
+"mb": 54.9
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 5,
+"wall": 0.8855,
+"cpu": 0.8849,
+"mb": 54.8
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 5,
+"wall": 0.785,
+"cpu": 0.7844,
+"mb": 55.0
+},
+{
+"name": "sox",
+"run": 5,
+"wall": 2.431,
+"cpu": 2.4303,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 6,
+"wall": 0.486,
+"cpu": 0.4856,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 6,
+"wall": 2.9961,
+"cpu": 2.9953,
+"mb": 51.3
+},
+{
+"name": "ffmpeg fastest",
+"run": 6,
+"wall": 0.7107,
+"cpu": 0.7099,
+"mb": 54.8
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 6,
+"wall": 0.8344,
+"cpu": 0.8339,
+"mb": 54.9
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 6,
+"wall": 0.7544,
+"cpu": 0.7539,
+"mb": 54.8
+},
+{
+"name": "sox",
+"run": 6,
+"wall": 2.6086,
+"cpu": 2.6075,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 7,
+"wall": 0.5182,
+"cpu": 0.5177,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 7,
+"wall": 2.8923,
+"cpu": 2.8913,
+"mb": 51.6
+},
+{
+"name": "ffmpeg fastest",
+"run": 7,
+"wall": 0.6495,
+"cpu": 0.6491,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 7,
+"wall": 0.8499,
+"cpu": 0.8493,
+"mb": 54.7
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 7,
+"wall": 0.7382,
+"cpu": 0.7377,
+"mb": 54.9
+},
+{
+"name": "sox",
+"run": 7,
+"wall": 2.4566,
+"cpu": 2.4559,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 8,
+"wall": 0.4931,
+"cpu": 0.4925,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 8,
+"wall": 2.8465,
+"cpu": 2.8455,
+"mb": 51.5
+},
+{
+"name": "ffmpeg fastest",
+"run": 8,
+"wall": 0.7436,
+"cpu": 0.7431,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 8,
+"wall": 0.7309,
+"cpu": 0.7304,
+"mb": 54.8
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 8,
+"wall": 0.738,
+"cpu": 0.7375,
+"mb": 54.9
+},
+{
+"name": "sox",
+"run": 8,
+"wall": 2.4101,
+"cpu": 2.4093,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 9,
+"wall": 0.4957,
+"cpu": 0.4951,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 9,
+"wall": 2.7986,
+"cpu": 2.7978,
+"mb": 51.8
+},
+{
+"name": "ffmpeg fastest",
+"run": 9,
+"wall": 0.68,
+"cpu": 0.6795,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 9,
+"wall": 0.7858,
+"cpu": 0.7852,
+"mb": 54.9
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 9,
+"wall": 0.7296,
+"cpu": 0.729,
+"mb": 55.0
+},
+{
+"name": "sox",
+"run": 9,
+"wall": 2.5685,
+"cpu": 2.5677,
+"mb": 12.9
+},
+{
+"name": "bbresample",
+"run": 10,
+"wall": 0.5575,
+"cpu": 0.5569,
+"mb": 12.9
+},
+{
+"name": "ffmpeg usual",
+"run": 10,
+"wall": 2.8512,
+"cpu": 2.8505,
+"mb": 51.3
+},
+{
+"name": "ffmpeg fastest",
+"run": 10,
+"wall": 0.6892,
+"cpu": 0.6887,
+"mb": 54.6
+},
+{
+"name": "ffmpeg fastest, soxr",
+"run": 10,
+"wall": 0.8466,
+"cpu": 0.8459,
+"mb": 55.1
+},
+{
+"name": "ffmpeg fastest, soxr 16",
+"run": 10,
+"wall": 0.7266,
+"cpu": 0.7261,
+"mb": 55.0
+},
+{
+"name": "sox",
+"run": 10,
+"wall": 2.4843,
+"cpu": 2.4833,
+"mb": 12.9
+}
+]
+}

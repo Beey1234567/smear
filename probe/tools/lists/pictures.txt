@@ -1,0 +1,6 @@
+# The size of pictures, and what is not told about them.
+-v error -show_entries stream=width,height -of csv=p=0 {}
+-v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 {}
+-v error -show_entries stream=index,codec_name,codec_long_name,codec_type,width,height -of json {}
+-v error -show_entries stream=pix_fmt {}
+-v error -show_entries format=size,duration {}

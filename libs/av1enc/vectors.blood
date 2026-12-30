@@ -1,0 +1,229 @@
+/// Work on whole vectors of 32 bytes. Blood has no functions for some machine instructions, but the compiler finds them when a loop over the lanes of a
+/// vector says what they do; the functions here are such loops or plain moves, each checked in the machine code. All arrays have fixed sizes, so nothing here can
+/// reach outside of them.
+namespace av1enc
+
+@inline(always)
+pub fn all(x: i16) -> simd<i16, 16> { std.simd.i16x16.splat(x) }
+
+@inline(always)
+pub fn words(x: i32) -> simd<i32, 8> { std.simd.i32x8.splat(x) }
+
+@inline(always)
+pub fn words_of(v: simd<i16, 16>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+pub fn shorts_of(v: simd<i32, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn shorts_of_bytes(v: simd<u8, 32>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn bytes_of(v: simd<i16, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn unsigned(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+pub fn signed(v: simd<u16, 16>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Two numbers again and again.
+@inline(always)
+pub fn pair(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
+
+/// The even lanes of `a` and the odd ones of `b`: vpblendw.
+@inline(always)
+pub fn mix(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let (p, q) = (a.to_array(), b.to_array())
+    std.simd.i16x16.from_array([p[0], q[1], p[2], q[3], p[4], q[5], p[6], q[7], p[8], q[9], p[10], q[11], p[12], q[13], p[14], q[15]])
+}
+
+/// (a * c + b * s) / 4096, rounded: half of a rotation. What comes out must fit into 16 bits; the sum has 32.
+@inline(always)
+@overflow(wrap)
+pub fn turn(a: simd<i16, 16>, b: simd<i16, 16>, c: i16, s: i16) -> simd<i16, 16> {
+    let e = mix(a, shorts_of(words_of(b) << words(16)))
+    let o = mix(shorts_of(words_of(a) >> words(16)), b)
+    let k = pair(c, s)
+    mix(shorts_of((std.simd.i16x16.madd(e, k) + words(2048)) >> words(12)), shorts_of((std.simd.i16x16.madd(o, k) + words(2048)) << words(4)))
+}
+
+/// a * c / 4096, rounded.
+@inline(always)
+@overflow(wrap)
+pub fn scale(a: simd<i16, 16>, c: i16) -> simd<i16, 16> {
+    // Each product is added to 1 * 2048.
+    let e = mix(a, all(1))
+    let o = mix(shorts_of(words_of(a) >> words(16)), all(1))
+    let k = pair(c, 2048)
+    mix(shorts_of(std.simd.i16x16.madd(e, k) >> words(12)), shorts_of(std.simd.i16x16.madd(o, k) << words(4)))
+}
+
+/// The high half of the product of numbers without sign: vpmulhuw.
+@inline(always)
+@overflow(wrap)
+pub fn high_product(v: simd<i16, 16>, m: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    let b = m.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((a[i].to_u16().to_u32() * b[i].to_u16().to_u32()) >> 16).to_u16().to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The high half of the product of numbers with a sign: vpmulhw. The compiler finds this one more often than [[high_product]].
+@inline(always)
+@overflow(wrap)
+pub fn high_signed(v: simd<i16, 16>, m: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    let b = m.to_array()
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((a[i].to_i32() * b[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The sum of absolute differences: vpsadbw. At most 32 * 255.
+@inline(always)
+@overflow(wrap)
+pub fn apart_32(p: simd<u8, 32>, q: simd<u8, 32>) -> u32 {
+    let a = p.to_array()
+    let b = q.to_array()
+    let sum: u32 = 0
+    for x in 0..32 {
+        let d = a[x].to_i32() - b[x].to_i32()
+        sum += (if d < 0 { 0 - d } else { d }).to_u32()
+    }
+    sum
+}
+
+/// The mean, rounded up: vpavgb.
+@inline(always)
+@overflow(wrap)
+pub fn mean(p: simd<u8, 32>, q: simd<u8, 32>) -> simd<u8, 32> {
+    let a = p.to_array()
+    let b = q.to_array()
+    let r: [u8; 32] = [0; 32]
+    for x in 0..32 { r[x] = ((a[x].to_u16() + b[x].to_u16() + 1) >> 1).to_u8() }
+    std.simd.u8x32.from_array(r)
+}
+
+/// Two vectors as bytes from 0 to 255, first `p`, then `q`: vpackuswb and vpermq.
+@inline(always)
+pub fn pack(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<u8, 32> {
+    let a = p.max(all(0)).min(all(255)).to_array()
+    let b = q.max(all(0)).min(all(255)).to_array()
+    let r: [u8; 32] = [0; 32]
+    for i in 0..16 { r[i] = a[i].to_u8() }
+    for i in 0..16 { r[i + 16] = b[i].to_u8() }
+    std.simd.u8x32.from_array(r)
+}
+
+/// One vector as sixteen bytes from 0 to 255.
+@inline(always)
+pub fn pack_16(p: simd<i16, 16>) -> simd<u8, 16> { low(pack(p, p)) }
+
+/// The low half of a vector of bytes.
+@inline(always)
+pub fn low(v: simd<u8, 32>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+pub fn both(p: simd<u8, 16>, q: simd<u8, 16>) -> simd<u8, 32> {
+    let t: [u8; 32] = [0; 32]
+    p.store(mut t, 0)
+    q.store(mut t, 16)
+    std.simd.u8x32.load(t, 0)
+}
+
+@inline(always)
+pub fn wide(v: simd<u8, 16>) -> simd<i16, 16> { std.simd.i16x16.widen_u8(v) }
+
+// Shuffles inside each half: vpunpcklwd and its kin.
+
+@inline(always)
+pub fn low_1(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[0], b[0], a[1], b[1], a[2], b[2], a[3], b[3], a[8], b[8], a[9], b[9], a[10], b[10], a[11], b[11]])
+}
+
+@inline(always)
+pub fn high_1(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[4], b[4], a[5], b[5], a[6], b[6], a[7], b[7], a[12], b[12], a[13], b[13], a[14], b[14], a[15], b[15]])
+}
+
+/// The low halves of two vectors, and the high ones.
+@inline(always)
+pub fn low_half(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+@inline(always)
+pub fn high_half(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i16x16.from_array([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])
+}
+
+/// Turns two 8x8 blocks that lie side by side.
+@inline(always)
+pub fn turn_8(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let b = v
+    for _ in 0..3 {
+        b = [
+            low_1(b[0], b[4]), high_1(b[0], b[4]), low_1(b[1], b[5]), high_1(b[1], b[5]),
+            low_1(b[2], b[6]), high_1(b[2], b[6]), low_1(b[3], b[7]), high_1(b[3], b[7]),
+        ]
+    }
+    b
+}
+
+/// 8 x 8 samples in two vectors.
+@derive(Copy)
+pub struct Tile { a: simd<u8, 32>, b: simd<u8, 32> }
+
+@inline(always)
+@overflow(wrap)
+pub fn Tile.of(d: [u8], at: u64, line: u64) -> Tile {
+    let s = d[at..at + 7 * line + 8]
+    let t: [u8; 64] = [0; 64]
+    for y in 0..8u64 { std.bytes.store_u64_le_slice(mut t, y * 8, std.bytes.load_u64_le(s, y * line)) }
+    Tile { a: std.simd.u8x32.load(t, 0), b: std.simd.u8x32.load(t, 32) }
+}
+
+/// The sum of absolute differences of 8 x 8 samples. The compiler does not find vpsadbw here, because it takes the rows apart; so this says it with vectors.
+@inline(always)
+@overflow(wrap)
+pub fn Tile.away(p: Tile, q: Tile) -> u32 {
+    let x = shorts_of_bytes(p.a.sat_sub(q.a) | q.a.sat_sub(p.a))
+    let y = shorts_of_bytes(p.b.sat_sub(q.b) | q.b.sat_sub(p.b))
+    let eight = std.simd.u16x16.splat(8)
+    let s = (x & all(255)) + signed(unsigned(x) >> eight) + (y & all(255)) + signed(unsigned(y) >> eight)
+    std.simd.i32x8.reduce_add(std.simd.i16x16.madd(s, all(1))).to_u32()
+}

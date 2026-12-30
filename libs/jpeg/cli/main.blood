@@ -1,0 +1,206 @@
+/// The bbjpeg command.
+namespace jpeg.cli
+
+priv const USAGE: str = """
+    bbjpeg decode [options] IN.jpg ... -o DIR|OUT.ppm
+
+    Writes the pixels of JPEG files as PPM files (gray ones as PGM), named like their inputs if there is a folder.
+
+      --format KIND        ppm (default), or planes: the bare samples of each component as they are in the file
+
+    bbjpeg info IN.jpg ...
+
+    Prints one line for each file: size, kind, subsampling, restart interval and the orientation from the Exif data.
+
+    bbjpeg encode --size WxH --format KIND [options] RAW|- -o DIR/%05d.jpg
+
+    Makes JPEG files from raw pictures that follow one another in a file or come from the standard input (-).
+
+      --format KIND        rgb24, yuv420p, yuv422p, yuv444p or gray; samples of planes are written as they are and
+                           mean the full range from 0 to 255
+      --quality Q          1 to 100 (default 85)
+      --subsampling S      420 (default), 422 or 444, for rgb24
+      --restart ROWS       a restart interval of so many rows of units, 0 for none; without this option pictures of
+                           4 million pixels and more get one for each row, so that several cores can work on them
+      --start N            number of the first file (default 1)
+      -o NAME              the files; %05d stands for the number with at least five digits
+
+      --threads N          workers; default and maximum: the number of processors
+      --stats              print the number of pictures and bytes to the standard error
+    """
+
+/// Wrong use of the command line.
+priv struct Usage { why: str }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or failed, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        if args[0] == "encode" {
+            encode(args)?
+            return 0
+        }
+        if args[0] == "decode" { return decode(args)? }
+        if args[0] == "info" { return info(args) }
+        fail Usage { why: "the first word is encode, decode or info, not '${args[0]}'" }
+    } catch {
+        Usage { why } => {
+            std.sys.Stdio.eprintln("bbjpeg: $why (bbjpeg --help lists everything)")
+            2
+        }
+        jpeg.Bad { why } => {
+            std.sys.Stdio.eprintln("bbjpeg: $why")
+            1
+        }
+    }
+}
+
+priv fn number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(v) catch { _ => fail Usage { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Usage { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+priv fn encode(a: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, jpeg.Bad } {
+    let size: Option<(u64, u64)> = .None
+    let format: Option<jpeg.Format> = .None
+    let subsampling: Option<jpeg.Subsampling> = .None
+    let restart: Option<u64> = .None
+    let (quality, first, threads) = (85u64, 1u64, std.tasks.Tasks.width())
+    let input: Option<str> = .None
+    let output: Option<str> = .None
+    let stats = false
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--stats" {
+            stats = true
+            continue
+        }
+        if f == "-" || !f.starts_with("-") {
+            if input is .Some(x) { fail Usage { why: "there can be one input only, not both '$x' and '$f'" } }
+            input = .Some(move f)
+            continue
+        }
+        if i >= a.len() { fail Usage { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--size" {
+            let p = v.split("x")
+            if p.len() != 2 { fail Usage { why: "--size must look like 1920x1080" } }
+            size = .Some((number(f, p[0], 1, 65535)?, number(f, p[1], 1, 65535)?))
+        } else if f == "--format" {
+            format = .Some(if v == "rgb24" { .Rgb24 } else if v == "yuv420p" { .Yuv420 } else if v == "yuv422p" { .Yuv422 } else if v == "yuv444p" { .Yuv444 } else if v == "gray" { .Gray } else { fail Usage { why: "--format is rgb24, yuv420p, yuv422p, yuv444p or gray, not '$v'" } })
+        } else if f == "--subsampling" {
+            subsampling = .Some(if v == "420" { .S420 } else if v == "422" { .S422 } else if v == "444" { .S444 } else { fail Usage { why: "--subsampling is 420, 422 or 444, not '$v'" } })
+        } else if f == "--quality" {
+            quality = number(f, v, 1, 100)?
+        } else if f == "--restart" {
+            restart = .Some(number(f, v, 0, 8192)?)
+        } else if f == "--start" {
+            first = number(f, v, 0, 1000000000)?
+        } else if f == "--threads" {
+            threads = std.num.min(number(f, v, 1, 4096)?, threads)
+        } else if f == "-o" {
+            output = .Some(move v)
+        } else {
+            fail Usage { why: "unknown option $f" }
+        }
+    }
+    let .Some(s) = size else { fail Usage { why: "--size is missing" } }
+    let .Some(kind) = format else { fail Usage { why: "--format is missing" } }
+    let .Some(from) = input else { fail Usage { why: "the input is missing: a file, or - for the standard input" } }
+    let .Some(to) = output else { fail Usage { why: "-o is missing" } }
+    let own: jpeg.Subsampling = if kind == .Yuv422 { .S422 } else if kind == .Yuv444 { .S444 } else { .S420 }
+    let shape = jpeg.Shape { w: s.0, h: s.1, format: kind }
+    let o = jpeg.Options { shape, quality, subsampling: subsampling ?? own, restart: restart ?? (if s.0 * s.1 >= 4000000 { 1 } else { 0 }) }
+    let name = jpeg.Name.parse(to)?
+    let file: Option<std.os.Fd> = if from == "-" { .None } else {
+        .Some(std.sys.Fs.open(from, .Read) catch { std.sys.IoError { kind, .. } => fail jpeg.Bad { why: "cannot read $from: ${kind.message()}" } })
+    }
+    defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let r = jpeg.encode_files(o, file, name, first, threads)?
+    if stats { std.sys.Stdio.eprintln("pictures ${r.pictures} bytes ${r.bytes}") }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    x.kind == .Dir
+}
+
+/// Returns the exit status: 1 if any file could not be read.
+priv fn decode(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, jpeg.Bad } {
+    let inputs: Vec<str> = []
+    let output: Option<str> = .None
+    let shown: jpeg.Shown = .Pixels
+    let threads = std.tasks.Tasks.width()
+    let stats = false
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--stats" {
+            stats = true
+            continue
+        }
+        if !f.starts_with("-") {
+            inputs.push(move f)
+            continue
+        }
+        if i >= a.len() { fail Usage { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--format" {
+            shown = if v == "ppm" { .Pixels } else if v == "planes" { .Planes } else { fail Usage { why: "--format is ppm or planes, not '$v'" } }
+        } else if f == "--threads" {
+            threads = std.num.min(number(f, v, 1, 4096)?, threads)
+        } else if f == "-o" {
+            output = .Some(move v)
+        } else {
+            fail Usage { why: "unknown option $f" }
+        }
+    }
+    if inputs.is_empty() { fail Usage { why: "the input is missing: one or more JPEG files" } }
+    let .Some(to) = output else { fail Usage { why: "-o is missing" } }
+    let folder = is_folder(to)
+    if !folder && inputs.len() > 1 { fail jpeg.Bad { why: "$to is not a folder, and there are ${inputs.len()} pictures" } }
+    let target: jpeg.Target = if folder { .Folder(to.clone()) } else { .File(to.clone()) }
+    let names = Set.new<str>()
+    for x in inputs { if folder && !names.insert(target.name(x, "")) { fail jpeg.Bad { why: "two inputs would get the same name in $to: $x" } } }
+    let (r, wrong) = jpeg.decode_files(inputs, target, shown, threads)
+    for w in wrong { std.sys.Stdio.eprintln("bbjpeg: $w") }
+    if stats { std.sys.Stdio.eprintln("pictures ${r.pictures} bytes ${r.bytes}") }
+    if wrong.is_empty() { 0 } else { 1 }
+}
+
+priv fn info(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let status: u8 = 0
+    for i in 1..a.len() {
+        let said: Result<str, str> = try { .Ok(describe(a[i])?) } catch { jpeg.Bad { why } => .Err(why) }
+        match said {
+            .Ok(line) => std.sys.Stdio.write_out("${a[i]}: $line\n") ?? ()
+            .Err(why) => {
+                std.sys.Stdio.eprintln("bbjpeg: ${a[i]}: $why")
+                status = 1
+            }
+        }
+    }
+    status
+}
+
+priv fn describe(path: str) -> str needs { std.sys.Fs } fails { jpeg.Bad } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { kind, .. } => fail jpeg.Bad { why: "cannot be read: ${kind.message()}" } }
+    defer std.ReadMap.close(move map) ?? ()
+    let h = jpeg.inspect(map.view_of())?
+    let factors: Vec<str> = [ "${p.x}x${p.y}" for p in h.parts ]
+    let colours = match h.colours { .Gray => "gray", .Ycc => "YCbCr", .Rgb => "RGB", .Cmyk => "CMYK" }
+    "${h.w}x${h.h} ${if h.progressive { "progressive" } else { "baseline" }} $colours, factors ${std.text.join(factors, " ")}, restart interval ${h.restart}, orientation ${h.orientation}"
+}

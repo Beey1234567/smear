@@ -1,0 +1,169 @@
+/// Which part of a stream is decoded, and to which loudspeakers it goes.
+namespace dts
+
+/// Frames that are looked at.
+const FIRST: u64 = 8
+
+/// Looks at the first frames. Without `extensions` only the core is decoded, and `seen` says what else there is.
+pub fn Source.choose(mut s: Source, fd: std.os.Fd, extensions: bool) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if s.layer == .Lossless {
+        s.seen = "XLL"
+        if !extensions { fail Bad { why: "the stream has no core, and its lossless part is only decoded with --extensions" } }
+        s.place_lossless(fd)?
+        return
+    }
+    let h = s.head
+    s.rate = h.rate
+    s.mask = speakers(h.mode, h.low > 0)
+    s.plain = places(h.mode, h.low > 0)
+    let names: Vec<str> = []
+    let d = Decoder.new()
+    let best: Option<More> = .None
+    let layer: Layer = .Core
+    let wide = false
+    let window = std.bytes.Bytes.new()
+    for i in 0..std.num.min(s.frames.len(), FIRST) {
+        let f = s.frames[i]
+        if f.stored == 0 || !s.front.is_empty() { continue }
+        window.clear()
+        read_more(fd, f.at, f.end() - f.at, mut window)?
+        if window.len() < f.end() - f.at { continue }
+        let .Some(x) = find_head(window.view_of(), 0) else { continue }
+        let b = std.bytes.Bytes.new()
+        let _ = unpack(window.view_of()[0..f.stored.to_u64()], f.packing, mut b)
+        b.resize(b.len() + SLACK, 0)
+        let r = Reader { at: 0, end: 0 }
+        if x.extended && s.fits(x) {
+            // The samples in front are not read here, so the search begins behind the header; sizes and check words must fit.
+            if find_extension(b.view_of(), x.size, x.at, x.extension) is .Some(at) {
+                if x.extension == 0 {
+                    note(mut names, "XCH")
+                    if best is .None {
+                        try {
+                            best = .Some(d.xch_head(x, b.view_of(), at, mut r)?)
+                            layer = .Xch
+                        } catch { Bad { why } => { s.left = why } }
+                    }
+                } else if x.extension == 6 {
+                    note(mut names, "XXCH")
+                    try {
+                        best = .Some(d.xxch_head(x, b.view_of(), at, x.size - at, mut r)?)
+                        layer = .Xxch
+                    } catch { Bad { why } => { s.left = why } }
+                } else {
+                    note(mut names, "X96")
+                    wide = true
+                }
+            }
+        }
+        if f.sub > 0 {
+            let sub = std.bytes.Bytes.new()
+            let from = f.sub_at() - f.at
+            sub.push_bytes(window.view_of()[from..from + f.sub.to_u64()])
+            sub.resize(sub.len() + SLACK, 0)
+            try {
+                let a = read_asset(sub.view_of(), f.sub.to_u64())?
+                if (a.parts & 0x020) != 0 { note(mut names, "XBR") }
+                if (a.parts & PART_X96) != 0 {
+                    note(mut names, "X96")
+                    s.left = "X96 outside of the core frames, which is not supported"
+                }
+                if (a.parts & PART_XLL) != 0 {
+                    note(mut names, "XLL")
+                    s.left = ON_CORE
+                }
+                if (a.parts & PART_XXCH) != 0 {
+                    note(mut names, "XXCH")
+                    best = .Some(d.xxch_head(x, sub.view_of(), a.more_at, a.more_size, mut r)?)
+                    layer = .Xxch
+                }
+            } catch { Bad { why } => { s.left = why } }
+        }
+    }
+    s.seen = std.text.join(names, " ")
+    if !extensions {
+        if !names.is_empty() { s.left = "extensions are only decoded with --extensions" }
+        return
+    }
+    if best is .Some(m) {
+        s.spread(layer, m)
+        if wide { s.left = "X96 together with further channels, which is not supported" }
+    } else if wide {
+        s.layer = .X96
+        s.rate = 2 * s.rate
+        s.per = 64
+    }
+}
+
+/// Rate and loudspeakers of a lossless stream, from its first frame that can be read.
+priv fn Source.place_lossless(mut s: Source, fd: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let why = ""
+    for i in 0..std.num.min(s.frames.len(), FIRST) {
+        let f = s.frames[i]
+        let b = std.bytes.Bytes.new()
+        read_more(fd, f.at, f.sub.to_u64(), mut b)?
+        if b.len() < f.sub.to_u64() { break }
+        b.resize(b.len() + SLACK, 0)
+        let x = Lossless.new()
+        try {
+            let a = read_asset(b.view_of(), f.sub.to_u64())?
+            let _ = x.heads(b.view_of()[a.lossless_at..], a.lossless_size)?
+        } catch {
+            Bad { why: reason } => {
+                why = reason
+                continue
+            }
+        }
+        s.rate = x.rate
+        let bits: Vec<(u32, u64)> = []
+        let mask: u32 = 0
+        let n: u64 = 0
+        for k in 0..x.sets.len() {
+            for i in 0..32u64 {
+                if (x.sets[k].mask >> i.to_u32() & 1) == 0 { continue }
+                let .Some(v) = wav_speaker(i) else { fail Bad { why: "a loudspeaker that WAV files do not know" } }
+                if (mask & v) != 0 { fail Bad { why: "two channels for the same loudspeaker" } }
+                mask |= v
+                bits.push((v, n))
+                n += 1
+            }
+        }
+        bits.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+        for v in bits { s.plain.push(v.1) }
+        s.mask = mask
+        return
+    }
+    fail Bad { why: "no lossless frame can be decoded: $why" }
+}
+
+priv fn note(mut names: Vec<str>, name: str) { if !names.contains(name.clone()) { names.push(name.clone()) } }
+
+/// Works out the loudspeakers for the core with further channels.
+priv fn Source.spread(mut s: Source, layer: Layer, m: More) {
+    let bits: Vec<(u32, u64)> = []
+    let core = core_speakers(s.head.mode, m.core)
+    for c in 0..s.head.channels { if wav_speaker(core[c]) is .Some(w) { bits.push((w, c)) } }
+    if s.head.low > 0 { bits.push((8, 5)) }
+    let n: u64 = 0
+    for k in 0..32u64 {
+        if (m.speakers >> k.to_u32() & 1) == 0 { continue }
+        let .Some(w) = wav_speaker(k) else {
+            s.left = "a loudspeaker that WAV files do not know"
+            return
+        }
+        bits.push((w, 6 + n))
+        n += 1
+    }
+    let mask: u32 = 0
+    for b in bits { mask |= b.0 }
+    if mask.popcount().to_u64() != bits.len() || bits.len() > 8 {
+        s.left = "two channels for the same loudspeaker"
+        return
+    }
+    bits.sort_by { a, b => if a.0 < b.0 { .Less } else { .Greater } }
+    s.plain.clear()
+    for b in bits { s.plain.push(b.1) }
+    s.mask = mask
+    s.layer = layer
+    s.more = n
+}

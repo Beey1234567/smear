@@ -1,0 +1,75 @@
+/// Any stretch of the sound of a file, for packages that go on working with it: open a file with [[read_source]] or
+/// [[read_matroska]], make a [[Track]], and give each thread a [[Worker]].
+namespace vorbis
+
+/// So many samples lie between the places at which decoding can start.
+const STEP: u64 = 16384
+
+/// The first stream of a source.
+pub struct Track {
+    source: Source
+    pub head: Head
+    /// Samples that are heard.
+    pub samples: u64
+    /// Where decoding can start: the first sample, the piece it is in, and the piece to begin with.
+    marks: Vec<(u64, u64, u64)>
+}
+
+pub fn Track.new(move s: Source) -> Track {
+    let l = s.links[0]
+    let marks: Vec<(u64, u64, u64)> = []
+    let at: u64 = 0
+    let last = l.first
+    for i in l.first..l.end {
+        let p = s.pieces[i]
+        if i > l.first && s.pieces[i - 1].more { continue }
+        if marks.is_empty() || at - marks[marks.len() - 1].0 >= STEP { marks.push((at, i, if i == l.first || p.gap() || p.fresh { i } else { last })) }
+        at += if p.gap() { p.len.to_u64() } else { p.samples.to_u64() }
+        last = i
+    }
+    let (head, samples) = (l.head, l.heard)
+    Track { source: move s, head, samples, marks }
+}
+
+/// When the first sample that is heard belongs, counted in samples from the start of the clock of a Matroska file.
+pub fn Track.start(t: Track) -> i64 { t.source.start + t.source.links[0].skip.to_i64() }
+
+/// Puts samples `from` up to `to` of all channels into `out`, 1 is full scale: channel c of the stream from c * `apart` on. The answer
+/// is the same whatever was asked before.
+pub fn Worker.listen(mut w: Worker, t: Track, fd: std.os.Fd, from: u64, to: u64, mut out: [f32], apart: u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    assert from <= to && to <= t.samples && to - from <= apart
+    if from == to { return }
+    let link = t.source.links[0]
+    w.prepare(fd, t.source, link)?
+    let (low, high) = (link.skip + from, link.skip + to)
+    // The last mark that is not behind `low`.
+    let (a, b): (u64, u64) = (0, t.marks.len())
+    while b - a > 1 {
+        let mid = (a + b) / 2
+        if t.marks[mid].0 <= low { a = mid } else { b = mid }
+    }
+    let (at, first, warm) = t.marks[a]
+    // Packets are read some at a time.
+    let far = t.source.pieces[link.end - 1]
+    let end = far.at + far.len.to_u64()
+    let i = warm
+    while i < first { i = w.read(t.source, fd, i, end)?.0 }
+    while at < high && i < link.end {
+        let p = t.source.pieces[i]
+        let n: u64 = p.len.to_u64()
+        let sounds = !p.gap()
+        if sounds {
+            let (k, made) = w.read(t.source, fd, i, end)?
+            if made != p.samples.to_u64() { fail Bad { why: "the input changed while it was read" } }
+            i = k
+            n = made
+        } else {
+            i += 1
+        }
+        let (x, y) = (std.num.max(at, low), std.num.min(at + n, high))
+        for c in 0..t.head.channels {
+            for k in x..std.num.max(x, y) { out[c * apart + k - low] = if sounds { w.decoder.out[c * LINES + k - at] } else { 0.0 } }
+        }
+        at += n
+    }
+}

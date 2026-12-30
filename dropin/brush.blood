@@ -1,0 +1,617 @@
+/// The filters that a film goes through before it is encoded: scale, crop, pad, transpose, hflip, vflip, setsar, setdar, format, fps, and overlay with one picture.
+///
+/// What they do was found by giving ffmpeg 6.1 samples made by chance and looking at what comes out (docs/dropin.md, "Films that are encoded"). All work on 4:2:0 with 8 bits in three planes. The samples are
+/// those of ffmpeg to the last bit, but for scale, whose weights are a little different, and the colours of an overlay, which can be a step apart.
+namespace dropin
+
+/// A filter as it was written: its name and its values, with the names of those that have one.
+pub struct Node { pub name: str, pub given: Vec<(str, str)> }
+
+/// Cuts a text at a mark, but not inside of quotes or brackets.
+priv fn cut_up(s: str, mark: u8) -> Vec<str> fails { Hand } {
+    let out: Vec<str> = []
+    let b: [u8] = s
+    let from: u64 = 0
+    let quoted = false
+    let deep: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '\\' { fail hand("the filters '$s' have a backslash") }
+        if b[i] == '\'' { quoted = !quoted }
+        if quoted { continue }
+        if b[i] == '(' { deep += 1 }
+        if b[i] == ')' && deep > 0 { deep -= 1 }
+        // ffmpeg does not count brackets, so a comma in them ends the filter there.
+        if b[i] == mark {
+            if deep > 0 && mark == ',' { fail hand("the filters '$s' have a comma in brackets") }
+            out.push(s[from..i].clone())
+            from = i + 1
+        }
+    }
+    if quoted { fail hand("the filters '$s' have an open quote") }
+    out.push(s[from..].clone())
+    out
+}
+
+/// Reads a chain such as `scale=1280:-2,setsar=1`.
+pub fn read_nodes(s: str) -> Vec<Node> fails { Hand } {
+    let b: [u8] = s
+    for x in b { if x == '[' || x == ']' || x == ';' || x == '@' || x == '\n' { fail hand("the filters '$s' are more than a chain") } }
+    let out: Vec<Node> = []
+    for one in cut_up(s, ',')? {
+        let (name, rest) = split_at(one, "=")
+        let n = Node { name: name.trim().clone(), given: [] }
+        if n.name == "" { fail hand("the filters '$s' have an empty one") }
+        if rest != "" || one.contains("=") {
+            for word in cut_up(rest, ':')? {
+                let (key, value) = split_at(word, "=")
+                // Names of values are plain words; `gt(a=b` and the like do not exist.
+                if word.contains("=") { n.given.push((key.clone(), value.replace("'", ""))) } else { n.given.push(("", key.replace("'", ""))) }
+            }
+        }
+        out.push(move n)
+    }
+    out
+}
+
+/// The values of a filter by the names in `order`: those without a name count from the front. Anything else is an error.
+fn Node.values(n: Node, order: str) -> Vec<Option<str>> fails { Hand } {
+    let names = order.split(" ")
+    let out: Vec<Option<str>> = [Option<str>.None for _ in names]
+    let place: u64 = 0
+    let late = false
+    for (key, value) in n.given {
+        let at = names.len()
+        if key == "" {
+            if late { fail hand("the filter ${n.name} has a value without a name behind one with a name") }
+            at = place
+            place += 1
+        } else {
+            late = true
+            // Some values have two names.
+            for i in 0..names.len() { for x in names[i].split("|") { if x == key { at = i } } }
+        }
+        if at >= names.len() || out[at] is .Some(_) || value == "" { fail hand("the filter ${n.name} with '$value'") }
+        out[at] = .Some(value.clone())
+    }
+    out
+}
+
+// --- Numbers in filters ---
+
+/// The numbers that a filter knows by name.
+priv struct Names { list: Vec<(str, f64)> }
+
+priv struct Reader { text: str, at: u64 = 0, names: Names, deep: u64 = 0 }
+
+priv fn Reader.peek(r: Reader) -> u8 { if r.at < r.text.len() { r.text.byte(r.at) } else { 0 } }
+
+priv fn Reader.skip(mut r: Reader) { while r.peek() == ' ' { r.at += 1 } }
+
+priv fn Reader.wrong(r: Reader) -> Hand { hand("the number '${r.text}' in a filter") }
+
+/// A number in a filter as ffmpeg-utils(1) describes them, as far as they are used for sizes: + - * / and brackets, names, and some functions.
+priv fn value_of(text: str, names: Vec<(str, f64)>) -> f64 fails { Hand } {
+    if text.len() > 200 { fail hand("a number in a filter is very long") }
+    let r = Reader { text: text.clone(), names: Names { list: names.clone() } }
+    let x = r.sum()?
+    r.skip()
+    if r.at != r.text.len() || !(x > -1e9 && x < 1e9) { fail r.wrong() }
+    x
+}
+
+priv fn Reader.sum(mut r: Reader) -> f64 fails { Hand } {
+    r.deep += 1
+    if r.deep > 20 { fail r.wrong() }
+    let x = r.product()?
+    loop {
+        r.skip()
+        let c = r.peek()
+        if c != '+' && c != '-' { break }
+        r.at += 1
+        let y = r.product()?
+        x = if c == '+' { x + y } else { x - y }
+    }
+    r.deep -= 1
+    x
+}
+
+priv fn Reader.product(mut r: Reader) -> f64 fails { Hand } {
+    let x = r.one()?
+    loop {
+        r.skip()
+        let c = r.peek()
+        if c != '*' && c != '/' { return x }
+        r.at += 1
+        let y = r.one()?
+        if c == '/' && y == 0.0 { fail r.wrong() }
+        x = if c == '*' { x * y } else { x / y }
+    }
+}
+
+priv fn Reader.one(mut r: Reader) -> f64 fails { Hand } {
+    r.skip()
+    let c = r.peek()
+    if c == '-' || c == '+' {
+        r.at += 1
+        let x = r.one()?
+        return if c == '-' { 0.0 - x } else { x }
+    }
+    if c == '(' {
+        r.at += 1
+        let x = r.sum()?
+        r.skip()
+        if r.peek() != ')' { fail r.wrong() }
+        r.at += 1
+        return x
+    }
+    let from = r.at
+    if (c >= '0' && c <= '9') || c == '.' {
+        while (r.peek() >= '0' && r.peek() <= '9') || r.peek() == '.' { r.at += 1 }
+        let next = r.peek()
+        // Units such as 1k, and hexadecimal numbers.
+        if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') { fail r.wrong() }
+        return std.num.parse_f64(r.text[from..r.at]) catch { _ => fail r.wrong() }
+    }
+    while (r.peek() >= 'a' && r.peek() <= 'z') || r.peek() == '_' { r.at += 1 }
+    let word = r.text[from..r.at].clone()
+    if word == "" { fail r.wrong() }
+    if r.peek() != '(' {
+        for (name, x) in r.names.list { if name == word { return x } }
+        fail r.wrong()
+    }
+    r.at += 1
+    let given: Vec<f64> = [r.sum()?]
+    r.skip()
+    while r.peek() == ',' {
+        r.at += 1
+        given.push(r.sum()?)
+        r.skip()
+    }
+    if r.peek() != ')' { fail r.wrong() }
+    r.at += 1
+    match (word, given.len()) {
+        ("min", 2) => std.num.min(given[0], given[1]),
+        ("max", 2) => std.num.max(given[0], given[1]),
+        ("trunc", 1) => std.f64.trunc(given[0]),
+        ("floor", 1) => std.f64.floor(given[0]),
+        ("ceil", 1) => std.f64.ceil(given[0]),
+        ("round", 1) => std.f64.round(given[0]),
+        ("abs", 1) => std.f64.abs(given[0]),
+        ("gt", 2) => yes_or_no(given[0] > given[1]),
+        ("gte", 2) => yes_or_no(given[0] >= given[1]),
+        ("lt", 2) => yes_or_no(given[0] < given[1]),
+        ("lte", 2) => yes_or_no(given[0] <= given[1]),
+        ("eq", 2) => yes_or_no(given[0] == given[1]),
+        ("if", 3) => if given[0] != 0.0 { given[1] } else { given[2] },
+        ("not", 1) => yes_or_no(given[0] == 0.0),
+        _ => fail r.wrong(),
+    }
+}
+
+priv fn yes_or_no(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+/// A shape such as `1`, `1:1` or `16/9`.
+priv fn shape_of(s: str) -> (u64, u64) fails { Hand } {
+    let (a, b) = split_at(s.replace(":", "/"), "/")
+    let x = whole_of(a, "the shape")?
+    let y = if b == "" { 1 } else { whole_of(b, "the shape")? }
+    if x == 0 || y == 0 || x > 10000 || y > 10000 { fail hand("the shape $s") }
+    let g = mp4.gcd(x, y)
+    (x / g, y / g)
+}
+
+// --- What is done ---
+
+@derive(Copy, Eq)
+pub enum Deed { Size, Cut, Frame, Turn, Stamp }
+
+/// One thing that is done with every picture, and what comes out of it.
+@derive(Copy)
+pub struct Step {
+    pub deed: Deed
+    pub w: u64
+    pub h: u64
+    /// Where the part lies that is cut out, or where the picture lies in the larger one or the stamp on the picture.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub filter: scale.Filter = .Bicubic
+    /// The colour around the picture.
+    pub fill: [u8; 3] = [16, 128, 128]
+    /// Rows become columns, and then columns and rows go from the other end.
+    pub swap: bool = false
+    pub across: bool = false
+    pub down: bool = false
+}
+
+/// A picture that is laid on others: planes with halved colours, and how much it covers.
+pub struct Stamp { pub w: u64, pub h: u64, light: Vec<u8>, blue: Vec<u8>, red: Vec<u8>, cover: Vec<u8>, half: Vec<u8> }
+
+/// Everything that happens between the decoder and the encoder.
+pub struct Chain {
+    pub steps: Vec<Step> = []
+    pub rate: Option<(u64, u64)> = .None
+    /// The size and the shape of a pixel at the end.
+    pub w: u64
+    pub h: u64
+    pub pixel: [u64; 2]
+    pub stamps: Vec<Stamp> = []
+    /// Captions are drawn in display order after the parallel filters.
+    pub caption: Option<Writing> = .None
+    /// Whether a scaler was at work: then the output always tells its range.
+    pub scaled: bool = false
+}
+
+pub fn Chain.new(w: u64, h: u64, pixel: [u64; 2]) -> Chain { Chain { w, h, pixel } }
+
+/// The new size of the filter scale. Sides below zero follow the other one, and the result is a multiple of that number.
+priv fn sides(w: str, h: str, iw: u64, ih: u64) -> (u64, u64) fails { Hand } {
+    let (fw, fh) = (iw.to_f64(), ih.to_f64())
+    let names: Vec<(str, f64)> = [("iw", fw), ("in_w", fw), ("ih", fh), ("in_h", fh), ("a", fw / fh)]
+    let (x, y) = (std.f64.trunc(value_of(w, names)?), std.f64.trunc(value_of(h, names)?))
+    if x < -16.0 || y < -16.0 || x > 16383.0 || y > 16383.0 || (x < 0.0 && y < 0.0) { fail hand("the new size is $w by $h") }
+    if x == 0.0 { x = fw }
+    if y == 0.0 { y = fh }
+    if x < 0.0 { x = follow_near(y, fw, fh, 0.0 - x) } else if y < 0.0 { y = follow_near(x, fh, fw, 0.0 - y) }
+    if x < 1.0 || y < 1.0 || x > 16383.0 || y > 16383.0 { fail hand("the new size is $w by $h") }
+    (x.to_u64(), y.to_u64())
+}
+
+priv fn follow_near(side: f64, a: f64, b: f64, by: f64) -> f64 { std.f64.floor(side * a / (b * by) + 0.5) * by }
+
+/// Adds a chain as it was written. `stamp` is the picture for overlay.
+pub fn Chain.add(mut c: Chain, nodes: Vec<Node>) fails { Hand } {
+    for n in nodes {
+        match n.name {
+            "fps" => {
+                let v = n.values("fps")?
+                if c.rate is .Some(_) { fail hand("the filter fps is given twice") }
+                c.rate = .Some(fraction_of(v[0].clone() ?? "25")?)
+            }
+            "scale" => c.scale(n)?
+            "crop" => c.crop(n)?
+            "pad" => c.pad(n)?
+            "transpose" => {
+                let v = n.values("dir passthrough")?
+                if v[1] is .Some(p) { if p != "none" { fail hand("transpose with $p") } }
+                let (across, down) = match v[0].clone() ?? "0" { "0" | "cclock_flip" => (false, false), "1" | "clock" => (true, false), "2" | "cclock" => (false, true), "3" | "clock_flip" => (true, true), x => fail hand("transpose=$x") }
+                c.turn(true, across, down)
+            }
+            "hflip" | "vflip" => {
+                if !n.given.is_empty() { fail hand("${n.name} with a value") }
+                c.turn(false, n.name == "hflip", n.name == "vflip")
+            }
+            "setsar" => {
+                let (a, b) = shape_of(n.one_shape()?)?
+                c.pixel = [a, b]
+            }
+            "setdar" => {
+                let (a, b) = shape_of(n.one_shape()?)?
+                let (x, y) = (a * c.h, b * c.w)
+                let g = mp4.gcd(x, y)
+                c.pixel = [x / g, y / g]
+            }
+            "format" => {
+                let v = n.values("pix_fmts")?
+                if v[0] is .Some(f) { if f != "yuv420p" { fail hand("the filter format=$f") } } else { fail hand("the filter format without a kind") }
+            }
+            "null" => if !n.given.is_empty() { fail hand("null with a value") }
+            _ => fail hand("the filter '${n.name}' is not one of ours"),
+        }
+    }
+}
+
+/// `setsar=1:1` gives two values where one is meant.
+priv fn Node.one_shape(n: Node) -> str fails { Hand } {
+    if n.given.len() == 2 && n.given[0].0 == "" && n.given[1].0 == "" { return "${n.given[0].1}/${n.given[1].1}" }
+    let v = n.values("sar|dar|r|ratio max")?
+    if v[1] is .Some(_) { fail hand("${n.name} with a largest number") }
+    v[0].clone() ?? fail hand("${n.name} without a shape")
+}
+
+/// Adds the size that -s gives.
+pub fn Chain.resize(mut c: Chain, x: u64, y: u64, filter: scale.Filter) fails { Hand } {
+    if x < 16 || y < 16 || x > 16383 || y > 16383 { fail hand("pictures of ${x}x$y") }
+    let was = c.pixel
+    if x != c.w || y != c.h { c.steps.push(Step { deed: .Size, w: x, h: y, filter }) }
+    c.pixel = new_pixel(was, c.w, c.h, x, y)
+    c.scaled = c.scaled || x != c.w || y != c.h
+    c.w = x
+    c.h = y
+}
+
+priv fn Chain.scale(mut c: Chain, n: Node) fails { Hand } {
+    let v = n.values("w|width h|height flags force_original_aspect_ratio force_divisible_by")?
+    let (w, h) = (v[0].clone() ?? "iw", v[1].clone() ?? "ih")
+    if v[1] is .None {
+        // One word for both: 1280x720.
+        let (a, b) = split_at(w, "x")
+        if b == "" || !n.given[0].0.is_empty() { fail hand("the filter scale=$w") }
+        let _ = whole_of(a, "the width")?
+        let _ = whole_of(b, "the height")?
+        w = a
+        h = b
+    }
+    let filter: scale.Filter = match v[2].clone() ?? "bicubic" { "bicubic" => .Bicubic, "lanczos" => .Lanczos, "bilinear" => .Bilinear, f => fail hand("the scaler $f") }
+    let (x, y) = sides(w, h, c.w, c.h)?
+    let by: u64 = if v[4] is .Some(d) { whole_of(d, "the divisor")? } else { 1 }
+    if by == 0 || by > 64 { fail hand("force_divisible_by=$by") }
+    if v[3] is .Some(way) {
+        if way != "decrease" && way != "increase" { if way != "disable" { fail hand("force_original_aspect_ratio=$way") } } else {
+            // The sides that would follow each other, to the nearest.
+            let (a, b) = ((y * c.w + c.h / 2) / c.h, (x * c.h + c.w / 2) / c.w)
+            if way == "decrease" {
+                let (q, r) = (std.num.min(x, a), std.num.min(y, b))
+                x = q / by * by
+                y = r / by * by
+            } else {
+                let (q, r) = (std.num.max(x, a), std.num.max(y, b))
+                x = (q + by - 1) / by * by
+                y = (r + by - 1) / by * by
+            }
+        }
+    } else if by != 1 { fail hand("force_divisible_by without a shape that is kept") }
+    c.resize(x, y, filter)?
+}
+
+/// Where a part begins that is cut out; in the middle when nothing is said.
+priv fn part_at(t: Option<str>, names: Vec<(str, f64)>, all: f64, part: f64) -> f64 fails { Hand } {
+    let p = if t is .Some(s) { std.f64.trunc(value_of(s, names)?) } else { std.f64.trunc((all - part) / 2.0) }
+    std.f64.clamp(p, 0.0, all - part)
+}
+
+/// Where a picture lies in a larger one. Below zero or too far means in the middle.
+priv fn frame_at(t: Option<str>, names: Vec<(str, f64)>, all: f64, part: f64) -> f64 fails { Hand } {
+    let p = if t is .Some(s) { std.f64.trunc(value_of(s, names)?) } else { 0.0 }
+    if p < 0.0 || p + part > all { std.f64.trunc((all - part) / 2.0) } else { p }
+}
+
+priv fn Chain.crop(mut c: Chain, n: Node) fails { Hand } {
+    let v = n.values("w|out_w h|out_h x y keep_aspect exact")?
+    for k in [4u64, 5] { if v[k] is .Some(x) { if x != "0" { fail hand("the filter crop with a switch") } } }
+    let (iw, ih) = (c.w.to_f64(), c.h.to_f64())
+    let names: Vec<(str, f64)> = [("iw", iw), ("in_w", iw), ("ih", ih), ("in_h", ih), ("a", iw / ih)]
+    let (tw, th) = (v[0].clone() ?? "iw", v[1].clone() ?? "ih")
+    if tw.contains("o") || th.contains("ow") || th.contains("oh") || th.contains("out") { fail hand("the filter crop=$tw:$th") }
+    let (w, h) = (value_of(tw, names)?, value_of(th, names)?)
+    if w < 2.0 || h < 2.0 || w > iw || h > ih { fail hand("the part of $w by $h") }
+    // Colours are halved, so sizes and places are even.
+    let (a, b) = (w.to_u64() / 2 * 2, h.to_u64() / 2 * 2)
+    names.push(("ow", a.to_f64()))
+    names.push(("out_w", a.to_f64()))
+    names.push(("oh", b.to_f64()))
+    names.push(("out_h", b.to_f64()))
+    let (x, y) = (part_at(v[2], names, iw, a.to_f64())?.to_i64() / 2 * 2, part_at(v[3], names, ih, b.to_f64())?.to_i64() / 2 * 2)
+    if a != c.w || b != c.h { c.steps.push(Step { deed: .Cut, w: a, h: b, x, y }) }
+    c.w = a
+    c.h = b
+}
+
+priv fn Chain.pad(mut c: Chain, n: Node) fails { Hand } {
+    let v = n.values("w|width h|height x y color eval aspect")?
+    if v[5] is .Some(e) { if e != "init" { fail hand("the filter pad with eval=$e") } }
+    if v[6] is .Some(_) { fail hand("the filter pad with a shape") }
+    let (iw, ih) = (c.w.to_f64(), c.h.to_f64())
+    let names: Vec<(str, f64)> = [("iw", iw), ("in_w", iw), ("ih", ih), ("in_h", ih), ("a", iw / ih)]
+    let (tw, th) = (v[0].clone() ?? "iw", v[1].clone() ?? "ih")
+    if tw.contains("o") || th.contains("ow") || th.contains("oh") || th.contains("out") { fail hand("the filter pad=$tw:$th") }
+    let (w, h) = (std.f64.trunc(value_of(tw, names)?), std.f64.trunc(value_of(th, names)?))
+    if w == 0.0 { w = iw }
+    if h == 0.0 { h = ih }
+    if w < iw || h < ih || w > 16383.0 || h > 16383.0 { fail hand("a frame of $w by $h") }
+    let (a, b) = (w.to_u64() / 2 * 2, h.to_u64() / 2 * 2)
+    if a < c.w || b < c.h { fail hand("a frame of $w by $h") }
+    names.push(("ow", a.to_f64()))
+    names.push(("out_w", a.to_f64()))
+    names.push(("oh", b.to_f64()))
+    names.push(("out_h", b.to_f64()))
+    let (x, y) = (frame_at(v[2], names, a.to_f64(), iw)?.to_i64() / 2 * 2, frame_at(v[3], names, b.to_f64(), ih)?.to_i64() / 2 * 2)
+    // As ffmpeg turns them into samples of the narrow range.
+    let fill: [u8; 3] = match (v[4].clone() ?? "black").lower() { "black" | "0x000000" | "#000000" => [16, 128, 128], "white" | "0xffffff" | "#ffffff" => [235, 128, 128], x => fail hand("a frame in the colour $x") }
+    if a != c.w || b != c.h { c.steps.push(Step { deed: .Frame, w: a, h: b, x, y, fill }) }
+    c.w = a
+    c.h = b
+}
+
+/// Turns or mirrors the pictures.
+pub fn Chain.turn(mut c: Chain, swap: bool, across: bool, down: bool) {
+    if !swap && !across && !down { return }
+    let (w, h) = if swap { (c.h, c.w) } else { (c.w, c.h) }
+    c.steps.push(Step { deed: .Turn, w, h, swap, across, down })
+    if swap { c.pixel = [c.pixel[1], c.pixel[0]] }
+    c.w = w
+    c.h = h
+}
+
+priv fn large_names(t: Option<str>) -> str { (t.clone() ?? "0").replace("W", "main_w").replace("H", "main_h") }
+
+/// Lays a picture on all others, with its corner at the values of the filter overlay.
+pub fn Chain.lay(mut c: Chain, n: Node, move s: Stamp) fails { Hand } {
+    let v = n.values("x y eof_action eval shortest format repeatlast alpha")?
+    for k in [2u64, 3, 4, 5, 6, 7] { if v[k] is .Some(x) { fail hand("the filter overlay with $x") } }
+    let (fw, fh, sw, sh) = (c.w.to_f64(), c.h.to_f64(), s.w.to_f64(), s.h.to_f64())
+    let names: Vec<(str, f64)> = [("main_w", fw), ("W", fw), ("main_h", fh), ("H", fh), ("overlay_w", sw), ("w", sw), ("overlay_h", sh), ("h", sh)]
+    // Names are read in small letters only, so the large ones are written out first.
+    let (x, y) = (std.f64.trunc(value_of(large_names(v[0]), names)?), std.f64.trunc(value_of(large_names(v[1]), names)?))
+    if x < 0.0 || y < 0.0 || x + sw > fw || y + sh > fh { fail hand("the picture that is laid on the film reaches over its edge") }
+    // The colours are halved, and the place is even with that.
+    c.steps.push(Step { deed: .Stamp, w: c.w, h: c.h, x: x.to_i64() / 2 * 2, y: y.to_i64() / 2 * 2 })
+    c.stamps.push(move s)
+}
+
+// --- Pictures of points ---
+
+/// Points of three or four bytes as planes with halved colours, in the narrow range of BT.601, as ffmpeg makes them: light to the last bit, colours within a step.
+pub fn planes_of(w: u64, h: u64, px: [u8], each: u64) -> Vec<u8> fails { Hand } {
+    if w % 2 != 0 || h % 2 != 0 || w < 4 || h < 4 || px.len() != w * h * each { fail hand("a picture of ${w}x$h points") }
+    let n = w * h
+    let out: Vec<u8> = Vec.zeroed_u8(n * 3 / 2)
+    // Colours at half the width, one plane behind the other, before rows are joined.
+    let wide: Vec<u8> = Vec.zeroed_u8(n)
+    fill_light(px, each, mut out[0..n])
+    fill_colours(w, px, each, mut wide)
+    try {
+        let s = scale.Scaler.new(.Gray, (w / 2, h), (w / 2, h / 2), .Bicubic, .Centre)?
+        let desk = s.desk()
+        for k in 0..2u64 { s.picture(wide[k * n / 2..(k + 1) * n / 2], mut out[n + k * n / 4..n + (k + 1) * n / 4], mut desk)? }
+    } catch { scale.Bad { why } => fail hand(why) }
+    out
+}
+
+@overflow(wrap)
+priv fn fill_light(px: [u8], each: u64, mut out: [u8]) requires px.len() >= out.len() * each && each >= 3 {
+    for i in 0..out.len() {
+        let s = 8414 * px[each * i].to_u32() + 16519 * px[each * i + 1].to_u32() + 3208 * px[each * i + 2].to_u32() + (16 << 15) + 256
+        out[i] = (((s >> 9) + 32) >> 6).to_u8()
+    }
+}
+
+@overflow(wrap)
+priv fn fill_colours(w: u64, px: [u8], each: u64, mut out: [u8]) {
+    let half = out.len() / 2
+    for i in 0..half {
+        let at = 2 * i * each
+        let (r, g, b) = (px[at].to_i32() + px[at + each].to_i32(), px[at + 1].to_i32() + px[at + each + 1].to_i32(), px[at + 2].to_i32() + px[at + each + 2].to_i32())
+        out[i] = (((14392 * b - 4865 * r - 9527 * g) + (257 << 15)) >> 16).to_u8()
+        out[half + i] = (((14392 * r - 12061 * g - 2331 * b) + (257 << 15)) >> 16).to_u8()
+    }
+    let _ = w
+}
+
+/// A picture with or without transparency as a stamp.
+pub fn Stamp.of(w: u64, h: u64, px: [u8], each: u64) -> Stamp fails { Hand } {
+    let p = planes_of(w, h, px, each)?
+    let n = w * h
+    let cover: Vec<u8> = Vec.filled(n, 255u8)
+    // The upper half comes out one higher, but for the largest.
+    if each == 4 { for i in 0..n {
+        let a = px[4 * i + 3]
+        cover[i] = if a >= 128 && a < 255 { a + 1 } else { a }
+    } }
+    let (cw, ch) = (w / 2, h / 2)
+    let half: Vec<u8> = Vec.zeroed_u8(cw * ch)
+    for y in 0..ch { for x in 0..cw {
+        let at = 2 * y * w + 2 * x
+        let (a, b, c, d) = (cover[at].to_u32(), cover[at + 1].to_u32(), cover[at + w].to_u32(), cover[at + w + 1].to_u32())
+        let (right, below) = (x + 1 == cw, y + 1 == ch)
+        // In the last column and row ffmpeg takes other means.
+        let across = if right { a } else { (a + b) / 2 }
+        let down = if below { a } else { (a + c) / 2 }
+        half[y * cw + x] = (if right || below { (across + down) / 2 } else { (a + b + c + d) / 4 }).to_u8()
+    } }
+    Stamp { w, h, light: p[..n].to_vec(), blue: p[n..n + n / 4].to_vec(), red: p[n + n / 4..].to_vec(), cover: move cover, half: move half }
+}
+
+// --- One thread's work ---
+
+/// Does all steps with pictures; one for each thread.
+pub struct Easel { scalers: Vec<scale.Scaler> = [], desks: Vec<scale.Desk> = [], other: Vec<u8> = [] }
+
+/// `w` and `h` are the size of the pictures that come.
+pub fn Easel.new(c: Chain, w: u64, h: u64) -> Easel fails { Hand } {
+    let e = Easel {}
+    let now = (w, h)
+    for s in c.steps {
+        if s.w % 2 != 0 || s.h % 2 != 0 || now.0 % 2 != 0 || now.1 % 2 != 0 { fail hand("pictures of ${s.w}x${s.h}") }
+        if s.deed == .Size {
+            let z = scale.Scaler.new(.Yuv420p, now, (s.w, s.h), s.filter, .Centre) catch { scale.Bad { why } => fail hand(why) }
+            e.desks.push(z.desk())
+            e.scalers.push(move z)
+        }
+        now = (s.w, s.h)
+    }
+    e
+}
+
+/// Takes a picture through all steps. It is changed in its place.
+pub fn Easel.paint(mut e: Easel, c: Chain, w: u64, h: u64, mut px: Vec<u8>) fails { Hand } {
+    let (iw, ih) = (w, h)
+    let (scaler, stamp): (u64, u64) = (0, 0)
+    for s in c.steps {
+        if s.deed == .Stamp {
+            lay_on(iw, ih, c.stamps[stamp], s.x.to_u64(), s.y.to_u64(), mut px)
+            stamp += 1
+            continue
+        }
+        let size = s.w * s.h * 3 / 2
+        if e.other.len() != size { e.other = Vec.zeroed_u8(size) }
+        if s.deed == .Size {
+            e.scalers[scaler].picture(px, mut e.other, mut e.desks[scaler]) catch { scale.Bad { why } => fail hand(why) }
+            scaler += 1
+        } else {
+            // Three planes, each with its place in both pictures.
+            for k in 0..3u64 {
+                let by: u64 = if k == 0 { 1 } else { 2 }
+                let (aw, ah, bw, bh) = (iw / by, ih / by, s.w / by, s.h / by)
+                let (a, b) = (if k == 0 { 0 } else { iw * ih + (k - 1) * aw * ah }, if k == 0 { 0 } else { s.w * s.h + (k - 1) * bw * bh })
+                let from = px[a..a + aw * ah]
+                let x = s.x.to_u64() / by
+                let y = s.y.to_u64() / by
+                match s.deed {
+                    .Cut => for r in 0..bh { let _ = std.slice.copy_bytes(mut e.other.slice_mut(b + r * bw, b + (r + 1) * bw), from[(y + r) * aw + x..(y + r) * aw + x + bw]) }
+                    .Frame => {
+                        for i in b..b + bw * bh { e.other[i] = s.fill[k] }
+                        for r in 0..ah { let _ = std.slice.copy_bytes(mut e.other.slice_mut(b + (y + r) * bw + x, b + (y + r) * bw + x + aw), from[r * aw..(r + 1) * aw]) }
+                    }
+                    _ => turn_plane(from, aw, ah, s, mut e.other[b..b + bw * bh], bw, bh)
+                }
+            }
+        }
+        std.mem.swap(mut px, mut e.other)
+        iw = s.w
+        ih = s.h
+    }
+}
+
+@overflow(wrap)
+priv fn turn_plane(from: [u8], aw: u64, ah: u64, s: Step, mut out: [u8], bw: u64, bh: u64) {
+    if !s.swap {
+        for y in 0..bh {
+            let r = if s.down { bh - 1 - y } else { y }
+            if !s.across {
+                let _ = std.slice.copy_bytes(mut out[y * bw..(y + 1) * bw], from[r * aw..(r + 1) * aw])
+                continue
+            }
+            for x in 0..bw { out[y * bw + x] = from[r * aw + bw - 1 - x] }
+        }
+        return
+    }
+    // In squares, so that columns stay near in memory.
+    let y0: u64 = 0
+    while y0 < bh {
+        let x0: u64 = 0
+        while x0 < bw {
+            for y in y0..std.num.min(y0 + 16, bh) {
+                let c = if s.down { aw - 1 - y } else { y }
+                for x in x0..std.num.min(x0 + 16, bw) {
+                    let r = if s.across { ah - 1 - x } else { x }
+                    out[y * bw + x] = from[r * aw + c]
+                }
+            }
+            x0 += 16
+        }
+        y0 += 16
+    }
+}
+
+@overflow(wrap)
+priv fn mix(d: u8, s: u8, a: u8) -> u8 {
+    let v = s.to_u32() * a.to_u32() + d.to_u32() * (255 - a.to_u32()) + 128
+    ((v * 257) >> 16).to_u8()
+}
+
+priv fn lay_on(w: u64, h: u64, s: Stamp, x: u64, y: u64, mut px: Vec<u8>) {
+    for r in 0..s.h { for c in 0..s.w {
+        let a = s.cover[r * s.w + c]
+        if a == 0 { continue }
+        let at = (y + r) * w + x + c
+        px[at] = mix(px[at], s.light[r * s.w + c], a)
+    } }
+    let (cw, n) = (w / 2, w * h)
+    for r in 0..s.h / 2 { for c in 0..s.w / 2 {
+        let i = r * (s.w / 2) + c
+        if s.half[i] == 0 { continue }
+        let at = n + (y / 2 + r) * cw + x / 2 + c
+        px[at] = mix(px[at], s.blue[i], s.half[i])
+        px[at + n / 4] = mix(px[at + n / 4], s.red[i], s.half[i])
+    } }
+}

@@ -1,0 +1,123 @@
+/// From the sound of a frame to the bytes of the WAV file.
+namespace dts
+
+/// Appends samples `from` to `to` of the frame to `w.made`.
+fn Worker.push(mut w: Worker, j: Job, from: u64, to: u64) {
+    let outs = j.out.channels
+    let size = j.out.kind.bytes()
+    let at = w.made.len()
+    let n = to - from
+    w.made.resize(at + n * outs * size, 0)
+    if !j.mix.is_empty() {
+        for c in 0..outs {
+            let y = w.mixed[c].items.slice_mut(from, to)
+            for i in 0..n { y[i] = 0.0 }
+            for k in 0..SOURCES {
+                let g = j.mix[c * SOURCES + k]
+                if g != 0.0 { add(sound(j, w.planes, w.decoder[0], k)[from..to], g, mut y) }
+            }
+        }
+    }
+    let out = w.made.slice_mut(at, at + n * outs * size)
+    let c: u64 = 0
+    while c < outs {
+        let x: [f32] = if j.mix.is_empty() { sound(j, w.planes, w.decoder[0], j.plain[c]) } else { w.mixed[c].view_of() }
+        if j.out.kind == .S16 && c + 1 < outs {
+            let y: [f32] = if j.mix.is_empty() { sound(j, w.planes, w.decoder[0], j.plain[c + 1]) } else { w.mixed[c + 1].view_of() }
+            two16(x[from..to], y[from..to], 4 * c / 2, 2 * outs, mut out)
+            c += 2
+            continue
+        }
+        match j.out.kind {
+            .S16 => one16(x[from..to], 2 * c, 2 * outs, mut out)
+            .S24 => one24(x[from..to], 3 * c, 3 * outs, mut out)
+            _ => one32(x[from..to], 4 * c, 4 * outs, mut out)
+        }
+        c += 1
+    }
+}
+
+/// The sound of coded channel `k` of the frame.
+@inline
+priv fn sound(j: Job, planes: Vec<Vec<f32>>, d: Decoder, k: u64) -> [f32] { if j.source.layer == .Lossless { planes[k].view_of() } else { d.sound(k) } }
+
+/// The sound of coded channel `k`; the LFE channel has number 5, further channels follow from 6 on.
+@inline
+fn Decoder.sound(d: Decoder, k: u64) -> [f32] {
+    if d.layer == .X96 { return if k == 5 { d.double[0].low_out.view_of() } else { d.double[0].voices[k].out.view_of() } }
+    if k == 5 { d.low_out } else { d.voices[if k > 5 { k - 1 } else { k }].out }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add(x: [f32], g: f32, mut out: [f32]) {
+    let f = all(g)
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        fma(vec(x, i), f, vec(out, i)).store_slice(mut out, i)
+        i += 8
+    }
+    // The same as above, to the last bit.
+    while i < n {
+        out[i] = std.f32.fma(x[i], g, out[i])
+        i += 1
+    }
+}
+
+/// Eight samples as 16 bits, in the lower half of each number, rounded with halves to even and kept within the range. Adding 1.5 * 2^23
+/// pushes everything behind the point out.
+@inline(always)
+priv fn whole16(x: simd<f32, 8>) -> simd<i32, 8> {
+    let magic = all(12582912.0)
+    ((x * all(32768.0)).min(all(32767.0)).max(all(-32768.0)) + magic - magic).to_i32() & std.simd.i32x8.splat(0xFFFF)
+}
+
+/// One sample rounded to `bits` with halves to even; 1.5 * 2^52 does for f64 what the number above does for f32.
+@inline(always)
+priv fn whole(x: f32, full: f64) -> u64 { std.f64.to_bits(std.f64.min(std.f64.max(x.to_f64() * full, -full), full - 1.0) + 6755399441055744.0) }
+
+/// Two channels that stand next to each other, from byte `at` on and `step` bytes apart.
+@inline(never)
+@overflow(wrap)
+priv fn two16(x: [f32], y: [f32], at: u64, step: u64, mut out: [u8]) {
+    let n = x.len()
+    let i: u64 = 0
+    let up = std.simd.i32x8.splat(16)
+    if step == 4 {
+        while i + 8 <= n {
+            (whole16(vec(x, i)) | whole16(vec(y, i)) << up).store(mut out, at + 4 * i)
+            i += 8
+        }
+    } else {
+        while i + 8 <= n {
+            let v = (whole16(vec(x, i)) | whole16(vec(y, i)) << up).to_array()
+            for k in 0..8u64 { std.bytes.store_u32_le_slice(mut out, at + step * (i + k), v[k].to_u32()) }
+            i += 8
+        }
+    }
+    while i < n {
+        std.bytes.store_u16_le_slice(mut out, at + step * i, whole(x[i], 32768.0).to_u16())
+        std.bytes.store_u16_le_slice(mut out, at + step * i + 2, whole(y[i], 32768.0).to_u16())
+        i += 1
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn one16(x: [f32], at: u64, step: u64, mut out: [u8]) { for i in 0..x.len() { std.bytes.store_u16_le_slice(mut out, at + step * i, whole(x[i], 32768.0).to_u16()) } }
+
+@inline(never)
+@overflow(wrap)
+priv fn one24(x: [f32], at: u64, step: u64, mut out: [u8]) {
+    for i in 0..x.len() {
+        let v = whole(x[i], 8388608.0).to_u32()
+        std.bytes.store_u16_le_slice(mut out, at + step * i, v.to_u16())
+        out[at + step * i + 2] = (v >> 16).to_u8()
+    }
+}
+
+/// Floating point as it is.
+@inline(never)
+@overflow(wrap)
+priv fn one32(x: [f32], at: u64, step: u64, mut out: [u8]) { for i in 0..x.len() { std.bytes.store_u32_le_slice(mut out, at + step * i, std.f32.to_bits(x[i])) } }

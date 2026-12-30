@@ -1,0 +1,413 @@
+/// One FLAC frame back into sound.
+namespace flac
+
+/// What the header of a frame says. `size` is its length in bytes with the checksum.
+@derive(Copy)
+pub struct Head { n: u64, code: u64, channels: u64, depth: u64, rate: u64, number: u64, by_sample: bool, size: u64 }
+
+/// Reads the header of a frame at byte `from`. Depth and rate that the frame leaves out are taken from `i`.
+@overflow(wrap)
+pub fn read_head(d: [u8], from: u64, end: u64, crc: Crc, i: Info) -> Head fails { Short, Wrong } {
+    // Offsets in bytes stay far below 2^61, so bits do not overflow.
+    let g = Get { at: from * 8, end: end * 8 }
+    let sync = g.bits(d, 16)?
+    if sync >> 1 != 0x7FFC { fail Wrong { why: "no frame begins where one should" } }
+    let nc = g.bits(d, 4)?
+    let rc = g.bits(d, 4)?
+    let code = g.bits(d, 4)?
+    let dc = g.bits(d, 3)?
+    if g.bits(d, 1)? != 0 || nc == 0 || rc == 15 || code > 10 || dc == 3 { fail Wrong { why: "a frame has a header with a reserved value" } }
+    let lead = g.bits(d, 8)?
+    let number = lead
+    if lead >= 0x80 {
+        // Ones in front tell how many bytes follow, up to six.
+        let ones = std.u64.leading_zeros(~(lead << 56))
+        if ones < 2 || ones > 7 { fail Wrong { why: "a frame has a damaged number" } }
+        number = lead & ((1u64 << (7 - ones)) - 1)
+        for _ in 1..ones {
+            let b = g.bits(d, 8)?
+            if b >> 6 != 2 { fail Wrong { why: "a frame has a damaged number" } }
+            number = number << 6 | (b & 63)
+        }
+    }
+    let n = match nc {
+        1 => 192
+        6 => g.bits(d, 8)? + 1
+        7 => g.bits(d, 16)? + 1
+        _ => if nc < 6 { 144u64 << nc } else { 1u64 << nc }
+    }
+    let rate = match rc {
+        0 => i.rate
+        12 => g.bits(d, 8)? * 1000
+        13 => g.bits(d, 16)?
+        14 => g.bits(d, 16)? * 10
+        _ => RATES[rc].to_u64()
+    }
+    let depth = match dc {
+        0 => i.depth
+        1 => 8
+        2 => 12
+        4 => 16
+        5 => 20
+        6 => 24
+        _ => 32
+    }
+    let size = g.at / 8 - from
+    let sum = g.bits(d, 8)?
+    if sum != crc.of_header(d[from..from + size]).to_u64() { fail Wrong { why: "the checksum of a frame header is wrong" } }
+    // 65536 cannot be written in the first block and is forbidden.
+    if n > 65535 { fail Wrong { why: "a frame has 65536 samples; 65535 are allowed" } }
+    Head { n, code, channels: if code < 8 { code + 1 } else { 2 }, depth, rate, number, by_sample: sync & 1 == 1, size: size + 1 }
+}
+
+/// Refuses a frame that does not have the format of the whole file.
+pub fn Head.fits(h: Head, i: Info) fails { Wrong } {
+    if h.channels != i.channels { fail Wrong { why: "a frame has ${h.channels} channels, the file ${i.channels}; a format that changes is not supported" } }
+    if h.depth != i.depth { fail Wrong { why: "a frame has ${h.depth} bits per sample, the file ${i.depth}; a format that changes is not supported" } }
+    if h.rate != i.rate { fail Wrong { why: "a frame has ${h.rate} samples per second, the file ${i.rate}; a format that changes is not supported" } }
+}
+
+/// Room for one frame: a list for each channel, and one in 64 bits for the difference of two channels with 32 bits.
+pub struct Bench { crc: Crc, plane: Vec<Vec<i32>>, large: Vec<i64> }
+
+pub fn Bench.new(channels: u64) -> Bench {
+    let plane: Vec<Vec<i32>> = []
+    for _ in 0..std.num.max(channels, 2) { plane.push([]) }
+    Bench { crc: Crc.new(), plane, large: [] }
+}
+
+/// The number that was folded; `v` is below 2^32.
+@inline(always)
+@overflow(wrap)
+priv fn unfold(v: u64) -> i32 { (v >> 1).to_i32() ^ (0 - (v & 1).to_i32()) }
+
+/// Decodes `GROUP` codes from one load of 64 bits, as long as they fit into it. Returns how many numbers of `out` are done and
+/// the place behind them; the next code is longer than that, or the end is near.
+///
+/// Every load begins in front of `last`, which is at least eight bytes in front of the end of `d`.
+@inline(always)
+@overflow(wrap)
+priv fn quick(d: [u8], at: u64, last: u64, k: u64, group: u64, mut out: [i32]) -> (u64, u64) {
+    let n = out.len()
+    let i: u64 = 0
+    let at = at
+    let low = 63 - k
+    while i + group <= n && at < last {
+        let w = peek(d, at)
+        let used: u64 = 0
+        for j in 0..group {
+            // With no one left z is 64, and the sum below is too large in any case.
+            let z = std.u64.leading_zeros(w)
+            let v = w << (z & 63)
+            // The one, then k bits: shifted down together, and the one taken away.
+            out[i + j] = unfold((z << k) + (((v << 1) >> 1) >> low))
+            w = v << 1 << k
+            used += z + 1 + k
+        }
+        if used > 57 { return (i, at) }
+        at += used
+        i += group
+    }
+    (i, at)
+}
+
+/// The numbers of one partition with Rice parameter `k`, at most 30. An upper part of 2^(32 - k) or more is refused, so every
+/// number is below 2^32. All reads and writes are checked against the length of their list.
+@overflow(wrap)
+priv fn read_part(d: [u8], mut g: Get, k: u64, mut out: [i32]) fails { Short, Wrong } {
+    let done: u64 = 0
+    let n = out.len()
+    let last = g.end
+    while done < n {
+        let (m, at) = if k <= 8 { quick(d, g.at, last, k, 4, mut out[done..]) } else if k <= 12 { quick(d, g.at, last, k, 3, mut out[done..]) } else { quick(d, g.at, last, k, 2, mut out[done..]) }
+        done += m
+        g.at = at
+        // One code by itself: a long one, or one of the last.
+        if done < n {
+            let z = g.zeros(d)?
+            if z >= 1u64 << (32 - k) { fail Wrong { why: "a frame has a number that is too large" } }
+            out[done] = unfold(z << k | g.bits(d, k)?)
+            done += 1
+        }
+    }
+    if g.at > g.end { fail Short {} }
+}
+
+/// What the prediction has left, from sample `order` on (RFC 9639, 9.2.7). Lengths are at most 65535, so nothing overflows.
+@overflow(wrap)
+priv fn read_left(d: [u8], mut g: Get, order: u64, mut out: [i32]) fails { Short, Wrong } {
+    let n = out.len()
+    let kind = g.bits(d, 2)?
+    if kind > 1 { fail Wrong { why: "a frame has a residual of a reserved kind" } }
+    let po = g.bits(d, 4)?
+    let len = n >> po
+    if len << po != n || len < order { fail Wrong { why: "a frame has partitions that do not fit its length" } }
+    let wide = if kind == 1 { 5 } else { 4 }
+    let escape = (1u64 << wide) - 1
+    let from = order
+    for p in 0..1u64 << po {
+        let to = (p + 1) * len
+        let k = g.bits(d, wide)?
+        if k < escape {
+            read_part(d, mut g, k, mut out[from..to])?
+        } else {
+            let bits = g.bits(d, 5)?
+            for i in from..to { out[i] = g.signed(d, bits)?.to_i32() }
+        }
+        from = to
+    }
+}
+
+/// Sums for the next eight samples, one lane for each. When a sample is known, all move on by one.
+@inline(always)
+priv fn next(a: simd<i32, 8>, behind: i32) -> simd<i32, 8> {
+    std.simd.i32x8.from_array([a.lane(1), a.lane(2), a.lane(3), a.lane(4), a.lane(5), a.lane(6), a.lane(7), behind])
+}
+
+@inline(always)
+priv fn alone(v: i32) -> simd<i32, 8> { std.simd.i32x8.from_array([v, 0, 0, 0, 0, 0, 0, 0]) }
+
+/// Eight coefficients from the one with index `from` on; zeros behind the last.
+priv fn eight(p: Predictor, from: u64) -> simd<i32, 8> {
+    let w: [i32; 8] = [0; 8]
+    for j in 0u64..8 { if from + j < p.order { w[j] = p.c[from + j] } }
+    std.simd.i32x8.from_array(w)
+}
+
+/// Adds the prediction to what is left, with sums in 32 bits. `long` is for orders above 8, up to 16.
+///
+/// Each new sample is multiplied with all coefficients at once and added to the sums of the samples to come. So a sample
+/// waits for a single multiplication, whatever the order is.
+@inline(always)
+@overflow(wrap)
+priv fn restore_small(mut x: [i32], p: Predictor, long: bool) {
+    let (c, d) = (eight(p, 0), eight(p, 8))
+    let shift = std.simd.i32x8.splat(p.shift.to_i32())
+    let (a, b) = (alone(0), alone(0))
+    for i in 0..x.len() {
+        let v = alone(x[i])
+        if i >= p.order { v = v + (a >> shift) }
+        x[i] = v.lane(0)
+        let y = std.simd.i32x8.splat(v.lane(0))
+        a = next(a, if long { b.lane(0) } else { 0 }) + c * y
+        if long { b = next(b, 0) + d * y }
+    }
+}
+
+/// The same for sums that need more than 32 bits. A sample is cut into its `shift` low bits and the rest, and both have sums of
+/// their own, see [[Predictor.is_cut]].
+@inline(always)
+@overflow(wrap)
+priv fn restore_split(mut x: [i32], p: Predictor, long: bool) {
+    let (c, d) = (eight(p, 0), eight(p, 8))
+    let shift = std.simd.i32x8.splat(p.shift.to_i32())
+    let mask = std.simd.i32x8.splat((1i32 << p.shift.to_i32()) - 1)
+    let (a, b, e, f) = (alone(0), alone(0), alone(0), alone(0))
+    for i in 0..x.len() {
+        let v = alone(x[i])
+        if i >= p.order { v = v + (a >> shift) + e }
+        x[i] = v.lane(0)
+        let y = std.simd.i32x8.splat(v.lane(0))
+        let (low, high) = (y & mask, y >> shift)
+        a = next(a, if long { b.lane(0) } else { 0 }) + c * low
+        e = next(e, if long { f.lane(0) } else { 0 }) + c * high
+        if long {
+            b = next(b, 0) + d * low
+            f = next(f, 0) + d * high
+        }
+    }
+}
+
+/// Any order and depth, one product after the other.
+@overflow(wrap)
+priv fn restore_plain(mut x: [i32], p: Predictor) {
+    let shift = p.shift.to_i64()
+    for i in p.order..x.len() {
+        let s: i64 = 0
+        for j in 0..p.order { s += p.c[j].to_i64() * x[i - 1 - j].to_i64() }
+        x[i] = x[i] + (s >> shift).to_i32()
+    }
+}
+
+/// Adds the prediction to what is left, in place. Sums wrap: with a valid file they never get that far, and in a damaged one
+/// the sound is wrong anyway and the MD5 tells.
+priv fn restore(mut x: [i32], p: Predictor, depth: u64) {
+    let long = p.order > 8
+    if p.order > 16 {
+        restore_plain(mut x, p)
+    } else if p.is_small(depth) {
+        if long { restore_small(mut x, p, true) } else { restore_small(mut x, p, false) }
+    } else if p.is_cut() {
+        if long { restore_split(mut x, p, true) } else { restore_split(mut x, p, false) }
+    } else {
+        restore_plain(mut x, p)
+    }
+}
+
+/// The header of a subframe up to its samples: kind, order and the zero bits left out of each sample.
+/// Nothing overflows: `waste` is below `depth`, and `order` at most 32.
+@overflow(wrap)
+priv fn read_kind(d: [u8], mut g: Get, depth: u64, n: u64) -> (Way, u64, u64) fails { Short, Wrong } {
+    let h = g.bits(d, 8)?
+    let v = h >> 1
+    let waste: u64 = 0
+    if h & 1 == 1 {
+        waste = g.zeros(d)? + 1
+        if waste >= depth { fail Wrong { why: "a frame leaves out more bits than its samples have" } }
+    }
+    let (way, order): (Way, u64) = if v == 0 { (.Constant, 0) }
+        else if v == 1 { (.Verbatim, 0) }
+        else if v >= 8 && v <= 12 { (.Fixed, v - 8) }
+        else if v >= 32 && v < 64 { (.Linear, v - 31) }
+        else { fail Wrong { why: "a frame has a channel of a reserved kind" } }
+    if order > n { fail Wrong { why: "a frame is shorter than its predictor" } }
+    (way, order, waste)
+}
+
+priv fn read_predictor(d: [u8], mut g: Get, order: u64) -> Predictor fails { Short, Wrong } {
+    let bits = g.bits(d, 4)? + 1
+    if bits == 16 { fail Wrong { why: "a frame has a predictor of a reserved kind" } }
+    let shift = g.signed(d, 5)?
+    if shift < 0 { fail Wrong { why: "a frame has a predictor with a negative shift" } }
+    let p = Predictor { order, shift: shift.to_u64(), bits, c: [0; 32] }
+    for j in 0..order { p.c[j] = g.signed(d, bits)?.to_i32() }
+    p
+}
+
+/// A fixed predictor as one of the other kind.
+priv fn fixed_predictor(order: u64) -> Predictor {
+    let p = Predictor { order, shift: 0, bits: 0, c: [0; 32] }
+    for j in 0..order { p.c[j] = FIXED[order][j] }
+    p
+}
+
+/// One channel with samples of up to 32 bits. Samples of a damaged file may lose their upper bits here, nothing else.
+@overflow(wrap)
+priv fn read_channel_bits(d: [u8], mut g: Get, depth: u64, mut x: [i32]) fails { Short, Wrong } {
+    let n = x.len()
+    let (way, order, waste) = read_kind(d, mut g, depth, n)?
+    let depth = depth - waste
+    if way == .Constant {
+        let v = g.signed(d, depth)?.to_i32()
+        for i in 0..n { x[i] = v }
+    } else if way == .Verbatim {
+        for i in 0..n { x[i] = g.signed(d, depth)?.to_i32() }
+    } else {
+        for i in 0..order { x[i] = g.signed(d, depth)?.to_i32() }
+        let p = if way == .Linear { read_predictor(d, mut g, order)? } else { fixed_predictor(order) }
+        read_left(d, mut g, order, mut x)?
+        if order > 0 { restore(mut x, p, depth) }
+    }
+    if waste > 0 {
+        let s = waste.to_i32()
+        for i in 0..n { x[i] = x[i] << s }
+    }
+}
+
+/// The difference of two channels with 32 bits, which needs 33. `left` is room for what the prediction leaves. In a damaged file
+/// sums may wrap; then the sound is wrong and nothing else.
+@overflow(wrap)
+priv fn read_large(d: [u8], mut g: Get, mut left: [i32], mut x: [i64]) fails { Short, Wrong } {
+    let n = x.len()
+    let (way, order, waste) = read_kind(d, mut g, 33, n)?
+    let depth = 33 - waste
+    if way == .Constant {
+        let v = g.signed(d, depth)?
+        for i in 0..n { x[i] = v }
+    } else if way == .Verbatim {
+        for i in 0..n { x[i] = g.signed(d, depth)? }
+    } else {
+        for i in 0..order { x[i] = g.signed(d, depth)? }
+        let p = if way == .Linear { read_predictor(d, mut g, order)? } else { fixed_predictor(order) }
+        read_left(d, mut g, order, mut left)?
+        // 32 products of 33 and 15 bits need 53.
+        for i in order..n {
+            let s: i64 = 0
+            for j in 0..order { s += p.c[j].to_i64() * x[i - 1 - j] }
+            x[i] = left[i].to_i64() + (s >> p.shift.to_i64())
+        }
+    }
+    if waste > 0 {
+        let s = waste.to_i64()
+        for i in 0..n { x[i] = x[i] << s }
+    }
+}
+
+/// Turns what was stored for two channels into left and right (RFC 9639, 4.2). With 24 bits and one more for the difference no sum
+/// needs more than 27; samples of a damaged file wrap.
+@overflow(wrap)
+priv fn unmix(code: u64, mut a: [i32], mut b: [i32]) requires a.len() == b.len() {
+    let n = a.len()
+    match code {
+        8 => { for i in 0..n { b[i] = a[i] - b[i] } }
+        9 => { for i in 0..n { a[i] = a[i] + b[i] } }
+        10 => {
+            for i in 0..n {
+                let s = b[i]
+                let m = (a[i] << 1) | (s & 1)
+                a[i] = (m + s) >> 1
+                b[i] = (m - s) >> 1
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The same when the difference `s` has 33 bits.
+@overflow(wrap)
+priv fn unmix_large(code: u64, s: [i64], mut a: [i32], mut b: [i32]) requires a.len() == b.len() && s.len() == a.len() {
+    for i in 0..a.len() {
+        if code == 8 {
+            b[i] = (a[i].to_i64() - s[i]).to_i32()
+        } else if code == 9 {
+            a[i] = (s[i] + b[i].to_i64()).to_i32()
+        } else {
+            let m = (a[i].to_i64() << 1) | (s[i] & 1)
+            a[i] = ((m + s[i]) >> 1).to_i32()
+            b[i] = ((m - s[i]) >> 1).to_i32()
+        }
+    }
+}
+
+/// Decodes the frame at byte `from`, whose header is `h`, and checks its checksum. The samples are in `plane` then.
+/// Returns the place behind the frame. `end` is where the data ends; [[PAD]] zero bytes follow it.
+pub fn Bench.frame(mut t: Bench, d: [u8], from: u64, end: u64, h: Head) -> u64 fails { Short, Wrong } {
+    let g = Get { at: (from + h.size) * 8, end: end * 8 }
+    let n = h.n
+    for c in 0..h.channels { if t.plane[c].len() < n { t.plane[c] = Vec.filled(n, 0) } }
+    // Which of two channels is the difference, with one bit more. A file has 8 channels at most.
+    let side: u64 = match h.code {
+        8 => 1
+        9 => 0
+        10 => 1
+        _ => 8
+    }
+    if side < 8 && h.depth == 32 {
+        if t.large.len() < n { t.large = Vec.filled(n, 0) }
+        for c in 0u64..2 {
+            if c == side {
+                read_large(d, mut g, mut t.plane[c].items.slice_mut(0, n), mut t.large.items.slice_mut(0, n))?
+            } else {
+                read_channel_bits(d, mut g, 32, mut t.plane[c].items.slice_mut(0, n))?
+            }
+        }
+    } else {
+        for c in 0..h.channels { read_channel_bits(d, mut g, if c == side { h.depth + 1 } else { h.depth }, mut t.plane[c].items.slice_mut(0, n))? }
+    }
+    let to = (g.at + 7) / 8
+    if to + 2 > end { fail Short {} }
+    let sum = d[to].to_u64() << 8 | d[to + 1].to_u64()
+    if sum != t.crc.of_frame(d[from..to]).to_u64() { fail Wrong { why: "the checksum of a frame is wrong" } }
+    if side < 8 {
+        let b = std.mem.take(mut t.plane[1])
+        let a = std.mem.take(mut t.plane[0])
+        if h.depth == 32 {
+            unmix_large(h.code, t.large.view_of()[0..n], mut a.items.slice_mut(0, n), mut b.items.slice_mut(0, n))
+        } else {
+            unmix(h.code, mut a.items.slice_mut(0, n), mut b.items.slice_mut(0, n))
+        }
+        t.plane[0] = move a
+        t.plane[1] = move b
+    }
+    to + 2
+}

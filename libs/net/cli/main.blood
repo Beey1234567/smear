@@ -1,0 +1,236 @@
+/// The bbnet command.
+namespace net.cli
+
+priv const USAGE: str = """
+    bbnet probe URL [--packets]                  the headers of an MP4 file on a server, as JSON
+    bbnet cut URL --from S --to S -o OUT.mp4     one stretch of it, without loading the rest
+    bbnet thumbs URL [options] -o DIR/%03d.png   pictures from its key frames; the options are those of bbthumbs
+    bbnet get URL -o FILE [--most MB]            the whole file (default: at most 100000 MB)
+    bbnet follow URL.m3u8 -o OUT.ts|OUT.mp4      records a live stream (HLS) until it ends or Ctrl-C is pressed
+          [--for S] [--all] [--most MB] [--bits N]
+                                                 only S seconds; from the oldest part on that is there; the best
+                                                 version with at most N bits a second
+    bbnet live IN.ts|- -o DIR/NAME.m3u8          writes a live playlist from a transport stream that is still
+          [--seconds S] [--keep N]               growing, or from standard input: parts of S seconds (4), the
+                                                 last N of them in the playlist (6; 0 keeps all)
+    bbnet send FILE rtmp://HOST/APP/KEY          sends H.264 and AAC from an MP4 file at its own pace; rtmps too
+    bbnet send FILE udp://HOST:PORT              sends a transport stream or an MP4 file in datagrams
+    bbnet receive rtmp://0.0.0.0/APP/KEY -o OUT  waits for a sender and records it to OUT.ts, OUT.mp4 or a live
+    bbnet receive udp://0.0.0.0:PORT -o OUT      playlist OUT.m3u8, with --seconds and --keep as above
+          [--for S] [--first S] [--most MB]      only S seconds; wait S seconds for the sender (300)
+
+    URL starts with http:// or https://. For all commands:
+      --ca FILE       certificate authorities to trust instead of those of the system
+      --threads N     connections at the same time (default: the number of processors, at most 8)
+      --wait S        the longest silence of a server in seconds (default 15)
+    """
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Net.Live, std.sys.Dns.Live, std.sys.Poll.Live,
+        std.sys.Signals.Live, std.sys.SystemProcess,         std.tasks.PoolTasks, net.tls.OpenSsl, net.tls.Sockets
+    } {
+        let l = read_line(std.os.args(), std.tasks.Tasks.width()) catch {
+            Usage {} => {
+                std.sys.Stdio.eprintln(USAGE)
+                return 2
+            }
+        }
+        let patience = net.Patience { connect: std.num.min(l.wait, 10) * net.SECOND, silence: l.wait * net.SECOND }
+        let limits = net.Limits { patience }
+        try {
+            provide { net.tls.Live(l.ca), net.Pool.Live, net.Rules.Of(limits), net.Far, mp4.Blocks.No, net.tls.Room, Keys } { run(l) }
+        } catch {
+            net.Bad { why } => {
+                std.sys.Stdio.eprintln("bbnet: $why")
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("bbnet: signals cannot be watched: ${kind.message()}")
+                1
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+/// Ctrl-C and the usual signal to end stop a recording, and what is there is kept.
+layer Keys: net.Stop needs { std.sys.Signals } fails { std.sys.IoError } {
+    let w: std.sys.SignalWatcher = watch()?
+    defer let_go(move w)
+    fn asked() -> bool { (std.sys.Signals.try_recv(w) ?? .None).is_some() }
+}
+
+priv fn watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { std.sys.IoError } { std.sys.Signals.open([.Int, .Term])? }
+
+priv fn let_go(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { w.close() ?? () }
+
+/// The options that every command has, and the rest of the line.
+priv struct Line { rest: Vec<str> = [], ca: Option<str> = .None, threads: u64, wait: u64 = 15 }
+
+priv fn number(v: str, lo: u64, hi: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(v) catch { _ => fail Usage {} }
+    if n < lo || n > hi { fail Usage {} }
+    n
+}
+
+priv fn read_line(args: Vec<str>, width: u64) -> Line fails { Usage } {
+    let l = Line { threads: std.num.clamp(width, 1, 8) }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a != "--ca" && a != "--threads" && a != "--wait" {
+            l.rest.push(move a)
+            continue
+        }
+        if i == args.len() { fail Usage {} }
+        let v = args[i].clone()
+        i += 1
+        if a == "--ca" { l.ca = .Some(move v) } else if a == "--threads" { l.threads = number(v, 1, 16)? } else { l.wait = number(v, 1, 3600)? }
+    }
+    l
+}
+
+/// Runs one command and returns the exit status: 0 done, 1 refused or failed, 2 wrong use.
+priv fn run(l: Line) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, net.Web, net.Online, net.Stop, net.Tune, mp4.Blocks } {
+    try {
+        command(l)?
+    } catch {
+        net.Bad { why } => {
+            std.sys.Stdio.eprintln("bbnet: $why")
+            1
+        }
+        mp4.Bad { why } => {
+            std.sys.Stdio.eprintln("bbnet: $why")
+            1
+        }
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind: .UnexpectedEof, path } => {
+            // This is how a fault on the way from a server comes through a local interface: see net.Far.
+            std.sys.Stdio.eprintln("bbnet: $path")
+            1
+        }
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbnet: $path: ${kind.message()}")
+            1
+        }
+    }
+}
+
+/// The options of a live playlist.
+priv fn window(mut rest: Vec<str>) -> net.Window fails { Usage } {
+    let w = net.Window {}
+    if take(mut rest, "--seconds")? is .Some(v) { w.length = number(v, 1, 3600)? * 1000 }
+    if take(mut rest, "--keep")? is .Some(v) { w.keep = number(v, 0, 10_000)? }
+    if w.keep == 1 || w.keep == 2 { fail Usage {} }
+    w
+}
+
+priv fn tell(notes: Vec<str>) needs { std.sys.Stdio } { for n in notes { std.sys.Stdio.eprintln(n) } }
+
+/// The value behind an option, taken out of the line.
+priv fn take(mut rest: Vec<str>, flag: str) -> Option<str> fails { Usage } {
+    let i: u64 = 0
+    while i < rest.len() && rest[i] != flag { i += 1 }
+    if i == rest.len() { return .None }
+    if i + 1 == rest.len() { fail Usage {} }
+    let v = rest[i + 1].clone()
+    rest = [rest[k].clone() for k in 0..rest.len() if k != i && k != i + 1]
+    .Some(v)
+}
+
+priv fn command(l: Line) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, net.Web, net.Online, net.Stop, net.Tune, mp4.Blocks } fails { net.Bad, mp4.Bad, std.sys.IoError, Usage } {
+    let rest = l.rest.clone()
+    if rest.len() < 2 { fail Usage {} }
+    let verb = rest[0].clone()
+    rest = [rest[k].clone() for k in 1..rest.len()]
+    if verb == "probe" {
+        if rest.len() > 2 || !net.is_address(rest[0]) { fail Usage {} }
+        let words: Vec<str> = ["probe", net.Web.name(rest[0])?]
+        for i in 1..rest.len() { words.push(rest[i].clone()) }
+        return mp4.tool.run(words)
+    }
+    if verb == "thumbs" {
+        let i: u64 = 0
+        while i < rest.len() && !net.is_address(rest[i]) { i += 1 }
+        if i == rest.len() { fail Usage {} }
+        rest[i] = net.Web.name(rest[i])?
+        rest.push("--threads")
+        rest.push("${l.threads}")
+        return thumbs.cli.run(rest)
+    }
+    if verb == "send" {
+        if rest.len() != 2 { fail Usage {} }
+        let sent = if net.is_channel(rest[1]) { net.send_rtmp(rest[0], net.Channel.parse(rest[1])?)? } else if net.is_spot(rest[1]) { net.send_udp(rest[0], net.Spot.parse(rest[1])?)? } else { fail Usage {} }
+        tell(sent.notes)
+        std.sys.Stdio.eprintln("${sent.pictures} pictures, ${sent.sounds} sound frames")
+        return 0
+    }
+    let out = take(mut rest, "-o")?
+    let .Some(path) = out else { fail Usage {} }
+    if verb == "get" {
+        let most = take(mut rest, "--most")?
+        let limit = if most is .Some(v) { number(v, 1, 100_000_000)? } else { 100_000 }
+        if rest.len() != 1 { fail Usage {} }
+        let n = net.get_file(rest[0], path, limit * 1_000_000, l.threads)?
+        std.sys.Stdio.eprintln("$n bytes")
+        return 0
+    }
+    if verb == "live" {
+        let w = window(mut rest)?
+        if rest.len() != 1 { fail Usage {} }
+        if !path.ends_with(".m3u8") { fail Usage {} }
+        tell(net.relay(rest[0], path, w, std.u64.MAX)?)
+        return 0
+    }
+    if verb == "receive" {
+        let w = window(mut rest)?
+        let length: Option<u64> = .None
+        let first: u64 = 300
+        let most: u64 = 100_000
+        if take(mut rest, "--for")? is .Some(v) { length = .Some(mp4.parse_time(v)? / 1_000_000) }
+        if take(mut rest, "--first")? is .Some(v) { first = number(v, 1, 86_400)? }
+        if take(mut rest, "--most")? is .Some(v) { most = number(v, 1, 100_000_000)? }
+        if rest.len() != 1 { fail Usage {} }
+        if net.is_channel(rest[0]) {
+            tell(net.receive(net.Channel.parse(rest[0])?, path, w, most * 1_000_000, first * net.SECOND, length)?)
+        } else if net.is_spot(rest[0]) {
+            tell(net.receive_udp(net.Spot.parse(rest[0])?, path, w, most * 1_000_000, first * net.SECOND, length)?)
+        } else { fail Usage {} }
+        return 0
+    }
+    if verb == "follow" {
+        let w = net.Wanted { threads: l.threads }
+        if take(mut rest, "--for")? is .Some(v) { w.length = .Some(mp4.parse_time(v)? / 1_000_000) }
+        if take(mut rest, "--most")? is .Some(v) { w.most = number(v, 1, 100_000_000)? * 1_000_000 }
+        if take(mut rest, "--bits")? is .Some(v) { w.bits = number(v, 1, 1 << 40)? }
+        if rest.contains("--all") {
+            w.all = true
+            rest = [x.clone() for x in rest if x != "--all"]
+        }
+        if rest.len() != 1 { fail Usage {} }
+        let t = net.follow(rest[0], path, w)?
+        for n in t.notes { std.sys.Stdio.eprintln(n) }
+        std.sys.Stdio.eprintln("${t.parts} parts, ${t.bytes} bytes, ${net.seconds(t.length)} s, ${t.lost} lost")
+        return 0
+    }
+    if verb == "cut" {
+        let from = take(mut rest, "--from")?
+        let to = take(mut rest, "--to")?
+        let .Some(a) = from else { fail Usage {} }
+        let .Some(b) = to else { fail Usage {} }
+        if rest.len() != 1 { fail Usage {} }
+        let (a, b) = (mp4.parse_time(a)?, mp4.parse_time(b)?)
+        let name = net.Web.name(rest[0])?
+        for n in net.cut_film(name, a, b, path, l.threads)? { std.sys.Stdio.eprintln(n) }
+        return 0
+    }
+    fail Usage {}
+}

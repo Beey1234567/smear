@@ -1,0 +1,418 @@
+/// The memory of one thread that encodes pictures, what it knows of the blocks around the present one, and how it goes through a picture.
+///
+/// The functions in here and in the files for motion, choice and coding calculate without overflow checks. Rows, columns and sizes come from [[Size.new]],
+/// whose limits are 2,048 blocks of 8x8 in each direction; samples have 8 bits, and what is made of them has the limits that are named where it is
+/// made. Every access to memory is checked.
+namespace vp9enc
+
+// Sizes of blocks as the format numbers them.
+priv const BLOCK_8: u64 = 3
+priv const BLOCK_16: u64 = 6
+priv const BLOCK_32: u64 = 9
+priv const BLOCK_64: u64 = 12
+
+// Modes: those inside the picture have the numbers 0 to 9.
+priv const DC_PRED: u64 = 0
+priv const V_PRED: u64 = 1
+priv const H_PRED: u64 = 2
+priv const TM_PRED: u64 = 9
+priv const NEAREST: u64 = 10
+priv const NEAR: u64 = 11
+priv const ZERO: u64 = 12
+priv const NEW: u64 = 13
+
+/// How a block is coded.
+@derive(Copy)
+pub struct Block {
+    size: u64 = 12
+    inter: bool = false
+    /// No coefficients in luma.
+    skip: bool = false
+    tx: u64 = 0
+    mode: u64 = 0
+    uv: u64 = 0
+    /// Numbers from 1 on; the second is 0 for none.
+    refs: [u64; 2] = [0; 2]
+    taps: u64 = 0
+    v: [u32; 2] = [0; 2]
+    /// What new vectors are coded against.
+    best: [u32; 2] = [0; 2]
+    /// The buffers with its levels.
+    slot: u64 = 0
+}
+
+/// The buffers for samples and levels of a superblock: one for each size of squares, and the rest for trials.
+priv const SLOTS: u64 = 8
+priv const SLOT: u64 = 4096
+priv const TRIAL: u64 = 4
+priv const TRIAL_2: u64 = 5
+priv const TRIAL_3: u64 = 6
+priv const HALVES: u64 = 7
+
+/// What the blocks around tell, at the edges of one tile. Above, places count from the first column of the tile.
+pub struct Around {
+    /// As in libs/vp9/read.blood: references, transform, skip, filter, counter of the mode and whether it is there.
+    above: Vec<u32> = []
+    above_cut: Vec<u8> = []
+    above_mode: Vec<u8> = []
+    /// Whether transform blocks have coefficients, for each 4 samples of each plane.
+    above_full: [Vec<u8>; 3] = [[], [], []]
+    left: [u32; 8] = [0; 8]
+    left_cut: [u8; 8] = [0; 8]
+    left_mode: [u8; 8] = [0; 8]
+    left_full: [u8; 64] = [0; 64]
+}
+
+/// The part of [[Around]] that trials in luma change, for one superblock or less.
+@derive(Copy)
+pub struct Kept {
+    above: [u32; 8] = [0; 8]
+    above_cut: [u8; 8] = [0; 8]
+    above_mode: [u8; 8] = [0; 8]
+    above_full: [u8; 16] = [0; 16]
+    left: [u32; 8] = [0; 8]
+    left_cut: [u8; 8] = [0; 8]
+    left_mode: [u8; 8] = [0; 8]
+    left_full: [u8; 64] = [0; 64]
+}
+
+/// How much work goes into a picture.
+@derive(Copy)
+pub struct Effort {
+    /// The smallest squares that are tried in pictures with references: 3 for 8x8, 2 for 16x16.
+    pub deepest: u64 = 3
+    /// How many sizes of transforms are tried below the largest.
+    pub less_tx: u64 = 1
+    /// How many of the best predictions by the rough measure are tried with all calculation, up to 4.
+    pub tries: u64 = 1
+    /// Whether other filters than the usual one, and vectors to an eighth of a sample, are tried in that way too.
+    pub filters: bool = false
+    pub eighths: bool = false
+    /// Whether squares are also cut into two halves, and the smallest squares for that, as the logarithm of their size in blocks of 8x8.
+    pub halves: bool = true
+    pub least_half: u64 = 1
+    /// Of the four squares so many less one must have been cheaper than the whole together, and they may be better than the whole by so many sixteenths at most.
+    pub half_tested: u64 = 0
+    pub half_near: u64 = 16
+    /// Quarters of a bit for each 8x8 samples below which a block is not cut any further: without coefficients, and with some.
+    pub enough: u64 = 12
+    pub enough_coded: u64 = 0
+    /// How much worse than the best reference, in eighths, another one may begin and still be looked at closely.
+    pub patience: u32 = 8
+    /// Below this many 1/4096 of a step for each sample a difference is not worth a search.
+    pub calm: u64 = 0
+    /// The same for both references of a block with two.
+    pub patience_both: u32 = 12
+    /// Whether blocks with two references are tried.
+    pub both: bool = true
+    /// Modes inside the picture that are tried with all calculation, in key pictures.
+    pub modes: u64 = 3
+    /// What is added before levels are cut off, in 1/128 of a step, for the first coefficient and the others.
+    pub round_dc: u64 = 64
+    pub round: u64 = 64
+    /// Whether each level may become one less.
+    pub lower: bool = true
+}
+
+pub struct Worker {
+    size: Size
+    head: Head = Head {}
+    effort: Effort = Effort {}
+    /// The first and the last column of the tile.
+    first: u64 = 0
+    last: u64 = 0
+    /// Which references may be used, as bits from 1 on, and which of them are the ones that vary in blocks with two.
+    fixed: u64 = 0
+    varying: [u64; 2] = [0; 2]
+    both: bool = false
+
+    /// The superblock at hand: luma with 64 samples in a row, and chroma with Cb and Cr side by side in rows of 64.
+    now: Vec<u8>
+    now_c: Vec<u8>
+    /// Predictions, in slots.
+    guess: Vec<u8>
+    guess_c: Vec<u8>
+    /// Coefficients of a strip of blocks, then levels and where they end, in slots.
+    coefs: Vec<i16>
+    levels: Vec<i16>
+    ends: Vec<u16>
+    levels_c: Vec<i16>
+    picked: [Block; 64] = [Block {}; 64]
+    /// The best vectors of the blocks around for each reference, for each 8x8 of the superblock.
+    around: Around = Around {}
+
+    forward: Forward
+    waves: vp9.Waves
+    rim: vp9.Line
+    half: Vec<u8>
+    row: Vec<u8> = []
+    cache: [u8; 1024] = [0; 1024]
+    scans: Scans
+    prices: Prices
+    /// Factors for luma and chroma with 4x4 to 16x16, and with 32x32.
+    steps: [Steps; 2]
+    /// The price of 1/256 bit in 1/65536 of a squared difference, and in 1/16 of an absolute one times 256.
+    lambda: u64 = 0
+    lambda_sad: u64 = 0
+    /// The price for the whole picture in squared differences, and by how much it differs in each superblock.
+    lambda_all: f64 = 1.0
+    weights: Vec<f64> = []
+    /// What a vector's difference costs by direction and class, without the kind of difference.
+    class_price: [u32; 32] = [0; 32]
+
+    /// Which references are pictures of their own, as bits.
+    distinct: u64 = 1
+    /// Motion from the look ahead, for each reference and block of 32x32.
+    coarse: [Vec<u32>; 3] = [[], [], []]
+    /// The best vector of the squares around the present block, by reference and by size.
+    outer: [u32; 16] = [0; 16]
+    /// The picture at hand, before the filter and then after it.
+    own: Picture
+    events: Vec<u32> = []
+    list: Vec<u32> = []
+    /// For the filter: size, kind, skip, transform and level of each block of 8x8 of the picture.
+    marks: Vec<u32> = []
+    cells: vp9.Cells
+}
+
+pub fn Worker.new(size: Size) -> Worker {
+    let none = Steps.new(8, 8, false, 64, 64)
+    Worker {
+        size, now: Vec.zeroed_u8(SLOT + 128), now_c: Vec.zeroed_u8(SLOT / 2 + 128), guess: Vec.zeroed_u8(SLOTS * SLOT + 128), guess_c: Vec.zeroed_u8(SLOT / 2 + 128),
+        coefs: Vec.filled(1088, 0), levels: Vec.filled(SLOTS * SLOT, 0), ends: Vec.filled(SLOTS * 256, 0), levels_c: Vec.filled(SLOT / 2, 0),
+        forward: Forward {}, waves: vp9.Waves.new(), rim: vp9.Line.new(), half: Vec.zeroed_u8(HALF_ROOM), scans: Scans.new(), prices: Prices.new(),
+        steps: [none; 2], own: Picture { size }, cells: vp9.Cells.new(),
+    }
+}
+
+/// The references of a picture, in the order of [[Head.refs]].
+pub struct Refs { list: Vec<std.sync.Shared<Picture>> = Vec.new_linear() }
+
+/// The place of a block of 8x8 in its superblock in the order in which squares are cut, times 64: where its coefficients begin.
+@inline(always)
+@overflow(wrap)
+priv fn coef_place(x: u64, y: u64) -> u64 {
+    let z = ((x >> 3) & 1) | ((y >> 2) & 2) | ((x >> 2) & 4) | ((y >> 1) & 8) | ((x >> 1) & 16) | (y & 32)
+    z * 64 + ((y & 4) * 8 + (x & 4) * 4)
+}
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Prepares for a picture. `lambda` is what one bit is worth in squared differences.
+pub fn Worker.begin(mut w: Worker, h: Head, e: Effort, odds: Odds, lambda: f64) {
+    w.head = h
+    w.effort = e
+    w.prices.set(odds)
+    w.lambda_all = lambda
+    w.set_lambda(1.0)
+    let r = if h.key { e.round + 4 } else { e.round }
+    let (dc, ac) = (vp9.DC_FACTORS[h.factor & 255].to_u64(), vp9.AC_FACTORS[h.factor & 255].to_u64())
+    w.steps = [Steps.new(dc, ac, false, e.round_dc, r), Steps.new(dc, ac, true, e.round_dc, r)]
+    for c in 0..2 {
+        for k in 0..11 {
+            // The class, its bits, two bits for quarters and what is behind them.
+            let sum: u32 = 0
+            let at = MV_CLASS + 10 * c
+            let tree = CLASS_WAY[k]
+            for i in 0..tree.0 { sum += w.prices.way_of(at + ((tree.1 >> (4 * i)) & 15), (tree.2 >> i) & 1 == 1) }
+            if k > 0 { for i in 0..k { sum += (w.prices.way_of(MV_BITS + 10 * c + i, false) + w.prices.way_of(MV_BITS + 10 * c + i, true)) / 2 } } else { sum += 256 }
+            w.class_price[16 * c + k] = sum + 256 + 480 + (if h.fine { 200 } else { 0 })
+        }
+    }
+    if w.marks.len() != w.size.high * w.size.wide * 64 { w.marks = Vec.filled((w.size.high * 8) * (w.size.wide * 8), 0) }
+    w.set_both()
+}
+
+/// Sets the price of bits.
+pub fn Worker.set_lambda(mut w: Worker, by: f64) {
+    let l = w.lambda_all * by
+    w.lambda = std.f64.max(l * 256.0, 1.0).to_u64()
+    w.lambda_sad = std.f64.max(std.f64.sqrt(l) * 16.0, 1.0).to_u64()
+}
+
+/// How the class of a vector's difference is coded: how many decisions, their nodes four bits each, and their results.
+priv const CLASS_WAY: [(u64, u64, u64); 11] = [
+    (1, 0x0, 0), (2, 0x10, 1), (4, 0x3210, 0x3), (4, 0x3210, 0xB), (5, 0x54210, 0x7), (5, 0x54210, 0x17), (5, 0x64210, 0xF), (7, 0x8764210, 0x1F), (7, 0x8764210, 0x5F), (7, 0x9764210, 0x3F),
+    (7, 0x9764210, 0x7F),
+]
+
+/// Which references blocks with two have (libs/vp9/probs.blood, 6.3).
+pub fn Worker.set_both(mut w: Worker) {
+    let b = w.head.bias
+    w.both = !w.head.key && w.effort.both && w.head.reference == 2
+    if b[0] == b[1] {
+        w.fixed = 3
+        w.varying = [1, 2]
+    } else if b[0] == b[2] {
+        w.fixed = 2
+        w.varying = [1, 3]
+    } else {
+        w.fixed = 1
+        w.varying = [2, 3]
+    }
+}
+
+/// Encodes a picture. What it gives lies in `own`, not yet filtered, and in the events for each column of tiles.
+pub fn Worker.encode(mut w: Worker, now: Picture, refs: Refs) -> Vec<Vec<u32>> {
+    let tiles: Vec<Vec<u32>> = []
+    for t in 0..1u64 << w.head.tile_cols {
+        w.begin_tile(w.size.tile_start(t, w.head.tile_cols), w.size.tile_start(t + 1, w.head.tile_cols))
+        let row: u64 = 0
+        while row < w.size.rows {
+            w.around.left = [0; 8]
+            w.around.left_cut = [0; 8]
+            w.around.left_mode = [0; 8]
+            w.around.left_full = [0; 64]
+            let col = w.first
+            while col < w.last {
+                w.superblock(now, refs, row, col)
+                col += 8
+            }
+            row += 8
+        }
+        tiles.push(std.mem.replace(mut w.events, []))
+    }
+    move tiles
+}
+
+pub fn Worker.begin_tile(mut w: Worker, first: u64, last: u64) {
+    w.first = first
+    w.last = last
+    let n = (last - first + 7) / 8 * 8 + 8
+    w.around = Around {
+        above: Vec.filled(n, 0), above_cut: Vec.zeroed_u8(n), above_mode: Vec.zeroed_u8(n), above_full: [Vec.zeroed_u8(2 * n), Vec.zeroed_u8(n), Vec.zeroed_u8(n)],
+    }
+    w.events = []
+}
+
+/// Encodes the superblock whose first block of 8x8 is at `row` and `col`.
+@overflow(wrap)
+pub fn Worker.superblock(mut w: Worker, now: Picture, refs: Refs, row: u64, col: u64) {
+    w.load(now, row, col)
+    if !w.weights.is_empty() { w.set_lambda(w.weights[row / 8 * w.size.wide + col / 8]) }
+    let kept = w.keep(row, col, 8)
+    if w.head.key {
+        let _ = w.cut_key(row, col, 3)
+    } else {
+        // Until the blocks are coded, the source stands for their samples.
+        put_block(w.now, 0, mut w.own, 0, col * 8, row * 8, 64, 64)
+        let _ = w.cut(refs, row, col, 3)
+    }
+    w.put_back(row, col, 8, kept)
+    w.code_square(refs, row, col, 3)
+}
+
+/// Copies the samples of a superblock.
+@overflow(wrap)
+pub fn Worker.load(mut w: Worker, now: Picture, row: u64, col: u64) {
+    let at = now.place[0] + row * 8 * now.stride + col * 8
+    for y in 0..64 {
+        for x in 0..2 { std.simd.u8x32.load(now.samples, at + y * now.stride + x * 32).store(mut w.now, y * LINE + x * 32) }
+    }
+    let line = now.stride / 2
+    for c in 1..3 {
+        let at = now.place[c] + row * 4 * line + col * 4
+        for y in 0..32 { std.simd.u8x32.load(now.samples, at + y * line).store(mut w.now_c, y * LINE + (c - 1) * 32) }
+    }
+}
+
+// --- What is around ---
+
+@overflow(wrap)
+pub fn Worker.keep(w: Worker, row: u64, col: u64, n: u64) -> Kept {
+    let x = col - w.first
+    let k = Kept { left: w.around.left, left_cut: w.around.left_cut, left_mode: w.around.left_mode, left_full: w.around.left_full }
+    for i in 0..n {
+        k.above[i] = w.around.above[x + i]
+        k.above_cut[i] = w.around.above_cut[x + i]
+        k.above_mode[i] = w.around.above_mode[x + i]
+        k.above_full[2 * i] = w.around.above_full[0][2 * (x + i)]
+        k.above_full[2 * i + 1] = w.around.above_full[0][2 * (x + i) + 1]
+    }
+    let _ = row
+    k
+}
+
+@overflow(wrap)
+pub fn Worker.put_back(mut w: Worker, row: u64, col: u64, n: u64, k: Kept) {
+    let x = col - w.first
+    let _ = row
+    w.around.left = k.left
+    w.around.left_cut = k.left_cut
+    w.around.left_mode = k.left_mode
+    w.around.left_full = k.left_full
+    for i in 0..n {
+        w.around.above[x + i] = k.above[i]
+        w.around.above_cut[x + i] = k.above_cut[i]
+        w.around.above_mode[x + i] = k.above_mode[i]
+        w.around.above_full[0][2 * (x + i)] = k.above_full[2 * i]
+        w.around.above_full[0][2 * (x + i) + 1] = k.above_full[2 * i + 1]
+    }
+}
+
+/// What the blocks above and on the left tell; 0 when there are none.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.near_ones(w: Worker, row: u64, col: u64) -> (u32, u32) {
+    (if row > 0 { w.around.above[col - w.first] } else { 0 }, if col > w.first { w.around.left[row & 7] } else { 0 })
+}
+
+/// Notes a block for those after it: everything but whether it has coefficients.
+@overflow(wrap)
+pub fn Worker.settle(mut w: Worker, b: Block, row: u64, col: u64, skip: bool) {
+    let counter: u32 = if !b.inter { 9 } else if b.mode == NEW { 1 } else if b.mode == ZERO { 3 } else { 0 }
+    let tells = (b.refs[0] | (b.refs[1] << 2) | (b.tx << 4) | (bit(skip) << 6) | (b.taps << 7)).to_u32() | (counter << vp9.TELLS_COUNTER) | vp9.TELLS_THERE
+    let x = col - w.first
+    let (n, high) = (vp9.WIDE_8[b.size].to_u64(), vp9.HIGH_8[b.size].to_u64())
+    let (cut_w, cut_n) = (15u8 >> vp9.WIDE_LOG[b.size], 15u8 >> vp9.HIGH_LOG[b.size])
+    let mode = (if b.inter { 0 } else { b.mode }).to_u8()
+    for i in 0..n {
+        w.around.above[x + i] = tells
+        w.around.above_cut[x + i] = cut_w
+        w.around.above_mode[x + i] = mode
+    }
+    for i in 0..high {
+        let k = (row + i) & 7
+        w.around.left[k] = tells
+        w.around.left_cut[k] = cut_n
+        w.around.left_mode[k] = mode
+    }
+    if !w.head.key { w.settle_motion(b, row, col) }
+}
+
+/// Notes the motion of a block in the picture.
+@overflow(wrap)
+pub fn Worker.settle_motion(mut w: Worker, b: Block, row: u64, col: u64) {
+    let (n, high) = (vp9.WIDE_8[b.size].to_u64(), vp9.HIGH_8[b.size].to_u64())
+    let line = w.size.cols + 8
+    let refs = (b.refs[0] | (b.refs[1] << 2)).to_u8()
+    let at = row * line + col
+    for y in 0..high {
+        for i in 0..n {
+            w.own.refs[at + y * line + i] = refs
+            w.own.motion[0][at + y * line + i] = b.v[0]
+            w.own.motion[1][at + y * line + i] = b.v[1]
+        }
+    }
+}
+
+/// Notes which transform blocks of luma have coefficients, from the ends in slot `slot`.
+@overflow(wrap)
+pub fn Worker.settle_full(mut w: Worker, b: Block, row: u64, col: u64) {
+    let (x0, y0) = ((col - w.first) * 2, (row & 7) * 2)
+    let (n, high) = (vp9.WIDE_8[b.size].to_u64() * 2, vp9.HIGH_8[b.size].to_u64() * 2)
+    let (in_x, in_y) = ((w.size.cols - col) * 2, (w.size.rows - row) * 2)
+    let (sx, sy) = ((col & 7) * 8, (row & 7) * 8)
+    let mask = 0 - (1u64 << b.tx)
+    for i in 0..n {
+        let k = (((sy + (high - 1) * 4) >> 2) & mask) << 2
+        let e = if b.skip || i >= in_x || high - (1 << b.tx) >= in_y { 0 } else { w.ends[b.slot * 256 + (coef_place((((sx >> 2) + i) & mask) << 2, k) >> 4)] }
+        w.around.above_full[0][x0 + i] = bit(e > 0).to_u8()
+    }
+    for i in 0..high {
+        let k = (((sx + (n - 1) * 4) >> 2) & mask) << 2
+        let e = if b.skip || i >= in_y || n - (1 << b.tx) >= in_x { 0 } else { w.ends[b.slot * 256 + (coef_place(k, (((sy >> 2) + i) & mask) << 2) >> 4)] }
+        w.around.left_full[(y0 + i) & 63] = bit(e > 0).to_u8()
+    }
+}

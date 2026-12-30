@@ -1,0 +1,48 @@
+/// Decodes the `.bit` files of the official test vectors: `vector IN.bit OUT.raw CHANNELS [LOST]`. Each packet there has four bytes of
+/// length and four with the state of the encoder's range coder, which is compared.
+/// A packet of no bytes is a lost one; it gives LOST samples, 960 if nothing is said.
+namespace opus.vector
+
+pub fn main() -> u8 { provide { std.sys.Host } {
+    let a = std.os.args()
+    if a.len() < 3 { return 2 }
+    try {
+        let d = std.sys.Fs.read(a[0])?
+        let outs = std.num.parse_u64(a[2]) ?? 2
+        let gap = if a.len() > 3 { std.num.parse_u64(a[3]) ?? 960 } else { 960 }
+        let t = opus.Turns.new()
+        let dec = opus.Decoder.new(outs)
+        let out = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let wrong: u64 = 0
+        let count: u64 = 0
+        while at + 8 <= d.len() {
+            let n = std.bytes.load_u32_be(d, at).to_u64()
+            let state = std.bytes.load_u32_be(d, at + 4)
+            at += 8
+            let made: u64 = 0
+            if n == 0 {
+                made = gap
+                dec.lost(t, made, b"")
+            } else {
+                made = dec.packet(t, d.view_of()[at..at + n]) catch { opus.Bad { why } => {
+                    std.sys.Stdio.eprintln("packet $count: $why")
+                    0
+                } }
+                if state != 0 && dec.scan.final_state() != state {
+                    if wrong < 5 { std.sys.Stdio.eprintln("packet $count: state ${dec.scan.final_state()}, not $state") }
+                    wrong += 1
+                }
+            }
+            at += n
+            count += 1
+            for i in 0..made {
+                out.push_u16_le(std.num.min(std.num.max(std.f32.round_ties_even(dec.sheet.left[i]).to_i32(), -32768), 32767).to_u16())
+                if outs == 2 { out.push_u16_le(std.num.min(std.num.max(std.f32.round_ties_even(dec.sheet.right[i]).to_i32(), -32768), 32767).to_u16()) }
+            }
+        }
+        std.sys.Stdio.eprintln("$count packets, $wrong with a wrong state")
+        std.sys.Fs.write(a[1], std.bytes.Bytes.into_vec(move out))?
+        0
+    } catch { _ => 1 }
+} }

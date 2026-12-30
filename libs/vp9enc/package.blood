@@ -1,0 +1,16 @@
+/// Encodes raw 8 bit 4:2:0 pictures as VP9, profile 0, into IVF, WebM and MP4 files.
+Package {
+    name: "vp9enc"
+    entry: "vp9enc.cli.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        // The tables of the format, prediction, the inverse transforms and the filter; in the tests the decoder.
+        Dep { name: "vp9", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        // Reading Y4M, and small steps with vectors.
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        // Reading Opus sound for WebM.
+        Dep { name: "opus", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

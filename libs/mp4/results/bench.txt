@@ -1,0 +1,11 @@
+{'packets': 258751, 'big_bytes': 2167387657, 'parts_bytes': 2167400335, 'nproc': 4, 'ffmpeg': 'ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers'}
+list packets {'bbmp4': 0.0221, 'bbmp4 before': 0.0243, 'ffprobe, same fields': 1.0013, 'ffprobe, all fields': 1.0758} ratio {'bbmp4 before': 0.909, 'ffprobe, same fields': 0.022, 'ffprobe, all fields': 0.021} cached 1
+cut 10 s to 230 s {'bbmp4': 0.7448, 'bbmp4 before': 0.7626, 'ffmpeg': 1.0606} ratio {'bbmp4 before': 0.977, 'ffmpeg': 0.702} cached 1
+cut 100 s to 110 s {'bbmp4': 0.0365, 'bbmp4 before': 0.0343, 'ffmpeg': 0.1324} ratio {'bbmp4 before': 1.064, 'ffmpeg': 0.276} cached 1
+sound {'bbmp4': 0.0121, 'bbmp4 before': 0.0143, 'ffmpeg': 0.4649} ratio {'bbmp4 before': 0.846, 'ffmpeg': 0.026} cached 1
+join ten files to 2 GB {'bbmp4': 0.649, 'ffmpeg': 1.5463} ratio {'ffmpeg': 0.42} cached 1
+pack 2 GB, headers at the end {'bbmp4': 0.8991, 'ffmpeg': 4.0251} ratio {'ffmpeg': 0.223} cached 1
+pack 2 GB, fragments {'bbmp4': 1.0324, 'ffmpeg': 6.3858} ratio {'ffmpeg': 0.162} cached 1
+join ten files to 2 GB, flushed {'bbmp4': 1.3444, 'ffmpeg': 2.0375} ratio {'ffmpeg': 0.66} cached 0.8672
+pack 2 GB, headers at the end, flushed {'bbmp4': 1.3107, 'ffmpeg': 7.1071} ratio {'ffmpeg': 0.184} cached 1
+pack 2 GB, fragments, flushed {'bbmp4': 1.1114, 'ffmpeg': 2.5614} ratio {'ffmpeg': 0.434} cached 1

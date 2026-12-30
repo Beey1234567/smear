@@ -1,0 +1,55 @@
+-y -loglevel repeat+info -i file:v.mp4 -i file:a.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:v.mp4 -i file:dash.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:dash.mp4 -i file:a.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:dash.mp4 -i file:dash.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:av1.mp4 -i file:a.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:av1.mp4 -i file:dash.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:av1.mp4 -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:av1.mp4 -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:av1.mp4 -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:vp9.mp4 -i file:a.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:vp9.mp4 -i file:dash.m4a -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.mp4
+-y -loglevel repeat+info -i file:vp9.mp4 -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:vp9.mp4 -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:vp9.mp4 -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:av1.webm -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:av1.webm -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:av1.webm -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:v.webm -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:v.webm -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:v.webm -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:low.webm -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:low.webm -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:low.webm -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:fast.webm -i file:a.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:fast.webm -i file:mono.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:fast.webm -i file:short.webm -c copy -map 0:v:0 -map 1:a:0 -movflags +faststart file:o.temp.webm
+-y -loglevel repeat+info -i file:dash.m4a -map 0 -dn -ignore_unknown -c copy -f mp4 -bsf:a aac_adtstoasc -movflags +faststart file:o.temp.m4a
+-y -loglevel repeat+info -i file:dash.m4a -map 0 -dn -ignore_unknown -c copy -f mp4 -movflags +faststart file:o.temp.m4a
+-y -i dash.m4a -c copy o.m4a
+-y -i dash.mp4 -c copy o.mp4
+-y -i dash.mp4 -i dash.m4a -c copy o.mp4
+-y -i dash.mp4 -i a.m4a -map 0:v -map 1:a -c copy -shortest o.mp4
+-y -i dash.mp4 -i dash.m4a -map 1:a -map 0:v -c copy o.mp4
+-y -i v.webm -i a.webm -c copy o.webm
+-y -i v.webm -i a.webm -c copy o.mkv
+-y -i v.webm -i a.webm -c copy o.mp4
+-y -i vp9.mp4 -i a.webm -c copy o.mkv
+-y -i vp9.mp4 -i a.webm -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -i v.webm -i a.webm -map 1:a:0 -map 0:v:0 -c copy o.webm
+-y -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c copy -t 1 o.webm
+-y -ss 1 -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c copy -metadata title=T o.webm
+-y -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c copy -map_metadata -1 o.webm
+-y -i v.webm -i a.m4a -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -i v.mp4 -i a.webm -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c:v copy -c:a libopus o.webm
+-y -i v.webm -c copy o.webm
+-y -i a.webm -c copy o.webm
+-y -i a.webm -c copy o.opus
+-y -i a.webm -b:a 128k o.m4a
+-y -i dash.m4a -vn -acodec libmp3lame -q:a 5 file:o.mp3
+-y -i dash.m4a o.wav
+-y -v warning -i v.webm -i a.webm -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -nostdin -hide_banner -nostats -i av1.webm -i short.webm -map 0:v:0 -map 1:a:0 -c copy o.webm
+-y -progress - -i vp9.mp4 -i mono.webm -map 0:v:0 -map 1:a:0 -c copy o.webm

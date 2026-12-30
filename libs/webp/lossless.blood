@@ -1,0 +1,427 @@
+/// Reading the lossless format (RFC 9649, section 3). A pixel is alpha, red, green and blue, from the highest byte down.
+namespace webp
+
+/// The five codes for one kind of area: green with lengths and cached colours, red, blue, alpha, distance.
+@derive(Copy)
+priv struct Group { green: Code, red: Code, blue: Code, alpha: Code, far: Code, solid: u32 = 0 }
+
+@derive(Copy, Eq)
+pub enum Change { Predict, Colour, Green, Index }
+
+/// A change that the writer made and that has to be undone. `w` is the width of the picture before it.
+pub struct Step { kind: Change, bits: u64, data: Vec<u32>, w: u64 }
+
+@inline(always)
+@overflow(wrap)
+pub fn tiles(size: u64, bits: u64) -> u64 { (size + (1 << bits) - 1) >> bits }
+
+/// Reads the number behind a prefix code for lengths or distances (3.6.2.2). At least 18 bits have to be there.
+@inline(always)
+@overflow(wrap)
+priv fn number(code: u64, mut b: Bits) -> u64 {
+    if code < 4 { return code + 1 }
+    let extra = (code - 2) >> 1
+    ((2 + (code & 1)) << extra) + b.take(extra) + 1
+}
+
+/// The distance in pixels behind a distance code (3.6.2.2.1).
+@inline(always)
+@overflow(wrap)
+priv fn distance(code: u64, w: u64) -> u64 {
+    if code > 120 { return code - 120 }
+    let n = NEAR[(code - 1) & 127].to_u64()
+    let ahead = (n >> 4) * w + (n & 15)
+    if ahead <= 8 { 1 } else { ahead - 7 }
+}
+
+priv const CACHE_FACTOR: u32 = 0x1e35a7bd
+
+@inline(always)
+@overflow(wrap)
+pub fn cache_slot(px: u32, bits: u64) -> u64 { ((px * CACHE_FACTOR) >> (32 - bits).to_u32()).to_u64() }
+
+/// Reads an image to the first w * h places of `out`. Only the main image (`main`) can have several groups of codes.
+priv fn image(d: [u8], mut b: Bits, w: u64, h: u64, main: bool, mut out: [u32]) fails { Bad } {
+    let cache_bits: u64 = 0
+    if b.read(d, 1) == 1 {
+        cache_bits = b.take(4)
+        if cache_bits < 1 || cache_bits > 11 { fail Bad { why: "a lossless picture has a cache of a size that does not exist" } }
+    }
+    let kinds: Vec<u32> = []
+    let tile_bits: u64 = 63
+    let across: u64 = 0
+    let most: u64 = 0
+    if main && b.read(d, 1) == 1 {
+        tile_bits = b.take(3) + 2
+        across = tiles(w, tile_bits)
+        let down = tiles(h, tile_bits)
+        kinds = Vec.filled(across * down, 0)
+        image(d, mut b, across, down, false, mut kinds)?
+        for k in mut kinds {
+            k = (k >> 8) & 0xffff
+            most = std.num.max(most, k.to_u64())
+        }
+    }
+    // Codes that no area uses are read and forgotten.
+    let used: Vec<bool> = Vec.filled(most + 1, kinds.is_empty())
+    for k in kinds { used[k.to_u64()] = true }
+    let codes = Codes {}
+    let none = Code {}
+    let groups: Vec<Group> = Vec.filled(most + 1, Group { green: none, red: none, blue: none, alpha: none, far: none })
+    let green: Vec<u8> = Vec.filled(280 + (if cache_bits > 0 { 1 << cache_bits } else { 0u64 }), 0)
+    let other: Vec<u8> = Vec.filled(256, 0)
+    let far: Vec<u8> = Vec.filled(40, 0)
+    for i in 0..most + 1 {
+        let before = codes.table.len()
+        groups[i] = Group {
+            green: codes.read(d, mut b, mut green)?, red: codes.read(d, mut b, mut other)?, blue: codes.read(d, mut b, mut other)?,
+            alpha: codes.read(d, mut b, mut other)?, far: codes.read(d, mut b, mut far)?,
+        }
+        // Alpha is nearly always the same; then it takes no bits.
+        if groups[i].alpha.bits == 0 { groups[i].solid = (codes.table[groups[i].alpha.at.to_u64()] >> 8) << 24 }
+        if !used[i] { codes.table.truncate(before) }
+    }
+    let cache: Vec<u32> = Vec.filled(if cache_bits > 0 { 1 << cache_bits } else { 1u64 }, 0)
+    pixels(d, mut b, w, h, codes.table, groups, kinds, tile_bits, across, cache_bits, mut cache, mut out)?
+}
+
+/// The hot loop. Numbers wrap, but none comes near: places are below 2^28 and lengths and distances below 2^21, and every
+/// place is compared with the size of the picture before it is used.
+@overflow(wrap)
+priv fn pixels(d: [u8], mut bits: Bits, w: u64, h: u64, table: [u32], groups: [Group], kinds: [u32], tile_bits: u64, across: u64, cache_bits: u64, mut cache: [u32], mut out: [u32]) fails { Bad } {
+    let total = w * h
+    let b = bits
+    if out.len() < total { return }
+    let at: u64 = 0
+    let (x, y) = (0u64, 0u64)
+    let turn: u64 = 0
+    let g = groups[0]
+    // Pixels go into the cache only when it is asked for something, all that are due at once.
+    let cached: u64 = 0
+    while at < total {
+        if x >= turn {
+            if kinds.len() > 0 {
+                g = groups[kinds[(y >> tile_bits) * across + (x >> tile_bits)].to_u64()]
+                turn = ((x >> tile_bits) + 1) << tile_bits
+            } else {
+                turn = w
+            }
+        }
+        b.fill(d)
+        let s = symbol(table, g.green, mut b)
+        if s < 256 {
+            let red = symbol(table, g.red, mut b)
+            let blue = symbol(table, g.blue, mut b)
+            let px = ((red << 16) | (s << 8) | blue).to_u32()
+            if g.alpha.bits == 0 { px |= g.solid } else {
+                if b.have < 15 { b.fill(d) }
+                px |= symbol(table, g.alpha, mut b).to_u32() << 24
+            }
+            out[at] = px
+            at += 1
+            x += 1
+        } else if s < 280 {
+            let n = number(s - 256, mut b)
+            let code = symbol(table, g.far, mut b)
+            b.fill(d)
+            let back = distance(number(code, mut b), w)
+            if back > at || n > total - at { fail Bad { why: "a lossless picture repeats pixels that it does not have" } }
+            repeat(mut out, at, back, n)
+            at += n
+            x += n
+        } else {
+            while cached < at {
+                let px = out[cached]
+                cache[cache_slot(px, cache_bits)] = px
+                cached += 1
+            }
+            out[at] = cache[s - 280]
+            at += 1
+            x += 1
+        }
+        if x >= w {
+            while x >= w {
+                x -= w
+                y += 1
+            }
+            turn = 0
+            if b.over(d) { fail Bad { why: "a lossless picture is cut off" } }
+        } else if s >= 256 && s < 280 {
+            turn = 0
+        }
+    }
+    if b.over(d) { fail Bad { why: "a lossless picture is cut off" } }
+    bits = b
+}
+
+/// Copies `n` pixels from `back` before `at`; they may overlap.
+@inline(always)
+@overflow(wrap)
+priv fn repeat(mut out: [u32], at: u64, back: u64, n: u64) {
+    let i = at
+    let end = at + n
+    if back >= 8 {
+        while i + 8 <= end {
+            std.simd.u32x8.load_slice(out, i - back).store_slice(mut out, i)
+            i += 8
+        }
+    }
+    while i < end {
+        out[i] = out[i - back]
+        i += 1
+    }
+}
+
+/// The parts of a lossless picture: what has to be undone, and the pixels that are left to work on.
+/// `d` begins with the image-stream, behind the header.
+priv fn read_steps(d: [u8], mut b: Bits, w: u64, h: u64) -> (Vec<Step>, u64) fails { Bad } {
+    let steps: Vec<Step> = []
+    let now = w
+    let seen: [bool; 4] = [false; 4]
+    while b.read(d, 1) == 1 {
+        let kind = b.take(2)
+        if seen[kind] { fail Bad { why: "a lossless picture makes the same change twice" } }
+        seen[kind] = true
+        if kind < 2 {
+            let bits = b.take(3) + 2
+            let (tw, th) = (tiles(now, bits), tiles(h, bits))
+            let data: Vec<u32> = Vec.filled(tw * th, 0)
+            image(d, mut b, tw, th, false, mut data)?
+            steps.push(Step { kind: if kind == 0 { .Predict } else { .Colour }, bits, data: move data, w: now })
+        } else if kind == 2 {
+            steps.push(Step { kind: .Green, bits: 0, data: [], w: now })
+        } else {
+            let n = b.take(8) + 1
+            // Places behind the table stand for transparent black.
+            let data: Vec<u32> = Vec.filled(256, 0)
+            image(d, mut b, n, 1, false, mut data)?
+            for i in 1..n { data[i] = add_px(data[i], data[i - 1]) }
+            for i in n..256 { data[i] = 0 }
+            let bits: u64 = if n <= 2 { 3 } else if n <= 4 { 2 } else if n <= 16 { 1 } else { 0 }
+            steps.push(Step { kind: .Index, bits, data: move data, w: now })
+            now = tiles(now, bits)
+        }
+    }
+    (move steps, now)
+}
+
+/// Decodes an image-stream of a known size to `out`, w * h pixels.
+pub fn read_stream(d: [u8], w: u64, h: u64, mut out: Vec<u32>) fails { Bad } {
+    let b = Bits {}
+    let (steps, now) = read_steps(d, mut b, w, h)?
+    // Vectors are loaded at every pixel, so there have to be three more.
+    out = Vec.filled(w * h + 3, 0)
+    image(d, mut b, now, h, true, mut out)?
+    for i in 0..steps.len() { undo(steps[steps.len() - 1 - i], h, mut out) }
+    out.truncate(w * h)
+}
+
+/// Decodes the data of a VP8L chunk.
+pub fn read_lossless(d: [u8], mut out: Vec<u32>) fails { Bad } {
+    let (w, h, _) = lossless_size(d)?
+    read_stream(d[5..d.len()], w, h, mut out)?
+}
+
+/// Adds two pixels byte by byte.
+@inline(always)
+@overflow(wrap)
+pub fn add_px(a: u32, b: u32) -> u32 {
+    (((a & 0xff00ff) + (b & 0xff00ff)) & 0xff00ff) | (((a & 0xff00ff00) + (b & 0xff00ff00)) & 0xff00ff00)
+}
+
+/// The mean of two pixels byte by byte, rounded down.
+@inline(always)
+@overflow(wrap)
+pub fn mean_px(a: u32, b: u32) -> u32 { (a & b) + (((a ^ b) & 0xfefefefe) >> 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn byte_of(v: u32, shift: u32) -> i32 { ((v >> shift) & 255).to_i32() }
+
+@inline(always)
+@overflow(wrap)
+priv fn clip_8(v: i32) -> u32 { std.num.clamp(v, 0, 255).to_u32() }
+
+/// a + (a - b) / 2, limited (mode 13).
+@inline(always)
+@overflow(wrap)
+pub fn half_px(a: u32, b: u32) -> u32 {
+    let v: u32 = 0
+    for s in 0..4u32 {
+        let x = byte_of(a, s * 8)
+        v |= clip_8(x + (x - byte_of(b, s * 8)) / 2) << (s * 8)
+    }
+    v
+}
+
+pub const BLACK: u32 = 0xff000000
+
+/// Undoes one change for the whole picture of `h` rows.
+pub fn undo(s: Step, h: u64, mut px: [u32]) {
+    match s.kind {
+        .Green => {
+            for i in 0..s.w * h { px[i] = add_px(px[i], ((px[i] >> 8) & 255) * 0x10001) }
+        }
+        .Index => widen(s, h, mut px)
+        .Colour => {
+            let across = tiles(s.w, s.bits)
+            for y in 0..h { colour_row(s.data.view_of()[(y >> s.bits) * across..((y >> s.bits) + 1) * across], s.bits, mut px[y * s.w..(y + 1) * s.w]) }
+        }
+        .Predict => {
+            let across = tiles(s.w, s.bits)
+            for y in 0..h { predict_row(s.data.view_of()[(y >> s.bits) * across..((y >> s.bits) + 1) * across], s.bits, s.w, y, mut px) }
+        }
+    }
+}
+
+/// Puts the colours of the table in the place of their numbers, from the end on, because several numbers can be in one pixel.
+@overflow(wrap)
+priv fn widen(s: Step, h: u64, mut px: [u32]) {
+    let table: [u32] = s.data
+    if table.len() < 256 { return }
+    if s.bits == 0 {
+        for i in 0..s.w * h { px[i] = table[((px[i] >> 8) & 255).to_u64()] }
+        return
+    }
+    let packed = tiles(s.w, s.bits)
+    let low = (1 << s.bits) - 1
+    let width = 8 >> s.bits
+    let y = h
+    while y > 0 {
+        y -= 1
+        let x = s.w
+        while x > 0 {
+            // The pixels that share one number, last first.
+            let v = (px[y * packed + ((x - 1) >> s.bits)] >> 8).to_u64()
+            loop {
+                x -= 1
+                px[y * s.w + x] = table[(v >> ((x & low) * width)) & ((1 << width) - 1)]
+                if x & low == 0 { break }
+            }
+        }
+    }
+}
+
+/// t * c / 32, both with signs (3.5.2).
+@inline(always)
+@overflow(wrap)
+pub fn delta(t: u32, c: u32) -> u32 { ((t.to_i8().to_i32() * c.to_i8().to_i32()) >> 5).to_u32() }
+
+@overflow(wrap)
+priv fn colour_row(data: [u32], bits: u64, mut px: [u32]) {
+    let x: u64 = 0
+    for i in 0..data.len() {
+        let end = std.num.min(x + (1 << bits), px.len())
+        let t = data[i]
+        for k in x..end {
+            let p = px[k]
+            let green = p >> 8
+            let red = (p >> 16) + delta(t, green)
+            let blue = p + delta(t >> 8, green) + delta(t >> 16, red)
+            px[k] = (p & 0xff00ff00) | ((red & 255) << 16) | (blue & 255)
+        }
+        x = end
+    }
+}
+
+/// Adds the predictions of row `y` (3.5.1).
+@overflow(wrap)
+priv fn predict_row(data: [u32], bits: u64, w: u64, y: u64, mut px: [u32]) {
+    let at = y * w
+    if y == 0 {
+        px[0] = add_px(px[0], BLACK)
+        for x in 1..w { px[x] = add_px(px[x], px[x - 1]) }
+        return
+    }
+    px[at] = add_px(px[at], px[at - w])
+    // The pixel above to the right of the last one is the first of this row, which is where it lies in memory.
+    for i in 0..data.len() {
+        let from = at + std.num.max(i << bits, 1)
+        let to = at + std.num.min((i + 1) << bits, w)
+        if from >= to { continue }
+        predict_span((data[i] >> 8) & 15, w, from, to, mut px)
+    }
+}
+
+/// Four pixels from `at` on as bytes.
+@inline(always)
+priv fn bytes_at(px: [u32], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.simd.u32x4.load_slice(px, at).store(mut t, 0)
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+priv fn low_px(v: simd<u8, 16>) -> u32 {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.load_u32_le(t, 0)
+}
+
+/// The sum of the four bytes of a pixel.
+@inline(always)
+@overflow(wrap)
+priv fn sum_px(v: u32) -> u32 { (((v & 0xff00ff) + ((v >> 8) & 0xff00ff)) * 0x10001) >> 16 }
+
+/// Mode 11 for a span: of left and above the one that is nearer to left + above - corner. That estimate is as far from left as
+/// above is from the corner, and the other way round.
+@overflow(wrap)
+priv fn span_select(w: u64, from: u64, to: u64, mut px: [u32]) {
+    let left = bytes_at(px, from - 1)
+    for i in from..to {
+        let (t, c) = (bytes_at(px, i - w), bytes_at(px, i - w - 1))
+        let near_left = sum_px(low_px(t.sat_sub(c) | c.sat_sub(t)))
+        let near_top = sum_px(low_px(left.sat_sub(c) | c.sat_sub(left)))
+        // A choice by a mask: it is as hard to guess as a coin.
+        let m = std.simd.u8x16.splat(if near_left < near_top { 255 } else { 0 })
+        left = ((left & m) | (t & ~m)) + bytes_at(px, i)
+        px[i] = low_px(left)
+    }
+}
+
+@overflow(wrap)
+priv fn predict_span(mode: u32, w: u64, from: u64, to: u64, mut px: [u32]) {
+    let left = px[from - 1]
+    match mode {
+        1 => { for i in from..to {
+            left = add_px(px[i], left)
+            px[i] = left
+        } }
+        2 => { for i in from..to { px[i] = add_px(px[i], px[i - w]) } }
+        3 => { for i in from..to { px[i] = add_px(px[i], px[i - w + 1]) } }
+        4 => { for i in from..to { px[i] = add_px(px[i], px[i - w - 1]) } }
+        5 => { for i in from..to {
+            left = add_px(px[i], mean_px(mean_px(left, px[i - w + 1]), px[i - w]))
+            px[i] = left
+        } }
+        6 => { for i in from..to {
+            left = add_px(px[i], mean_px(left, px[i - w - 1]))
+            px[i] = left
+        } }
+        7 => { for i in from..to {
+            left = add_px(px[i], mean_px(left, px[i - w]))
+            px[i] = left
+        } }
+        8 => { for i in from..to { px[i] = add_px(px[i], mean_px(px[i - w - 1], px[i - w])) } }
+        9 => { for i in from..to { px[i] = add_px(px[i], mean_px(px[i - w], px[i - w + 1])) } }
+        10 => { for i in from..to {
+            left = add_px(px[i], mean_px(mean_px(left, px[i - w - 1]), mean_px(px[i - w], px[i - w + 1])))
+            px[i] = left
+        } }
+        11 => span_select(w, from, to, mut px)
+        12 => {
+            // The last pixel stays in a vector; only its lowest four bytes matter.
+            let l = bytes_at(px, from - 1)
+            for i in from..to {
+                let (t, c) = (bytes_at(px, i - w), bytes_at(px, i - w - 1))
+                l = l.sat_add(t.sat_sub(c)).sat_sub(c.sat_sub(t)) + bytes_at(px, i)
+                px[i] = low_px(l)
+            }
+        }
+        13 => { for i in from..to {
+            left = add_px(px[i], half_px(mean_px(left, px[i - w]), px[i - w - 1]))
+            px[i] = left
+        } }
+        _ => { for i in from..to { px[i] = add_px(px[i], BLACK) } }
+    }
+}

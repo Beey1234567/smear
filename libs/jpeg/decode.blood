@@ -1,0 +1,280 @@
+/// JPEG files to pixels.
+namespace jpeg
+
+/// Rows of units that are painted at once, with one more row of samples above. `first` is the number of the row at the top of each buffer
+/// among the rows of its component.
+priv struct Canvas { bytes: Vec<u8>, planes: [Plane; 4], first: [u64; 4] }
+
+/// A picture that is being read. Sequential ones with all components in one scan are read as their rows are asked for, and only a few rows
+/// are in memory. Of progressive ones all coefficients are read first, and of others all samples.
+pub struct Picture {
+    h: Header
+    priv s: State, priv r: Reader, priv c: Canvas
+    /// Whole planes instead of a few rows; or all coefficients, with the steps of each component.
+    priv whole: bool, priv kept: Option<Kept>
+    /// The next row of units, the next row of pixels, units until the next restart marker, and its number.
+    priv row: u64, priv y: u64, priv left: u64, priv marker: u8
+    /// The first unit of that row that is read, and where the coded data begins.
+    priv column: u64, priv at: u64
+    /// Room for enlarging: one row of sums, and one row for each component.
+    priv t: Vec<i16>, priv lines: [Vec<u8>; 3]
+}
+
+/// The coefficients of a progressive picture.
+priv struct Kept { store: Store, steps: [[u16; 64]; 4] }
+
+/// Bytes of memory that reading the picture takes, about.
+pub fn Header.memory(h: Header, streamed: bool) -> u64 {
+    let blocks: u64 = 0
+    for p in h.parts { blocks += p.across * p.down }
+    if h.progressive { blocks * 64 * 2 } else if streamed { h.w * h.y * 8 * 3 } else { blocks * 64 }
+}
+
+priv fn Canvas.new(h: Header, whole: bool) -> Canvas {
+    let planes: [Plane; 4] = [Plane { at: 0, stride: 0 }; 4]
+    let n: u64 = 0
+    for i in 0..h.parts.len() {
+        let p = h.parts[i]
+        // Rows go on for whole vectors.
+        let stride = p.across * 8 + 32
+        let rows = if whole { p.down * 8 } else { p.y * 8 + 1 }
+        planes[i] = Plane { at: if whole { n } else { n + stride }, stride }
+        n += rows * stride
+    }
+    Canvas { bytes: Vec.zeroed_u8(n + 64), planes, first: [0; 4] }
+}
+
+/// Reads the header and gets ready. With `planes` everything is read at once.
+pub fn Picture.open(d: [u8], planes: bool) -> Picture fails { Bad } {
+    if d.len() < 2 || d[0] != 255 || d[1] != 0xD8 { fail Bad { why: "this is not a JPEG file" } }
+    let s = State.new()
+    let at: u64 = 2
+    let .Some(scan) = s.next_scan(d, mut at)? else { fail Bad { why: "the file has no picture in it" } }
+    let h = match s.header { .Some(x) => x.clone(), .None => fail Bad { why: "the file has no picture in it" } }
+    if h.colours == .Cmyk && !planes { fail Bad { why: "CMYK and YCCK pictures are not supported: what they look like depends on a colour profile" } }
+    // The first scan has at least one bit for each block of its components.
+    let blocks: u64 = 0
+    for (k, _, _) in scan.parts { blocks += h.parts[k].w * h.parts[k].h / 64 }
+    if d.len() * 8 < blocks { fail Bad { why: "the file is too short for a picture of ${h.w}x${h.h}" } }
+    let data = scan.at
+    let whole = !h.progressive && (planes || scan.parts.len() < h.parts.len())
+    let r = Reader.new()
+    let c = Canvas.new(h, whole)
+    let kept: Option<Kept> = .None
+    if h.progressive { kept = .Some(all_progressive(d, h, mut s, move scan, at, mut r)?) } else if whole { all_sequential(d, h, mut s, move scan, at, mut r, mut c)? } else {
+        r.prepare(h, s, scan)?
+        r.begin(d, scan.at)
+    }
+    let left = s.restart
+    let wide = h.w + 128
+    Picture { h: move h, s: move s, r: move r, c: move c, whole, kept: move kept, row: 0, y: 0, left, marker: 0, column: 0, at: data, t: Vec.filled(wide, 0), lines: [Vec.zeroed_u8(wide), Vec.zeroed_u8(wide), Vec.zeroed_u8(wide)] }
+}
+
+/// Decodes the units `column` to `across` of a row to `planes`.
+priv fn read_row(d: [u8], s: State, mut r: Reader, column: u64, across: u64, planes: [Plane; 4], mut left: u64, mut marker: u8, mut out: [u8]) fails { Bad } {
+    let u = column
+    while u < across {
+        if s.restart > 0 && left == 0 {
+            let end = r.bits.skip(d)
+            if r.bits.overrun() { fail Bad { why: "the coded data is damaged" } }
+            r.begin(d, next_interval(d, end, marker)?)
+            marker = (marker + 1) % 8
+            left = s.restart
+        }
+        let n = if s.restart > 0 { std.num.min(left, across - u) } else { across - u }
+        r.units(d, s, u, n, planes, mut out)
+        u += n
+        if s.restart > 0 { left -= n }
+    }
+    if r.bad { fail Bad { why: "the coded data is damaged" } }
+    if r.bits.overrun() { fail Bad { why: "the coded data ends too early" } }
+}
+
+priv fn all_sequential(d: [u8], h: Header, mut s: State, move scan: Scan, place: u64, mut r: Reader, mut c: Canvas) fails { Bad } {
+    let at = place
+    let now = move scan
+    let seen: [bool; 4] = [false; 4]
+    loop {
+        for (k, _, _) in now.parts {
+            if seen[k] { fail Bad { why: "a component comes twice" } }
+            seen[k] = true
+        }
+        r.prepare(h, s, now)?
+        r.begin(d, now.at)
+        // A component alone has only the blocks that it needs (A.2.2).
+        let alone = now.parts.len() == 1
+        let only = h.parts[now.parts[0].0]
+        let (across, down) = if alone { ((only.w + 7) / 8, (only.h + 7) / 8) } else { (h.units_across, h.units_down) }
+        let left = s.restart
+        let marker: u8 = 0
+        for row in 0..down {
+            let planes = c.planes
+            for k in 0..h.parts.len() { planes[k].at += row * 8 * (if alone { 1 } else { h.parts[k].y }) * planes[k].stride }
+            read_row(d, s, mut r, 0, across, planes, mut left, mut marker, mut c.bytes)?
+        }
+        let missing = for k in 0..h.parts.len() { if !seen[k] { break true } } else { false }
+        if !missing { return }
+        at = r.bits.skip(d)
+        let .Some(next) = s.next_scan(d, mut at)? else { fail Bad { why: "a component is missing" } }
+        now = move next
+    }
+}
+
+priv fn all_progressive(d: [u8], h: Header, mut s: State, move scan: Scan, place: u64, mut r: Reader) -> Kept fails { Bad } {
+    let store = Store.new(h)?
+    let at = place
+    let now = move scan
+    // The steps of a component are those that are there when its first scan comes.
+    let steps: [Option<[u16; 64]>; 4] = [.None, .None, .None, .None]
+    let count: u64 = 1
+    loop {
+        for (k, _, _) in now.parts {
+            if steps[k] is .None {
+                if !s.has_steps[h.parts[k].table] { fail Bad { why: "a quantizer table is missing" } }
+                steps[k] = .Some(s.steps[h.parts[k].table])
+            }
+        }
+        at = store.scan(d, h, s, now, mut r.bits)?
+        let .Some(next) = s.next_scan(d, mut at)? else { break }
+        now = move next
+        count += 1
+        if !scans_allowed(h, count) { fail Bad { why: "the picture has too many scans" } }
+    }
+    let all: [[u16; 64]; 4] = [[1; 64]; 4]
+    for k in 0..h.parts.len() { if steps[k] is .Some(own) { all[k] = own } else { fail Bad { why: "a component is missing" } } }
+    Kept { store: move store, steps: all }
+}
+
+/// Appends the next rows of pixels to `out`. Returns whether there were any.
+pub fn Picture.rows(mut p: Picture, d: [u8], mut out: Output) -> bool fails { Bad } {
+    if p.y == p.h.h { return false }
+    if p.whole {
+        // A part that fits into the cache.
+        let end = std.num.min(p.y + 32, p.h.h)
+        paint_rows(mut p, end, mut out)
+        return true
+    }
+    // The last row of the units before moves to the top, because the first new one is mixed with it.
+    if p.row > 0 {
+        for i in 0..p.h.parts.len() {
+            let (at, stride) = (p.c.planes[i].at, p.c.planes[i].stride)
+            let rows = p.h.parts[i].y * 8
+            p.c.bytes.copy_within(at - stride, at + (rows - 1) * stride, stride)
+        }
+    }
+    if p.kept is .Some(all) {
+        for k in 0..p.h.parts.len() {
+            let part = p.h.parts[k]
+            all.store.paint(k, part, all.steps[k], p.row * part.y, (p.row + 1) * part.y, p.c.planes[k].at, p.c.planes[k].stride, mut p.c.bytes)
+        }
+    } else { read_row(d, p.s, mut p.r, p.column, p.h.units_across, p.c.planes, mut p.left, mut p.marker, mut p.c.bytes)? }
+    p.column = 0
+    p.row += 1
+    for i in 0..p.h.parts.len() { p.c.first[i] = (p.row - 1) * p.h.parts[i].y * 8 }
+    // The last row of pixels needs the next units, unless there are none.
+    paint_rows(mut p, if p.row == p.h.units_down { p.h.h } else { p.row * p.h.y * 8 - 1 }, mut out)
+    true
+}
+
+/// Whether parts of the picture can be read alone: it has restart markers and is read a few rows at a time.
+pub fn Picture.divides(p: Picture) -> bool { !p.whole && !p.h.progressive && p.s.restart > 0 && p.h.units_down > 1 }
+
+/// Where each restart interval begins. Fails if markers are missing or out of order.
+pub fn Picture.intervals(p: Picture, d: [u8]) -> Vec<u64> fails { Bad } {
+    let count = (p.h.units_across * p.h.units_down + p.s.restart - 1) / p.s.restart
+    let starts: Vec<u64> = [p.at]
+    let at = p.at
+    let full = std.simd.u8x32.splat(255)
+    while starts.len() < count {
+        while at + 32 <= d.len() && (std.simd.u8x32.load(d, at) == full).bitmask() == 0 { at += 32 }
+        while at < d.len() && d[at] != 255 { at += 1 }
+        if at + 1 >= d.len() { fail Bad { why: "the coded data ends too early" } }
+        if d[at + 1] == 0 {
+            at += 2
+            continue
+        }
+        at = next_interval(d, at, ((starts.len() - 1) % 8).to_u8())?
+        starts.push(at)
+    }
+    starts
+}
+
+/// The first row of pixels that belongs to the rows of units from `row` on. The last one of each row of units needs the next units, so it
+/// comes with those.
+pub fn Picture.edge(p: Picture, row: u64) -> u64 { if row == 0 { 0 } else if row >= p.h.units_down { p.h.h } else { row * p.h.y * 8 - 1 } }
+
+/// Goes to a row of units, so that [[Picture.rows]] gives the rows of pixels from [[Picture.edge]] on.
+pub fn Picture.go(mut p: Picture, d: [u8], starts: Vec<u64>, row: u64) {
+    // The units above are needed too, for the row of pixels between both.
+    let unit = (if row > 0 { row - 1 } else { 0 }) * p.h.units_across
+    let nth = unit / p.s.restart
+    p.r.begin(d, starts[nth])
+    p.marker = (nth % 8).to_u8()
+    p.left = p.s.restart
+    p.row = nth * p.s.restart / p.h.units_across
+    p.column = nth * p.s.restart % p.h.units_across
+    p.y = p.edge(row)
+}
+
+/// Where row `r` of component `k` begins in the canvas. Rows above and below the picture are the first and the last one.
+priv fn Canvas.row_at(c: Canvas, k: u64, p: Part, r: i64) -> u64 {
+    let i = if r < 0 { 0u64 } else { std.num.min(r.to_u64(), p.h - 1) }
+    // At most one row above the first of the buffer, which is there then.
+    c.planes[k].at + i * c.planes[k].stride - c.first[k] * c.planes[k].stride
+}
+
+/// Appends the rows of pixels up to `end`.
+priv fn paint_rows(mut p: Picture, end: u64, mut out: Output) {
+    if end <= p.y { return }
+    let n = p.h.parts.len()
+    let w = p.h.w
+    let size: u64 = if n == 1 { 1 } else { 3 }
+    out.room((end - p.y) * w * size + 192)
+    for y in p.y..end {
+        if n == 1 {
+            let at = p.c.row_at(0, p.h.parts[0], y.to_i64())
+            out.push(p.c.bytes.view_of()[at..at + w])
+            continue
+        }
+        let direct: [Option<u64>; 3] = [.None, .None, .None]
+        for k in 0..3u64 {
+            let part = p.h.parts[k]
+            if part.x == p.h.x && part.y == p.h.y {
+                direct[k] = .Some(p.c.row_at(k, part, y.to_i64()))
+            } else if (part.x == p.h.x || part.x * 2 == p.h.x) && (part.y == p.h.y || part.y * 2 == p.h.y) {
+                let down = part.y != p.h.y
+                let own = (if down { y / 2 } else { y }).to_i64()
+                let near = p.c.row_at(k, part, own)
+                let far = p.c.row_at(k, part, if y % 2 == 0 { own - 1 } else { own + 1 })
+                let len = p.c.planes[k].stride
+                jpeg.paint.enlarge(p.c.bytes.view_of()[near..near + len], p.c.bytes.view_of()[far..far + len], part.w, down, part.x != p.h.x, mut p.t, mut p.lines[k])
+            } else {
+                // Unusual factors: the sample that a pixel lies in.
+                let at = p.c.row_at(k, part, (y * part.y / p.h.y).to_i64())
+                for x in 0..w { p.lines[k][x] = p.c.bytes[at + x * part.x / p.h.x] }
+            }
+        }
+        let first: [u8] = if direct[0] is .Some(at) { p.c.bytes.view_of()[at..at + p.c.planes[0].stride] } else { p.lines[0].view_of() }
+        let second: [u8] = if direct[1] is .Some(at) { p.c.bytes.view_of()[at..at + p.c.planes[1].stride] } else { p.lines[1].view_of() }
+        let third: [u8] = if direct[2] is .Some(at) { p.c.bytes.view_of()[at..at + p.c.planes[2].stride] } else { p.lines[2].view_of() }
+        jpeg.paint.pixels(first, second, third, w, p.h.colours == .Ycc, mut out.bytes.slice_mut(out.used, out.used + w * 3 + 96))
+        out.used += w * 3
+    }
+    p.y = end
+}
+
+/// Appends the samples of one component as they are in the file, in rows of blocks from `from` to `to`; there are [[Part.down]] of them.
+/// The picture must have been opened for planes.
+pub fn Picture.plane(mut p: Picture, k: u64, from: u64, to: u64, mut out: Output) {
+    let part = p.h.parts[k]
+    let (at, stride) = (p.c.planes[k].at, p.c.planes[k].stride)
+    for row in from..std.num.min(to, part.down) {
+        let first = if p.kept is .Some(all) {
+            all.store.paint(k, part, all.steps[k], row, row + 1, at, stride, mut p.c.bytes)
+            at
+        } else { at + row * 8 * stride }
+        for y in 0..8u64 {
+            if row * 8 + y < part.h { out.push(p.c.bytes.view_of()[first + y * stride..first + y * stride + part.w]) }
+        }
+    }
+}

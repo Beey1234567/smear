@@ -1,0 +1,546 @@
+/// The coder. Blocks become tokens: numbers that each stand for one piece of the output, a Huffman symbol with the bits after it.
+/// Tokens are counted, codes are made for these counts, and a table then gives the bits of every token without a branch.
+///
+/// Small pictures are counted as a whole. In larger ones every eighth row of units is counted and its tokens are kept; all other rows
+/// go from the quantized blocks to bits at once, which saves writing the tokens and reading them again. Every symbol gets
+/// a code then, since the rows that were not counted may have it. Files become about half a percent larger by this.
+namespace jpeg
+
+// The kinds of tokens. The class is 0 for luma and 1 for colour.
+// A coefficient: class, value as a byte, how many places it is behind the one before. There is room for steps up to 63, though tokens only
+// have those up to 16: see [[one_block]]. Step 0 is never used.
+priv const SMALL: u64 = 0
+priv const SMALL_KINDS: u64 = 16384
+// The difference of a first coefficient: class, difference + 2048.
+priv const FIRST: u64 = 32768
+priv const FIRST_KINDS: u64 = 4096
+// The 8 to 10 bits of a large coefficient, with a one before them.
+priv const PLAIN: u64 = 40960
+// A symbol without more bits: class, symbol. The one before the bits of a large coefficient, the end of a block (0), 16 zeros (F0).
+priv const PURE: u64 = 43008
+
+/// All numbers of 16 bits, so that no index needs a check.
+priv const KINDS: u64 = 65536
+
+priv const END: u64 = 0
+priv const ZEROS: u64 = 0xF0
+
+/// The most tokens a block can take: one for the first coefficient and two for each of the others.
+pub const BLOCK_TOKENS: u64 = 128
+
+/// The bits of a number as T.81 writes them after its size: the number itself, or one less if it is negative.
+@inline(always)
+@overflow(wrap)
+priv fn tail(v: i32, size: u32) -> u32 { (v + (v >> 31)).to_u32() & ((1u32 << size) - 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of_value(v: i32) -> u32 { 32 - (if v < 0 { 0 - v } else { v }).to_u32().leading_zeros() }
+
+/// Writes the tokens of the block at `place` to `out` from `at` on and returns where they end. `out` has room for [[BLOCK_TOKENS]].
+@inline(always)
+@overflow(wrap)
+pub fn Batch.tokens(b: Batch, place: u64, class: u64, mut last: i32, mut out: [u16], at: u64) -> u64 {
+    let slot = place & 127
+    let dc = b.first[slot].to_i32()
+    // Two numbers of 11 bits and a sign: the difference is within 2047 either way.
+    let n = at
+    out[n] = (FIRST + class * FIRST_KINDS + ((dc - last + 2048).to_u64() & 4095)).to_u16()
+    last = dc
+    n += 1
+    if b.wide[slot] { return wide_tokens(b, slot, class, mut out, n) }
+    let base = SMALL + class * SMALL_KINDS
+    let m = b.mask[slot]
+    let from = slot * 64
+    if has_gap(m) { return gap_tokens(b, slot, class, mut out, n) }
+    // Four at a time, however few there are: what is too much gets overwritten. This way most blocks take the same path.
+    let end = n + m.popcount()
+    let before: u64 = 0
+    loop {
+        for _ in 0..4 {
+            let k = m.trailing_zeros()
+            out[n] = (base + b.z[from + (k & 63)].to_u64() * 64 + ((k - before) & 63)).to_u16()
+            before = k
+            m = m & (m - 1)
+            n += 1
+        }
+        if n >= end { break }
+    }
+    out[end] = (PURE + class * 256 + END).to_u16()
+    end + (b.mask[slot] >> 63 ^ 1)
+}
+
+/// Whether there are sixteen zeros or more between two coefficients, or before the first.
+@inline(always)
+@overflow(wrap)
+priv fn has_gap(m: u64) -> bool {
+    // Nothing further than place 16: there is no room for such a gap.
+    if m >> 17 == 0 { return false }
+    // Each bit says whether there is a coefficient in its place or one of the fifteen before.
+    let s = m | (m << 1)
+    s = s | (s << 2)
+    s = s | (s << 4)
+    s = s | (s << 8)
+    // A coefficient behind a gap has none in the sixteen places before its own.
+    m & ~(s << 1) & ~0x1FFFEu64 != 0
+}
+
+/// The tokens after the first for a block with such gaps.
+@inline(never)
+@overflow(wrap)
+priv fn gap_tokens(b: Batch, slot: u64, class: u64, mut out: [u16], at: u64) -> u64 {
+    let n = at
+    let base = SMALL + class * SMALL_KINDS
+    let run: u64 = 0
+    for k in 1..64u64 {
+        if b.mask[slot] >> k & 1 == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            out[n] = (PURE + class * 256 + ZEROS).to_u16()
+            n += 1
+            run -= 16
+        }
+        out[n] = (base + b.z[slot * 64 + k].to_u64() * 64 + run + 1).to_u16()
+        n += 1
+        run = 0
+    }
+    if run > 0 {
+        out[n] = (PURE + class * 256 + END).to_u16()
+        n += 1
+    }
+    n
+}
+
+/// The same for a block with coefficients that do not fit into a byte.
+@inline(never)
+@overflow(wrap)
+priv fn wide_tokens(b: Batch, slot: u64, class: u64, mut out: [u16], at: u64) -> u64 {
+    let n = at
+    let base = SMALL + class * SMALL_KINDS
+    let run: u64 = 0
+    for k in 1..64u64 {
+        let v = b.full[slot * 64 + k].to_i32()
+        if v == 0 {
+            run += 1
+            continue
+        }
+        while run > 15 {
+            out[n] = (PURE + class * 256 + ZEROS).to_u16()
+            n += 1
+            run -= 16
+        }
+        if v >= -127 && v <= 127 {
+            out[n] = (base + (v.to_u64() & 255) * 64 + run + 1).to_u16()
+            n += 1
+        } else {
+            // Samples of 8 bits cannot give more than 10 bits; the limit is for rounding.
+            let w = if v > 1023 { 1023i32 } else if v < -1023 { -1023i32 } else { v }
+            let size = size_of_value(w)
+            out[n] = (PURE + class * 256 + run * 16 + size.to_u64()).to_u16()
+            out[n + 1] = (PLAIN + (1u32 << size | tail(w, size)).to_u64()).to_u16()
+            n += 2
+        }
+        run = 0
+    }
+    if run > 0 {
+        out[n] = (PURE + class * 256 + END).to_u16()
+        n += 1
+    }
+    n
+}
+
+/// Tokens from `at` on were made as if nothing came before them. This puts them behind blocks that end with the first coefficients
+/// `last`, for luma and, if there is `colour`, for both colour differences.
+@overflow(wrap)
+pub fn follow(mut tokens: [u16], at: u64, colour: bool, last: [i32; 3]) {
+    let i = at
+    for part in 0..(if colour { 3u64 } else { 1u64 }) {
+        let base = FIRST + (if part == 0 { 0u64 } else { FIRST_KINDS })
+        // The first block of the component begins with the first token of this kind.
+        while tokens[i].to_u64() < base || tokens[i].to_u64() >= base + FIRST_KINDS { i += 1 }
+        let own = tokens[i].to_i32() - base.to_i32() - 2048
+        tokens[i] = (base + ((own - last[part] + 2048).to_u64() & 4095)).to_u16()
+        i += 1
+    }
+}
+
+/// How often each token occurs.
+pub struct Tally { count: Vec<u32> }
+
+pub fn Tally.new() -> Tally { Tally { count: Vec.filled(KINDS, 0) } }
+
+@overflow(wrap)
+pub fn Tally.add(mut t: Tally, tokens: [u16]) {
+    let c: [u32] = t.count.slice_mut(0, KINDS)
+    for x in tokens { c[x.to_u64()] += 1 }
+}
+
+pub fn Tally.clear(mut t: Tally) {
+    let c: [u32] = t.count.slice_mut(0, KINDS)
+    c.fill(0)
+}
+
+/// Adds the numbers of another tally.
+pub fn Tally.join(mut t: Tally, other: Tally) {
+    for i in 0..PURE + 512 { t.count[i] += other.count[i] }
+}
+
+/// The code tables of a picture: first coefficients and others, for luma and for colour.
+pub struct Coding { dc: [Codes; 2], ac: [Codes; 2] }
+
+/// Counts the Huffman symbols and makes codes for them; for `all` symbols that a file can need, or only for those that occur.
+@overflow(wrap)
+pub fn Tally.coding(t: Tally, all: bool) -> Coding {
+    let dc: [[u32; 256]; 2] = [[0; 256]; 2]
+    let ac: [[u32; 256]; 2] = [[0; 256]; 2]
+    // With all symbols, one that was not seen counts as a sixteenth of one that was seen once.
+    let (times, more): (u32, u32) = if all { (16, 1) } else { (1, 0) }
+    for class in 0..2u64 {
+        for size in 0..12u64 {
+            let (small, large) = spans(size)
+            let n: u32 = 0
+            for span in [small, large] {
+                let from = FIRST + class * FIRST_KINDS + span.0
+                for x in t.count.view_of()[from..from + span.1] { n += x }
+            }
+            dc[class][size] = n * times + more
+        }
+        // Steps of 1 to 16 for one value are sixteen numbers in a row.
+        let from = SMALL + class * SMALL_KINDS + 1
+        for size in 1..11u64 {
+            let runs = (std.simd.u32x8.splat(0), std.simd.u32x8.splat(0))
+            if size < 8 {
+                for i in 0..1u64 << (size - 1) {
+                    for v in [(1u64 << (size - 1)) + i, 256 - (1u64 << (size - 1)) - i] {
+                        runs.0 = runs.0 + std.simd.u32x8.load_slice(t.count, from + v * 64)
+                        runs.1 = runs.1 + std.simd.u32x8.load_slice(t.count, from + v * 64 + 8)
+                    }
+                }
+            }
+            for run in 0..16u64 {
+                let n = if run < 8 { runs.0.lane(run) } else { runs.1.lane(run - 8) }
+                ac[class][run * 16 + size] = (n + t.count[PURE + class * 256 + run * 16 + size]) * times + more
+            }
+        }
+        for symbol in [END, ZEROS] { ac[class][symbol] = t.count[PURE + class * 256 + symbol] * times + more }
+    }
+    Coding { dc: [Codes.fitted(dc[0]), Codes.fitted(dc[1])], ac: [Codes.fitted(ac[0]), Codes.fitted(ac[1])] }
+}
+
+/// Where the differences of one size lie among those of a class, below and above zero: the first and how many.
+priv fn spans(size: u64) -> ((u64, u64), (u64, u64)) {
+    if size == 0 { return ((2048, 1), (2048, 0)) }
+    let n = 1u64 << (size - 1)
+    ((2049 - 2 * n, n), (2048 + n, n))
+}
+
+/// What to write for each token: the bits, at most 23, times 256, and how many. Tokens that cannot occur have no bits.
+pub struct Script { entry: Vec<u32> }
+
+pub fn Script.new() -> Script {
+    let s = Script { entry: Vec.filled(KINDS, 0) }
+    for size in 8..11u32 { for i in 0..1u32 << size { s.entry[PLAIN + (1u32 << size | i).to_u64()] = i << 8 | size } }
+    for class in 0..2u64 {
+        for v in 1..256u64 { for step in 33..64u64 { s.entry[SMALL + class * SMALL_KINDS + v * 64 + step] = GAP } }
+    }
+    s
+}
+
+/// What the table has for coefficients behind more than 31 zeros, and some behind more than 15: no bits that count, but a mark. There are at most 62 zeros.
+priv const GAP: u32 = 0x8000_0000
+
+/// A code for a coefficient has at most 16 bits, with at most 7 behind it. A code for a difference has at most 12, because there are
+/// only twelve sizes, with at most 11 behind it. The bits behind a code are 0 to 2^(size - 1) - 1 for negative numbers, in ascending
+/// order, and the rest for positive ones (table F.1 and F.2).
+@overflow(wrap)
+pub fn Script.prepare(mut s: Script, c: Coding) {
+    for class in 0..2u64 {
+        for size in 0..12u64 {
+            let (small, large) = spans(size)
+            let base = joined(c.dc[class], size, size)
+            let from = FIRST + class * FIRST_KINDS
+            count_up(mut s.entry.slice_mut(from + small.0, from + small.0 + small.1), base)
+            count_up(mut s.entry.slice_mut(from + large.0, from + large.0 + large.1), base + (large.1.to_u32() << 8))
+        }
+        let from = SMALL + class * SMALL_KINDS + 1
+        for size in 1..8u64 {
+            let runs: [u32; 32] = [0; 32]
+            let zeros = joined(c.ac[class], ZEROS, 0)
+            for run in 0..16u64 {
+                let one = joined(c.ac[class], run * 16 + size, size)
+                runs[run] = one
+                // Runs of 16 to 31 get the symbol for 16 zeros and the one for the rest at once, if both fit below the mark.
+                runs[16 + run] = if (zeros & 255) + (one & 255) > 23 { GAP } else { (zeros >> 8 << ((one & 255) + 8)) | (one + (zeros & 255)) }
+            }
+            let half = 1u64 << (size - 1)
+            // Symbols without a code are never asked for.
+            for i in 0..half {
+                for (v, bits) in [(half + i, half + i), (257 - 2 * half + i, i)] {
+                    let more = std.simd.u32x8.splat(bits.to_u32() << 8)
+                    for k in 0..4u64 { (std.simd.u32x8.load_slice(runs, k * 8) | more).store_slice(mut s.entry, from + v * 64 + k * 8) }
+                }
+            }
+        }
+        for i in 0..256u64 { s.entry[PURE + class * 256 + i] = joined(c.ac[class], i, 0) }
+    }
+}
+
+/// first, first + 256, first + 512 and so on.
+@overflow(wrap)
+priv fn count_up(mut to: [u32], first: u32) {
+    let n = to.len()
+    for i in 0..n { to[i] = first + (i.to_u32() << 8) }
+}
+
+/// The entry for a symbol with zeros in place of the `size` bits behind it.
+@overflow(wrap)
+priv fn joined(c: Codes, symbol: u64, size: u64) -> u32 { (c.code[symbol].to_u32() << (size.to_u32() + 8)) | (c.bits[symbol].to_u32() + size.to_u32()) }
+
+/// Bytes that grow at the end. The buffer is longer than what is used, so that whole vectors can be written.
+pub struct Output { bytes: Vec<u8>, used: u64 }
+
+pub fn Output.new() -> Output { Output { bytes: Vec.filled(65536, 0), used: 0 } }
+
+pub fn Output.view(o: Output) -> [u8] { o.bytes.view_of()[0..o.used] }
+
+/// Makes room for `n` bytes more.
+pub fn Output.room(mut o: Output, n: u64) {
+    if o.bytes.len() - o.used < n { o.bytes.resize_u8((o.used + n) * 2, 0) }
+}
+
+pub fn Output.push(mut o: Output, b: [u8]) {
+    o.room(b.len())
+    let _ = std.slice.copy_bytes(mut o.bytes.slice_mut(o.used, o.used + b.len()), b)
+    o.used += b.len()
+}
+
+/// Takes bits and gives bytes, with a zero byte behind every 255. The bytes wait in `raw` until there are some thousands.
+pub struct Sink { out: Output, priv raw: [u8; 32776], priv bits: u64, priv have: u64, priv waiting: u64, priv spare: Vec<u16> }
+
+pub fn Sink.new() -> Sink { Sink { out: Output.new(), raw: [0; 32776], bits: 0, have: 0, waiting: 0, spare: Vec.filled(BLOCK_TOKENS + 8, 0) } }
+
+/// So many bytes wait at most between two calls. With what sixteen units can take, 96 times 64 coefficients of at most 26 bits, this
+/// stays below the size of `raw`.
+priv const WAITING: u64 = 8192
+
+/// Tokens written between two looks at the room; each takes at most 23 bits.
+priv const STRETCH: u64 = 4096
+
+/// Writes tokens.
+pub fn Sink.tokens(mut k: Sink, s: Script, tokens: [u16]) {
+    let i: u64 = 0
+    while i < tokens.len() {
+        let end = std.num.min(i + STRETCH, tokens.len())
+        k.put(s, tokens[i..end])
+        if k.waiting > WAITING { k.pass() }
+        i = end
+    }
+}
+
+/// Writes at most [[STRETCH]] tokens.
+@overflow(wrap)
+priv fn Sink.put(mut k: Sink, s: Script, tokens: [u16]) {
+    let e = s.entry.view_of()[0..KINDS]
+    let i: u64 = 0
+    let end = tokens.len()
+    let (bits, have, p) = (k.bits, k.have, k.waiting)
+    // At most 7 bits are left from before. Two tokens have 46 at most, and four nearly always less than 57.
+    while i + 4 <= end {
+        let (a, b) = (e[tokens[i].to_u64()].to_u64(), e[tokens[i + 1].to_u64()].to_u64())
+        let (c, d) = (e[tokens[i + 2].to_u64()].to_u64(), e[tokens[i + 3].to_u64()].to_u64())
+        let one = (a >> 8 << (b & 63)) | (b >> 8)
+        let two = (c >> 8 << (d & 63)) | (d >> 8)
+        let (n, m) = ((a + b) & 255, (c + d) & 255)
+        if n + m > 56 {
+            bits = (bits << n) | one
+            have += n
+            std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+            p += have >> 3
+            bits = (bits << m) | two
+            have = (have & 7) + m
+        } else {
+            bits = (bits << (n + m)) | (one << m) | two
+            have += n + m
+        }
+        std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+        p += have >> 3
+        have = have & 7
+        i += 4
+    }
+    while i < end {
+        let a = e[tokens[i].to_u64()].to_u64()
+        bits = (bits << (a & 63)) | (a >> 8)
+        have += a & 63
+        std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+        p += have >> 3
+        have = have & 7
+        i += 1
+    }
+    k.bits = bits
+    k.have = have
+    k.waiting = p
+}
+
+/// Writes blocks as they lie in the batch: `count` units of `luma` blocks, and one of each colour difference if there is `colour`.
+@inline(never)
+@overflow(wrap)
+pub fn Sink.blocks(mut k: Sink, s: Script, b: Batch, count: u64, luma: u64, colour: bool, mut last: [i32; 3]) {
+    let slot: u64 = 0
+    for _ in 0..count {
+        for _ in 0..luma {
+            one_block(mut k, s, b, slot, 0, mut last[0])
+            slot += 1
+        }
+        if colour {
+            one_block(mut k, s, b, slot, 1, mut last[1])
+            one_block(mut k, s, b, slot + 1, 1, mut last[2])
+            slot += 2
+        }
+    }
+    if k.waiting > WAITING { k.pass() }
+}
+
+/// Entries can be added up as they are: the lengths are in the lowest eight bits, and six of them never sum up to 256. A shift only
+/// looks at the lowest six bits of its count.
+@inline(always)
+@overflow(wrap)
+priv fn one_block(mut k: Sink, s: Script, b: Batch, slot: u64, class: u64, mut last: i32) {
+    let e = s.entry.view_of()[0..KINDS]
+    let m = b.mask[slot & 127]
+    if m >> 63 != 0 {
+        // Rare: the last coefficient is not zero, or some number needs more than a byte.
+        k.by_tokens(s, b, slot, class, mut last)
+        return
+    }
+    let was = last
+    let dc = b.first[slot & 127].to_i32()
+    // What is written first: the difference, and in further rounds nothing.
+    let d = e[(FIRST + class * FIRST_KINDS + ((dc - last + 2048).to_u64() & 4095)) & 65535].to_u64()
+    last = dc
+    let base = SMALL + class * SMALL_KINDS
+    // The bytes of this block, and of the next one for the place 64.
+    let z = b.z[(slot & 127) * 64..(slot & 127) * 64 + 65]
+    // The highest bit is known to be zero. If the compiler knew, it would take two instructions instead of one to clear the lowest one.
+    m = m.black_box()
+    let (bits, have, p) = (k.bits, k.have, k.waiting)
+    if m == 0 {
+        // Only the difference and the end: at most 46 bits.
+        let end = e[PURE + class * 256 + END].to_u64()
+        bits = (((bits << (d & 63)) | (d >> 8)) << (end & 63)) | (end >> 8)
+        have += (d + end) & 63
+        std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+        k.bits = bits
+        k.have = have & 7
+        k.waiting = p + (have >> 3)
+        return
+    }
+    let before: u64 = 0
+    loop {
+        // Four coefficients at a time, however few there are. When there are no more, the place is 64, where the next block begins, and
+        // the first byte of a block is zero. The table has no bits for that, whatever the step.
+        let i1 = m.trailing_zeros()
+        m = m & (m - 1)
+        let i2 = m.trailing_zeros()
+        m = m & (m - 1)
+        let i3 = m.trailing_zeros()
+        m = m & (m - 1)
+        let i4 = m.trailing_zeros()
+        m = m & (m - 1)
+        let c1 = e[base + ((z[i1].to_u64() * 64 + i1 - before) & 16383)].to_u64()
+        let c2 = e[base + ((z[i2].to_u64() * 64 + i2 - i1) & 16383)].to_u64()
+        let c3 = e[base + ((z[i3].to_u64() * 64 + i3 - i2) & 16383)].to_u64()
+        let c4 = e[base + ((z[i4].to_u64() * 64 + i4 - i3) & 16383)].to_u64()
+        before = i4
+        if (c1 | c2 | c3 | c4) & GAP.to_u64() != 0 {
+            // Rare: many zeros in a row. Nothing of this block counts yet, so it can be done again by way of tokens.
+            last = was
+            k.by_tokens(s, b, slot, class, mut last)
+            return
+        }
+        let end = if m == 0 { e[PURE + class * 256 + END].to_u64() } else { 0u64 }
+        let one = (d >> 8 << (c1 & 63)) | (c1 >> 8)
+        let two = (c2 >> 8 << (c3 & 63)) | (c3 >> 8)
+        let three = (c4 >> 8 << (end & 63)) | (end >> 8)
+        let n1 = d + c1
+        let n3 = c4 + end
+        let n23 = c2 + c3 + n3
+        let n = (n1 + n23) & 255
+        if n <= 57 {
+            bits = (((bits << (n1 & 63)) | one) << (n23 & 63)) | (two << (n3 & 63)) | three
+            have += n
+        } else {
+            // At most 46 bits each, and 7 from before.
+            bits = (bits << (n1 & 63)) | one
+            have += n1 & 63
+            std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+            p += have >> 3
+            bits = (bits << ((c2 + c3) & 63)) | two
+            have = (have & 7) + ((c2 + c3) & 63)
+            std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+            p += have >> 3
+            bits = (bits << (n3 & 63)) | three
+            have = (have & 7) + (n3 & 63)
+        }
+        std.bytes.store_u64_be_slice(mut k.raw, p & 32767, bits << (64 - have))
+        p += have >> 3
+        have = have & 7
+        if m == 0 { break }
+        d = 0
+    }
+    k.bits = bits
+    k.have = have
+    k.waiting = p
+}
+
+@inline(never)
+priv fn Sink.by_tokens(mut k: Sink, s: Script, b: Batch, slot: u64, class: u64, mut last: i32) {
+    let spare = std.mem.take(mut k.spare)
+    let n = b.tokens(slot, class, mut last, mut spare, 0)
+    k.put(s, spare.view_of()[0..n])
+    k.spare = move spare
+}
+
+/// Fills up to a whole byte with ones.
+@overflow(wrap)
+pub fn Sink.align(mut k: Sink) {
+    if k.have > 0 {
+        k.raw[k.waiting & 32767] = ((k.bits << (8 - k.have)) | ((1u64 << (8 - k.have)) - 1)).to_u8()
+        k.waiting += 1
+    }
+    k.bits = 0
+    k.have = 0
+    k.pass()
+}
+
+/// Moves the waiting bytes to the output with a zero behind every 255.
+@overflow(wrap)
+priv fn Sink.pass(mut k: Sink) {
+    let n = k.waiting
+    // Every byte could be 255, and whole vectors are written.
+    k.out.room(2 * n + 64)
+    let i: u64 = 0
+    let p = k.out.used
+    let full = std.simd.u8x32.splat(255)
+    while i < n {
+        // The last vector may reach over the end of `raw`, if that is filled nearly to the end.
+        let v = if i + 32 <= 32776 { std.simd.u8x32.load(k.raw, i) } else { std.simd.u8x32.load_tail(k.raw, i, 0) }
+        v.store(mut k.out.bytes, p)
+        let m = (v == full).bitmask()
+        if m == 0 {
+            i += 32
+            p += 32
+            continue
+        }
+        let c = m.trailing_zeros().to_u64() + 1
+        i += c
+        p += c
+        if i <= n {
+            k.out.bytes[p] = 0
+            p += 1
+        }
+    }
+    k.out.used = p - (i - n)
+    k.waiting = 0
+}

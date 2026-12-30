@@ -1,0 +1,150 @@
+{
+"commands": {
+"volume: ffmpeg alone": "ffmpeg -v error -nostdin -y -i /dev/shm/m/hour.mp4 -vn -af volume=-6dB /dev/shm/m/o.wav",
+"volume: ffmpeg | bbsound": "ffmpeg -v error -nostdin -y -i /dev/shm/m/hour.mp4 -vn -f s16le - | /tmp/bbsound volume - --in-rate 48000 --in-channels 2 --in-format s16 --gain -6 -o /dev/shm/m/o.wav",
+"volume: bbaac, then bbsound": "/home/user/work/bbaac decode /dev/shm/m/hour.mp4 -o /dev/shm/m/t.wav && /tmp/bbsound volume /dev/shm/m/t.wav --gain -6 -o /dev/shm/m/o.wav",
+"ffmpeg, decoding only": "ffmpeg -v error -nostdin -y -i /dev/shm/m/hour.mp4 -vn -f null -"
+},
+"runs": [
+{
+"name": "volume: ffmpeg alone",
+"run": 1,
+"wall": 7.7612,
+"cpu": 9.8243,
+"mb": 55.0
+},
+{
+"name": "volume: ffmpeg | bbsound",
+"run": 1,
+"wall": 7.7479,
+"cpu": 10.6793,
+"mb": 55.0
+},
+{
+"name": "volume: bbaac, then bbsound",
+"run": 1,
+"wall": 0.9963,
+"cpu": 3.8947,
+"mb": 12.6
+},
+{
+"name": "ffmpeg, decoding only",
+"run": 1,
+"wall": 7.612,
+"cpu": 9.4513,
+"mb": 55.1
+},
+{
+"name": "volume: ffmpeg alone",
+"run": 2,
+"wall": 8.989,
+"cpu": 11.4848,
+"mb": 55.1
+},
+{
+"name": "volume: ffmpeg | bbsound",
+"run": 2,
+"wall": 10.2355,
+"cpu": 14.4592,
+"mb": 55.0
+},
+{
+"name": "volume: bbaac, then bbsound",
+"run": 2,
+"wall": 1.1271,
+"cpu": 4.4074,
+"mb": 12.6
+},
+{
+"name": "ffmpeg, decoding only",
+"run": 2,
+"wall": 7.64,
+"cpu": 9.4501,
+"mb": 55.1
+},
+{
+"name": "volume: ffmpeg alone",
+"run": 3,
+"wall": 7.8222,
+"cpu": 9.5549,
+"mb": 55.0
+},
+{
+"name": "volume: ffmpeg | bbsound",
+"run": 3,
+"wall": 9.718,
+"cpu": 13.5776,
+"mb": 55.1
+},
+{
+"name": "volume: bbaac, then bbsound",
+"run": 3,
+"wall": 1.0171,
+"cpu": 3.9755,
+"mb": 12.6
+},
+{
+"name": "ffmpeg, decoding only",
+"run": 3,
+"wall": 7.4773,
+"cpu": 9.2058,
+"mb": 55.1
+},
+{
+"name": "volume: ffmpeg alone",
+"run": 4,
+"wall": 7.8858,
+"cpu": 10.0493,
+"mb": 55.1
+},
+{
+"name": "volume: ffmpeg | bbsound",
+"run": 4,
+"wall": 10.3485,
+"cpu": 14.225,
+"mb": 55.0
+},
+{
+"name": "volume: bbaac, then bbsound",
+"run": 4,
+"wall": 1.1391,
+"cpu": 4.4219,
+"mb": 12.6
+},
+{
+"name": "ffmpeg, decoding only",
+"run": 4,
+"wall": 9.0607,
+"cpu": 11.2612,
+"mb": 55.0
+},
+{
+"name": "volume: ffmpeg alone",
+"run": 5,
+"wall": 8.2254,
+"cpu": 10.5082,
+"mb": 54.9
+},
+{
+"name": "volume: ffmpeg | bbsound",
+"run": 5,
+"wall": 10.6916,
+"cpu": 15.1756,
+"mb": 55.0
+},
+{
+"name": "volume: bbaac, then bbsound",
+"run": 5,
+"wall": 1.0582,
+"cpu": 4.0883,
+"mb": 12.6
+},
+{
+"name": "ffmpeg, decoding only",
+"run": 5,
+"wall": 7.5351,
+"cpu": 9.267,
+"mb": 54.9
+}
+]
+}

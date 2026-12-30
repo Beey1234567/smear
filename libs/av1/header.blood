@@ -1,0 +1,893 @@
+/// Sequence headers and frame headers: 5.5, 5.9 and the processes they call.
+namespace av1
+
+/// Kinds of frames (frame_type).
+priv const KEY: u64 = 0
+priv const INTER: u64 = 1
+priv const INTRA_ONLY: u64 = 2
+priv const SWITCH: u64 = 3
+
+/// The largest picture of level 6.2, the highest level that is defined: no more samples, and no side longer.
+priv const MOST_SAMPLES: u64 = 35_651_584
+priv const MOST_WIDE: u64 = 16384
+priv const MOST_HIGH: u64 = 8704
+
+/// Which filters or frames none of the seven references is.
+priv const NO_PRIMARY: u64 = 7
+
+/// What a sequence header says (5.5).
+@derive(Copy, Eq)
+pub struct Sequence {
+    pub still: bool = false
+    pub reduced: bool = false
+    /// Which layers belong to the first operating point, or 0 when there are no layers.
+    pub layers: u64 = 0
+    pub wide_bits: u64 = 0
+    pub high_bits: u64 = 0
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub ids: bool = false
+    pub id_step_bits: u64 = 0
+    pub id_bits: u64 = 0
+    pub big_blocks: bool = false
+    pub filter_intra: bool = false
+    pub edge_filter: bool = false
+    pub blend: bool = false
+    pub masks: bool = false
+    pub warp: bool = false
+    pub dual: bool = false
+    pub order: bool = false
+    pub order_bits: u64 = 0
+    pub distance: bool = false
+    pub ref_mvs: bool = false
+    /// 0, 1, or 2 when each frame says it.
+    pub screen: u64 = 2
+    pub whole_mv: u64 = 2
+    pub superres: bool = false
+    pub cdef: bool = false
+    pub restore: bool = false
+    /// Bits of a sample.
+    pub depth: u64 = 8
+    pub grey: bool = false
+    /// Whether the colours are not transformed (MC_IDENTITY).
+    pub plain_colour: bool = false
+    /// Codes for primaries, transfer and matrix (ITU-T H.273), 2 for unknown, and whether samples use the full range. The decoder does not need them.
+    pub primaries: u64 = 2
+    pub transfer: u64 = 2
+    pub matrix: u64 = 2
+    pub full: bool = false
+    pub separate_uv: bool = false
+    pub grain: bool = false
+    // Only needed to find the way through frame headers.
+    pub even_time: bool = false
+    pub model: bool = false
+    pub removal_bits: u64 = 0
+    pub time_bits: u64 = 0
+    pub points: u64 = 1
+    /// For each operating point its layers, and whether it has a decoder model.
+    pub point_layers: [u64; 32] = [0; 32]
+    pub point_model: [bool; 32] = [false; 32]
+}
+
+/// Film grain (5.9.30).
+@derive(Copy, Eq)
+pub struct Grain {
+    pub on: bool = false
+    pub seed: u64 = 0
+    pub y_count: u64 = 0
+    pub cb_count: u64 = 0
+    pub cr_count: u64 = 0
+    /// Points of the three scaling functions: 0 to 13 for luma, then from 16 and from 32 on.
+    pub at: [u8; 48] = [0; 48]
+    pub scale: [u8; 48] = [0; 48]
+    pub from_luma: bool = false
+    pub shift: u64 = 8
+    pub lag: u64 = 0
+    pub y: [i8; 24] = [0; 24]
+    pub cb: [i8; 25] = [0; 25]
+    pub cr: [i8; 25] = [0; 25]
+    pub ar_shift: u64 = 6
+    pub scale_shift: u64 = 0
+    /// Multiplier, luma multiplier and offset for Cb and Cr.
+    pub mix: [i32; 6] = [0; 6]
+    pub overlap: bool = false
+    pub narrow: bool = false
+}
+
+/// Segmentation (5.9.14).
+@derive(Copy, Eq)
+pub struct Segments {
+    pub on: bool = false
+    pub update_map: bool = false
+    pub temporal: bool = false
+    /// For each segment, bit f is set when feature f is used.
+    pub has: [u8; 8] = [0; 8]
+    /// Segment * 8 + feature.
+    pub value: [i16; 64] = [0; 64]
+    pub before_skip: bool = false
+    pub last: u64 = 0
+}
+
+/// Everything a frame header says or implies.
+pub struct Header {
+    pub kind: u64 = 0
+    /// Whether the frame uses no other one.
+    pub intra: bool = true
+    pub show: bool = true
+    pub showable: bool = false
+    pub resilient: bool = true
+    /// Whether probabilities do not adapt in this frame, and whether the adapted ones are kept for later frames.
+    pub adapt: bool = true
+    pub keep: bool = true
+    pub screen: bool = false
+    pub whole_mv: bool = false
+    pub id: u64 = 0
+    pub order: u64 = 0
+    pub primary: u64 = 7
+    pub refresh: u64 = 0
+    /// The size: as decoded, and the width after scaling up.
+    pub wide: u64 = 0
+    pub high: u64 = 0
+    pub full: u64 = 0
+    pub denominator: u64 = 8
+    /// The size in units of 4 luma samples, always even.
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub show_wide: u64 = 0
+    pub show_high: u64 = 0
+    pub intrabc: bool = false
+    pub fine_mv: bool = false
+    /// 4 when each block says it.
+    pub filter: u8 = 0
+    pub motion_modes: bool = false
+    pub ref_mvs: bool = false
+    /// The slot of each reference; LAST_FRAME is at 0.
+    pub refs: [u64; 7] = [0; 7]
+    /// The order hint of each reference; LAST_FRAME is at 1.
+    pub orders: [u64; 8] = [0; 8]
+    /// Whether a reference comes later than this frame.
+    pub later: [bool; 8] = [false; 8]
+    /// For each reference, LAST_FRAME at 0: its size, whether its motion can be projected, and what it referred to.
+    pub ref_wide: [u64; 7] = [0; 7]
+    pub ref_high: [u64; 7] = [0; 7]
+    pub ref_motion: [bool; 7] = [false; 7]
+    pub ref_orders: [u64; 56] = [0; 56]
+    /// Whether the segment map of the primary reference fits.
+    pub old_map: bool = false
+    pub tile_cols: u64 = 1
+    pub tile_rows: u64 = 1
+    pub col_starts: Vec<u64> = []
+    pub row_starts: Vec<u64> = []
+    pub tile_bits: u64 = 0
+    /// The tile whose probabilities are kept.
+    pub main_tile: u64 = 0
+    pub size_bytes: u64 = 1
+    pub q: u64 = 0
+    /// Added to the index for: DC of Y, U, V and AC of Y (always 0), U, V.
+    pub q_dc: [i32; 3] = [0; 3]
+    pub q_ac: [i32; 3] = [0; 3]
+    pub matrices: bool = false
+    pub matrix: [u64; 3] = [15; 3]
+    pub segments: Segments = Segments {}
+    pub delta_q: bool = false
+    pub delta_q_shift: u64 = 0
+    pub delta_lf: bool = false
+    pub delta_lf_shift: u64 = 0
+    pub delta_lf_multi: bool = false
+    pub lossless: [bool; 8] = [false; 8]
+    /// Whether all segments are lossless.
+    pub all_lossless: bool = false
+    pub levels: [u64; 4] = [0; 4]
+    pub sharpness: u64 = 0
+    pub deltas: bool = false
+    pub ref_deltas: [i32; 8] = [1, 0, 0, 0, -1, 0, -1, -1]
+    pub mode_deltas: [i32; 2] = [0; 2]
+    pub cdef: bool = false
+    pub damping: u64 = 3
+    pub cdef_bits: u64 = 0
+    pub cdef_y: [u8; 8] = [0; 8]
+    pub cdef_y2: [u8; 8] = [0; 8]
+    pub cdef_uv: [u8; 8] = [0; 8]
+    pub cdef_uv2: [u8; 8] = [0; 8]
+    /// FrameRestorationType and LoopRestorationSize of each plane.
+    pub restore: [u8; 3] = [0; 3]
+    pub unit: [u64; 3] = [64; 3]
+    pub tx_select: bool = false
+    pub pairs: bool = false
+    pub skip_mode: bool = false
+    pub skip_refs: [i8; 2] = [0; 2]
+    pub warp: bool = false
+    pub few_tx: bool = false
+    /// Global motion of each reference; LAST_FRAME is at 1.
+    pub gm_kind: [u8; 8] = [0; 8]
+    pub gm: [[i32; 6]; 8] = [[0, 0, 65536, 0, 0, 65536]; 8]
+    pub grain: Grain = Grain {}
+}
+
+/// Reads a sequence header (5.5.1). `r` is behind the header of the OBU.
+pub fn Sequence.read(d: [u8], mut r: Reader) -> Sequence fails { Bad } {
+    let s = Sequence {}
+    let profile = r.bits(d, 3)?
+    if profile == 1 { fail Bad { why: "4:4:4 video (high profile) is not supported" } }
+    if profile == 2 { fail Bad { why: "video of the professional profile (4:2:2 or 12 bits) is not supported" } }
+    if profile > 2 { fail Bad { why: "profile $profile is not defined" } }
+    s.still = r.flag(d)?
+    s.reduced = r.flag(d)?
+    if s.reduced {
+        let _ = r.bits(d, 5)?
+    } else {
+        let delay_bits: u64 = 0
+        if r.flag(d)? {
+            let _ = r.bits(d, 32)?
+            let _ = r.bits(d, 32)?
+            s.even_time = r.flag(d)?
+            if s.even_time { r.skip_uvlc(d)? }
+            s.model = r.flag(d)?
+            if s.model {
+                delay_bits = r.bits(d, 5)? + 1
+                let _ = r.bits(d, 32)?
+                s.removal_bits = r.bits(d, 5)? + 1
+                s.time_bits = r.bits(d, 5)? + 1
+            }
+        }
+        let delays = r.flag(d)?
+        s.points = r.bits(d, 5)? + 1
+        for i in 0..s.points {
+            s.point_layers[i] = r.bits(d, 12)?
+            if r.bits(d, 5)? > 7 { let _ = r.bits(d, 1)? }
+            if s.model {
+                s.point_model[i] = r.flag(d)?
+                if s.point_model[i] {
+                    let _ = r.bits(d, delay_bits)?
+                    let _ = r.bits(d, delay_bits)?
+                    let _ = r.bits(d, 1)?
+                }
+            }
+            if delays { if r.flag(d)? { let _ = r.bits(d, 4)? } }
+        }
+        s.layers = s.point_layers[0]
+    }
+    s.wide_bits = r.bits(d, 4)? + 1
+    s.high_bits = r.bits(d, 4)? + 1
+    s.wide = r.bits(d, s.wide_bits)? + 1
+    s.high = r.bits(d, s.high_bits)? + 1
+    if !s.reduced { s.ids = r.flag(d)? }
+    if s.ids {
+        s.id_step_bits = r.bits(d, 4)? + 2
+        s.id_bits = r.bits(d, 3)? + s.id_step_bits + 1
+        if s.id_bits > 16 { fail Bad { why: "frame numbers in the stream are too long" } }
+    }
+    s.big_blocks = r.flag(d)?
+    s.filter_intra = r.flag(d)?
+    s.edge_filter = r.flag(d)?
+    if !s.reduced {
+        s.blend = r.flag(d)?
+        s.masks = r.flag(d)?
+        s.warp = r.flag(d)?
+        s.dual = r.flag(d)?
+        s.order = r.flag(d)?
+        if s.order {
+            s.distance = r.flag(d)?
+            s.ref_mvs = r.flag(d)?
+        }
+        if !r.flag(d)? { s.screen = r.bits(d, 1)? }
+        if s.screen > 0 { if !r.flag(d)? { s.whole_mv = r.bits(d, 1)? } }
+        if s.order { s.order_bits = r.bits(d, 3)? + 1 }
+    }
+    s.superres = r.flag(d)?
+    s.cdef = r.flag(d)?
+    s.restore = r.flag(d)?
+    // color_config: the profile is 0 here.
+    if r.flag(d)? { s.depth = 10 }
+    s.grey = r.flag(d)?
+    let (primaries, transfer, matrix) = (2u64, 2u64, 2u64)
+    if r.flag(d)? {
+        primaries = r.bits(d, 8)?
+        transfer = r.bits(d, 8)?
+        matrix = r.bits(d, 8)?
+    }
+    s.plain_colour = matrix == 0
+    s.primaries = primaries
+    s.transfer = transfer
+    s.matrix = matrix
+    if s.grey { s.full = r.flag(d)? } else {
+        if primaries == 1 && transfer == 13 && matrix == 0 { fail Bad { why: "RGB video (4:4:4) is not supported" } }
+        s.full = r.flag(d)?
+        let _ = r.bits(d, 2)?
+        s.separate_uv = r.flag(d)?
+    }
+    s.grain = r.flag(d)?
+    s
+}
+
+/// How far order hint `a` is behind `b` (get_relative_dist).
+pub fn Sequence.apart(s: Sequence, a: u64, b: u64) -> i64 {
+    if !s.order { return 0 }
+    let m = 1i64 << (s.order_bits - 1).to_i64()
+    let x = a.to_i64() - b.to_i64()
+    (x & (m - 1)) - (x & m)
+}
+
+/// tile_log2: the smallest k for which `size` << k is at least `target`.
+priv fn tile_log(size: u64, target: u64) -> u64 {
+    let k: u64 = 0
+    while (size << k) < target { k += 1 }
+    k
+}
+
+/// get_qindex without the changes that superblocks make.
+pub fn Header.quantizer(h: Header, segment: u64) -> u64 { h.quantizer_from(segment, h.q) }
+
+/// get_qindex, where `q` is the index before the segment changes it.
+@inline
+pub fn Header.quantizer_from(h: Header, segment: u64, q: u64) -> u64 {
+    if h.segments.on && h.segments.has[segment] & 1 != 0 {
+        return std.num.clamp(q.to_i64() + h.segments.value[segment * 8].to_i64(), 0, 255).to_u64()
+    }
+    q
+}
+
+/// superres_params and compute_image_size. `full` holds the width before.
+priv fn Header.scale(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    h.denominator = 8
+    if s.superres { if r.flag(d)? { h.denominator = r.bits(d, 3)? + 9 } }
+    h.wide = (h.full * 8 + h.denominator / 2) / h.denominator
+    if h.full > MOST_WIDE || h.high > MOST_HIGH || h.full * h.high > MOST_SAMPLES {
+        fail Bad { why: "pictures of ${h.full} x ${h.high} are larger than level 6.2 allows" }
+    }
+    h.cols = 2 * ((h.wide + 7) >> 3)
+    h.rows = 2 * ((h.high + 7) >> 3)
+}
+
+/// frame_size and render_size.
+priv fn Header.size(mut h: Header, d: [u8], mut r: Reader, s: Sequence, own: bool) fails { Bad } {
+    h.full = s.wide
+    h.high = s.high
+    if own {
+        h.full = r.bits(d, s.wide_bits)? + 1
+        h.high = r.bits(d, s.high_bits)? + 1
+        if h.full > s.wide || h.high > s.high { fail Bad { why: "a frame is larger than the stream says" } }
+    }
+    h.scale(d, mut r, s)?
+    h.show_wide = h.full
+    h.show_high = h.high
+    if r.flag(d)? {
+        h.show_wide = r.bits(d, 16)? + 1
+        h.show_high = r.bits(d, 16)? + 1
+    }
+}
+
+/// tile_info (5.9.15).
+priv fn Header.tiles(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    let shift: u64 = if s.big_blocks { 5 } else { 4 }
+    let cols = (h.cols + (1 << shift) - 1) >> shift
+    let rows = (h.rows + (1 << shift) - 1) >> shift
+    let most_wide = 4096u64 >> (shift + 2)
+    let most_area = 4096u64 * 2304 >> (2 * (shift + 2))
+    let least_cols = tile_log(most_wide, cols)
+    let most_cols = tile_log(1, std.num.min(cols, 64))
+    let most_rows = tile_log(1, std.num.min(rows, 64))
+    let least = std.num.max(least_cols, tile_log(most_area, rows * cols))
+    let (col_log, row_log) = (0u64, 0u64)
+    h.col_starts = []
+    h.row_starts = []
+    if r.flag(d)? {
+        col_log = least_cols
+        while col_log < most_cols && r.flag(d)? { col_log += 1 }
+        let step = (cols + (1 << col_log) - 1) >> col_log
+        let at: u64 = 0
+        while at < cols {
+            h.col_starts.push(at << shift)
+            at += step
+        }
+        row_log = if least > col_log { least - col_log } else { 0 }
+        while row_log < most_rows && r.flag(d)? { row_log += 1 }
+        let tall = (rows + (1 << row_log) - 1) >> row_log
+        at = 0
+        while at < rows {
+            h.row_starts.push(at << shift)
+            at += tall
+        }
+    } else {
+        let widest: u64 = 0
+        let at: u64 = 0
+        while at < cols {
+            h.col_starts.push(at << shift)
+            let n = r.below(d, std.num.min(cols - at, most_wide))? + 1
+            widest = std.num.max(widest, n)
+            at += n
+        }
+        if at != cols || h.col_starts.len() > 64 { fail Bad { why: "the tiles of a frame do not fit" } }
+        col_log = tile_log(1, h.col_starts.len())
+        let area = if least > 0 { (rows * cols) >> (least + 1) } else { rows * cols }
+        let tallest = std.num.max(area / widest, 1)
+        at = 0
+        while at < rows {
+            h.row_starts.push(at << shift)
+            at += r.below(d, std.num.min(rows - at, tallest))? + 1
+        }
+        if at != rows || h.row_starts.len() > 64 { fail Bad { why: "the tiles of a frame do not fit" } }
+        row_log = tile_log(1, h.row_starts.len())
+    }
+    h.tile_cols = h.col_starts.len()
+    h.tile_rows = h.row_starts.len()
+    h.col_starts.push(h.cols)
+    h.row_starts.push(h.rows)
+    h.tile_bits = col_log + row_log
+    h.main_tile = 0
+    if h.tile_bits > 0 {
+        h.main_tile = r.bits(d, h.tile_bits)?
+        h.size_bytes = r.bits(d, 2)? + 1
+        if h.main_tile >= h.tile_cols * h.tile_rows { fail Bad { why: "a frame names a tile that it does not have" } }
+    }
+}
+
+/// read_delta_q.
+priv fn read_delta(d: [u8], mut r: Reader) -> i32 fails { Bad } { if r.flag(d)? { r.signed(d, 7)?.to_i32() } else { 0 } }
+
+/// quantization_params (5.9.12).
+priv fn Header.quantizers(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    h.q = r.bits(d, 8)?
+    h.q_dc[0] = read_delta(d, mut r)?
+    if !s.grey {
+        let apart = if s.separate_uv { r.flag(d)? } else { false }
+        h.q_dc[1] = read_delta(d, mut r)?
+        h.q_ac[1] = read_delta(d, mut r)?
+        if apart {
+            h.q_dc[2] = read_delta(d, mut r)?
+            h.q_ac[2] = read_delta(d, mut r)?
+        } else {
+            h.q_dc[2] = h.q_dc[1]
+            h.q_ac[2] = h.q_ac[1]
+        }
+    }
+    h.matrices = r.flag(d)?
+    if h.matrices {
+        h.matrix[0] = r.bits(d, 4)?
+        h.matrix[1] = r.bits(d, 4)?
+        h.matrix[2] = if s.separate_uv { r.bits(d, 4)? } else { h.matrix[1] }
+    }
+}
+
+priv const FEATURE_BITS: [u64; 8] = [8, 6, 6, 6, 6, 3, 0, 0]
+priv const FEATURE_MOST: [i64; 8] = [255, 63, 63, 63, 63, 7, 0, 0]
+
+/// segmentation_params (5.9.14); `g` has the values of the primary reference.
+priv fn Segments.read(mut g: Segments, d: [u8], mut r: Reader, alone: bool) fails { Bad } {
+    g.on = r.flag(d)?
+    g.update_map = false
+    g.temporal = false
+    if !g.on {
+        g = Segments {}
+        return
+    }
+    let update = true
+    g.update_map = true
+    if !alone {
+        g.update_map = r.flag(d)?
+        if g.update_map { g.temporal = r.flag(d)? }
+        update = r.flag(d)?
+    }
+    if update {
+        for i in 0..8 {
+            g.has[i] = 0
+            for j in 0..8 {
+                g.value[i * 8 + j] = 0
+                if !r.flag(d)? { continue }
+                g.has[i] |= (1u64 << j).to_u8()
+                let most = FEATURE_MOST[j]
+                let x = if j < 5 { r.signed(d, 1 + FEATURE_BITS[j])? } else { r.bits(d, FEATURE_BITS[j])?.to_i64() }
+                g.value[i * 8 + j] = std.num.clamp(x, if j < 5 { 0 - most } else { 0 }, most).to_i16()
+            }
+        }
+    }
+    g.before_skip = false
+    g.last = 0
+    for i in 0..8 {
+        if g.has[i] != 0 { g.last = i }
+        if g.has[i] >> 5 != 0 { g.before_skip = true }
+    }
+}
+
+/// loop_filter_params (5.9.11).
+priv fn Header.loop_filter(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    if h.all_lossless || h.intrabc {
+        h.ref_deltas = [1, 0, 0, 0, -1, 0, -1, -1]
+        h.mode_deltas = [0, 0]
+        return
+    }
+    h.levels[0] = r.bits(d, 6)?
+    h.levels[1] = r.bits(d, 6)?
+    if !s.grey && (h.levels[0] > 0 || h.levels[1] > 0) {
+        h.levels[2] = r.bits(d, 6)?
+        h.levels[3] = r.bits(d, 6)?
+    }
+    h.sharpness = r.bits(d, 3)?
+    h.deltas = r.flag(d)?
+    if !h.deltas { return }
+    if !r.flag(d)? { return }
+    for i in 0..8 { if r.flag(d)? { h.ref_deltas[i] = r.signed(d, 7)?.to_i32() } }
+    for i in 0..2 { if r.flag(d)? { h.mode_deltas[i] = r.signed(d, 7)?.to_i32() } }
+}
+
+/// cdef_params (5.9.19) and lr_params (5.9.20).
+priv fn Header.restoration(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    if !h.all_lossless && !h.intrabc && s.cdef {
+        h.cdef = true
+        h.damping = r.bits(d, 2)? + 3
+        h.cdef_bits = r.bits(d, 2)?
+        for i in 0..1u64 << h.cdef_bits {
+            h.cdef_y[i] = r.bits(d, 4)?.to_u8()
+            h.cdef_y2[i] = r.bits(d, 2)?.to_u8()
+            if h.cdef_y2[i] == 3 { h.cdef_y2[i] = 4 }
+            if !s.grey {
+                h.cdef_uv[i] = r.bits(d, 4)?.to_u8()
+                h.cdef_uv2[i] = r.bits(d, 2)?.to_u8()
+                if h.cdef_uv2[i] == 3 { h.cdef_uv2[i] = 4 }
+            }
+        }
+    }
+    if (h.all_lossless && h.wide == h.full) || h.intrabc || !s.restore { return }
+    let (any, colour) = (false, false)
+    let kinds: [u8; 4] = [0, 3, 1, 2]
+    for i in 0..if s.grey { 1u64 } else { 3 } {
+        h.restore[i] = kinds[r.bits(d, 2)?]
+        if h.restore[i] != 0 {
+            any = true
+            if i > 0 { colour = true }
+        }
+    }
+    if !any { return }
+    let shift = r.bits(d, 1)?
+    if s.big_blocks {
+        shift += 1
+    } else if shift == 1 {
+        shift += r.bits(d, 1)?
+    }
+    h.unit[0] = 64 << shift
+    let less = if colour { r.bits(d, 1)? } else { 0 }
+    h.unit[1] = h.unit[0] >> less
+    h.unit[2] = h.unit[1]
+}
+
+/// inverse_recenter.
+@overflow(wrap)
+pub fn recenter(r: i64, v: i64) -> i64 {
+    if v > 2 * r { return v }
+    if v & 1 == 1 { r - ((v + 1) >> 1) } else { r + (v >> 1) }
+}
+
+/// read_global_param (5.9.25): the coded value lies near `near`.
+priv fn global_value(d: [u8], mut r: Reader, bits: u64, near: i64) -> i64 fails { Bad } {
+    // decode_signed_subexp_with_ref(-mx, mx + 1, r)
+    let mx = 1i64 << bits.to_i64()
+    let n = (2 * mx + 1).to_u64()
+    let from = std.num.clamp(near + mx, 0, 2 * mx)
+    let v: u64 = 0
+    let (i, mk, k) = (0u64, 0u64, 3u64)
+    loop {
+        let b = if i > 0 { k + i - 1 } else { k }
+        let a = 1u64 << b
+        if n <= mk + 3 * a {
+            v = r.below(d, n - mk)? + mk
+            break
+        }
+        if !r.flag(d)? {
+            v = r.bits(d, b)? + mk
+            break
+        }
+        i += 1
+        mk += a
+    }
+    let last = n.to_i64() - 1
+    let x = if from * 2 <= n.to_i64() { recenter(from, v.to_i64()) } else { last - recenter(last - from, v.to_i64()) }
+    x - mx
+}
+
+/// global_motion_params (5.9.24); `old` holds the parameters of the primary reference.
+priv fn Header.global_motion(mut h: Header, d: [u8], mut r: Reader, old: [[i32; 6]; 8]) fails { Bad } {
+    if h.intra { return }
+    for f in 1..8u64 {
+        let kind: u8 = 0
+        if r.flag(d)? { kind = if r.flag(d)? { 2 } else if r.flag(d)? { 1 } else { 3 } }
+        h.gm_kind[f] = kind
+        let order: [u64; 6] = [2, 3, 4, 5, 0, 1]
+        for i in order {
+            let coded = if i < 2 { kind >= 1 } else if i < 4 { kind >= 2 } else { kind == 3 }
+            if !coded {
+                if kind == 2 && i == 4 { h.gm[f][4] = 0 - h.gm[f][3] }
+                if kind == 2 && i == 5 { h.gm[f][5] = h.gm[f][2] }
+                continue
+            }
+            let (bits, precision) = (12u64, 15i64)
+            if i < 2 {
+                let less = if h.fine_mv { 0u64 } else { 1 }
+                if kind == 1 {
+                    bits = 9 - less
+                    precision = 3 - less.to_i64()
+                } else {
+                    precision = 6
+                }
+            }
+            let shift = 16 - precision
+            let one = i % 3 == 2
+            let near = (old[f][i].to_i64() >> shift) - if one { 1i64 << precision } else { 0 }
+            let x = global_value(d, mut r, bits, near)? * (1i64 << shift) + if one { 65536 } else { 0 }
+            h.gm[f][i] = x.to_i32()
+        }
+    }
+}
+
+/// Reads `n` points of a scaling function to place `at`; their first numbers have to rise.
+priv fn Grain.points(mut g: Grain, d: [u8], mut r: Reader, at: u64, n: u64) fails { Bad } {
+    for i in 0..n {
+        g.at[at + i] = r.bits(d, 8)?.to_u8()
+        g.scale[at + i] = r.bits(d, 8)?.to_u8()
+        if i > 0 && g.at[at + i] <= g.at[at + i - 1] { fail Bad { why: "the film grain of a frame is damaged" } }
+    }
+}
+
+/// film_grain_params (5.9.30) behind apply_grain and the choice of a reference.
+priv fn Grain.read(d: [u8], mut r: Reader, s: Sequence, seed: u64) -> Grain fails { Bad } {
+    let g = Grain { on: true, seed }
+    g.y_count = r.bits(d, 4)?
+    if g.y_count > 14 { fail Bad { why: "the film grain of a frame is damaged" } }
+    g.points(d, mut r, 0, g.y_count)?
+    if !s.grey { g.from_luma = r.flag(d)? }
+    if !s.grey && !g.from_luma && g.y_count > 0 {
+        g.cb_count = r.bits(d, 4)?
+        if g.cb_count > 10 { fail Bad { why: "the film grain of a frame is damaged" } }
+        g.points(d, mut r, 16, g.cb_count)?
+        g.cr_count = r.bits(d, 4)?
+        if g.cr_count > 10 { fail Bad { why: "the film grain of a frame is damaged" } }
+        g.points(d, mut r, 32, g.cr_count)?
+    }
+    g.shift = r.bits(d, 2)? + 8
+    g.lag = r.bits(d, 2)?
+    let n = 2 * g.lag * (g.lag + 1)
+    let more = if g.y_count > 0 { n + 1 } else { n }
+    if g.y_count > 0 { for i in 0..n { g.y[i] = (r.bits(d, 8)?.to_i64() - 128).to_i8() } }
+    if g.from_luma || g.cb_count > 0 { for i in 0..more { g.cb[i] = (r.bits(d, 8)?.to_i64() - 128).to_i8() } }
+    if g.from_luma || g.cr_count > 0 { for i in 0..more { g.cr[i] = (r.bits(d, 8)?.to_i64() - 128).to_i8() } }
+    g.ar_shift = r.bits(d, 2)? + 6
+    g.scale_shift = r.bits(d, 2)?
+    for c in 0..2u64 {
+        if (if c == 0 { g.cb_count } else { g.cr_count }) == 0 { continue }
+        g.mix[c * 3] = r.bits(d, 8)?.to_i32() - 128
+        g.mix[c * 3 + 1] = r.bits(d, 8)?.to_i32() - 128
+        g.mix[c * 3 + 2] = r.bits(d, 9)?.to_i32() - 256
+    }
+    g.overlap = r.flag(d)?
+    g.narrow = r.flag(d)?
+    g
+}
+
+/// What a frame header asks for.
+pub enum Wanted {
+    /// Show the picture in this slot again.
+    Again { slot: u64 }
+    Frame { header: Header }
+}
+
+priv const MISSING: str = "a frame refers to a picture that the stream does not have"
+
+/// Reads a frame header (5.9.2). `known` has the header of the picture in each slot. Pictures that the header declares lost are taken out.
+pub fn read_header(d: [u8], mut r: Reader, s: Sequence, temporal: u64, spatial: u64, mut known: Vec<Option<Header>>) -> Wanted fails { Bad } {
+    let h = Header {}
+    if !s.reduced {
+        if r.flag(d)? {
+            let slot = r.bits(d, 3)?
+            if s.model && !s.even_time { let _ = r.bits(d, s.time_bits)? }
+            if s.ids { let _ = r.bits(d, s.id_bits)? }
+            return .Again { slot }
+        }
+        h.kind = r.bits(d, 2)?
+        h.show = r.flag(d)?
+        if h.show && s.model && !s.even_time { let _ = r.bits(d, s.time_bits)? }
+        h.showable = if h.show { h.kind != KEY } else { r.flag(d)? }
+        h.resilient = if h.kind == SWITCH || (h.kind == KEY && h.show) { true } else { r.flag(d)? }
+    }
+    h.intra = h.kind == KEY || h.kind == INTRA_ONLY
+    h.adapt = !r.flag(d)?
+    h.screen = if s.screen == 2 { r.flag(d)? } else { s.screen == 1 }
+    if h.screen { h.whole_mv = if s.whole_mv == 2 { r.flag(d)? } else { s.whole_mv == 1 } }
+    if h.intra { h.whole_mv = true }
+    if s.ids { h.id = r.bits(d, s.id_bits)? }
+    let own_size = if h.kind == SWITCH { true } else if s.reduced { false } else { r.flag(d)? }
+    h.order = r.bits(d, s.order_bits)?
+    if !h.intra && !h.resilient { h.primary = r.bits(d, 3)? }
+    if s.model {
+        if r.flag(d)? {
+            for i in 0..s.points {
+                if !s.point_model[i] { continue }
+                let l = s.point_layers[i]
+                if l == 0 || ((l >> temporal) & 1 == 1 && (l >> (spatial + 8)) & 1 == 1) { let _ = r.bits(d, s.removal_bits)? }
+            }
+        }
+    }
+    h.refresh = if h.kind == SWITCH || (h.kind == KEY && h.show) { 255 } else { r.bits(d, 8)? }
+    if h.kind == INTRA_ONLY && h.refresh == 255 { fail Bad { why: "an intra-only frame replaces all pictures" } }
+    if (!h.intra || h.refresh != 255) && h.resilient && s.order {
+        for i in 0..8 {
+            let hint = r.bits(d, s.order_bits)?
+            let same = if known[i] is .Some(k) { k.order == hint } else { true }
+            if !same { known[i] = .None }
+        }
+    }
+    if h.intra {
+        h.size(d, mut r, s, own_size)?
+        if h.screen && h.full == h.wide { h.intrabc = r.flag(d)? }
+    } else {
+        h.references(d, mut r, s, known, own_size)?
+    }
+    h.keep = if s.reduced || !h.adapt { false } else { !r.flag(d)? }
+    let old_gm: [[i32; 6]; 8] = [[0, 0, 65536, 0, 0, 65536]; 8]
+    if h.primary != NO_PRIMARY {
+        let .Some(k) = known[h.refs[h.primary]] else { fail Bad { why: MISSING } }
+        old_gm = k.gm
+        h.ref_deltas = k.ref_deltas
+        h.mode_deltas = k.mode_deltas
+        h.segments = k.segments
+        h.old_map = k.cols == h.cols && k.rows == h.rows
+    }
+    h.tiles(d, mut r, s)?
+    h.quantizers(d, mut r, s)?
+    h.segments.read(d, mut r, h.primary == NO_PRIMARY)?
+    if h.q > 0 { h.delta_q = r.flag(d)? }
+    if h.delta_q {
+        h.delta_q_shift = r.bits(d, 2)?
+        if !h.intrabc { h.delta_lf = r.flag(d)? }
+        if h.delta_lf {
+            h.delta_lf_shift = r.bits(d, 2)?
+            h.delta_lf_multi = r.flag(d)?
+        }
+    }
+    h.all_lossless = true
+    for i in 0..8 {
+        h.lossless[i] = h.quantizer(i) == 0 && h.q_dc[0] | h.q_dc[1] | h.q_dc[2] | h.q_ac[1] | h.q_ac[2] == 0
+        if !h.lossless[i] { h.all_lossless = false }
+    }
+    if h.all_lossless && h.delta_q { fail Bad { why: "a lossless frame changes its quantizer" } }
+    h.loop_filter(d, mut r, s)?
+    h.restoration(d, mut r, s)?
+    if !h.all_lossless { h.tx_select = r.flag(d)? }
+    if !h.intra { h.pairs = r.flag(d)? }
+    h.skip_frames(d, mut r, s)?
+    if !h.intra && !h.resilient && s.warp { h.warp = r.flag(d)? }
+    h.few_tx = r.flag(d)?
+    h.global_motion(d, mut r, old_gm)?
+    if s.grain && (h.show || h.showable) {
+        if r.flag(d)? {
+            let seed = r.bits(d, 16)?
+            let update = if h.kind == INTER { r.flag(d)? } else { true }
+            if update {
+                h.grain = Grain.read(d, mut r, s, seed)?
+            } else {
+                let slot = r.bits(d, 3)?
+                let .Some(k) = known[slot] else { fail Bad { why: MISSING } }
+                h.grain = k.grain
+                h.grain.seed = seed
+            }
+        }
+    }
+    .Frame { header: move h }
+}
+
+/// The part of a frame header that only frames with references have.
+priv fn Header.references(mut h: Header, d: [u8], mut r: Reader, s: Sequence, known: Vec<Option<Header>>, own_size: bool) fails { Bad } {
+    let short = if s.order { r.flag(d)? } else { false }
+    if short {
+        let last = r.bits(d, 3)?
+        let gold = r.bits(d, 3)?
+        h.refs = pick_references(s, known, h.order, last, gold)?
+    }
+    for i in 0..7 {
+        if !short { h.refs[i] = r.bits(d, 3)? }
+        let .Some(k) = known[h.refs[i]] else { fail Bad { why: MISSING } }
+        if s.ids {
+            let step = r.bits(d, s.id_step_bits)? + 1
+            let all = 1u64 << s.id_bits
+            if (h.id + all - step % all) % all != k.id { fail Bad { why: MISSING } }
+        }
+    }
+    let found = false
+    if own_size && !h.resilient {
+        for i in 0..7 {
+            if !r.flag(d)? { continue }
+            let .Some(k) = known[h.refs[i]] else { fail Bad { why: MISSING } }
+            h.full = k.full
+            h.high = k.high
+            h.show_wide = k.show_wide
+            h.show_high = k.show_high
+            h.scale(d, mut r, s)?
+            found = true
+            break
+        }
+    }
+    if !found { h.size(d, mut r, s, own_size)? }
+    if !h.whole_mv { h.fine_mv = r.flag(d)? }
+    h.filter = if r.flag(d)? { 4 } else { r.bits(d, 2)?.to_u8() }
+    h.motion_modes = r.flag(d)?
+    if !h.resilient && s.ref_mvs { h.ref_mvs = r.flag(d)? }
+    for i in 0..7 {
+        let .Some(k) = known[h.refs[i]] else { fail Bad { why: MISSING } }
+        if 2 * h.wide < k.full || 2 * h.high < k.high || h.wide > 16 * k.full || h.high > 16 * k.high {
+            fail Bad { why: "a frame refers to a picture of a size that does not fit" }
+        }
+        h.ref_wide[i] = k.full
+        h.ref_high[i] = k.high
+        h.orders[i + 1] = k.order
+        h.later[i + 1] = s.apart(k.order, h.order) > 0
+        h.ref_motion[i] = !k.intra && k.cols == h.cols && k.rows == h.rows
+        for j in 0..8 { h.ref_orders[i * 8 + j] = k.orders[j] }
+    }
+}
+
+/// The set frame refs process (7.8).
+priv fn pick_references(s: Sequence, known: Vec<Option<Header>>, order: u64, last: u64, gold: u64) -> [u64; 7] fails { Bad } {
+    // How far each picture is behind this frame.
+    let away: [i64; 8] = [0; 8]
+    for i in 0..8 {
+        let .Some(k) = known[i] else { fail Bad { why: MISSING } }
+        away[i] = s.apart(k.order, order)
+    }
+    if away[last] >= 0 || away[gold] >= 0 { fail Bad { why: "a frame has its references in the wrong order" } }
+    let none: u64 = 8
+    let refs: [u64; 7] = [none; 7]
+    let used: [bool; 8] = [false; 8]
+    refs[0] = last
+    refs[3] = gold
+    used[last] = true
+    used[gold] = true
+    // The latest one that comes later, and then twice the earliest one.
+    for step in 0..3u64 {
+        let best = none
+        for i in 0..8u64 {
+            if used[i] || away[i] < 0 { continue }
+            if best == none || (step == 0 && away[i] >= away[best]) || (step > 0 && away[i] < away[best]) { best = i }
+        }
+        if best == none { continue }
+        refs[if step == 0 { 6u64 } else { 3 + step }] = best
+        used[best] = true
+    }
+    // The others are the latest ones that come earlier.
+    let rest: [u64; 5] = [1, 2, 4, 5, 6]
+    for f in rest {
+        if refs[f] != none { continue }
+        let best = none
+        for i in 0..8u64 {
+            if used[i] || away[i] >= 0 { continue }
+            if best == none || away[i] >= away[best] { best = i }
+        }
+        if best == none { continue }
+        refs[f] = best
+        used[best] = true
+    }
+    let first: u64 = 0
+    for i in 1..8u64 { if away[i] < away[first] { first = i } }
+    for f in 0..7 { if refs[f] == none { refs[f] = first } }
+    refs
+}
+
+/// skip_mode_params (5.9.22): finds the two references that blocks in skip mode use.
+priv fn Header.skip_frames(mut h: Header, d: [u8], mut r: Reader, s: Sequence) fails { Bad } {
+    if h.intra || !h.pairs || !s.order { return }
+    let none: u64 = 8
+    let (before, after, second) = (none, none, none)
+    for i in 1..8u64 {
+        let x = s.apart(h.orders[i], h.order)
+        if x < 0 && (before == none || s.apart(h.orders[i], h.orders[before]) > 0) { before = i }
+        if x > 0 && (after == none || s.apart(h.orders[i], h.orders[after]) < 0) { after = i }
+    }
+    if before == none { return }
+    if after == none {
+        for i in 1..8u64 {
+            if s.apart(h.orders[i], h.orders[before]) >= 0 { continue }
+            if second == none || s.apart(h.orders[i], h.orders[second]) > 0 { second = i }
+        }
+        if second == none { return }
+        after = second
+    }
+    h.skip_refs = [std.num.min(before, after).to_i8(), std.num.max(before, after).to_i8()]
+    h.skip_mode = r.flag(d)?
+}

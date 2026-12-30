@@ -1,0 +1,176 @@
+/// Reads small PNG images (W3C PNG specification, third edition), for logos. Every size in the file is checked before memory
+/// is asked for. Interlaced images are refused; colour profiles and gamma are ignored.
+namespace edit
+
+/// A picture with 8 bits each for R, G, B and opacity; the colours are not multiplied by the opacity.
+pub struct Image { w: u64, h: u64, rgba: Vec<u8> }
+
+/// The most pixels of a logo, and the most bytes of its file.
+pub const LOGO_PIXELS: u64 = 16777216
+pub const LOGO_FILE: u64 = 134217728
+
+priv fn be32(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64() }
+
+priv struct Png {
+    w: u64, h: u64, depth: u64, kind: u64, parts: u64, row: u64
+    palette: Vec<u8>, clear: Vec<u8>, raw: Vec<u8>
+}
+
+priv fn unpack_png(b: [u8], rgb_only: bool) -> Png fails { Bad } {
+    if b.len() < 8 || b[0..8] != b"\x89PNG\r\n\x1a\n" { fail Bad { why: "it is not a PNG file" } }
+    if b.len() > LOGO_FILE { fail Bad { why: "the file has more than $LOGO_FILE bytes" } }
+    let (w, h): (u64, u64) = (0, 0)
+    let (depth, kind): (u64, u64) = (0, 0)
+    let palette: Vec<u8> = []
+    let clear: Vec<u8> = []
+    let packed: Vec<u8> = []
+    let at: u64 = 8
+    let ended = false
+    while !ended {
+        // b.len() is at most LOGO_FILE and a length below 2^32, so the sums stay small.
+        if b.len() - at < 12 { fail Bad { why: "the PNG file ends too early" } }
+        let n = be32(b, at)
+        if n > b.len() - at - 12 { fail Bad { why: "the PNG file ends too early" } }
+        let name = b[at + 4..at + 8]
+        let d = b[at + 8..at + 8 + n]
+        if std.hash.crc32(b[at + 4..at + 8 + n]).to_u64() != be32(b, at + 8 + n) { fail Bad { why: "the PNG file is damaged: a checksum is wrong" } }
+        let first = at == 8
+        at += 12 + n
+        if first != (name == b"IHDR") { fail Bad { why: "the PNG file has no header where it should be" } }
+        if first {
+            if n != 13 { fail Bad { why: "the header of the PNG file has a wrong length" } }
+            w = be32(d, 0)
+            h = be32(d, 4)
+            depth = d[8].to_u64()
+            kind = d[9].to_u64()
+            if w == 0 || h == 0 || w > MOST_SIDE || h > MOST_SIDE || w * h > LOGO_PIXELS { fail Bad { why: "the PNG image is ${w}x$h; at most $MOST_SIDE a side and $LOGO_PIXELS pixels are read" } }
+            let good = match kind { 0 => depth == 1 || depth == 2 || depth == 4 || depth == 8 || depth == 16, 3 => depth == 1 || depth == 2 || depth == 4 || depth == 8, 2 | 4 | 6 => depth == 8 || depth == 16, _ => false }
+            if !good || d[10] != 0 || d[11] != 0 { fail Bad { why: "the PNG image is of a kind that does not exist" } }
+            if d[12] != 0 { fail Bad { why: "interlaced PNG images are not read; save it without interlacing" } }
+            if rgb_only && (kind != 2 || depth != 8) { fail Bad { why: "expected 8-bit RGB" } }
+        } else if rgb_only && name == b"pHYs" {
+            if n != 9 || be32(d, 0) != be32(d, 4) { fail Bad { why: "the pixels are not square" } }
+        } else if rgb_only && name != b"IDAT" && name != b"IEND" && name != b"tIME" {
+            fail Bad { why: "the picture has extra information" }
+        } else if name == b"PLTE" {
+            if n == 0 || n > 768 || n % 3 != 0 || !palette.is_empty() { fail Bad { why: "the palette of the PNG image is wrong" } }
+            palette.push_bytes(d)
+        } else if name == b"tRNS" {
+            if n > 256 { fail Bad { why: "the transparency of the PNG image is wrong" } }
+            clear.clear()
+            clear.push_bytes(d)
+        } else if name == b"IDAT" {
+            packed.push_bytes(d)
+        } else if name == b"IEND" {
+            ended = true
+        } else if name[0] & 32 == 0 {
+            fail Bad { why: "the PNG image has a part that is not known but needed" }
+        }
+    }
+    if kind == 3 && palette.is_empty() { fail Bad { why: "the PNG image has no palette" } }
+    let parts: u64 = match kind { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    let row = (w * parts * depth + 7) / 8
+    let size = (row + 1) * h
+    let raw = std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: size, size_hint: if size < 1048576 { size } else { 1048576 } }) catch { _ => fail Bad { why: "the pixels of the PNG image cannot be unpacked" } }
+    if raw.len() != size { fail Bad { why: "the PNG image has too few pixels" } }
+    unfilter(mut raw, row, h, std.num.max(parts * depth / 8, 1))?
+    Png { w, h, depth, kind, parts, row, raw: move raw, palette: move palette, clear: move clear }
+}
+
+/// Plain RGB with square pixels, for converters that can use the bytes as they are.
+/// Remove only the filter bytes left at the beginning of the scanlines.
+pub fn rgb_png(b: [u8]) -> (u64, u64, Vec<u8>) fails { Bad } {
+    let Png { w, h, row, raw, .. } = unpack_png(b, true)?
+    for y in 0..h { raw.copy_within(y * row, y * (row + 1) + 1, row) }
+    raw.truncate(row * h)
+    (w, h, move raw)
+}
+
+pub fn Image.from_png(b: [u8]) -> Image fails { Bad } {
+    let Png { w, h, depth, kind, parts, row, raw, palette, clear } = unpack_png(b, false)?
+    let key: Option<[u64; 3]> = if clear.len() >= parts * 2 && (kind == 0 || kind == 2) { .Some([be16(clear, 0), if kind == 2 { be16(clear, 2) } else { 0 }, if kind == 2 { be16(clear, 4) } else { 0 }]) } else { .None }
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        let r = raw.view_of()[y * (row + 1) + 1..(y + 1) * (row + 1)]
+        for x in 0..w {
+            let v: [u64; 4] = [0; 4]
+            for i in 0..parts { v[i] = sample(r, x * parts + i, depth) }
+            if kind == 3 {
+                let k = v[0]
+                if k * 3 >= palette.len() { fail Bad { why: "the PNG image uses a colour that is not in its palette" } }
+                for i in 0..3 { rgba.push(palette[k * 3 + i]) }
+                rgba.push(if k < clear.len() { clear[k] } else { 255 })
+                continue
+            }
+            let grey = kind == 0 || kind == 4
+            let see: u8 = if kind == 4 { to_8(v[1], depth) } else if kind == 6 { to_8(v[3], depth) } else if key is .Some(c) && v[0] == c[0] && (grey || (v[1] == c[1] && v[2] == c[2])) { 0 } else { 255 }
+            for i in 0..3 { rgba.push(to_8(if grey { v[0] } else { v[i] }, depth)) }
+            rgba.push(see)
+        }
+    }
+    Image { w, h, rgba: move rgba }
+}
+
+priv fn be16(b: [u8], at: u64) -> u64 { (b[at].to_u64() << 8) | b[at + 1].to_u64() }
+
+/// Sample `i` of a row.
+priv fn sample(r: [u8], i: u64, depth: u64) -> u64 {
+    if depth == 8 { return r[i].to_u64() }
+    if depth == 16 { return be16(r, i * 2) }
+    let bit = i * depth
+    (r[bit / 8].to_u64() >> (8 - depth - bit % 8)) & ((1u64 << depth) - 1)
+}
+
+/// The nearest value of 8 bits; `depth` is 1 to 16.
+priv fn to_8(v: u64, depth: u64) -> u8 {
+    let most = (1u64 << depth) - 1
+    ((v * 255 + most / 2) / most).to_u8()
+}
+
+/// Undoes the filters of the rows in place. `bpp` is how many bytes back the pixel to the left is.
+priv fn unfilter(mut raw: Vec<u8>, row: u64, h: u64, bpp: u64) fails { Bad } {
+    for y in 0..h {
+        let at = y * (row + 1) + 1
+        let kind = raw[at - 1]
+        if kind > 4 { fail Bad { why: "the PNG image has a filter that does not exist" } }
+        if kind == 0 { continue }
+        if kind == 4 && y > 0 && bpp == 3 {
+            paeth_rgb(mut raw, at, row)
+            continue
+        }
+        for x in 0..row {
+            let left: u32 = if x >= bpp { raw[at + x - bpp].to_u32() } else { 0 }
+            let up: u32 = if y > 0 { raw[at + x - row - 1].to_u32() } else { 0 }
+            let corner: u32 = if x >= bpp && y > 0 { raw[at + x - row - 1 - bpp].to_u32() } else { 0 }
+            let guess = match kind { 0 => 0u32, 1 => left, 2 => up, 3 => (left + up) / 2, _ => paeth(left.to_i32(), up.to_i32(), corner.to_i32()) }
+            raw[at + x] = ((raw[at + x].to_u32() + guess) & 255).to_u8()
+        }
+    }
+}
+
+priv fn paeth(a: i32, b: i32, c: i32) -> u32 {
+    let p = a + b - c
+    let (pa, pb, pc) = (away(p, a), away(p, b), away(p, c))
+    (if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }).to_u32()
+}
+
+priv fn away(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// When left equals the upper left, Paeth picks the byte above. A run of zero
+/// differences then copies the row above, preserving this condition at every byte.
+@overflow(wrap)
+priv fn paeth_rgb(mut raw: Vec<u8>, at: u64, row: u64) {
+    let above = at - row - 1
+    for i in 0..3 { raw[at + i] += raw[above + i] }
+    let x: u64 = 3
+    while x < row {
+        let (a, b) = (at + x, above + x)
+        if x + 8 <= row && std.bytes.load_u64_le(raw, a) == 0 && std.bytes.load_u24_le(raw, a - 3) == std.bytes.load_u24_le(raw, b - 3) {
+            raw.copy_within(a, b, 8)
+            x += 8
+        } else {
+            raw[a] += paeth(raw[a - 3].to_i32(), raw[b].to_i32(), raw[b - 3].to_i32()).to_u8()
+            x += 1
+        }
+    }
+}

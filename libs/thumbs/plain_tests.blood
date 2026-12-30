@@ -1,0 +1,166 @@
+/// The parts by themselves: averages, colours, turning, and which pictures are chosen.
+namespace thumbs
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    (z ^ (z >> 31)) % n
+}
+
+/// The part of old sample `i` that lies in new sample `c`, in units of one part in `to` of an old sample.
+priv fn part_in(i: u64, c: u64, from: u64, to: u64) -> u64 {
+    let lo = std.num.max(i * to, c * from)
+    let hi = std.num.min((i + 1) * to, (c + 1) * from)
+    if hi > lo { hi - lo } else { 0 }
+}
+
+test "small samples are the averages over their areas" {
+    let r = Dice { state: 1 }
+    for (wide, high, w, h) in [(7u64, 5u64, 3u64, 2u64), (16, 16, 4, 4), (33, 17, 32, 16), (9, 9, 9, 9), (4, 3, 7, 5), (1, 1, 1, 1), (50, 2, 1, 1), (64, 48, 21, 13)] {
+        let old: Vec<u8> = [r.below(256).to_u8() for _ in 0..wide * high]
+        let p = Plane.new(wide, high, w, h)
+        // In uneven pieces, as the decoder hands them out.
+        let at: u64 = 0
+        while at < high {
+            let n = std.num.min(1 + r.below(4), high - at)
+            p.take(old.view_of()[at * wide..(at + n) * wide])
+            at += n
+        }
+        for y in 0..h {
+            for x in 0..w {
+                let sum: u64 = 0
+                for j in 0..high { for i in 0..wide { sum += old[j * wide + i].to_u64() * part_in(i, x, wide, w) * part_in(j, y, high, h) } }
+                let all = wide * high
+                assert p.out[y * w + x].to_u64() == (sum * FINE + all / 2) / all
+            }
+        }
+    }
+}
+
+test "the largest pictures do not overflow" {
+    for (wide, high, w, h) in [(8688u64, 40u64, 1u64, 1u64), (40, 8688, 3, 7), (16384, 16, 5, 1)] {
+        let p = Plane.new(wide, high, w, h)
+        let row: Vec<u8> = Vec.filled(wide, 255)
+        for _ in 0..high { p.take(row) }
+        for x in p.out { assert x.to_u64() == 255 * FINE }
+    }
+}
+
+test "colours follow the matrix of the standard" {
+    let r = Dice { state: 2 }
+    let cases: Vec<(u64, f64, f64)> = [(1, 0.2126, 0.0722), (5, 0.299, 0.114), (2, 0.299, 0.114), (9, 0.2627, 0.0593)]
+    for (matrix, kr, kb) in cases {
+        for full in [false, true] {
+            let k = Colours.of(matrix, full)
+            for _ in 0..2000 {
+                let (y, u, v) = (r.below(16321).to_u16(), r.below(16321).to_u16(), r.below(16321).to_u16())
+                let out = k.mix([y], [u], [v])
+                let (a, b): (f64, f64) = if full { (255.0, 255.0) } else { (219.0, 224.0) }
+                let l = (y.to_f64() / 64.0 - (if full { 0.0 } else { 16.0 })) / a
+                let cb = (u.to_f64() / 64.0 - 128.0) / b
+                let cr = (v.to_f64() / 64.0 - 128.0) / b
+                let red = l + 2.0 * (1.0 - kr) * cr
+                let blue = l + 2.0 * (1.0 - kb) * cb
+                let green = (l - kr * red - kb * blue) / (1.0 - kr - kb)
+                for (got, want) in [(out[0], red), (out[1], green), (out[2], blue)] {
+                    let x = std.num.clamp(want * 255.0, 0.0, 255.0)
+                    let d = got.to_f64() - x
+                    // Half for rounding, and a little for factors with thirteen bits.
+                    assert d < 0.6 && d > -0.6
+                }
+            }
+        }
+    }
+}
+
+test "a picture is turned and mirrored" {
+    // a b c
+    // d e f
+    let rgb: Vec<u8> = [i for i in 0u8..18]
+    let cases: Vec<(Turn, u64, Vec<u8>)> = [
+        (Turn {}, 3, [0, 1, 2, 3, 4, 5]),
+        (Turn { flip_x: true }, 3, [2, 1, 0, 5, 4, 3]),
+        (Turn { flip_x: true, flip_y: true }, 3, [5, 4, 3, 2, 1, 0]),
+        (Turn { swap: true, flip_x: true }, 2, [3, 0, 4, 1, 5, 2]),
+        (Turn { swap: true, flip_y: true }, 2, [2, 5, 1, 4, 0, 3]),
+        (Turn { swap: true }, 2, [0, 3, 1, 4, 2, 5]),
+    ]
+    for (t, w, want) in cases {
+        let s = turned(rgb.clone(), 3, 2, t)
+        assert s.w == w
+        assert s.w * s.h == 6
+        assert [s.rgb[3 * i] / 3 for i in 0..6] == want
+        for i in 0..6 { assert s.rgb[3 * i + 2] == s.rgb[3 * i] + 2 }
+    }
+}
+
+test "black and single colours are plain, pictures are not" {
+    let n: u64 = 1000
+    let grey: Vec<u16> = Vec.filled(n, 128 * 64)
+    let black: Vec<u16> = [((16 + i % 20) * 64).to_u16() for i in 0..n]
+    assert is_plain(black, grey, grey, false)
+    let orange: Vec<u16> = [((120 + i % 3) * 64).to_u16() for i in 0..n]
+    let (low, high): (Vec<u16>, Vec<u16>) = (Vec.filled(n, 60 * 64), Vec.filled(n, 180 * 64))
+    assert is_plain(orange, low, high, false)
+    // One value of luma, but two colours.
+    let two: Vec<u16> = [(if i < 500 { 60u16 } else { 180u16 }) * 64 for i in 0..n]
+    assert !is_plain(orange, two, grey, false)
+    // White letters on black.
+    let letters: Vec<u16> = [(if i % 20 == 0 { 230u16 } else { 16u16 }) * 64 for i in 0..n]
+    assert !is_plain(letters, grey, grey, false)
+    let slope: Vec<u16> = [((40 + i % 100) * 64).to_u16() for i in 0..n]
+    assert !is_plain(slope, grey, grey, false)
+}
+
+priv fn keys_at(times: Vec<i64>) -> Vec<Key> { [Key { time: t, pts: t, pos: 0, size: 0, entry: 1 } for t in times] }
+
+test "the nearest key frame" {
+    let k = keys_at([0, 100, 250])
+    for (t, want) in [(-5i64, 0u64), (0, 0), (49, 0), (50, 0), (51, 1), (175, 1), (176, 2), (9999, 2)] { assert nearest(k, t) == want }
+}
+
+test "neighbours that stand in for a key frame" {
+    let k = keys_at([0, 100, 250, 300, 420, 1000])
+    assert stand_ins(k, 2, 0) == [2]
+    assert stand_ins(k, 2, 60) == [2, 3]
+    assert stand_ins(k, 2, 170) == [2, 3, 1, 4]
+    assert stand_ins(k, 2, 10000) == [2, 3, 1, 4, 0]
+    assert stand_ins(k, 5, 600) == [5, 4]
+    // Two that are equally near: the later one first.
+    assert stand_ins(keys_at([0, 10, 20]), 1, 10) == [1, 2, 0]
+}
+
+test "how far a neighbour may be" {
+    assert reach([50, 150, 90], 10) == 20
+    assert reach([50, 50], 10) == 100
+    assert reach([7], 600) == 6000
+}
+
+test "seconds with six digits" {
+    assert seconds(0, 25) == "0.000000"
+    assert seconds(26, 25) == "1.040000"
+    assert seconds(1001, 30000) == "0.033367"
+    assert seconds(-256, 12800) == "-0.020000"
+    assert seconds(9_999_999_999, 10_000_000_000) == "1.000000"
+}
+
+test "sizes keep the shape of the film" {
+    let square = h264.Look {}
+    assert small_size(1920, 1080, square, false, 320) == (320, 180)
+    assert small_size(1920, 818, square, false, 320) == (320, 136)
+    assert small_size(1920, 1080, square, false, 0) == (1920, 1080)
+    assert small_size(200, 100, square, false, 320) == (200, 100)
+    // Turned by a quarter, the width that is seen is the height of the film.
+    assert small_size(1920, 1080, square, true, 180) == (320, 180)
+    // A film for old television sets: 720 samples shown as 1024.
+    assert small_size(720, 576, h264.Look { across: 64, down: 45 }, false, 512) == (512, 288)
+    assert small_size(720, 576, h264.Look { across: 1, down: 4_000_000_000 }, false, 360) == (360, 288)
+    assert small_size(16, 8688, square, false, 1) == (1, 543)
+}

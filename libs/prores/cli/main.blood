@@ -1,0 +1,336 @@
+/// The bbprores command.
+namespace prores.cli
+
+priv const USAGE: str = """
+    bbprores encode --size WxH --fps N[/D] [--profile proxy|lt|422|hq|4444] [--bitrate MBIT | --quant N]
+                    [--color bt709|bt601-525|bt601-625|bt2020|pq|hlg] [--threads N] IN.yuv -o OUT.mov
+        IN.yuv has raw frames, yuv422p10le or for 4444 yuv444p10le; - is the standard input.
+        Without --bitrate the frames get about the size that Apple names for the profile. --quant N, 1 to 224, takes
+        one quantization index for all instead.
+    bbprores decode IN.mov [--bits 10|12] [--no-alpha] [--threads N] -o OUT.yuv
+        OUT.yuv gets raw planar frames with 16 bits for each sample; - is the standard output.
+    """
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or damaged, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        prores.Bad { why } => {
+            if why != "" { std.sys.Stdio.eprintln("bbprores: $why") }
+            1
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Usage {}
+
+/// What the command line says.
+priv struct Wish {
+    input: str = ""
+    output: str = ""
+    size: Option<(u64, u64)> = .None
+    fps: Option<(u64, u64)> = .None
+    profile: prores.Profile = .Hq
+    bitrate: Option<u64> = .None
+    quant: Option<u64> = .None
+    colour: str = ""
+    bits: u64 = 10
+    clear: bool = true
+    threads: u64 = 0
+}
+
+priv fn number(s: str) -> u64 fails { Usage } {
+    let x = std.num.parse_u64(s) catch { _ => fail Usage {} }
+    if x == 0 || x > 1_000_000_000 { fail Usage {} }
+    x
+}
+
+/// Two numbers with `mark` between them, or one if `alone` allows it.
+priv fn two(s: str, mark: str, alone: bool) -> (u64, u64) fails { Usage } {
+    let parts = s.split(mark)
+    if alone && parts.len() == 1 { return (number(parts[0])?, 1) }
+    if parts.len() != 2 { fail Usage {} }
+    (number(parts[0])?, number(parts[1])?)
+}
+
+priv fn profile(s: str) -> prores.Profile fails { Usage } {
+    match s { "proxy" => .Proxy, "lt" => .Lt, "422" => .Standard, "hq" => .Hq, "4444" => .Full, _ => fail Usage {} }
+}
+
+priv fn Wish.read(args: Vec<str>, encode: bool) -> Wish fails { Usage } {
+    let w = Wish {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--no-alpha" && !encode {
+            w.clear = false
+            continue
+        }
+        if a != "-o" && !a.starts_with("--") {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            continue
+        }
+        if i == args.len() { fail Usage {} }
+        let v = args[i].clone()
+        i += 1
+        if a == "-o" {
+            w.output = move v
+        } else if a == "--threads" {
+            w.threads = number(v)?
+        } else if encode && a == "--size" {
+            w.size = .Some(two(v, "x", false)?)
+        } else if encode && a == "--fps" {
+            w.fps = .Some(two(v, "/", true)?)
+        } else if encode && a == "--profile" {
+            w.profile = profile(v)?
+        } else if encode && a == "--bitrate" {
+            w.bitrate = .Some(number(v)?)
+        } else if encode && a == "--quant" {
+            w.quant = .Some(number(v)?)
+        } else if encode && a == "--color" {
+            w.colour = move v
+        } else if !encode && a == "--bits" {
+            w.bits = number(v)?
+        } else {
+            fail Usage {}
+        }
+    }
+    if w.input == "" || w.output == "" { fail Usage {} }
+    w
+}
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, prores.Bad } {
+    if args.len() == 0 { fail Usage {} }
+    let encode = args[0] == "encode"
+    if !encode && args[0] != "decode" { fail Usage {} }
+    let w = Wish.read(args, encode)?
+    if w.threads == 0 { w.threads = std.tasks.Tasks.width() }
+    w.threads = std.num.min(w.threads, 64)
+    if encode { encode_command(w)? } else { decode_command(w)? }
+}
+
+/// Opens a file for reading, and makes sure that the output is another one.
+priv fn open(path: str, other: str) -> std.os.Fd needs { std.sys.Fs } fails { prores.Bad } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail prores.said(e) }
+    let input = try mp4.Input.of(path, fd)
+    match input {
+        .Ok(x) => {
+            if other != "-" && x.is_at(other) {
+                std.sys.Fs.close_quiet(move fd)
+                fail prores.Bad { why: "input and output are the same file" }
+            }
+        }
+        .Err(std.sys.IoError { kind, path }) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail prores.said(std.sys.IoError { kind, path })
+        }
+    }
+    move fd
+}
+
+priv fn close(move fd: Option<std.os.Fd>) needs { std.sys.Fs } { if move fd is .Some(x) { std.sys.Fs.close_quiet(move x) } }
+
+priv fn is_file(fd: std.os.Fd) -> bool needs { std.sys.Fs } {
+    let s = try std.sys.Fs.stat_fd(fd)
+    if s is .Ok(x) { x.kind is .File } else { false }
+}
+
+// Encoding.
+
+/// The codes for primaries, transfer and matrix. Without a wish those of BT.709, and for frames of standard definition those of BT.601.
+priv fn colours(w: Wish, width: u64, height: u64) -> (u64, u64, u64) fails { Usage } {
+    match w.colour {
+        "" => if width > 768 || height > 576 { (1, 1, 1) } else if height == 576 { (5, 1, 6) } else { (6, 1, 6) },
+        "bt709" => (1, 1, 1),
+        "bt601-525" => (6, 1, 6),
+        "bt601-625" => (5, 1, 6),
+        "bt2020" => (9, 1, 9),
+        "pq" => (9, 16, 9),
+        "hlg" => (9, 18, 9),
+        _ => fail Usage {},
+    }
+}
+
+priv fn style(w: Wish, width: u64, height: u64, rate: u64, per: u64) -> prores.Style fails { Usage, prores.Bad } {
+    if w.quant is .Some(_) && w.bitrate is .Some(_) { fail Usage {} }
+    let count = (width + 15) / 16 * ((height + 15) / 16)
+    let aim = if w.quant is .Some(i) {
+        if i > 224 { fail prores.Bad { why: "--quant is $i, but must be from 1 to 224" } }
+        prores.Aim.Index(i)
+    } else if w.bitrate is .Some(b) {
+        prores.Aim.Size(b * 125_000 * per / rate)
+    } else {
+        prores.Aim.Size(w.profile.target(count))
+    }
+    let (primaries, transfer, matrix) = colours(w, width, height)?
+    prores.Style { width, height, profile: w.profile, aim, rate: prores.rate_code(rate, per), primaries, transfer, matrix }
+}
+
+priv fn encode_command(w: Wish) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, prores.Bad } {
+    let .Some((width, height)) = w.size else { fail Usage {} }
+    let .Some((rate, per)) = w.fps else { fail Usage {} }
+    if w.output == "-" { fail prores.Bad { why: "a MOV file cannot go to a pipe" } }
+    let s = style(w, width, height, rate, per)?
+    s.check(rate, per)?
+    let file: Option<std.os.Fd> = if w.input == "-" { .None } else { .Some(open(w.input, w.output)?) }
+    let r = try encode_all(w, s, file, rate, per)
+    close(move file)
+    let n = r?
+    std.sys.Stdio.eprintln("{\"frames\":$n,\"width\":$width,\"height\":$height,\"rate\":\"$rate/$per\",\"profile\":\"${s.profile.title()}\"}")
+}
+
+priv fn encode_all(w: Wish, s: prores.Style, file: Option<std.os.Fd>, rate: u64, per: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { prores.Bad } {
+    let size = s.layout().size()
+    // A file is read by the threads themselves, the standard input in order.
+    let count: Option<u64> = .None
+    if file is .Some(fd) {
+        if !is_file(fd) { fail prores.Bad { why: "the input is not a regular file; - reads from a pipe" } }
+        let all = std.sys.Fs.size(fd) catch { e => fail prores.said(e) }
+        if all % size != 0 { fail prores.Bad { why: "the input has $all bytes, which is not a whole number of frames with $size bytes" } }
+        if all == 0 { fail prores.Bad { why: "the input is empty" } }
+        count = .Some(all / size)
+    }
+    let out = prores.Output.open(w.output, rate, per)?
+    let none: Option<std.os.Fd> = .None
+    let crew = prores.Crew.new()
+    let line = prores.Line.new(w.threads)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work(file, none) }) } }
+        let r = try encode_frames(crew, mut line, s, file, count, mut out)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    crew.close()
+    close(move none)
+    // Also after a failure: what came before it can be played. A file without any frame is not left behind.
+    let n = out.frames()
+    let c = try out.close(s, n > 0)
+    if n == 0 { std.sys.Fs.remove(w.output) ?? () }
+    r?
+    c?
+    n
+}
+
+priv fn encode_frames(crew: prores.Crew, mut line: prores.Line, s: prores.Style, file: Option<std.os.Fd>, count: Option<u64>, mut out: prores.Output) needs { std.sys.Fs, std.sys.Stdio } fails { prores.Bad } {
+    let size = s.layout().size()
+    if count is .Some(n) {
+        for i in 0..n {
+            line.push(crew, prores.Work.Encode(s), .At(i * size, size))
+            add_ready(crew, mut line, false, file, mut out)?
+        }
+    } else {
+        let some = false
+        loop {
+            let v = std.bytes.Bytes.from_vec(crew.memory())
+            v.clear()
+            let more = try read_frame(size, mut v)
+            // The frames before one that is cut off are kept.
+            if more.is_err() { add_ready(crew, mut line, true, file, mut out)? }
+            if !more? { break }
+            some = true
+            line.push(crew, prores.Work.Encode(s), .Own(v.into_vec()))
+            add_ready(crew, mut line, false, file, mut out)?
+        }
+        if !some { fail prores.Bad { why: "the input is empty" } }
+    }
+    add_ready(crew, mut line, true, file, mut out)?
+}
+
+/// Reads the next frame into `piece`, which is empty. False at the end of the input.
+priv fn read_frame(size: u64, mut piece: std.bytes.Bytes) -> bool needs { std.sys.Stdio } fails { prores.Bad } {
+    while piece.len() < size {
+        let n = std.sys.Stdio.read_in_max(mut piece, size - piece.len()) catch { e => fail prores.said(e) }
+        if n > 0 { continue }
+        if piece.len() == 0 { return false }
+        fail prores.Bad { why: "the last frame is not complete" }
+    }
+    true
+}
+
+priv fn add_ready(crew: prores.Crew, mut line: prores.Line, all: bool, file: Option<std.os.Fd>, mut out: prores.Output) needs { std.sys.Fs } fails { prores.Bad } {
+    let none: Option<std.os.Fd> = .None
+    defer close(move none)
+    while line.pull(crew, all, file, none) is .Some(d) {
+        if d.fault is .Some(why) { fail prores.Bad { why: "frame ${d.id}: $why" } }
+        out.add(d.bytes.view_of()[0..d.size])?
+        crew.give_back(move d)
+    }
+}
+
+// Decoding.
+
+priv fn decode_command(w: Wish) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, prores.Bad } {
+    if w.bits != 10 && w.bits != 12 { fail Usage {} }
+    if w.input == "-" { fail prores.Bad { why: "a MOV file cannot come from a pipe" } }
+    let file: Option<std.os.Fd> = .Some(open(w.input, w.output)?)
+    let r = try decode_all(w, file)
+    close(move file)
+    r?
+}
+
+priv fn decode_all(w: Wish, file: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { prores.Bad } {
+    let .Some(fd) = file else { return }
+    let film = prores.Film.open(fd)?
+    let l = film.layout(fd, w.bits, w.clear)?
+    let target: Option<std.os.Fd> = if w.output == "-" { .None } else {
+        .Some(std.sys.Fs.open(w.output, .ReadWriteCreateTrunc) catch { e => fail prores.said(e) })
+    }
+    // Into a regular file the threads write by themselves.
+    let direct = if target is .Some(x) { is_file(x) } else { false }
+    let crew = prores.Crew.new()
+    let line = prores.Line.new(w.threads)
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if w.threads > 1 { for _ in 0..w.threads { tasks.push_linear(fork { crew.work(file, target) }) } }
+        let r = try decode_frames(crew, mut line, mut film, l, direct, file, target)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    crew.close()
+    close(move target)
+    let n = r?
+    let kind = "${if l.planes == 4 { "yuva" } else { "yuv" }}${if l.full { "444" } else { "422" }}p${l.bits}le"
+    std.sys.Stdio.eprintln("{\"frames\":$n,\"width\":${l.width},\"height\":${l.height},\"rate\":\"${film.rate()}\",\"pixel_format\":\"$kind\",\"missing\":${film.missing()}}")
+}
+
+priv fn decode_frames(crew: prores.Crew, mut line: prores.Line, mut film: prores.Film, l: prores.Layout, direct: bool, file: Option<std.os.Fd>, target: Option<std.os.Fd>) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { prores.Bad } {
+    let n: u64 = 0
+    while film.next()? is .Some((at, size)) {
+        line.push(crew, if direct { prores.Work.DecodeTo(l, n * l.size()) } else { prores.Work.Decode(l) }, .At(at, size))
+        n += 1
+        give_ready(crew, mut line, false, file, target)?
+    }
+    give_ready(crew, mut line, true, file, target)?
+    n
+}
+
+priv fn give_ready(crew: prores.Crew, mut line: prores.Line, all: bool, file: Option<std.os.Fd>, target: Option<std.os.Fd>) needs { std.sys.Fs, std.sys.Stdio } fails { prores.Bad } {
+    while line.pull(crew, all, file, target) is .Some(d) {
+        if d.fault is .Some(why) { fail prores.Bad { why: "frame ${d.id}: $why" } }
+        if d.size > 0 {
+            let v = d.bytes.view_of()[0..d.size]
+            if target is .Some(fd) {
+                std.sys.Fs.write_all(fd, v) catch { e => fail prores.said(e) }
+            } else {
+                std.sys.Stdio.write_out(v) catch { e => fail prores.said(e) }
+            }
+        }
+        crew.give_back(move d)
+    }
+}

@@ -1,0 +1,336 @@
+/// The functions with vectors against those that the standard writes out, with random numbers.
+namespace hevc
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { r.next() % n }
+
+/// Coefficients in the first `columns` and `rows`, of sizes up to `most`; returns the sum of all sizes.
+priv fn some_levels(mut r: Dice, log: u64, columns: u64, rows: u64, most: u64, mut out: [i16; 1024]) -> u64 {
+    let n = 1u64 << log
+    let total: u64 = 0
+    for y in 0..rows {
+        for x in 0..columns {
+            if r.below(3) == 0 { continue }
+            let v = r.below(most + 1)
+            total += v
+            out[y * n + x] = (if r.below(2) == 0 { v.to_i64() } else { 0 - v.to_i64() }).to_i16()
+        }
+    }
+    total
+}
+
+priv fn check_transform<D: Depth>(seed: u64, log: u64, columns: u64, rows: u64, most: u64, sines: bool) -> bool {
+    let r = Dice { state: seed }
+    let levels: [i16; 1024] = [0; 1024]
+    let total = some_levels(mut r, log, columns, rows, most, mut levels)
+    let want: [i32; 1024] = [0; 1024]
+    plain_transform(levels, log, false, false, sines, D.bits().to_u64(), mut want)
+    let temp: [i16; 8192] = [77; 8192]
+    let got: [i16; 1024] = [0; 1024]
+    if log == 2 {
+        if total > CALM { four<D, Loud>(mut levels, sines, mut got) } else { four<D, Calm>(mut levels, sines, mut got) }
+    } else {
+        if total > CALM { passes<D, Loud>(mut levels, log, columns, rows, mut temp, mut got) } else { passes<D, Calm>(mut levels, log, columns, rows, mut temp, mut got) }
+    }
+    let n = 1u64 << log
+    for i in 0..n * n {
+        // Differences beyond 16 bits are cut off; the sample they are added to is cut off anyway.
+        if got[i].to_i32() != std.num.clamp(want[i], -32768, 32767) {
+            dbg("size ${n}, $columns columns, $rows rows, up to $most, place $i: ${got[i]} instead of ${want[i]}")
+            return false
+        }
+    }
+    for x in levels { if x != 0 { return false } }
+    true
+}
+
+test "4x4 transforms" {
+    for seed in 0u64..200 {
+        for most in [1u64, 200, 4000, 32767] {
+            assert check_transform<Eight>(seed, 2, 4, 4, most, false)
+            assert check_transform<Eight>(seed, 2, 4, 4, most, true)
+            assert check_transform<Ten>(seed, 2, 4, 4, most, false)
+            assert check_transform<Ten>(seed, 2, 4, 4, most, true)
+        }
+    }
+}
+
+test "8x8 transforms" {
+    for seed in 0u64..100 {
+        for most in [1u64, 200, 4000, 32767] {
+            for part in 0u64..4 {
+                let (columns, rows) = (4 + 4 * (part % 2), 4 + 4 * (part / 2))
+                assert check_transform<Eight>(seed, 3, columns, rows, most, false)
+                assert check_transform<Ten>(seed, 3, columns, rows, most, false)
+            }
+        }
+    }
+}
+
+test "16x16 and 32x32 transforms" {
+    for log in 4u64..6 {
+        let parts = (1u64 << log) / 4
+        for seed in 0u64..6 {
+            for most in [1u64, 60, 4000, 32767] {
+                for part in 0..parts * parts {
+                    let (columns, rows) = (4 + 4 * (part % parts), 4 + 4 * (part / parts))
+                    assert check_transform<Eight>(seed, log, columns, rows, most, false)
+                    assert check_transform<Ten>(seed, log, columns, rows, most, false)
+                }
+            }
+        }
+    }
+}
+
+// --- Prediction from other pictures ---
+
+priv fn some_samples(mut r: Dice, most: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(n)
+    for i in 0..n / (if most > 255 { 2 } else { 1 }) {
+        // Often the extremes, which make the largest sums.
+        let v = match r.below(4) { 0 => 0, 1 => most, _ => r.below(most + 1) }
+        if most > 255 { std.bytes.store_u16_le_slice(mut out, 2 * i, v.to_u16()) } else { out[i] = v.to_u8() }
+    }
+    move out
+}
+
+/// One block for all positions of the vector: kept with 14 bits, alone, and as the mean with another.
+priv fn check_motion<D: Depth>(seed: u64, bw: u64, bh: u64, tint: bool) -> bool {
+    let r = Dice { state: seed }
+    let bits = D.bits().to_u64()
+    let line = SOURCE_LINE / D.step()
+    let s: [u8; 16384] = [0; 16384]
+    let random = some_samples(mut r, (1u64 << bits) - 1, 16384)
+    for i in 0..16384 { s[i] = random[i] }
+    let (temp, pairs): ([i16; 8192], [i16; 8192]) = ([0; 8192], [0; 8192])
+    let (count, gap): (u64, u64) = if tint { (4, 2) } else { (8, 1) }
+    let before = count / 2 - 1
+    let at = before * line + before * gap
+    let most = (1i32 << bits.to_i32()) - 1
+    let steps: u64 = if tint { 8 } else { 4 }
+    let shift = 14 - bits.to_i32()
+    for fx in 0..steps {
+        for fy in 0..steps {
+            let want: [i16; 8192] = [0; 8192]
+            plain_filter<D>(s, if tint { CHROMA_TAPS } else { LUMA_TAPS }, count, fx, fy, gap, bw, bh, bits, mut want)
+            let kept: [i16; 8192] = [0; 8192]
+            let image: Vec<u8> = Vec.zeroed_u8(96 * 64 * 2)
+            let mean: Vec<u8> = Vec.zeroed_u8(96 * 64 * 2)
+            let other: [i16; 8192] = [0; 8192]
+            for i in 0..8192 { other[i] = (r.below(28000).to_i64() - 6000).to_i16() }
+            let second = other
+            if tint {
+                chroma<D, Keep>(s, at, line, fx, fy, bw, bh, 0, mut image, 0, 96, mut kept, mut temp, mut pairs)
+                chroma<D, Lone>(s, at, line, fx, fy, bw, bh, 0, mut image, 0, 96, mut second, mut temp, mut pairs)
+                chroma<D, Pair>(s, at, line, fx, fy, bw, bh, 0, mut mean, 0, 96, mut second, mut temp, mut pairs)
+            } else {
+                luma<D, Keep>(s, at, line, fx, fy, bw, bh, 0, mut image, 0, 96, mut kept, mut temp, mut pairs)
+                luma<D, Lone>(s, at, line, fx, fy, bw, bh, 0, mut image, 0, 96, mut second, mut temp, mut pairs)
+                luma<D, Pair>(s, at, line, fx, fy, bw, bh, 0, mut mean, 0, 96, mut second, mut temp, mut pairs)
+            }
+            for y in 0..bh {
+                for x in 0..bw {
+                    let (a, b) = (want[y * LINE + x].to_i32(), other[y * LINE + x].to_i32())
+                    if kept[y * LINE + x].to_i32() != a { return false }
+                    if D.get(image, y * 96 + x) != std.num.clamp((a + (1 << (shift - 1))) >> shift, 0, most) { return false }
+                    if D.get(mean, y * 96 + x) != std.num.clamp((a + b + (1 << shift)) >> (shift + 1), 0, most) { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+test "luma from other pictures" {
+    for (bw, bh) in [(8u64, 4u64), (4, 8), (12, 16), (16, 16), (24, 32), (64, 48), (64, 64)] {
+        assert check_motion<Eight>(bw, bw, bh, false)
+        assert check_motion<Ten>(bw, bw, bh, false)
+    }
+}
+
+test "chroma from other pictures" {
+    for (bw, bh) in [(8u64, 2u64), (4, 4), (12, 8), (16, 8), (32, 12), (64, 32)] {
+        assert check_motion<Eight>(bw, bw, bh, true)
+        assert check_motion<Ten>(bw, bw, bh, true)
+    }
+}
+
+priv fn check_weights<D: Depth>(seed: u64) -> bool {
+    let r = Dice { state: seed }
+    let (one, two): ([i16; 8192], [i16; 8192]) = ([0; 8192], [0; 8192])
+    for i in 0..8192 {
+        one[i] = (r.below(28000).to_i64() - 6000).to_i16()
+        two[i] = (r.below(28000).to_i64() - 6000).to_i16()
+    }
+    let w: [i32; 8] = [0; 8]
+    let more = D.bits().to_i32() - 8
+    for i in 0..4 {
+        w[2 * i] = r.below(384).to_i32() - 128
+        w[2 * i + 1] = (r.below(256).to_i32() - 128) << more
+    }
+    let log = r.below(8).to_i32() + 6 - more
+    let most = (1i32 << D.bits().to_i32()) - 1
+    for both in [false, true] {
+        let image: Vec<u8> = Vec.zeroed_u8(96 * 16 * 2)
+        weigh<D>(one, two, both, w, log, 32, 16, mut image, 0, 96)
+        for y in 0u64..16 {
+            for x in 0u64..32 {
+                let (a, b, k) = (one[y * LINE + x].to_i32(), two[y * LINE + x].to_i32(), (x & 1) * 4)
+                let v = if both { (a * w[k] + b * w[k + 2] + ((w[k + 1] + w[k + 3] + 1) << log)) >> (log + 1) } else { ((a * w[k] + (1 << (log - 1))) >> log) + w[k + 1] }
+                if D.get(image, y * 96 + x) != std.num.clamp(v, 0, most) { return false }
+            }
+        }
+    }
+    true
+}
+
+test "explicit weights" { for seed in 0u64..200 { assert check_weights<Eight>(seed) && check_weights<Ten>(seed) } }
+
+// --- Prediction from the same picture ---
+
+priv fn check_intra<D: Depth>(seed: u64, log: u64) -> bool {
+    let r = Dice { state: seed }
+    let most = (1u64 << D.bits().to_u64()) - 1
+    let p: [i16; 176] = [0; 176]
+    for i in 0..176 { p[i] = (match r.below(4) { 0 => 0, 1 => most, _ => r.below(most + 1) }).to_i16() }
+    let n = 1u64 << log
+    // The filter for the samples around, against the plain one.
+    let (a, b): ([i16; 176], [i16; 176]) = (p, [0; 176])
+    smooth(mut a, n, false, D.bits().to_u64())
+    smooth_quickly(p, n, false, D.bits().to_u64(), mut b)
+    for i in CORNER - 2 * n..CORNER + 2 * n + 1 { if a[i] != b[i] { return false } }
+    for mode in 0u64..35 {
+        for edges in [false, true] {
+            let want: Vec<u8> = Vec.zeroed_u8(32 * 32 * 2)
+            plain_intra<D>(p, log, mode, edges, D.bits().to_u64(), mut want, 0, 32, 1)
+            let got: [i16; 1040] = [0; 1040]
+            fill_block<D>(p, log, mode, edges, mut got)
+            for y in 0..n { for x in 0..n { if D.get(want, y * 32 + x) != got[y * 32 + x].to_i32() { return false } } }
+        }
+    }
+    true
+}
+
+test "intra prediction in all directions" {
+    for log in 2u64..6 { for seed in 0u64..20 { assert check_intra<Eight>(seed, log) && check_intra<Ten>(seed, log) } }
+}
+
+// --- The filters ---
+
+/// Sixteen samples along an edge with random strengths, flat enough that all kinds of filtering happen.
+priv fn check_edge<D: Depth>(seed: u64) -> bool {
+    let r = Dice { state: seed }
+    let more = D.bits() - 8
+    let most = (1i64 << D.bits().to_i64()) - 1
+    let d: Vec<u8> = Vec.zeroed_u8(16 * 8 * 2)
+    let (level, noise) = (r.below(256).to_i64(), 1 + r.below(12))
+    for y in 0u64..8 {
+        for x in 0u64..16 {
+            let v = (level + (if y < 4 { 0 } else { r.below(3).to_i64() * 4 }) + r.below(noise).to_i64()) << more.to_i64()
+            D.put(mut d, y * 16 + x, std.num.clamp(v, 0, most).to_i32())
+        }
+    }
+    let (beta, tc, keep_p, keep_q): ([i16; 4], [i16; 4], [i16; 4], [i16; 4]) = ([0; 4], [0; 4], [0; 4], [0; 4])
+    for i in 0..4 {
+        beta[i] = BETA[r.below(52)].to_i16() << more
+        tc[i] = TC[r.below(54)].to_i16() << more
+        keep_p[i] = (if r.below(8) == 0 { 1 } else { 0 })
+        keep_q[i] = (if r.below(8) == 0 { 1 } else { 0 })
+    }
+    let colour: [i16; 8] = [0; 8]
+    for i in 0..8 { colour[i] = tc[i / 2] }
+    let l = Limits { beta: four_each(beta), tc: four_each(tc), chroma: pairs_each(colour), keep_p: four_each(keep_p) > all(0), keep_q: four_each(keep_q) > all(0), any_kept: true }
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for i in 0..8 { v[i] = D.row(d, i * 16) }
+    let c = [v[2], v[3], v[4], v[5]]
+    let _ = edge_16<D>(mut v, l)
+    let want = d.clone()
+    for i in 0..4 { plain_edge<D>(mut want, 64 + i * 4, 16, 1, beta[i].to_i32(), tc[i].to_i32(), keep_p[i] == 1, keep_q[i] == 1, D.bits().to_u64()) }
+    for i in 0..8 { for x in 0..16 { if v[i].to_array()[x].to_i32() != D.get(want, i * 16 + x) { return false } } }
+    let (a, b) = chroma_16<D>(c, l)
+    let want = d.clone()
+    for i in 0..4 { for k in 0..2 { plain_chroma_edge<D>(mut want, 64 + i * 4 + k, 16, 2, tc[i].to_i32(), keep_p[i] == 1, keep_q[i] == 1, D.bits().to_u64()) } }
+    for x in 0..16 { if a.to_array()[x].to_i32() != D.get(want, 48 + x) || b.to_array()[x].to_i32() != D.get(want, 64 + x) { return false } }
+    true
+}
+
+test "the filter across edges" { for seed in 0u64..5000 { assert check_edge<Eight>(seed) && check_edge<Ten>(seed) } }
+
+/// A picture of 48x32 with random samples, slices and offsets, once with vectors and once as the standard writes it.
+priv fn check_offsets<D: Depth>(seed: u64) -> bool fails { Bad } {
+    let r = Dice { state: seed }
+    let x = setup_of(Form { wide: 48, high: 32, depth: D.bits().to_u64() })?
+    let w = Worker.new()
+    w.prepare(x)
+    let most = (1u64 << D.bits().to_u64()) - 1
+    // Little contrast, so that many samples equal their neighbours.
+    let base = r.below(most - 8)
+    for i in 0..w.luma.len() / D.step() { D.put(mut w.luma, i, (base + r.below(6)).to_i32()) }
+    for i in 0..w.tint.len() / D.step() { D.put(mut w.tint, i, (base + r.below(6)).to_i32()) }
+    let slices = 1 + r.below(3)
+    for _ in 0..slices { w.rules.push(Rules { start: 0, across: r.below(2) == 0, beta: 0, tc: 0, chroma: [0, 0] }) }
+    for i in 0..6 {
+        w.owner[i] = (1 + i * slices / 6).to_u32()
+        let o = Offsets {}
+        o.kind = [r.below(3).to_u8(), 0, 0]
+        o.kind[1] = r.below(3).to_u8()
+        o.kind[2] = o.kind[1]
+        for c in 0..3 { o.class[c] = (if o.kind[c] == 1 { r.below(32) } else { r.below(4) }).to_u8() }
+        if o.kind[1] == 2 { o.class[2] = o.class[1] }
+        for k in 0..12 { o.by[k] = r.below(8).to_i8() }
+        for c in 0..3 { for k in 2..4 { o.by[c * 4 + k] = 0 - o.by[c * 4 + k] } }
+        w.offsets[i] = o
+    }
+    if r.below(3) == 0 {
+        w.any_fixed = true
+        for i in 0..w.fixed.len() { w.fixed[i] = r.below(2).to_u8() }
+    }
+    // Only the first band: the second needs the window to move.
+    let size = w.size * (w.wide + SLACK) * D.step()
+    let (a, b) = (Band { luma: Vec.zeroed_u8(size), tint: Vec.zeroed_u8(size / 2) }, Band { luma: Vec.zeroed_u8(size), tint: Vec.zeroed_u8(size / 2) })
+    w.finish_band<D>(x, 0, mut a)
+    for cx in 0..w.across { w.finish_plainly<D>(x, 0, cx, 0, 0, w.size - LIFT, mut b) }
+    let line = w.wide + SLACK
+    let right = true
+    for y in LIFT..w.size { for i in 0..w.wide { if D.get(a.luma, y * line + i) != D.get(b.luma, y * line + i) { right = false } } }
+    for y in LIFT / 2..w.size / 2 { for i in 0..w.wide { if D.get(a.tint, y * line + i) != D.get(b.tint, y * line + i) { right = false } } }
+    w.close()
+    right
+}
+
+test "sample offsets" { for seed in 0u64..400 { assert check_offsets<Eight>(seed)? && check_offsets<Ten>(seed)? } }
+
+// --- Bins ---
+
+test "many even bins at once are the same as one by one" {
+    let r = Dice { state: 5 }
+    let d: Vec<u8> = []
+    for _ in 0..4000 { d.push(r.next().to_u8()) }
+    // The first nine bits have to be below 510.
+    d[0] = 17
+    let (a, b) = (Coder {}, Coder {})
+    a.start(d, 0)
+    b.start(d, 0)
+    a.start_states(1, 30)
+    b.start_states(1, 30)
+    for i in 0u64..1500 {
+        let n = r.below(20)
+        let x: u64 = 0
+        for _ in 0..n { x = x * 2 + a.even(d) }
+        assert b.evens(d, n) == x
+        let k = i % CONTEXTS
+        assert a.bin(d, k) == b.bin(d, k)
+    }
+}

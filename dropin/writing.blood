@@ -1,0 +1,71 @@
+/// Literal drawtext and a file of timed SubRip captions. The painter for
+/// captions runs after pictures have returned to presentation order.
+namespace dropin
+
+pub struct Writing { line: titles.Caption, font: str = "" }
+
+/// FFmpeg has many expressions and substitutions. Only literal text with
+/// constant coordinates can be rendered without interpreting that language.
+fn Writing.parse(n: Node) -> Writing fails { Hand } {
+    if n.name == "subtitles" {
+        let v = n.values("filename|f")?
+        let .Some(path) = v[0] else { fail hand("the subtitle file is missing") }
+        if !is_plain(path) || ending_of(path) != "srt" { fail hand("subtitles other than a local SRT file") }
+        return Writing { line: .File(path.clone()) }
+    }
+    if n.name != "drawtext" { fail hand("the filter ${n.name}") }
+    for (key, _) in n.given { if key == "" { fail hand("drawtext with positional arguments") } }
+    let v = n.values("text x y fontsize fontcolor fontfile")?
+    let .Some(text) = v[0] else { fail hand("drawtext without a literal text") }
+    let b: [u8] = text
+    for ch in b {
+        if ch < 32 || ch == '%' || ch == '{' || ch == '}' || ch == '<' || ch == '&' { fail hand("expansion or markup in drawtext") }
+    }
+    let x = whole_of(if v[1] is .Some(val) { val.clone() } else { "0" }, "x")?
+    let y = whole_of(if v[2] is .Some(val) { val.clone() } else { "0" }, "y")?
+    let size = whole_of(if v[3] is .Some(val) { val.clone() } else { "16" }, "fontsize")?
+    let colour = if v[4] is .Some(val) { val.clone() } else { "black" }
+    let .Some(rgb) = titles.parse_colour(colour) else { fail hand("the colour $colour") }
+    let font = if v[5] is .Some(val) { val.clone() } else { "" }
+    if size < 4 || size > 4096 || (font != "" && !is_plain(font)) { fail hand("the font or its size") }
+    Writing { line: .Line(text.clone(), x, y, size, rgb), font: font.clone() }
+}
+
+priv fn regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    info.kind == .File
+}
+
+/// Conventional sans-serif fonts for drawtext and Arial or its metric
+/// equivalents for SubRip. An explicit fontfile always wins.
+priv fn Writing.face(w: Writing) -> str needs { std.sys.Fs } fails { Hand } {
+    if w.font != "" { return w.font.clone() }
+    if w.line is .Line(_, _, _, _, _) {
+        for path in ["/System/Library/Fonts/Supplemental/Verdana.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf"] {
+            if regular_file(path) { return path.clone() }
+        }
+    }
+    for path in ["/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+                 "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf", "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+                 "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"] {
+        if regular_file(path) { return path.clone() }
+    }
+    fail hand("no usable TrueType font was found")
+}
+
+fn captions_for(p: Plan, t: Tray) -> Vec<titles.Burner> needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let .Some(w) = t.chain.caption else { return [] }
+    if w.line is .File(path) { if !regular_file(path) { fail hand("the subtitles are not in a regular file") } }
+    let font = w.face()?
+    let burner = w.line.open(font, p.w, p.h, p.rate.n, p.rate.per, p.full) catch { titles.Bad { why } => fail hand(why) }
+    [move burner]
+}
+
+/// One image can appear more than once only when we change frame rates.
+/// Timed text with such a filter is deliberately left to ffmpeg.
+fn paint_caption(mut captions: Vec<titles.Burner>, p: Plan, mut image: Canvas) needs { std.tasks.Tasks } fails { Hand } {
+    if captions.is_empty() { return }
+    if image.count != 1 { fail hand("one picture holds several title times") }
+    let ms = (image.first.to_f64() * (p.rate.per.to_f64() / p.rate.n.to_f64()) * 1000.0).to_u64()
+    captions[0].picture(mut image.px.view_of_mut(), ms) catch { titles.Bad { why } => fail hand(why) }
+}

@@ -1,0 +1,203 @@
+/// The fine structure of the spectrum: sums of vectors from the codebooks (Vorbis I, section 8).
+///
+/// The functions run without overflow checks. Places in a vector are below 8 * 4096 plus the size of one part, places in a packet
+/// below 2^40, and words of a book times its dimensions below [[MOST_VALUES]], which is checked when the setup is read.
+namespace vorbis
+
+/// Lines of the longest block, and lines from one channel to the next in the arrays.
+pub const LINES: u64 = 4096
+
+/// Which vectors are read. `woven` is the number of channels whose numbers take turns in a vector: more than 1 only for kind 2.
+@derive(Copy)
+struct Bundle { count: u64, skip: [bool; 8], woven: u64 = 1 }
+
+/// Reads a residue into `out`, where vector j starts at j * LINES and `size` numbers of it are used. For kind 2 there is one long
+/// vector. `class` has room for the class of every part.
+///
+/// In two cases that no known encoder writes, libvorbis does something else than the specification says, and so does this:
+/// a residue whose classes have no books at all reads nothing, not even the classes; and a part of kind 2 that does not begin or
+/// end with the first channel is moved down to it at both ends. Found by trying, see docs/vorbis.md.
+@overflow(wrap)
+fn read_residue_lines(s: Setup, r: Residue, b: [u8], mut p: Bits, v: Bundle, size: u64, mut class: [u8], mut out: [f32]) {
+    let from = std.num.min(r.begin, size)
+    let to = std.num.min(r.end, size)
+    if to <= from || !r.any { return }
+    let parts = (to - from) / r.part
+    let k = s.books[r.class_book]
+    for pass in 0..8u64 {
+        if pass > 0 && !r.busy[pass] { continue }
+        let i: u64 = 0
+        while i < parts {
+            let next = std.num.min(i + k.dims, parts)
+            if pass == 0 {
+                for j in 0..v.count {
+                    if v.skip[j] { continue }
+                    let w = k.word(b, mut p)
+                    if p.over() { return }
+                    // With more than one class a word has at most 20 digits, because the book is not larger.
+                    if r.classes == 1 { continue }
+                    let q = i + k.dims
+                    while q > i {
+                        q -= 1
+                        if q < next { class[j * LINES + q] = (w % r.classes).to_u8() }
+                        w = w / r.classes
+                    }
+                }
+            }
+            while i < next {
+                for j in 0..v.count {
+                    if v.skip[j] { continue }
+                    let c = if r.classes == 1 { 0 } else { class[j * LINES + i].to_u64() }
+                    let n = r.books[8 * c + pass]
+                    if n == NONE { continue }
+                    let at = j * LINES + from + i * r.part
+                    let end = j * LINES + size
+                    if r.kind == 0 {
+                        add_spread(s.books[n.to_u64()], b, mut p, at, r.part, mut out)
+                    } else if v.woven > 1 && (at % v.woven != 0 || r.part % v.woven != 0) {
+                        let to = (at + r.part) / v.woven * v.woven
+                        add_any(s.books[n.to_u64()], b, mut p, at / v.woven * v.woven, to, to, mut out)
+                    } else {
+                        add_part(s.books[n.to_u64()], b, mut p, at, at + r.part, end, mut out)
+                    }
+                    if p.over() { return }
+                }
+                i += 1
+            }
+        }
+    }
+}
+
+/// Adds vectors one behind another from `at` up to `to` (section 8.6.4). Nothing is written at `end` or behind it.
+@inline(always)
+priv fn add_part(k: Book, b: [u8], mut p: Bits, at: u64, to: u64, end: u64, mut out: [f32]) {
+    let fits = (to - at) % k.dims == 0
+    if fits && k.dims == 2 {
+        add_twos(k, b, mut p, mut out[at..to])
+    } else if fits && k.dims == 4 {
+        add_fours(k, b, mut p, mut out[at..to])
+    } else if fits && k.dims == 8 {
+        add_eights(k, b, mut p, mut out[at..to])
+    } else {
+        add_any(k, b, mut p, at, to, end, mut out)
+    }
+}
+
+/// Words whose codes fit in the first table are read up to five at a time: five times ten bits are less than the 57 at hand.
+const AT_ONCE: u64 = 5
+
+@inline(never)
+@overflow(wrap)
+priv fn add_twos(k: Book, b: [u8], mut p: Bits, mut out: [f32]) {
+    if k.used == 0 {
+        p.stop()
+        return
+    }
+    let first = k.first.view_of()
+    let mask = first.len() - 1
+    let values = k.values.view_of()
+    let i: u64 = 0
+    let at = p.at
+    while i < out.len() {
+        let w = look(b, at)
+        for _ in 0..AT_ONCE {
+            let e = first[w & mask]
+            let long = e == LONG
+            if long { e = k.find_long(look(b, at)) }
+            let l = (e & 63).to_u64()
+            if l > p.end - at {
+                p.stop()
+                return
+            }
+            at += l
+            let v = 2 * (e >> 6).to_u64()
+            out[i] = out[i] + values[v]
+            out[i + 1] = out[i + 1] + values[v + 1]
+            i += 2
+            w = w >> l
+            if long || i >= out.len() { break }
+        }
+    }
+    p.at = at
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add_fours(k: Book, b: [u8], mut p: Bits, mut out: [f32]) {
+    if k.used == 0 {
+        p.stop()
+        return
+    }
+    let first = k.first.view_of()
+    let mask = first.len() - 1
+    let values = k.values.view_of()
+    let i: u64 = 0
+    let at = p.at
+    while i < out.len() {
+        let w = look(b, at)
+        for _ in 0..AT_ONCE {
+            let e = first[w & mask]
+            let long = e == LONG
+            if long { e = k.find_long(look(b, at)) }
+            let l = (e & 63).to_u64()
+            if l > p.end - at {
+                p.stop()
+                return
+            }
+            at += l
+            std.simd.f32x4.load_slice(out, i).add(std.simd.f32x4.load_slice(values, 4 * (e >> 6).to_u64())).store_slice(mut out, i)
+            i += 4
+            w = w >> l
+            if long || i >= out.len() { break }
+        }
+    }
+    p.at = at
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn add_eights(k: Book, b: [u8], mut p: Bits, mut out: [f32]) {
+    let i: u64 = 0
+    while i < out.len() {
+        let v = 8 * k.word(b, mut p)
+        if p.over() { return }
+        std.simd.f32x8.load_slice(out, i).add(std.simd.f32x8.load_slice(k.values, v)).store_slice(mut out, i)
+        i += 8
+    }
+}
+
+/// Any number of dimensions, also one that does not divide the part: then the last vector reaches into the next one.
+@inline(never)
+@overflow(wrap)
+priv fn add_any(k: Book, b: [u8], mut p: Bits, from: u64, to: u64, end: u64, mut out: [f32]) {
+    let i = from
+    while i < to {
+        let v = k.dims * k.word(b, mut p)
+        if p.over() { return }
+        let n = std.num.min(k.dims, end - i)
+        let x = k.values.view_of()[v..v + n]
+        for j in 0..n { out[i + j] = out[i + j] + x[j] }
+        i += k.dims
+    }
+}
+
+/// Adds vectors whose numbers are spread evenly over the part (section 8.6.3).
+@inline(never)
+@overflow(wrap)
+priv fn add_spread(k: Book, b: [u8], mut p: Bits, from: u64, size: u64, mut out: [f32]) {
+    let step = size / k.dims
+    // A part that the packet does not hold to its end is left out as a whole, as libvorbis does.
+    if p.end - p.at < 32 * step {
+        let q = p
+        for _ in 0..step { let _ = k.word(b, mut q) }
+        if q.over() {
+            p.stop()
+            return
+        }
+    }
+    for i in 0..step {
+        let v = k.dims * k.word(b, mut p)
+        if p.over() { return }
+        for j in 0..k.dims { out[from + i + j * step] = out[from + i + j * step] + k.values[v + j] }
+    }
+}

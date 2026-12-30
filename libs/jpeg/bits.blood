@@ -1,0 +1,199 @@
+/// Reading Huffman codes and the bits between them.
+namespace jpeg
+
+/// Bits that one look into a table covers.
+pub const LOOK: u64 = 11
+
+/// A Huffman table for reading. `quick` is asked with the next [[LOOK]] bits. Bits 0 to 7 of an entry say how many bits belong to
+/// it, bits 8 to 15 how many places of the block it moves on, and the upper half is the value, if everything lies within the bits that were
+/// looked at. Bit 7 marks entries where the value is still to be read: bits 0 to 6 count the code only and bits 16 to 19 give the size.
+/// Zero: the code is longer, or there is none.
+pub struct Decoding {
+    quick: Vec<u32>
+    /// For longer codes: `limit[n]` is behind the last code of n + 1 bits, moved up to 16 bits; `shift[n]` leads from a code to its symbol.
+    limit: [u32; 16], shift: [i32; 16], symbols: [u8; 256], first: bool
+}
+
+pub fn Decoding.none() -> Decoding { Decoding { quick: [], limit: [0; 16], shift: [0; 16], symbols: [0; 256], first: false } }
+
+pub fn Decoding.exists(t: Decoding) -> bool { t.quick.len() > 0 }
+
+/// The value of `size` bits as T.81 writes numbers (table F.1 and F.2).
+@inline(always)
+@overflow(wrap)
+pub fn extend(bits: u64, size: u64) -> i32 {
+    let v = bits.to_i32()
+    let half = 1i32 << ((size - 1) & 31).to_i32()
+    if v < half { v - 2 * half + 1 } else { v }
+}
+
+/// How far the end of a block moves on: further than any run of zeros can lead from place 63.
+pub const BLOCK_END: u64 = 80
+
+/// The largest sizes that pictures with 8 bits can have, for first coefficients and for others (F.1.2.1 and F.1.2.2). Codes for larger ones
+/// count as wrong when they are met. So a code and its value have 27 or 26 bits at most.
+priv const MOST_FIRST: u64 = 11
+priv const MOST_OTHER: u64 = 10
+
+/// Makes a table from what the file has. `first` says that it is for first coefficients: the symbol is a size then and moves on by one place.
+/// Otherwise the upper half of a symbol is a run of zeros and the lower one a size. Size 0 means 16 zeros with run 15 and else the end of
+/// the block, or in progressive pictures of 2^run blocks; the value is the run then.
+pub fn Decoding.new(counts: [u8; 16], symbols: [u8], first: bool) -> Decoding fails { Bad } {
+    let t = Decoding { quick: Vec.filled(1u64 << LOOK, 0), first, ..Decoding.none() }
+    for i in 0..symbols.len() { t.symbols[i] = symbols[i] }
+    let code: u64 = 0
+    let k: u64 = 0
+    for n in 0..16u64 {
+        let bits = n + 1
+        let count = counts[n].to_u64()
+        if code + count > 1u64 << bits { fail Bad { why: "a Huffman table has more codes than there can be" } }
+        t.shift[n] = k.to_i32() - code.to_i32()
+        for _ in 0..count {
+            let entry = entry_of(symbols[k], bits, first)
+            if bits <= LOOK && entry != 0 {
+                let from = code << (LOOK - bits)
+                let left = LOOK - bits
+                let size = (entry >> 16 & 15).to_u64()
+                for i in 0..1u64 << left {
+                    // The value is in the bits that were looked at, or still to be read.
+                    t.quick[from + i] = if entry & 128 != 0 && size <= left {
+                        let v = extend(i >> (left - size), size)
+                        (bits + size).to_u32() + (entry & 0xFF00) + ((v.to_u32() & 65535) << 16)
+                    } else { entry }
+                }
+            }
+            code += 1
+            k += 1
+        }
+        t.limit[n] = (code << (15 - n)).to_u32()
+        code = code * 2
+    }
+    t
+}
+
+/// The entry for a symbol with a code of so many bits, with the value still to be read if there is one; 0 if the symbol is not allowed.
+@overflow(wrap)
+priv fn entry_of(symbol: u8, bits: u64, first: bool) -> u32 {
+    let s = symbol.to_u64()
+    let (run, size) = if first { (0u64, s) } else { (s / 16, s % 16) }
+    if size > (if first { MOST_FIRST } else { MOST_OTHER }) { return 0 }
+    let entry = if size > 0 { bits + 128 + (run + 1) * 256 + size * 65536 } else if first { bits + 256 } else if run == 15 { bits + 16 * 256 } else { bits + BLOCK_END * 256 + run * 65536 }
+    entry.to_u32()
+}
+
+/// An entry with its value for the next bits, where `quick` has none: a code that is longer, or a value that is. 0 if there is no such code.
+@inline(never)
+@overflow(wrap)
+pub fn Decoding.slow(t: Decoding, buf: u64, entry: u32) -> u32 {
+    let e = entry
+    if e == 0 {
+        let next = (buf >> 48).to_u32()
+        for n in 0..16u64 {
+            if next < t.limit[n] {
+                e = entry_of(t.symbols[((next >> (15 - n).to_u32()).to_i32() + t.shift[n]).to_u64() & 255], n + 1, t.first)
+                break
+            }
+        }
+    }
+    if e & 128 == 0 { return e }
+    let (code, size) = ((e & 127).to_u64(), (e >> 16 & 15).to_u64())
+    let v = extend((buf << code) >> (64 - size), size)
+    (code + size).to_u32() + (e & 0xFF00) + ((v.to_u32() & 65535) << 16)
+}
+
+/// The place in the file up to which coded data was taken, and the data behind it without the zero bytes that follow every 255, a piece at a
+/// time. Behind the end of an interval come zeros.
+pub struct Bits {
+    window: Vec<u8>
+    /// The next byte for `buf`, and the end of the data in the window.
+    p: u64, end: u64
+    buf: u64, have: u64
+    /// The next byte of the file, and whether the window has everything up to the next marker.
+    at: u64, last: bool
+}
+
+priv const WINDOW: u64 = 32768
+
+/// The most bytes that one unit can take: ten blocks of 64 symbols with 27 bits; and room for loading whole words.
+pub const UNIT_BYTES: u64 = 2560
+
+pub fn Bits.new() -> Bits { Bits { window: Vec.filled(WINDOW + UNIT_BYTES + 64, 0), p: 0, end: 0, buf: 0, have: 0, at: 0, last: false } }
+
+/// Begins to read at a place of the file.
+pub fn Bits.start(mut b: Bits, d: [u8], at: u64) {
+    b.p = 0
+    b.end = 0
+    b.buf = 0
+    b.have = 0
+    b.at = at
+    b.last = false
+    b.fill(d)
+}
+
+/// Moves what is left to the front of the window and fills it up. To be called when less than [[UNIT_BYTES]] are left.
+@inline(never)
+@overflow(wrap)
+pub fn Bits.fill(mut b: Bits, d: [u8]) {
+    if b.last { return }
+    let left = b.end - b.p
+    for i in 0..left { b.window[i] = b.window[b.p + i] }
+    b.p = 0
+    let n = left
+    let at = b.at
+    let full = std.simd.u8x32.splat(255)
+    while n + 64 <= WINDOW {
+        if at + 33 > d.len() {
+            // The end of the file, a byte at a time.
+            if at >= d.len() {
+                b.last = true
+                break
+            }
+            if d[at] == 255 {
+                if at + 1 >= d.len() || d[at + 1] != 0 {
+                    b.last = true
+                    break
+                }
+                b.window[n] = 255
+                at += 2
+            } else {
+                b.window[n] = d[at]
+                at += 1
+            }
+            n += 1
+            continue
+        }
+        let v = std.simd.u8x32.load(d, at)
+        v.store(mut b.window, n)
+        let m = (v == full).bitmask()
+        if m == 0 {
+            at += 32
+            n += 32
+            continue
+        }
+        let k = m.trailing_zeros().to_u64()
+        at += k
+        n += k
+        // d[at] is 255 here, and there is a byte behind it.
+        if d[at + 1] != 0 {
+            b.last = true
+            break
+        }
+        n += 1
+        at += 2
+    }
+    b.at = at
+    b.end = n
+    if b.last { for i in 0..UNIT_BYTES + 32 { b.window[n + i] = 0 } }
+}
+
+/// Whether more bits were taken than there are.
+pub fn Bits.overrun(b: Bits) -> bool { b.last && b.p > b.end + b.have / 8 }
+
+/// Goes on to the marker behind the coded data and returns its place, or the end of the file.
+pub fn Bits.skip(mut b: Bits, d: [u8]) -> u64 {
+    while !b.last {
+        b.p = b.end
+        b.fill(d)
+    }
+    b.at
+}

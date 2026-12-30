@@ -1,0 +1,233 @@
+/// What a JPEG file says about itself (T.81, annex B). Every number comes from outside and is checked before it is used.
+namespace jpeg
+
+/// One component of the picture. `across` and `down` count blocks, filled up to whole units; `w` and `h` are its samples.
+@derive(Copy)
+pub struct Part { id: u8, x: u64, y: u64, table: u64, across: u64, down: u64, w: u64, h: u64 }
+
+/// How the components stand for colours.
+@derive(Copy, Eq)
+pub enum Colours { Gray, Ycc, Rgb, Cmyk }
+
+/// A picture as its file describes it. `orientation` is that of the Exif data, from 1 to 8; 1 if there is none.
+pub struct Header {
+    w: u64, h: u64, progressive: bool, parts: Vec<Part>, colours: Colours, orientation: u64
+    /// The most samples of a component in a unit, across and down, and how many units there are.
+    x: u64, y: u64, units_across: u64, units_down: u64
+    /// Units between restart markers, at the first scan; 0 for none.
+    restart: u64
+}
+
+/// The most pixels of a picture. More would need more memory than is good for a file of a few bytes that only claims them.
+pub const MOST_PIXELS: u64 = 268435456
+
+/// The tables that are in force at a place in the file, and what was learned from markers so far.
+pub struct State {
+    steps: [[u16; 64]; 4], has_steps: [bool; 4], dc: [Decoding; 4], ac: [Decoding; 4], restart: u64
+    header: Option<Header>, orientation: u64, adobe: Option<u8>, jfif: bool
+}
+
+pub fn State.new() -> State {
+    let none = Decoding.none()
+    State {
+        steps: [[0; 64]; 4], has_steps: [false; 4], dc: [none.clone(), none.clone(), none.clone(), none.clone()],
+        ac: [none.clone(), none.clone(), none.clone(), none.clone()], restart: 0, header: .None, orientation: 1, adobe: .None, jfif: false,
+    }
+}
+
+/// A scan: which components it has, with their tables, which coefficients, and where its data begins.
+pub struct Scan { parts: Vec<(u64, u64, u64)>, from: u64, to: u64, high: u64, low: u64, at: u64 }
+
+priv fn two(d: [u8], at: u64) -> u64 { d[at].to_u64() * 256 + d[at + 1].to_u64() }
+
+/// Reads markers from `at` on until a scan begins. Nothing if the picture ends before.
+pub fn State.next_scan(mut s: State, d: [u8], mut at: u64) -> Option<Scan> fails { Bad } {
+    loop {
+        // Bytes that belong to nothing are skipped, as other readers do.
+        while at < d.len() && d[at] != 255 { at += 1 }
+        while at < d.len() && d[at] == 255 { at += 1 }
+        if at >= d.len() { return .None }
+        let kind = d[at]
+        at += 1
+        if kind == 0 || kind == 1 || (kind >= 0xD0 && kind <= 0xD8) { continue }
+        if kind == 0xD9 { return .None }
+        if d.len() - at < 2 { fail Bad { why: "the file ends in the middle of a marker" } }
+        let n = two(d, at)
+        if n < 2 || n > d.len() - at { fail Bad { why: "the file ends in the middle of a marker, or its length is wrong" } }
+        let body = d[at + 2..at + n]
+        at += n
+        if kind == 0xC4 { s.codes(body)? }
+        else if kind == 0xDB { s.quantizers(body)? }
+        else if kind == 0xDD {
+            if body.len() != 2 { fail Bad { why: "the restart interval is damaged" } }
+            s.restart = two(body, 0)
+        }
+        else if kind == 0xDA { return .Some(s.scan(body, at)?) }
+        else if kind == 0xC0 || kind == 0xC1 || kind == 0xC2 { s.frame(body, kind == 0xC2)? }
+        else if kind == 0xC3 || (kind >= 0xC5 && kind <= 0xCF) || kind == 0xF7 { fail Bad { why: "${name_of(kind)} is not supported" } }
+        else if kind == 0xDC || kind == 0xDE || kind == 0xDF { fail Bad { why: "${name_of(kind)} is not supported" } }
+        else if kind == 0xE0 { if body.starts_with(b"JFIF\x00") { s.jfif = true } }
+        else if kind == 0xE1 { if body.starts_with(b"Exif\x00\x00") { s.orientation = orientation_of(body[6..]) } }
+        else if kind == 0xEE { if body.len() >= 12 && body.starts_with(b"Adobe") { s.adobe = .Some(body[11]) } }
+    }
+}
+
+priv fn name_of(kind: u8) -> str {
+    match kind {
+        0xC3 | 0xC7 | 0xCB | 0xCF => "lossless JPEG"
+        0xC5 | 0xC6 | 0xCD | 0xCE | 0xDE | 0xDF => "hierarchical JPEG"
+        0xC8 => "the JPEG extension marker"
+        0xC9 | 0xCA | 0xCC => "arithmetic coding"
+        0xDC => "a height that comes after the picture"
+        0xF7 => "JPEG-LS"
+        _ => "this kind of JPEG"
+    }
+}
+
+/// Two bytes in the order that the first byte of a TIFF file names.
+priv fn short(t: [u8], at: u64) -> u64 { if t[0] == 'I' { t[at].to_u64() + t[at + 1].to_u64() * 256 } else { two(t, at) } }
+
+/// Tag 0x0112 in the first directory of the Exif data (a TIFF file). 1 if anything is odd.
+priv fn orientation_of(t: [u8]) -> u64 {
+    if t.len() < 8 { return 1 }
+    let little = t[0] == 'I'
+    let from = if little { short(t, 4) + short(t, 6) * 65536 } else { short(t, 4) * 65536 + short(t, 6) }
+    if from > t.len() - 2 { return 1 }
+    for i in 0..short(t, from) {
+        let at = from + 2 + i * 12
+        if t.len() < 12 || at > t.len() - 12 { return 1 }
+        if short(t, at) == 0x0112 {
+            let v = short(t, at + 8)
+            return if v >= 1 && v <= 8 { v } else { 1 }
+        }
+    }
+    1
+}
+
+priv fn State.quantizers(mut s: State, body: [u8]) fails { Bad } {
+    let at: u64 = 0
+    while at < body.len() {
+        let wide = body[at] / 16
+        let which = (body[at] % 16).to_u64()
+        let n: u64 = if wide == 0 { 64 } else { 128 }
+        if wide > 1 || which > 3 || body.len() - at - 1 < n { fail Bad { why: "a quantizer table is damaged" } }
+        for k in 0..64u64 {
+            let v = if wide == 0 { body[at + 1 + k].to_u16() } else { two(body, at + 1 + 2 * k).to_u16() }
+            if v == 0 { fail Bad { why: "a quantizer table has a step of zero" } }
+            s.steps[which][k] = v
+        }
+        s.has_steps[which] = true
+        at += 1 + n
+    }
+}
+
+priv fn State.codes(mut s: State, body: [u8]) fails { Bad } {
+    let at: u64 = 0
+    while at < body.len() {
+        if body.len() - at < 17 { fail Bad { why: "a Huffman table is damaged" } }
+        let class = body[at] / 16
+        let which = (body[at] % 16).to_u64()
+        let counts: [u8; 16] = [0; 16]
+        let n: u64 = 0
+        for i in 0..16u64 {
+            counts[i] = body[at + 1 + i]
+            n += counts[i].to_u64()
+        }
+        if class > 1 || which > 3 || n > 256 || body.len() - at - 17 < n { fail Bad { why: "a Huffman table is damaged" } }
+        let t = Decoding.new(counts, body[at + 17..at + 17 + n], class == 0)?
+        if class == 0 { s.dc[which] = move t } else { s.ac[which] = move t }
+        at += 17 + n
+    }
+}
+
+priv fn State.frame(mut s: State, b: [u8], progressive: bool) fails { Bad } {
+    if s.header is .Some(_) { fail Bad { why: "the file has two frame headers" } }
+    if b.len() < 6 { fail Bad { why: "the frame header is damaged" } }
+    let (bits, h, w, n) = (b[0], two(b, 1), two(b, 3), b[5].to_u64())
+    if bits != 8 { fail Bad { why: "samples of $bits bits are not supported, only 8" } }
+    if h == 0 { fail Bad { why: "a height that comes after the picture is not supported" } }
+    if w == 0 { fail Bad { why: "the picture has no width" } }
+    if w * h > MOST_PIXELS { fail Bad { why: "a picture of ${w}x$h is too large: at most $MOST_PIXELS pixels" } }
+    if n != 1 && n != 3 && n != 4 { fail Bad { why: "pictures with $n components are not supported, only 1, 3 and 4" } }
+    if b.len() < 6 + 3 * n { fail Bad { why: "the frame header is damaged" } }
+    let (x, y) = (1u64, 1u64)
+    for i in 0..n {
+        let (px, py) = ((b[7 + 3 * i] / 16).to_u64(), (b[7 + 3 * i] % 16).to_u64())
+        if px < 1 || px > 4 || py < 1 || py > 4 || b[8 + 3 * i] > 3 { fail Bad { why: "the frame header is damaged" } }
+        x = std.num.max(x, px)
+        y = std.num.max(y, py)
+    }
+    // The one component of a gray picture is never woven with others, so its factors mean nothing (A.2.2).
+    if n == 1 {
+        x = 1
+        y = 1
+    }
+    let (units_across, units_down) = ((w + 8 * x - 1) / (8 * x), (h + 8 * y - 1) / (8 * y))
+    let parts: Vec<Part> = []
+    for i in 0..n {
+        let (px, py) = if n == 1 { (1u64, 1u64) } else { ((b[7 + 3 * i] / 16).to_u64(), (b[7 + 3 * i] % 16).to_u64()) }
+        for p in parts { if p.id == b[6 + 3 * i] { fail Bad { why: "two components have the same name" } } }
+        parts.push(Part { id: b[6 + 3 * i], x: px, y: py, table: b[8 + 3 * i].to_u64(), across: units_across * px, down: units_down * py, w: (w * px + x - 1) / x, h: (h * py + y - 1) / y })
+    }
+    s.header = .Some(Header { w, h, progressive, parts: move parts, colours: .Gray, orientation: 1, x, y, units_across, units_down, restart: 0 })
+}
+
+/// T.871 says that three components are luma and colour differences. Adobe's marker, and components named R, G and B, say otherwise.
+priv fn State.colours(s: State, parts: Vec<Part>) -> Colours {
+    if parts.len() == 1 { return .Gray }
+    if parts.len() == 4 { return .Cmyk }
+    if s.jfif { return .Ycc }
+    if s.adobe is .Some(t) { return if t == 0 { .Rgb } else { .Ycc } }
+    if parts[0].id == 'R' && parts[1].id == 'G' && parts[2].id == 'B' { .Rgb } else { .Ycc }
+}
+
+priv fn State.scan(mut s: State, b: [u8], at: u64) -> Scan fails { Bad } {
+    let .Some(h) = s.header else { fail Bad { why: "a scan comes before the frame header" } }
+    let colours = s.colours(h.parts)
+    let n = if b.is_empty() { 0 } else { b[0].to_u64() }
+    if n < 1 || n > h.parts.len() || b.len() < 4 + 2 * n { fail Bad { why: "a scan header is damaged" } }
+    let parts: Vec<(u64, u64, u64)> = []
+    let blocks: u64 = 0
+    for i in 0..n {
+        let found: Option<u64> = .None
+        for k in 0..h.parts.len() { if h.parts[k].id == b[1 + 2 * i] { found = .Some(k) } }
+        let .Some(k) = found else { fail Bad { why: "a scan has a component that the picture does not have" } }
+        let (dc, ac) = ((b[2 + 2 * i] / 16).to_u64(), (b[2 + 2 * i] % 16).to_u64())
+        if dc > 3 || ac > 3 { fail Bad { why: "a scan header is damaged" } }
+        for p in parts { if p.0 >= k { fail Bad { why: "the components of a scan are out of order" } } }
+        parts.push((k, dc, ac))
+        blocks += h.parts[k].x * h.parts[k].y
+    }
+    if n > 1 && blocks > 10 { fail Bad { why: "a unit has more than ten blocks" } }
+    let (from, to) = (b[1 + 2 * n].to_u64(), b[2 + 2 * n].to_u64())
+    let (high, low) = ((b[3 + 2 * n] / 16).to_u64(), (b[3 + 2 * n] % 16).to_u64())
+    if h.progressive {
+        // G.1.1.1: first coefficients alone and for any components, others for one component; refinement by one bit at a time.
+        let good = from <= to && to <= 63 && (from > 0 || to == 0) && (from == 0 || n == 1) && low <= 13 && (high == 0 || high == low + 1)
+        if !good { fail Bad { why: "a scan of a progressive picture is not allowed: $from to $to, bits $high to $low" } }
+    } else {
+        // Some writers put other numbers here; there is only one thing they can mean.
+        from = 0
+        to = 63
+        high = 0
+        low = 0
+    }
+    if s.header is .Some(x) {
+        let first = x.clone()
+        first.colours = colours
+        first.orientation = s.orientation
+        if first.restart == 0 { first.restart = s.restart }
+        s.header = .Some(move first)
+    }
+    Scan { parts: move parts, from, to, high, low, at }
+}
+
+/// Reads everything up to the first scan.
+pub fn inspect(d: [u8]) -> Header fails { Bad } {
+    if d.len() < 2 || d[0] != 255 || d[1] != 0xD8 { fail Bad { why: "this is not a JPEG file" } }
+    let s = State.new()
+    let at: u64 = 2
+    let scan = s.next_scan(d, mut at)?
+    if scan is .None { fail Bad { why: "the file has no picture in it" } }
+    if s.header is .Some(h) { h.clone() } else { fail Bad { why: "the file has no picture in it" } }
+}

@@ -1,0 +1,74 @@
+/// From YUV to RGB for small pictures, and whether a picture is worth showing.
+namespace thumbs
+
+/// The matrix of ITU-R BT.601, BT.709 or BT.2020 with factors times 8192, and the luma of black.
+@derive(Copy)
+pub struct Colours { luma: i32, black: i32, red: i32, blue: i32, green_u: i32, green_v: i32 }
+
+/// `matrix` is a number of ITU-T H.273, table 4. Films that do not say, or say something else, are taken for BT.601, as players and
+/// ffmpeg do.
+pub fn Colours.of(matrix: u64, full: bool) -> Colours {
+    let (kr, kb): (f64, f64) = if matrix == 1 { (0.2126, 0.0722) } else if matrix == 9 { (0.2627, 0.0593) } else if matrix == 7 { (0.212, 0.087) } else { (0.299, 0.114) }
+    let kg = 1.0 - kr - kb
+    let y = if full { 1.0 } else { 255.0 / 219.0 }
+    let c = if full { 1.0 } else { 255.0 / 224.0 }
+    Colours {
+        luma: fixed(y), black: if full { 0 } else { 16 }, red: fixed(2.0 * (1.0 - kr) * c), blue: fixed(2.0 * (1.0 - kb) * c),
+        green_u: fixed(2.0 * (1.0 - kb) * kb / kg * c), green_v: fixed(2.0 * (1.0 - kr) * kr / kg * c),
+    }
+}
+
+priv fn fixed(x: f64) -> i32 { (x * 8192.0 + 0.5).to_i32() }
+
+/// The names that `frames` has for the same.
+pub fn space_of(matrix: u64) -> str { if matrix == 1 { "bt709" } else if matrix == 9 { "bt2020nc" } else { "bt470bg" } }
+
+/// Rows of RGB from samples in units of 1 / [[FINE]]. Without overflow checks: samples are at most 255 * 64 and factors below
+/// 2.2 * 8192, so every product is below 2^29 and a sum of three with the rounding below 2^31.
+@overflow(wrap)
+pub fn Colours.mix(k: Colours, y: [u16], u: [u16], v: [u16]) -> Vec<u8> {
+    let n = y.len()
+    let out: Vec<u8> = Vec.filled(3 * n, 0)
+    let (us, vs) = (u[0..n], v[0..n])
+    let fine = FINE.to_i32()
+    for i in 0..n {
+        let l = (y[i].to_i32() - k.black * fine) * k.luma + 4096 * fine
+        let du = us[i].to_i32() - 128 * fine
+        let dv = vs[i].to_i32() - 128 * fine
+        out[3 * i] = limited((l + dv * k.red) >> 19)
+        out[3 * i + 1] = limited((l - du * k.green_u - dv * k.green_v) >> 19)
+        out[3 * i + 2] = limited((l + du * k.blue) >> 19)
+    }
+    out
+}
+
+@inline(always)
+priv fn limited(x: i32) -> u8 { (if x < 0 { 0 } else if x > 255 { 255 } else { x }).to_u8() }
+
+/// Whether at least 98 of 100 samples are black, or all three components are of one value but for small differences.
+pub fn is_plain(y: [u16], u: [u16], v: [u16], full: bool) -> bool {
+    let luma = counts(y)
+    // A tenth of the way from black to white.
+    let dark: u64 = if full { 26 } else { 38 }
+    let n: u64 = 0
+    for i in 0..dark { n += luma[i] }
+    if n * 100 >= y.len() * 98 { return true }
+    gathered(luma, y.len()) && gathered(counts(u), u.len()) && gathered(counts(v), v.len())
+}
+
+priv fn counts(s: [u16]) -> [u64; 256] {
+    let out: [u64; 256] = [0; 256]
+    for x in s { out[(x.to_u64() / FINE) & 255] += 1 }
+    out
+}
+
+/// Whether 98 of 100 samples lie within 12 neighbouring values.
+priv fn gathered(c: [u64; 256], all: u64) -> bool {
+    let n: u64 = 0
+    for i in 0..256 {
+        n += c[i]
+        if i >= 12 { n -= c[i - 12] }
+        if n * 100 >= all * 98 { return true }
+    }
+    false
+}

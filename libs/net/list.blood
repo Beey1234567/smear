@@ -1,0 +1,220 @@
+/// Playlists of HTTP Live Streaming as they come from a server (RFC 8216 and its successor draft-pantos-hls-rfc8216bis).
+namespace net
+
+/// The largest playlist, and the most lines that name something in it.
+pub const LIST_BYTES: u64 = 4_194_304
+priv const LIST_PARTS: u64 = 20_000
+/// The longest part of a stream in seconds, and so the longest pause between two looks at the playlist.
+priv const LONGEST: u64 = 3600
+
+/// One part of a stream, as the playlist names it.
+@derive(Eq)
+pub struct Part {
+    pub uri: str
+    /// Milliseconds.
+    pub length: u64
+    /// First byte and length inside the file.
+    pub range: Option<(u64, u64)> = .None
+    /// Times start anew here.
+    pub breaks: bool = false
+    /// The sender says that this part does not exist.
+    pub gap: bool = false
+    /// The initialization segment, for MP4.
+    pub start: Option<Start> = .None
+}
+
+@derive(Eq)
+pub struct Start { pub uri: str, pub range: Option<(u64, u64)> = .None }
+
+/// One version of a stream in a master playlist.
+pub struct Version {
+    pub uri: str
+    pub bits: u64
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The group with its sound, if that is a stream of its own.
+    pub sound: str = ""
+}
+
+/// What a playlist says.
+pub struct Listing {
+    /// Versions, if it is a master playlist, and the groups of sound with an address of their own.
+    pub versions: Vec<Version> = []
+    pub sounds: Vec<(str, str)> = []
+    pub parts: Vec<Part> = []
+    /// The number of the first part.
+    pub first: u64 = 0
+    /// The longest part in seconds, as the sender promises.
+    pub target: u64 = 0
+    pub ended: bool = false
+    /// How many breaks came before the first part.
+    pub turns: u64 = 0
+}
+
+pub fn Listing.parse(bytes: [u8]) -> Listing fails { Bad } {
+    let text = std.text.from_utf8_slice(bytes) catch { _ => fail Bad { why: "the playlist is not UTF-8 text" } }
+    let l = Listing {}
+    let b: [u8] = text
+    let at: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let number: u64 = 0
+    // What the lines before say about the next part.
+    let next = Part { uri: "", length: 0 }
+    let timed = false
+    let start: Option<Start> = .None
+    let version: Option<Version> = .None
+    let last_uri = ""
+    let last_end: u64 = 0
+    while at < b.len() && !l.ended {
+        let end = std.bytes.find_byte(b, at, b.len(), 10)
+        let line = text[at..end].trim()
+        at = end + 1
+        number += 1
+        if number == 1 {
+            if line != "#EXTM3U" { fail Bad { why: "this is not a playlist: it does not start with #EXTM3U" } }
+            continue
+        }
+        if line.is_empty() { continue }
+        if !line.starts_with("#") {
+            if l.parts.len() + l.versions.len() == LIST_PARTS { fail Bad { why: "the playlist names more than $LIST_PARTS parts" } }
+            if line.len() > ADDRESS_LIMIT { fail Bad { why: "line $number: an address has more than $ADDRESS_LIMIT characters" } }
+            if version is .Some(v) {
+                l.versions.push(Version { uri: line.clone(), ..v.clone() })
+                version = .None
+                continue
+            }
+            if !timed { fail Bad { why: "line $number: a part has no #EXTINF line" } }
+            if next.range is .Some((from, len)) {
+                // Without a place it goes on where the part before ended.
+                if from == std.u64.MAX {
+                    if line != last_uri { fail Bad { why: "line $number: a range of bytes has no place" } }
+                    next.range = .Some((last_end, len))
+                }
+            }
+            if next.range is .Some((from, len)) { last_end = sum(from, len, number)? }
+            last_uri = line.clone()
+            next.uri = line.clone()
+            next.start = start.clone()
+            l.parts.push(move next)
+            next = Part { uri: "", length: 0 }
+            timed = false
+            continue
+        }
+        let (tag, value) = split(line)
+        if tag == "#EXTINF" {
+            let comma = value.find(",") ?? value.len()
+            next.length = millis(value[0..comma]) catch { _ => fail Bad { why: "line $number: a part has no length" } }
+            timed = true
+        } else if tag == "#EXT-X-TARGETDURATION" {
+            l.target = std.num.min(whole(value, number)?, LONGEST)
+        } else if tag == "#EXT-X-MEDIA-SEQUENCE" {
+            l.first = whole(value, number)?
+            if l.first > 1 << 62 { fail Bad { why: "line $number: the number of a part is too large" } }
+        } else if tag == "#EXT-X-DISCONTINUITY-SEQUENCE" {
+            l.turns = std.num.min(whole(value, number)?, 1 << 62)
+        } else if tag == "#EXT-X-DISCONTINUITY" {
+            next.breaks = true
+        } else if tag == "#EXT-X-GAP" {
+            next.gap = true
+        } else if tag == "#EXT-X-ENDLIST" {
+            l.ended = true
+        } else if tag == "#EXT-X-BYTERANGE" {
+            next.range = .Some(range(value, number)?)
+        } else if tag == "#EXT-X-MAP" {
+            let .Some(uri) = attribute(value, "URI") else { fail Bad { why: "line $number: #EXT-X-MAP has no URI" } }
+            let s = Start { uri }
+            if attribute(value, "BYTERANGE") is .Some(r) {
+                let (from, len) = range(r, number)?
+                s.range = .Some((if from == std.u64.MAX { 0 } else { from }, len))
+            }
+            start = .Some(move s)
+        } else if tag == "#EXT-X-KEY" {
+            if attribute(value, "METHOD") != .Some("NONE") { fail Bad { why: "the stream is encrypted, which is not supported" } }
+        } else if tag == "#EXT-X-DEFINE" {
+            fail Bad { why: "the playlist uses variables (#EXT-X-DEFINE), which is not supported" }
+        } else if tag == "#EXT-X-I-FRAMES-ONLY" {
+            fail Bad { why: "the playlist has key frames only" }
+        } else if tag == "#EXT-X-STREAM-INF" {
+            let v = Version { uri: "", bits: 0 }
+            if attribute(value, "BANDWIDTH") is .Some(x) { v.bits = whole(x, number)? }
+            if attribute(value, "AUDIO") is .Some(x) { v.sound = x.clone() }
+            if attribute(value, "RESOLUTION") is .Some(x) {
+                let p = x.split("x")
+                if p.len() == 2 {
+                    v.width = std.num.parse_u64(p[0]) ?? 0
+                    v.height = std.num.parse_u64(p[1]) ?? 0
+                }
+            }
+            version = .Some(move v)
+        } else if tag == "#EXT-X-MEDIA" {
+            if attribute(value, "TYPE") == .Some("AUDIO") {
+                if attribute(value, "URI") is .Some(uri) {
+                    if l.sounds.len() == 1000 { fail Bad { why: "the playlist names more than 1000 kinds of sound" } }
+                    let first = attribute(value, "DEFAULT") == .Some("YES")
+                    let x = ((attribute(value, "GROUP-ID") ?? ""), uri.clone())
+                    // The one that players take by themselves comes first.
+                    if first { l.sounds = joined_front(move x, l.sounds) } else { l.sounds.push(move x) }
+                }
+            }
+        }
+    }
+    if number == 0 { fail Bad { why: "the playlist is empty" } }
+    if l.versions.is_empty() && l.target == 0 && !l.parts.is_empty() { fail Bad { why: "the playlist does not say how long its parts are at most" } }
+    if l.first > std.u64.MAX - l.parts.len() { fail Bad { why: "the number of a part is too large" } }
+    l
+}
+
+priv fn joined_front(move x: (str, str), list: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [move x]
+    for y in list { out.push(y.clone()) }
+    out
+}
+
+priv fn sum(a: u64, b: u64, line: u64) -> u64 fails { Bad } {
+    if a > 1 << 60 || b > 1 << 60 { fail Bad { why: "line $line: a range of bytes is too large" } }
+    a + b
+}
+
+/// "#EXTINF:4," gives "#EXTINF" and "4,".
+priv fn split(line: str) -> (str, str) {
+    let i = line.find(":") catch { _ => return (line.clone(), "") }
+    (line[0..i].clone(), line[i + 1..line.len()].clone())
+}
+
+priv fn whole(s: str, line: u64) -> u64 fails { Bad } {
+    std.num.parse_u64(s.trim()) catch { _ => fail Bad { why: "line $line: a number is not valid" } }
+}
+
+/// Seconds with a decimal point as milliseconds, at most an hour.
+priv fn millis(s: str) -> u64 fails { std.Malformed } {
+    let x = std.num.parse_f64(s.trim())?
+    if !(x >= 0.0) { fail std.Malformed { at: 0 } }
+    (std.num.min(x, LONGEST.to_f64()) * 1000.0 + 0.5).to_u64()
+}
+
+/// "LENGTH@PLACE". Without a place the first number is `std.u64.MAX`.
+priv fn range(s: str, line: u64) -> (u64, u64) fails { Bad } {
+    let i = s.find("@") ?? s.len()
+    let len = whole(s[0..i], line)?
+    if len == 0 { fail Bad { why: "line $line: a range of bytes is empty" } }
+    if i == s.len() { return (std.u64.MAX, len) }
+    let from = whole(s[i + 1..s.len()], line)?
+    let _ = sum(from, len, line)?
+    (from, len)
+}
+
+/// The value of an attribute, without quotes (RFC 8216, 4.2).
+priv fn attribute(list: str, name: str) -> Option<str> {
+    let b: [u8] = list
+    let at: u64 = 0
+    while at < b.len() {
+        let equals = std.bytes.find_byte(b, at, b.len(), 61)
+        if equals == b.len() { return .None }
+        let from = equals + 1
+        let quoted = from < b.len() && b[from] == 34
+        if quoted { from += 1 }
+        let end = std.bytes.find_byte(b, from, b.len(), if quoted { 34 } else { 44 })
+        if list[at..equals].trim() == name { return .Some(list[from..end].clone()) }
+        at = std.bytes.find_byte(b, end, b.len(), 44) + 1
+    }
+    .None
+}

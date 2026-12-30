@@ -1,0 +1,65 @@
+/// Reading bits, lowest first (Vorbis I, section 2).
+namespace vorbis
+
+/// Why something cannot be decoded.
+pub struct Bad { pub why: str }
+
+/// Bytes that have to follow a packet in memory, so that eight bytes can be read at any place in it.
+pub const GUARD: u64 = 16
+
+/// A place in a packet. The slice goes on for [[GUARD]] bytes behind the packet; what they are does not matter, because `at` is
+/// compared with `end` before anything read there is used.
+@derive(Copy)
+pub struct Bits {
+    /// In bits, from the start of the slice.
+    pub at: u64
+    pub end: u64
+}
+
+/// The next 57 bits or more.
+@inline(always)
+@overflow(wrap)
+fn look(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at >> 3) >> (at & 7) }
+
+/// Reads up to 32 bits. Behind the end everything is 0, and [[Bits.over]] is true from then on.
+@inline(always)
+@overflow(wrap)
+fn Bits.take(mut p: Bits, b: [u8], n: u64) -> u64 {
+    if n > p.end - p.at {
+        p.stop()
+        return 0
+    }
+    let v = look(b, p.at) & ((1u64 << n) - 1)
+    p.at += n
+    v
+}
+
+/// Marks that something was read behind the end. One bit behind the end is a place that no complete read can lead to.
+@inline(always)
+@overflow(wrap)
+fn Bits.stop(mut p: Bits) {
+    p.end = 0
+    p.at = 0
+}
+
+/// Whether something was read behind the end. All further reads give nothing (section 2.1.8).
+@inline(always)
+fn Bits.over(p: Bits) -> bool { p.end == 0 }
+
+/// The number of bits up to the highest one that is set (section 9.2.1).
+@inline(always)
+fn ilog(x: u64) -> u64 { 64 - std.u64.leading_zeros(x) }
+
+test "numbers of bits" {
+    assert ilog(0) == 0 && ilog(1) == 1 && ilog(2) == 2 && ilog(3) == 2 && ilog(4) == 3 && ilog(7) == 3
+}
+
+test "bits come lowest first, and nothing comes behind the end" {
+    let b: Vec<u8> = [0xB5, 0x01, 0xFF, 0xFF]
+    for _ in 0..GUARD { b.push(0xFF) }
+    let p = Bits { at: 0, end: 12 }
+    assert p.take(b, 3) == 5 && p.take(b, 0) == 0 && p.take(b, 6) == 0x36 && p.take(b, 3) == 0
+    assert !p.over() && p.at == 12
+    assert p.take(b, 1) == 0 && p.over()
+    assert p.take(b, 0) == 0 && p.over()
+}

@@ -1,0 +1,9 @@
+/// Damaged answers and strange sound for the recorder's own code, without any device.
+Package {
+    name: "capture.fuzz"
+    entry: "capture.fuzz.main"
+    deps: [
+        Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

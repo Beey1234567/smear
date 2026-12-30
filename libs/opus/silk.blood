@@ -1,0 +1,288 @@
+/// The SILK layer: the frames of a packet in one or two channels (RFC 6716, sections 4.2.1 to 4.2.8).
+///
+/// Three steps, each of which can run on another thread. [[Reading]] takes the symbols from the packet; no packet needs another
+/// one for that. [[Voices]] makes the samples of middle and side, which needs all frames before, exactly: the feedback in the
+/// format never forgets a difference while a voice sounds. [[Blend]] makes left and right at twice the rate, also in order.
+/// What is left, [[interpolate]], needs no memory.
+///
+/// Follows the source listing of the RFC (dec_API.c, stereo_decode_pred.c, stereo_MS_to_LR.c; copyright notice in
+/// tables.blood) with the change of RFC 8251, section 3. The functions run without overflow checks: samples have 16 bits, the
+/// two numbers of the stereo prediction 15, and all places come from the length of a frame.
+namespace opus
+
+/// What to do with a frame: decode it, make it up, or take the spare copy that the packet has of the frame before it.
+@derive(Copy, Eq)
+pub enum Task { Decode, Conceal, Spare }
+
+/// 10 or 20 ms of the SILK layer.
+@derive(Copy)
+struct Step {
+    task: Task
+    /// The number of the frame in its packet; its length in ms, thousands of samples in a second, and channels.
+    index: u64
+    ms: u64
+    rate: u64
+    coded: u64
+    /// Everything before is forgotten.
+    reset: bool = false
+    guess: Option<[i32; 2]> = .None
+    mid_only: bool = false
+    /// The places of what was read for middle and side, or [[NOWHERE]].
+    mid: u64 = 0xFFFF_FFFF
+    side: u64 = 0xFFFF_FFFF
+    /// Where its sound goes at 48 kHz, how much of it is used, and whether that is a bridge.
+    at: u64 = 0
+    most: u64 = 0
+    bridge: bool = false
+}
+
+/// The flags of a packet, and what was read last in each channel.
+struct Reading {
+    count: u64 = 0
+    active: [bool; 6] = [false; 6]
+    spare: [bool; 6] = [false; 6]
+    kind: [Kind; 2] = [.Quiet; 2]
+    lag: [i32; 2] = [0; 2]
+    /// The frequencies of the last frame of each channel, for a guess at the filter between two frames.
+    lsf: [[i32; 16]; 2] = [[0; 16]; 2]
+}
+
+/// The two numbers of the stereo prediction (section 4.2.7.1).
+@overflow(wrap)
+priv fn read_guess(mut r: Reader) -> [i32; 2] {
+    let both = r.symbol(STEREO_CDF, 0, 8)
+    let out: [i32; 2] = [0; 2]
+    let coarse: [u64; 2] = [both / 5, both % 5]
+    for n in 0..2u64 {
+        let i = r.symbol(EVEN3_CDF, 0, 8) + 3 * coarse[n]
+        let fine = r.symbol(EVEN5_CDF, 0, 8).to_i32()
+        let low = STEREO_LEVELS[i]
+        out[n] = low + mul_bb(mul_wb(STEREO_LEVELS[i + 1] - low, 6554), 2 * fine + 1)
+    }
+    out[0] -= out[1]
+    out
+}
+
+/// Voice flags and the flags of the spare copies, at the start of a packet (sections 4.2.3 and 4.2.4).
+@overflow(wrap)
+priv fn Reading.flags(mut s: Reading, mut r: Reader, ms: u64, coded: u64) {
+    s.count = if ms <= 20 { 1 } else { ms / 20 }
+    s.spare = [false; 6]
+    let has = [false; 2]
+    for n in 0..coded {
+        for i in 0..s.count { s.active[3 * n + i] = r.flag(1) }
+        has[n] = r.flag(1)
+    }
+    for n in 0..coded {
+        if !has[n] { continue }
+        let set: u64 = if s.count == 1 { 1 } else { (if s.count == 2 { r.symbol(SPARE2_CDF, 0, 8) } else { r.symbol(SPARE3_CDF, 0, 8) }) + 1 }
+        for i in 0..s.count { s.spare[3 * n + i] = (set >> i) & 1 == 1 }
+    }
+}
+
+/// Reads one frame of one channel and, unless it is `idle`, prepares what can be prepared.
+@overflow(wrap)
+priv fn Reading.frame(mut s: Reading, mut r: Reader, n: u64, rate: u64, parts: u64, active: bool, tie: Tie, idle: bool, mut sheet: Sheet) {
+    let notes = read_notes(mut r, rate, parts, active, tie, s.kind[n], s.lag[n])
+    s.kind[n] = notes.kind
+    if notes.kind == .Voiced { s.lag[n] = notes.lag }
+    let from = sheet.pulses_end
+    stretch(mut sheet.pulses, from + 320, 0)
+    read_pulses(mut r, notes.kind, notes.high, 5 * rate * parts, mut sheet.pulses.items.slice_mut(from, from + 320))
+    if idle { return }
+    sheet.pulses_end += 320
+    let q = Recipe { n: notes, tie, rate, parts, f: [0; 16], b: [0; 16], a: [0; 16], from: s.lsf[n], pulses: from }
+    let order: u64 = if rate == 16 { 16 } else { 10 }
+    read_lsf(rate == 16, notes.lsf, mut q.f)
+    filter_of(q.f, order, mut q.b)
+    if notes.blend < 4 { between(q.from, q.f, notes.blend, order, mut q.a) }
+    s.lsf[n] = q.f
+    sheet.recipes.push(q)
+}
+
+/// Passes over all spare copies (section 4.2.5).
+priv fn Reading.skip_spare(mut s: Reading, mut r: Reader, rate: u64, parts: u64, coded: u64, mut sheet: Sheet) {
+    for i in 0..s.count {
+        for n in 0..coded {
+            if !s.spare[3 * n + i] { continue }
+            if coded == 2 && n == 0 {
+                let _ = read_guess(mut r)
+                if !s.spare[3 + i] { let _ = r.symbol(MID_ONLY_CDF, 0, 8) }
+            }
+            let tie: Tie = if i > 0 && s.spare[3 * n + i - 1] { .AfterLast } else { .Alone }
+            s.frame(mut r, n, rate, parts, true, tie, true, mut sheet)
+        }
+    }
+}
+
+/// Reads the SILK layer of a frame of `ms` milliseconds in `coded` channels at `rate` kHz: for `task` Decode its own frames, for
+/// Spare the copies of those before. They come out at `at`.
+@overflow(wrap)
+fn Reading.packet(mut s: Reading, mut r: Reader, task: Task, reset: bool, ms: u64, rate: u64, coded: u64, at: u64, mut sheet: Sheet) {
+    let parts: u64 = if ms == 10 { 2 } else { 4 }
+    s.flags(mut r, ms, coded)
+    if task == .Decode { s.skip_spare(mut r, rate, parts, coded, mut sheet) }
+    let last_mid_only = false
+    for i in 0..s.count {
+        let step = Step { task, index: i, ms: std.num.min(ms, 20), rate, coded, reset: reset && i == 0, at: at + 960 * i, most: 48 * std.num.min(ms, 20) }
+        let there = [task == .Decode || s.spare[i], task == .Decode || s.spare[3 + i]]
+        if coded == 2 && there[0] {
+            step.guess = .Some(read_guess(mut r))
+            let side = if task == .Decode { s.active[3 + i] } else { s.spare[3 + i] }
+            if !side { step.mid_only = r.symbol(MID_ONLY_CDF, 0, 8) == 1 }
+        }
+        for n in 0..coded {
+            if !there[n] || (n == 1 && task == .Decode && step.mid_only) { continue }
+            let tie: Tie = if i == 0 { .Alone }
+                else if task == .Spare { if s.spare[3 * n + i - 1] { .AfterLast } else { .Alone } }
+                else if n == 1 && last_mid_only { .AloneSameScale }
+                else { .AfterLast }
+            if n == 0 { step.mid = sheet.recipes.len() } else { step.side = sheet.recipes.len() }
+            s.frame(mut r, n, rate, parts, task == .Spare || s.active[3 * n + i], tie, false, mut sheet)
+        }
+        last_mid_only = step.mid_only
+        sheet.steps.push(step)
+    }
+}
+
+/// The memory of middle and side.
+struct Voices {
+    v: Vec<Voice>
+    /// Channels in the last packet, and whether its last frame had no side.
+    coded: u64 = 0
+    mid_only: bool = false
+}
+
+fn Voices.new() -> Voices { Voices { v: [Voice {}, Voice {}] } }
+
+/// Makes the samples of all steps in the sheet.
+@overflow(wrap)
+fn Voices.run(mut s: Voices, mut sheet: Sheet) {
+    let x: [i32; 322] = [0; 322]
+    for k in 0..sheet.steps.len() {
+        let p = sheet.steps[k]
+        if p.reset {
+            s.v[0] = Voice {}
+            s.v[1] = Voice {}
+            s.mid_only = false
+        }
+        if p.task == .Conceal {
+            // As the last frames were.
+            p.coded = std.num.max(s.coded, 1)
+            if s.v[0].rate != 0 { p.rate = s.v[0].rate }
+        }
+        if p.coded > s.coded { s.v[1] = Voice {} }
+        if p.index == 0 { for n in 0..p.coded { s.v[n].set(p.rate, if p.ms == 10 { 2 } else { 4 }) } }
+        s.coded = p.coded
+        sheet.steps[k] = p
+        if p.coded == 2 && !p.mid_only && s.mid_only { s.v[1].wake() }
+        let has_side = if p.task == .Decode { !p.mid_only } else { !s.mid_only || (p.coded == 2 && p.side != NOWHERE) }
+        let len = 5 * p.rate * (if p.ms == 10 { 2u64 } else { 4 })
+        for n in 0..p.coded {
+            let from = sheet.voiced_end
+            sheet.voiced_end += len
+            stretch(mut sheet.voiced, from + len, 0)
+            if n == 1 && !has_side {
+                for j in from..from + len { sheet.voiced[j] = 0 }
+                continue
+            }
+            let i = if n == 0 { p.mid } else { p.side }
+            if i != NOWHERE {
+                let at = sheet.recipes[i].pulses
+                s.v[n].frame(sheet.recipes[i], sheet.pulses.view_of()[at..at + 320], mut x)
+            } else {
+                s.v[n].invent(mut x)
+            }
+            for j in 0..len { sheet.voiced[from + j] = x[2 + j].to_i16() }
+        }
+        if p.task == .Conceal { for n in 0..p.coded { s.v[n].gain_step = 10 } } else { s.mid_only = p.mid_only }
+    }
+}
+
+/// The memory of the way from middle and side to left and right at twice the rate.
+@derive(Copy)
+struct Blend {
+    /// The last two samples of middle and side.
+    mid: [i32; 2] = [0; 2]
+    side: [i32; 2] = [0; 2]
+    /// How the side was predicted from the middle.
+    guess: [i32; 2] = [0; 2]
+    coded: u64 = 0
+    up: [Upsampler; 2] = [Upsampler {}; 2]
+}
+
+/// Turns the samples of all steps into those of `outs` channels at twice the rate.
+@overflow(wrap)
+fn Blend.run(mut b: Blend, outs: u64, mut sheet: Sheet) {
+    let x: [i32; 322] = [0; 322]
+    let y: [i32; 322] = [0; 322]
+    let from: u64 = 0
+    for k in 0..sheet.steps.len() {
+        let p = sheet.steps[k]
+        if p.reset {
+            let coded = b.coded
+            b = Blend { coded }
+        }
+        if p.coded > b.coded { b.up[1] = Upsampler {} }
+        let collapsed = p.coded == 1 && b.coded == 2 && p.rate == b.up[0].rate
+        for n in 0..p.coded { if b.up[n].rate != p.rate { b.up[n] = Upsampler { rate: p.rate } } }
+        if outs == 2 && p.coded == 2 && b.coded == 1 {
+            b.guess = [0; 2]
+            b.side = [0; 2]
+            b.up[1] = b.up[0]
+        }
+        b.coded = p.coded
+        let len = 5 * p.rate * (if p.ms == 10 { 2u64 } else { 4 })
+        for i in 0..len { x[2 + i] = sheet.voiced[from + i].to_i32() }
+        x[0] = b.mid[0]
+        x[1] = b.mid[1]
+        b.mid = [x[len], x[len + 1]]
+        if outs == 2 && p.coded == 2 {
+            for i in 0..len { y[2 + i] = sheet.voiced[from + len + i].to_i32() }
+            y[0] = b.side[0]
+            y[1] = b.side[1]
+            b.side = [y[len], y[len + 1]]
+            let guess = p.guess ?? b.guess
+            unmix(b.guess, guess, p.rate, len, mut x, mut y)
+            b.guess = guess
+        }
+        from += len * p.coded
+        let to = sheet.double_end
+        let size = 8 + 2 * len
+        sheet.double_end += size * outs
+        stretch(mut sheet.double, sheet.double_end, 0)
+        b.up[0].double(x, 1, len, mut sheet.double.items.slice_mut(to, to + size))
+        if outs == 2 {
+            if p.coded == 2 {
+                b.up[1].double(y, 1, len, mut sheet.double.items.slice_mut(to + size, to + 2 * size))
+            } else if collapsed {
+                b.up[1].double(x, 1, len, mut sheet.double.items.slice_mut(to + size, to + 2 * size))
+            } else {
+                for i in 0..size { sheet.double[to + size + i] = sheet.double[to + i] }
+            }
+        }
+    }
+}
+
+/// From middle and side to left and right (section 4.2.8). The prediction changes over the first 8 ms.
+@inline(never)
+@overflow(wrap)
+priv fn unmix(from: [i32; 2], to: [i32; 2], rate: u64, len: u64, mut x: [i32; 322], mut y: [i32; 322]) {
+    let blend = 8 * rate
+    let part = 65536 / blend.to_i32()
+    let d0 = shift_round(mul_bb(to[0] - from[0], part), 16)
+    let d1 = shift_round(mul_bb(to[1] - from[1], part), 16)
+    let z: [i32; 320] = [0; 320]
+    for n in 0..len {
+        let k = n.to_i32() + 1
+        let p0 = if n < blend { from[0] + k * d0 } else { to[0] }
+        let p1 = if n < blend { from[1] + k * d1 } else { to[1] }
+        let sum = (x[n] + x[n + 2] + 2 * x[n + 1]) << 9
+        z[n] = clip16(shift_round((y[n + 1] << 8) + mul_wb(sum, p0) + mul_wb(x[n + 1] << 11, p1), 8))
+    }
+    for n in 0..len {
+        let m = x[n + 1]
+        x[n + 1] = clip16(m + z[n])
+        y[n + 1] = clip16(m - z[n])
+    }
+}

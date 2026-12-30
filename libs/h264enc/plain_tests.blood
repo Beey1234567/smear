@@ -1,0 +1,238 @@
+/// The fast functions against what the standard says, written down one number at a time.
+namespace h264enc
+
+/// Numbers that look random and are the same in every run.
+priv fn draw(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+priv fn six(v: [i32; 6]) -> i32 { v[0] - 5 * v[1] + 20 * v[2] + 20 * v[3] - 5 * v[4] + v[5] }
+
+priv fn six_across(s: [u8; 1024], at: u64) -> i32 { six([s[at - 2].to_i32(), s[at - 1].to_i32(), s[at].to_i32(), s[at + 1].to_i32(), s[at + 2].to_i32(), s[at + 3].to_i32()]) }
+
+priv fn six_down(s: [u8; 1024], at: u64) -> i32 {
+    six([s[at - 64].to_i32(), s[at - 32].to_i32(), s[at].to_i32(), s[at + 32].to_i32(), s[at + 64].to_i32(), s[at + 96].to_i32()])
+}
+
+priv fn limited(x: i32) -> i32 { std.num.clamp(x, 0, 255) }
+
+priv fn half_x(s: [u8; 1024], k: u64) -> i32 { limited((six_across(s, k) + 16) >> 5) }
+
+priv fn half_y(s: [u8; 1024], k: u64) -> i32 { limited((six_down(s, k) + 16) >> 5) }
+
+priv fn mix(a: i32, b: i32) -> i32 { (a + b + 1) >> 1 }
+
+/// One sample of luma at quarters `fx` and `fy` (8.4.2.2.1); `at` is the whole sample.
+priv fn plain_sample(s: [u8; 1024], at: u64, fx: u64, fy: u64) -> i32 {
+    let mid = limited((six([six_across(s, at - 64), six_across(s, at - 32), six_across(s, at), six_across(s, at + 32), six_across(s, at + 64), six_across(s, at + 96)]) + 512) >> 10)
+    let whole = s[at].to_i32()
+    if fx == 0 && fy == 0 { return whole }
+    if fy == 0 { return if fx == 2 { half_x(s, at) } else { mix(half_x(s, at), s[at + fx / 3].to_i32()) } }
+    if fx == 0 { return if fy == 2 { half_y(s, at) } else { mix(half_y(s, at), s[at + fy / 3 * 32].to_i32()) } }
+    if fx == 2 && fy == 2 { return mid }
+    if fx == 2 { return mix(mid, half_x(s, at + fy / 3 * 32)) }
+    if fy == 2 { return mix(mid, half_y(s, at + fx / 3)) }
+    mix(half_x(s, at + fy / 3 * 32), half_y(s, at + fx / 3))
+}
+
+test "luma is interpolated as the standard says, at all sixteen places" {
+    let seed: u64 = 7
+    let s: [u8; 1024] = [0; 1024]
+    for kind in 0..3 {
+        for i in 0..1024 { s[i] = if kind == 0 { draw(mut seed).to_u8() } else if kind == 1 { ((draw(mut seed) & 1) * 255).to_u8() } else { (i * 3).to_u8() } }
+        for f in 0..16 {
+            let out: [u8; 256] = [0; 256]
+            luma(s, f % 4, f / 4, mut out)
+            let wrong: u64 = 0
+            for y in 0..16 { for x in 0..16 { if out[y * 16 + x].to_i32() != plain_sample(s, 66 + y * 32 + x, f % 4, f / 4) { wrong += 1 } } }
+            assert wrong == 0
+        }
+    }
+}
+
+test "chroma is interpolated as the standard says" {
+    let seed: u64 = 8
+    let s: [u8; 1024] = [0; 1024]
+    for i in 0..1024 { s[i] = draw(mut seed).to_u8() }
+    for f in 0..64 {
+        let (fx, fy) = ((f % 8).to_i32(), (f / 8).to_i32())
+        let out: [u8; 128] = [0; 128]
+        chroma(s, fx.to_i16(), fy.to_i16(), mut out)
+        let wrong: u64 = 0
+        for y in 0..8 {
+            for x in 0..16 {
+                let k = y * 32 + x
+                let v = ((8 - fx) * (8 - fy) * s[k].to_i32() + fx * (8 - fy) * s[k + 2].to_i32() + (8 - fx) * fy * s[k + 32].to_i32() + fx * fy * s[k + 34].to_i32() + 32) >> 6
+                if out[y * 16 + x].to_i32() != v { wrong += 1 }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+/// One pass of the inverse 8x8 transform (8.5.13).
+priv fn plain_pass_8(v: [i32; 8]) -> [i32; 8] {
+    let e = [
+        v[0] + v[4], v[5] - v[3] - v[7] - (v[7] >> 1), v[0] - v[4], v[1] + v[7] - v[3] - (v[3] >> 1),
+        (v[2] >> 1) - v[6], v[7] - v[1] + v[5] + (v[5] >> 1), v[2] + (v[6] >> 1), v[3] + v[5] + v[1] + (v[1] >> 1),
+    ]
+    let f = [e[0] + e[6], e[1] + (e[7] >> 2), e[2] + e[4], e[3] + (e[5] >> 2), e[2] - e[4], (e[3] >> 2) - e[5], e[0] - e[6], e[7] - (e[1] >> 2)]
+    [f[0] + f[7], f[2] + f[5], f[4] + f[3], f[6] + f[1], f[6] - f[1], f[4] - f[3], f[2] - f[5], f[0] - f[7]]
+}
+
+priv fn plain_pass_4(v: [i32; 4]) -> [i32; 4] {
+    let (e, f, g, h) = (v[0] + v[2], v[0] - v[2], (v[1] >> 1) - v[3], v[1] + (v[3] >> 1))
+    [e + h, f + g, f - g, e - h]
+}
+
+test "two 8x8 blocks come back from their levels as the standard says, and close to what they were" {
+    let seed: u64 = 9
+    for qp in [12u64, 17, 24, 28, 35, 42, 51] {
+        let s = Steps.new(qp, 21)
+        let x: [simd<i16, 16>; 8] = [all(0); 8]
+        for y in 0..8 {
+            let t: [i16; 16] = [0; 16]
+            for i in 0..16 { t[i] = (draw(mut seed) % 511).to_i16() - 255 }
+            x[y] = std.simd.i16x16.from_array(t)
+        }
+        let l = to_levels_8(x, s)
+        let r = from_levels_8(l, s)
+        for b in 0..2 {
+            // The levels lie by x * 8 + y; the rows come first.
+            let d: [i32; 64] = [0; 64]
+            for u in 0..8 {
+                let row = l[u].to_array()
+                for v in 0..8 {
+                    let scale = SCALE_8X8[qp % 6 * 64 + v * 8 + u].to_i32() * 16
+                    let c = row[b * 8 + v].to_i32() * scale
+                    let shift = (qp / 6).to_i32()
+                    d[v * 8 + u] = if qp >= 36 { c << (shift - 6) } else { (c + (1 << (5 - shift))) >> (6 - shift) }
+                }
+            }
+            for v in 0..8 {
+                let k = v * 8
+                let p = plain_pass_8([d[k], d[k + 1], d[k + 2], d[k + 3], d[k + 4], d[k + 5], d[k + 6], d[k + 7]])
+                for u in 0..8 { d[k + u] = p[u] }
+            }
+            let wrong: u64 = 0
+            let far: i32 = 0
+            for u in 0..8 {
+                let p = plain_pass_8([d[u], d[8 + u], d[16 + u], d[24 + u], d[32 + u], d[40 + u], d[48 + u], d[56 + u]])
+                for v in 0..8 {
+                    let got = r[v].to_array()[b * 8 + u].to_i32()
+                    if got != (p[v] + 32) >> 6 { wrong += 1 }
+                    let off = got - x[v].to_array()[b * 8 + u].to_i32()
+                    far += off * off
+                }
+            }
+            assert wrong == 0
+            // The mean square error is that of rounding: at most a third of a step squared.
+            let step = 0.625 * std.f64.exp2(qp.to_f64() / 6.0)
+            assert far.to_f64() / 64.0 < step * step / 3.0 + 1.0
+        }
+    }
+}
+
+test "four 4x4 blocks come back from their levels as the standard says" {
+    let seed: u64 = 10
+    for qp in [12u64, 20, 28, 37, 51] {
+        let s = Steps.new(qp, 21)
+        let x: [simd<i16, 16>; 4] = [all(0); 4]
+        for y in 0..4 {
+            let t: [i16; 16] = [0; 16]
+            for i in 0..16 { t[i] = (draw(mut seed) % 511).to_i16() - 255 }
+            x[y] = std.simd.i16x16.from_array(t)
+        }
+        let l = to_levels_4(to_coefficients_4(x), s)
+        let r = from_coefficients_4(scale_4(l, s))
+        let wrong: u64 = 0
+        for b in 0..4 {
+            let d: [i32; 16] = [0; 16]
+            for u in 0..4 {
+                let row = l[u].to_array()
+                for v in 0..4 { d[v * 4 + u] = (row[b * 4 + v].to_i32() * SCALE_4X4[qp % 6 * 16 + v * 4 + u].to_i32()) << (qp / 6).to_i32() }
+            }
+            for v in 0..4 {
+                let p = plain_pass_4([d[v * 4], d[v * 4 + 1], d[v * 4 + 2], d[v * 4 + 3]])
+                for u in 0..4 { d[v * 4 + u] = p[u] }
+            }
+            for u in 0..4 {
+                let p = plain_pass_4([d[u], d[4 + u], d[8 + u], d[12 + u]])
+                for v in 0..4 { if r[v].to_array()[b * 4 + u].to_i32() != (p[v] + 32) >> 6 { wrong += 1 } }
+            }
+        }
+        assert wrong == 0
+    }
+}
+
+test "vector helpers do what their loops say, also at the limits" {
+    let a: [u8; 32] = [0; 32]
+    let b: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        a[i] = (i * 37 + 200).to_u8()
+        b[i] = if i % 3 == 0 { 255 } else { (i * 91).to_u8() }
+    }
+    let (p, q) = (std.simd.u8x32.from_array(a), std.simd.u8x32.from_array(b))
+    let sum: u32 = 0
+    for i in 0..32 { sum += if a[i] > b[i] { (a[i] - b[i]).to_u32() } else { (b[i] - a[i]).to_u32() } }
+    assert apart(p, q) == sum
+    let m = mean(p, q).to_array()
+    for i in 0..32 { assert m[i].to_u32() == (a[i].to_u32() + b[i].to_u32() + 1) / 2 }
+    let big = std.simd.i16x16.from_array([-32768, -300, -129, -128, -127, -1, 0, 1, 127, 128, 255, 256, 300, 1000, 32000, 32767])
+    let bytes = pack(big, big).to_array()
+    assert bytes[0] == 0 && bytes[7] == 1 && bytes[10] == 255 && bytes[11] == 255 && bytes[31] == 255
+    let signed = pack_halves(big, all(5)).to_array()
+    assert signed[0] == 128 && signed[4] == 129 && signed[5] == 255 && signed[8] == 5 && signed[16] == 127 && signed[24] == 5
+    let product = high(all(-1), all(-1)).to_array()
+    assert product[3] == -2
+    assert join_pairs(split_pairs(big)).to_array()[13] == 1000
+}
+
+priv fn mean_2(v: [i32; 13], k: u64) -> i32 { (v[k] + v[k + 1] + 1) >> 1 }
+
+priv fn mean_3(v: [i32; 13], k: u64) -> i32 { (v[k - 1] + 2 * v[k] + v[k + 1] + 2) >> 2 }
+
+test "the nine ways to predict a 4x4 block" {
+    // Around the block: L to I on the left from below, the corner, then A to H.
+    let around: [i32; 13] = [10, 40, 90, 160, 25, 200, 180, 120, 60, 30, 5, 250, 255]
+    let edge: [u8; 16] = [0; 16]
+    for i in 0..13 { edge[i + 1] = around[i].to_u8() }
+    edge[0] = edge[1]
+    edge[14] = edge[13]
+    for mode in 0..9 {
+        let want: [i32; 16] = [0; 16]
+        for y in 0..4 {
+            for x in 0..4 {
+                want[y * 4 + x] = if mode == 0 {
+                    around[5 + x]
+                } else if mode == 1 {
+                    around[3 - y]
+                } else if mode == 2 {
+                    (200 + 180 + 120 + 60 + 160 + 90 + 40 + 10 + 4) >> 3
+                } else if mode == 3 {
+                    if x + y == 6 { (around[11] + 3 * around[12] + 2) >> 2 } else { mean_3(around, 6 + x + y) }
+                } else if mode == 4 {
+                    mean_3(around, 4 + x - y)
+                } else if mode == 5 {
+                    let k = 4 + x - y / 2
+                    if 2 * x < y { if y - 2 * x == 1 { mean_3(around, 4) } else { mean_3(around, 5 - y) } } else if y % 2 == 0 { mean_2(around, k) } else { mean_3(around, k) }
+                } else if mode == 6 {
+                    let k = 4 + x / 2 - y
+                    if 2 * y < x { if x - 2 * y == 1 { mean_3(around, 4) } else { mean_3(around, 3 + x) } } else if x % 2 == 0 { mean_2(around, k - 1) } else { mean_3(around, k) }
+                } else if mode == 7 {
+                    if y % 2 == 0 { mean_2(around, 5 + x + y / 2) } else { mean_3(around, 6 + x + y / 2) }
+                } else {
+                    let z = x + 2 * y
+                    if z > 5 { around[0] } else if z == 5 { (around[1] + 3 * around[0] + 2) >> 2 } else if z % 2 == 0 { mean_2(around, 2 - y - x / 2) } else { mean_3(around, 2 - y - x / 2) }
+                }
+            }
+        }
+        let now: [u8; 16] = [0; 16]
+        for i in 0..16 { now[i] = want[i].to_u8() }
+        // A block that is exactly like one prediction is found, with no difference left.
+        let p = best_small(std.simd.u8x16.load(now, 0), edge, true, true, mode, 1)
+        assert p.mode == mode
+        assert p.cost == 1
+    }
+}

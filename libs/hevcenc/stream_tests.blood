@@ -1,0 +1,302 @@
+/// Whole encodes, read back by the decoder of this repository. That other decoders agree is checked by tools/check.py.
+namespace hevcenc
+
+/// A film with a pattern that moves, a little noise, and a cut in the middle.
+priv fn film(width: u64, height: u64, count: u64, ten: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let seed: u64 = width * 31 + height
+    for n in 0..count {
+        let p: Vec<u8> = []
+        let turn: u64 = if n * 2 >= count { 97 } else { 0 }
+        for c in 0..3u64 {
+            let part: u64 = if c == 0 { 1 } else { 2 }
+            for y in 0..height / part {
+                for x in 0..width / part {
+                    let (u, v) = (x * part + 3 * n + turn, y * part + n)
+                    let s = (u * u / 40 + v * 3 + (u / 16 + v / 16) % 2 * 60 + c * 40 + turn) % 220 + 16 + noise(mut seed) % 3
+                    if ten { p.push((s * 4 + noise(mut seed) % 4).to_u8()) }
+                    p.push(if ten { (s >> 6).to_u8() } else { s.to_u8() })
+                }
+            }
+        }
+        out.push(move p)
+    }
+    out
+}
+
+/// Encodes a film: the units in the order in which they are coded, with the places of their pictures.
+priv fn encode_film(f: Vec<Vec<u8>>, move o: Options) -> Vec<(u64, Vec<u8>)> needs { std.tasks.Tasks } fails { Bad } {
+    let shape = o.shape()?
+    let threads = o.threads
+    let crew = Crew.new()
+    let e = Encoder.new(move o, shape)
+    let units: Vec<(u64, Vec<u8>)> = []
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work() }) } }
+        let r = try {
+            for i in 0..f.len() + 1 {
+                if i < f.len() { e.push(crew, f[i])? } else { e.end(crew) }
+                while e.pull(crew, i == f.len()) is .Some(d) {
+                    units.push((d.place, d.unit.view_of().to_vec()))
+                    crew.give_back(move d)
+                }
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.finish(crew)
+    crew.close()
+    r?
+    units
+}
+
+test "the same bytes for any number of threads, with a quality and with a bit rate" {
+    provide { std.tasks.PoolTasks } {
+        let f = film(130, 82, 40, false)
+        for bitrate in [Option<u64>.None, .Some(300_000)] {
+            let one = encode_film(f, Options { width: 130, height: 82, rate: 25, gop: 25, quality: 30, bitrate })?
+            assert one.len() == 40
+            let places: Vec<u64> = [u.0 for u in one]
+            places.sort()
+            for i in 0..40 { assert places[i] == i }
+            for threads in [2u64, 3, 8] {
+                let more = encode_film(f, Options { width: 130, height: 82, rate: 25, gop: 25, quality: 30, bitrate, threads })?
+                for i in 0..40 { assert more[i].0 == one[i].0 && more[i].1 == one[i].1 }
+            }
+        }
+    }
+}
+
+test "key pictures come where they were asked for and where the film cuts" {
+    provide { std.tasks.PoolTasks } {
+        let f = film(128, 96, 40, false)
+        let units = encode_film(f, Options { width: 128, height: 96, rate: 25, gop: 15 })?
+        let keys: Vec<u64> = []
+        // Kind 20 is an instantaneous picture without leading ones.
+        for (place, d) in units { if d[0] >> 1 == 20 { keys.push(place) } }
+        assert keys == [0, 15, 20, 35]
+    }
+}
+
+test "a better quality is larger, and speeds go from small to quick" {
+    provide { std.tasks.PoolTasks } {
+        let f = film(96, 64, 9, false)
+        let last: u64 = std.u64.MAX
+        for quality in [8u64, 20, 28, 36, 44, 51] {
+            let size: u64 = 0
+            for (_, d) in encode_film(f, Options { width: 96, height: 64, rate: 25, quality })? { size += d.len() }
+            assert size < last
+            last = size
+        }
+        for speed in [2u64, 3] { assert encode_film(f, Options { width: 96, height: 64, rate: 25, speed })?.len() == 9 }
+    }
+}
+
+test "wrong wishes are refused" {
+    for o in [
+        Options { width: 64, height: 64, rate: 25, quality: 7 }, Options { width: 64, height: 64, rate: 25, quality: 52 }, Options { width: 64, height: 64, rate: 25, gop: 0 },
+        Options { width: 64, height: 64, rate: 25, bitrate: .Some(10) }, Options { width: 63, height: 64, rate: 25 }, Options { width: 64, height: 64, rate: 0 },
+        Options { width: 64, height: 64, rate: 25, depth: 9 }, Options { width: 64, height: 64, rate: 25, speed: 4 }, Options { width: 14, height: 64, rate: 25 },
+        Options { width: 8192, height: 8192, rate: 25 },
+    ] { assert (try o.shape()) is .Err(_) }
+}
+
+/// Runs the command on a Y4M film in memory.
+priv fn command(film: Vec<Vec<u8>>, head: str, more: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let d = std.bytes.Bytes.new()
+    d.push_str(head)
+    for p in film {
+        d.push_str("FRAME\n")
+        d.push_bytes(p)
+    }
+    std.sys.Fs.write("in.y4m", d.into_vec())?
+    let args: Vec<str> = ["in.y4m"]
+    for a in more { args.push(a.clone()) }
+    hevcenc.cli.run(args)
+}
+
+priv fn check_round_trip(width: u64, height: u64, ten: bool, options: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    compare(film(width, height, 21, ten), width, height, ten, options)?
+}
+
+/// Encodes 21 pictures and reads them back.
+priv fn compare(f: Vec<Vec<u8>>, width: u64, height: u64, ten: bool, options: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let more: Vec<str> = ["--recon", "own.yuv", "-o", "out.mp4"]
+    for o in options { more.push(o.clone()) }
+    assert command(f, "YUV4MPEG2 W$width H$height F25:1${if ten { " C420p10" } else { "" }}\n", more)? == 0
+    assert hevc.cli.run(["decode", "out.mp4", "-o", "decoded.yuv"]) == 0
+    let (own, decoded) = (std.sys.Fs.read("own.yuv")?, std.sys.Fs.read("decoded.yuv")?)
+    assert own.len() == width * height * 3 / 2 * 21 * (if ten { 2 } else { 1 })
+    assert own == decoded
+}
+
+test "the decoder of this repository gets the encoder's own pictures, 8 bits" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        check_round_trip(130, 82, false, ["--quality", "24", "--threads", "3"])?
+        check_round_trip(96, 64, false, ["--quality", "40", "--gop", "6"])?
+        check_round_trip(16, 80, false, ["--quality", "9", "--speed", "2"])?
+        check_round_trip(178, 98, false, ["--bitrate", "200k"])?
+    }
+}
+
+test "the decoder of this repository gets the encoder's own pictures, 10 bits" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        check_round_trip(130, 82, true, ["--quality", "24"])?
+        check_round_trip(64, 50, true, ["--quality", "12", "--threads", "2"])?
+        check_round_trip(32, 200, true, ["--quality", "35", "--speed", "3"])?
+    }
+}
+
+/// A page of letters that is scrolled by a different number of rows each time.
+priv fn page(width: u64, height: u64, count: u64, ten: bool) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    for n in 0..count {
+        let p: Vec<u8> = []
+        for c in 0..3u64 {
+            let part: u64 = if c == 0 { 1 } else { 2 }
+            for y in 0..height / part {
+                for x in 0..width / part {
+                    let (u, v) = (x * part, y * part + at)
+                    // Letters of 8x12 with strokes two samples wide, of 40 kinds.
+                    let kind = (u / 8 * 7 + v / 12 * 13) % 40
+                    let ink = v % 12 < 9 && u % 8 < 6 && (kind * 2654435761 >> (v % 12 / 3 * 3 + u % 8 / 2)) & 1 == 1
+                    let s: u64 = if c == 0 { if ink { 20 } else { 235 } } else if v / 12 % 5 == 0 && ink { 90 + 70 * c } else { 128 }
+                    if ten { p.push((s * 4).to_u8()) }
+                    p.push(if ten { (s >> 6).to_u8() } else { s.to_u8() })
+                }
+            }
+        }
+        at += 4 + n * 7 % 46 / 2 * 2
+        out.push(move p)
+    }
+    out
+}
+
+test "only drawn pictures count as drawn" {
+    for ten in [false, true] {
+        for drawn in [false, true] {
+            let f = Frame {}
+            let shape = Options { width: 128, height: 96, rate: 25, depth: if ten { 10 } else { 8 } }.shape()?
+            let d = if drawn { page(128, 96, 1, ten) } else { film(128, 96, 1, ten) }
+            if ten {
+                f.fill<Ten>(d[0], shape)
+                f.study<Ten>(shape)
+            } else {
+                f.fill<Eight>(d[0], shape)
+                f.study<Eight>(shape)
+            }
+            assert f.drawn == drawn
+        }
+    }
+}
+
+test "the decoder of this repository gets the encoder's own pictures of a page that is scrolled" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        for ten in [false, true] { for quality in ["14", "30"] { compare(page(162, 420, 21, ten), 162, 420, ten, ["--quality", quality.clone(), "--threads", "2"])? } }
+    }
+}
+
+test "the command makes an MP4 file with the right times and key pictures" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let f = film(80, 50, 11, false)
+        assert command(f, "YUV4MPEG2 W80 H50 F30000:1001 Ip A4:3\n", ["--gop", "5", "--threads", "3", "-o", "out.mp4"])? == 0
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let m = mp4.Movie.read(fd)?
+        assert m.tracks.len() == 1
+        let t: view mp4.Track = m.tracks[0]
+        assert t.codec == "hevc" && t.timescale == 30000
+        let c = mp4.Samples.new(0)
+        let n: i64 = 0
+        let seen: Vec<i64> = []
+        while c.next(m)? is .Some(p) {
+            assert p.duration == 1001 && p.dts == n * 1001 && p.pts >= p.dts
+            let place = p.pts / 1001 - MOST_WAITING.to_i64()
+            seen.push(place)
+            let head = std.sys.Fs.read_exact_at(fd, p.pos, 6)?
+            assert std.bytes.load_u32_le(head, 0).swap_bytes().to_u64() == p.size - 4
+            assert p.key == (head[4] >> 1 == 20)
+            assert p.key || place % 5 != 0
+            n += 1
+        }
+        seen.sort()
+        for i in 0..11i64 { assert seen[i.to_u64()] == i }
+        // A stream with start codes has its parameter sets in front of every key picture.
+        assert command(f, "YUV4MPEG2 W80 H50 F25:1\n", ["--gop", "5", "-o", "out.hevc"])? == 0
+        let s = std.sys.Fs.read("out.hevc")?
+        assert std.slice.eq(s[0..6], b"\x00\x00\x00\x01\x40\x01")
+        let sets: u64 = 0
+        for i in 4..s.len() { if s[i] == 0x40 && s[i - 1] == 1 && s[i - 2] == 0 && s[i - 3] == 0 { sets += 1 } }
+        assert sets >= 3
+    }
+}
+
+test "the command refuses what it cannot do, and keeps what came before a cut" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let f = film(64, 48, 3, false)
+        let good = "YUV4MPEG2 W64 H48 F25:1\n"
+        assert command(f, good, ["-o", "out.mp4", "--quality", "99"])? == 1
+        assert command(f, good, ["-o", "out.mp4", "--quality", "x"])? == 2
+        assert command(f, good, ["-o", "out.mp4", "--speed", "9"])? == 1
+        assert command(f, good, ["-o", "out.mp4", "--depth", "10"])? == 1
+        assert command(f, good, [])? == 2
+        assert command(f, good, ["-o", "in.y4m"])? == 1
+        assert command(f, "YUV4MPEG2 W64 H48 F25:1 C444\n", ["-o", "out.mp4"])? == 1
+        assert command(f, "YUV4MPEG2 W66 H48 F25:1\n", ["-o", "out.mp4"])? == 1
+        let cut = film(64, 48, 3, false)
+        cut[2].truncate(100)
+        assert command(cut, good, ["-o", "out.mp4"])? == 1
+        assert !std.sys.Fs.exists("out.mp4.part")?
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let m = mp4.Movie.read(fd)?
+        let c = mp4.Samples.new(0)
+        let n: u64 = 0
+        while c.next(m)? is .Some(_) { n += 1 }
+        assert n == 2
+    }
+}
+
+test "a file gets its name when it is complete, and what was there stays when nothing comes of it" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.Signals.Test, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        std.sys.Fs.write("out.hevc", [1, 2, 3])?
+        assert command([], "YUV4MPEG2 W64 H48 F25:1\n", ["-o", "out.hevc"])? == 1
+        assert std.sys.Fs.read("out.hevc")? == [1, 2, 3] && !std.sys.Fs.exists("out.hevc.part")?
+        assert command(film(64, 48, 2, false), "YUV4MPEG2 W64 H48 F25:1\n", ["-o", "out.hevc"])? == 0
+        assert std.sys.Fs.read("out.hevc")?.len() > 100 && !std.sys.Fs.exists("out.hevc.part")?
+        // Only a file has a name for the time between.
+        assert names("out.hevc") == ("out.hevc", "out.hevc.part") && names("new.mp4") == ("new.mp4", "new.mp4.part")
+    }
+}
+
+test "the budget finds the rate for groups that cost what the model says, and for others" {
+    for power in [0.8f64, 1.0, 2.5] {
+        let b = Budget.new(4_000_000, 25, 1)
+        let sizes: Vec<u64> = []
+        let sum: u64 = 0
+        for n in 0..60u64 {
+            while n > 0 && b.counted + delay(n) <= n { b.count(sizes[b.counted]) }
+            let key = n == 0
+            // Pictures become twice as hard in the middle.
+            let each = (if n > 30 { 2.0 } else { 1.0 }) * 400_000.0
+            let work = if key { each * 4.0 } else { each * 8.0 }
+            let q = b.choose(if key { 1 } else { 8 }, key, work, each)
+            let bits = (work * 0.5 * std.f64.exp2((28.0 - q) / 5.0 * power)).to_u64()
+            sizes.push(bits)
+            sum += bits
+        }
+        let share = sum.to_f64() / (4_000_000.0 * 473.0 / 25.0)
+        assert share > 0.94 && share < 1.06
+    }
+}
+
+test "HEVC preserves partial colour descriptions" {
+    let c = Colour.Codes(2, 2, 5)
+    assert c.codes() == [2u8, 2, 5]
+    assert Colour.Bt470.codes() == [5u8, 6, 5]
+    assert Colour.Unknown.codes() == [2u8; 3]
+}

@@ -1,0 +1,317 @@
+/// From frames to smaller or larger frames, on all cores.
+///
+/// Every worker takes the next piece of work under a lock, does it alone and takes the next one. From a file to a file
+/// a piece is a frame, or a band of a frame if there are few; it is read and written at its own place, a few rows at a
+/// time. Otherwise a piece is a frame that is read whole, and the results are written in order. So the memory depends on
+/// the size of a frame and the number of threads, never on the length of the input, and the output depends on neither.
+namespace scale
+
+/// `header` is written once, `frame` before every frame. `lines` says that every input frame has a line before it, as in Y4M.
+pub struct Task { scaler: Scaler, header: Vec<u8>, frame: Vec<u8>, lines: bool, threads: u64 }
+
+/// Where frames come from: a file that can be read at any place, with its size, or something that is read once.
+/// `at` is where the frames begin in a file; the bytes in `begun` were read from the others already.
+pub enum Input { File { fd: std.os.Fd, size: u64, at: u64 }, Pipe { fd: std.os.Fd }, Stdin }
+
+/// Where they go: a file that can be written at any place, or something that is written in order.
+pub enum Output { File { fd: std.os.Fd }, Pipe { fd: std.os.Fd }, Stdout }
+
+priv const MEMORY: u64 = 1610612736
+
+/// Rows are read and written in pieces of about so many bytes, so that they stay in the cache of a core.
+priv const PIECE: u64 = 131072
+
+/// Threads for this task: all that were asked for, unless they would need too much memory.
+priv fn Task.workers(t: Task, whole: bool) -> u64 fails { Bad } {
+    let each = t.scaler.desk_bytes() + 2 * PIECE + TRAY + (if whole { t.scaler.bytes_in() + t.scaler.bytes_out() } else { t.scaler.plane_in(0).row * 2 })
+    let n = MEMORY / each
+    if n == 0 { fail Bad { why: "this size and filter need more than ${MEMORY / 1048576} MB of memory" } }
+    std.num.min(n, std.num.max(t.threads, 1))
+}
+
+priv fn reading(why: std.sys.IoKind) -> Bad { Bad { why: "cannot read the input: ${why.message()}" } }
+priv fn writing(why: std.sys.IoKind) -> Bad { Bad { why: "cannot write the output: ${why.message()}" } }
+
+/// Reads once, at most `want` bytes, to the end of `into`. 0 is the end of the input.
+priv fn Input.some(s: Input, want: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    try {
+        match s {
+            .Stdin => std.sys.Stdio.read_in_max(mut into, want)?
+            .Pipe { fd } => std.sys.Fs.read_some_max(fd, mut into, want)?
+            .File { .. } => 0
+        }
+    } catch { std.sys.IoError { kind, .. } => fail reading(kind) }
+}
+
+/// Reads from an input that is no file until `into` has `want` bytes or the input ends.
+pub fn Input.fill(s: Input, want: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    while into.len() < want { if s.some(want - into.len(), mut into)? == 0 { return } }
+}
+
+/// Reads exactly `n` bytes from place `at` of a file.
+priv fn read_at(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad } {
+    into.clear()
+    let got = std.sys.Fs.read_at(fd, at, n, mut into) catch { std.sys.IoError { kind, .. } => fail reading(kind) }
+    if got != n { fail Bad { why: "the input became shorter while it was read" } }
+}
+
+priv fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Bad } {
+    let _ = std.sys.Fs.write_at(fd, at, bytes) catch { std.sys.IoError { kind, .. } => fail writing(kind) }
+}
+
+/// What a pipe holds. Whole pictures at once would make both ends wait for each other more often.
+priv const GULP: u64 = 65536
+
+/// Writes to an output that takes everything in order.
+priv fn Output.write(o: Output, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let at: u64 = 0
+    while at < bytes.len {
+        let part = bytes[at..at + std.num.min(bytes.len - at, GULP)]
+        try {
+            match o {
+                .Stdout => std.sys.Stdio.write_out_no_sigpipe(part)?
+                .Pipe { fd } | .File { fd } => std.sys.Fs.write_all(fd, part)?
+            }
+        } catch { std.sys.IoError { kind, .. } => fail writing(kind) }
+        at += part.len
+    }
+}
+
+/// What the workers share. `taken` counts frames, `band` the bands of the present one. `begun` was read together with the
+/// header and can hold several small frames; `used` bytes of it are taken already.
+priv struct Feed { at: u64, begun: Vec<u8>, used: u64, taken: u64, band: u64, place: u64, ended: bool, trouble: Option<str> }
+
+priv fn cut_off(n: u64) -> Bad { Bad { why: "the input ends in the middle of frame $n" } }
+
+/// Finds the next frame of a file and steps over it. Returns its number and the place of its first sample.
+priv fn Feed.find(mut f: Feed, t: Task, fd: std.os.Fd, size: u64) -> Option<(u64, u64)> needs { std.sys.Fs } fails { Bad } {
+    if f.at >= size { return .None }
+    let body = f.at
+    if t.lines {
+        let b = std.bytes.Bytes.with_capacity(64)
+        read_at(fd, f.at, std.num.min(size - f.at, 64), mut b)?
+        let line = frame_line(b.view_of())?
+        if line is .None {
+            read_at(fd, f.at, std.num.min(size - f.at, MOST_LINE), mut b)?
+            line = frame_line(b.view_of())?
+        }
+        let .Some(n) = line else { fail if b.len() == MOST_LINE { Bad { why: "the Y4M file is damaged: the line of frame ${f.taken + 1} has no end" } } else { cut_off(f.taken + 1) } }
+        body += n
+    }
+    if body > size || size - body < t.scaler.bytes_in() { fail cut_off(f.taken + 1) }
+    f.at = body + t.scaler.bytes_in()
+    f.taken += 1
+    .Some((f.taken - 1, body))
+}
+
+/// Makes `into` `want` bytes long: from what was read before, then from the input. It stays shorter if the input ends.
+priv fn Feed.fill(mut f: Feed, from: Input, want: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if into.len() < want && f.used < f.begun.len() {
+        let n = std.num.min(want - into.len(), f.begun.len() - f.used)
+        into.push_bytes(f.begun.view_of()[f.used..f.used + n])
+        f.used += n
+    }
+    from.fill(want, mut into)?
+}
+
+/// Reads the next frame of an input that is no file. Returns its number and where its samples begin in `into`.
+priv fn Feed.read(mut f: Feed, t: Task, from: Input, mut into: std.bytes.Bytes) -> Option<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    into.clear()
+    let least = if t.lines { 6u64 } else { 0 }
+    f.fill(from, least + t.scaler.bytes_in(), mut into)?
+    if into.len() == 0 { return .None }
+    let body: u64 = 0
+    if t.lines {
+        // The usual line has six bytes. A longer one can be longer than what is here; then the rest of it, its line feed
+        // and the whole frame are still to come, so this never reads into the next frame.
+        let line = frame_line(into.view_of()[0..std.num.min(into.len(), MOST_LINE)])?
+        while line is .None && into.len() < MOST_LINE {
+            let had = into.len()
+            f.fill(from, had + 1 + t.scaler.bytes_in(), mut into)?
+            if into.len() == had { fail cut_off(f.taken + 1) }
+            line = frame_line(into.view_of()[0..std.num.min(into.len(), MOST_LINE)])?
+        }
+        let .Some(n) = line else { fail Bad { why: "the Y4M file is damaged: the line of frame ${f.taken + 1} has no end" } }
+        body = n
+        f.fill(from, body + t.scaler.bytes_in(), mut into)?
+    }
+    if into.len() != body + t.scaler.bytes_in() { fail cut_off(f.taken + 1) }
+    f.taken += 1
+    .Some((f.taken - 1, body))
+}
+
+/// A band of a frame: the frame's number and place in the input, and which band.
+@derive(Copy)
+priv struct Piece { number: u64, place: u64, band: u64 }
+
+priv fn Feed.next_band(mut f: Feed, t: Task, fd: std.os.Fd, size: u64, bands: u64) -> Option<Piece> needs { std.sys.Fs } fails { Bad } {
+    if f.ended { return .None }
+    if f.band == 0 {
+        let .Some(x) = f.find(t, fd, size)? else {
+            f.ended = true
+            return .None
+        }
+        f.place = x.1
+    }
+    let p = Piece { number: f.taken - 1, place: f.place, band: f.band }
+    f.band = (f.band + 1) % bands
+    .Some(p)
+}
+
+/// Finished bytes of one thread that belong to place `at` of the output and are not written yet.
+priv struct Tray { at: u64, bytes: Vec<u8>, full: u64 }
+
+/// A file takes one write at a time, so writes are few and large; but not larger than the cache of a core.
+priv const TRAY: u64 = 262144
+
+priv fn Tray.put_down(mut y: Tray, to: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    if y.full == 0 { return }
+    let n = y.full
+    y.full = 0
+    write_at(to, y.at, y.bytes.view_of()[0..n])?
+    y.at += n
+}
+
+/// Makes room for `n` bytes that belong to place `at`.
+priv fn Tray.room(mut y: Tray, at: u64, n: u64, to: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    if at != y.at + y.full || y.full + n > y.bytes.len() {
+        y.put_down(to)?
+        y.at = at
+    }
+    if y.bytes.len() < n { y.bytes = Vec.filled(n, 0) }
+}
+
+/// Reads and scales one band of a frame, a few rows at a time.
+priv fn Task.make_band(t: Task, p: Piece, bands: u64, from: std.os.Fd, to: std.os.Fd, mut desk: Desk, mut rows: std.bytes.Bytes, mut tray: Tray) needs { std.sys.Fs } fails { Bad } {
+    let s = t.scaler
+    // The size of the output was found to fit into 63 bits before.
+    let out = t.header.len() + p.number * (t.frame.len() + s.bytes_out())
+    if p.band == 0 && !t.frame.is_empty() {
+        let n = t.frame.len()
+        tray.room(out, n, to)?
+        for i in 0..n { tray.bytes[tray.full + i] = t.frame[i] }
+        tray.full += n
+    }
+    for i in 0..s.planes() {
+        let (a, b, k) = (s.plane_in(i), s.plane_out(i), s.kind(i))
+        let (y, end) = (b.h * p.band / bands, b.h * (p.band + 1) / bands)
+        // Rows of the output for which about a piece of input or output is needed.
+        let few = std.num.max(std.num.min(PIECE / b.row, PIECE / a.row * b.h / a.h), 1)
+        desk.works[k].next = 0
+        while y < end {
+            let to_y = std.num.min(y + few, end)
+            let (first, last) = s.plans[k].needs_more(desk.works[k], y, to_y)
+            if first < last { read_at(from, p.place + a.at + first * a.row, (last - first) * a.row, mut rows)? }
+            let n = (to_y - y) * b.row
+            tray.room(out + t.frame.len() + b.at + y * b.row, n, to)?
+            s.plans[k].more(rows, first, a.row, y, to_y, mut tray.bytes.slice_mut(tray.full, tray.full + n), b.row, mut desk.works[k])?
+            tray.full += n
+            y = to_y
+        }
+    }
+}
+
+/// Does the whole task. `begun` holds what was already read from an input that is no file. Returns the number of frames.
+pub fn Task.run(t: Task, from: Input, to: Output, move begun: Vec<u8>) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let start: u64 = if from is .File { at, .. } { at } else { 0 }
+    let feed = std.sync.Mutex.new(Feed { at: start, begun: move begun, used: 0, taken: 0, band: 0, place: 0, ended: false, trouble: .None })
+    let stop = std.sync.Atomic.new(false)
+    let failed: Result<(), str> = try {
+        match (from, to) {
+            (.File { fd, size, .. }, .File { fd: out }) => t.by_bands(fd, size, start, out, feed, stop)?
+            _ => t.by_frames(from, to, feed, stop)?
+        }
+        .Ok(())
+    } catch { Bad { why } => .Err(why) }
+    let Feed { trouble, taken, .. } = feed.into_inner()
+    if failed is .Err(why) { fail Bad { why: why.clone() } }
+    if trouble is .Some(why) { fail Bad { why: why.clone() } }
+    if taken == 0 { fail Bad { why: "the input has no frame in it" } }
+    taken
+}
+
+priv fn note(feed: std.sync.Mutex<Feed>, stop: std.sync.Atomic<bool>, why: str) {
+    stop.store(true, .Relaxed)
+    feed.with(|mut f: Feed| { if f.trouble is .None { f.trouble = .Some(why.clone()) } })
+}
+
+priv fn Task.by_bands(t: Task, from: std.os.Fd, size: u64, start: u64, to: std.os.Fd, feed: std.sync.Mutex<Feed>, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let threads = t.workers(false)?
+    let frames = (size - std.num.min(start, size)) / t.scaler.bytes_in()
+    // A frame takes at most 2^29 bytes with 2^10 for its line, and a file has at most 2^63.
+    if frames > 0 && frames > 4611686018427387904 / (t.scaler.bytes_out() + MOST_LINE) { fail Bad { why: "the output would be too large for a file" } }
+    write_at(to, 0, t.header)?
+    // With few frames every frame is cut into bands, so that no thread has to wait long at the end.
+    let bands = if threads == 1 || frames >= threads * 16 { 1 } else { std.num.min(threads, t.scaler.to.1) }
+    let _ = std.tasks.run_workers(threads) { _ =>
+        let desk = t.scaler.desk()
+        let rows = std.bytes.Bytes.with_capacity(2 * PIECE)
+        let tray = Tray { at: 0, bytes: Vec.filled(TRAY, 0), full: 0 }
+        while !stop.load(.Relaxed) {
+            let done: Result<bool, str> = try {
+                let next: Result<Option<Piece>, str> = feed.with(|mut f: Feed| -> Result<Option<Piece>, str> { try { .Ok(f.next_band(t, from, size, bands)?) } catch { Bad { why } => .Err(why) } })
+                match next {
+                    .Err(why) => .Err(why.clone())
+                    .Ok(.None) => {
+                        tray.put_down(to)?
+                        .Ok(false)
+                    }
+                    .Ok(.Some(p)) => {
+                        t.make_band(p, bands, from, to, mut desk, mut rows, mut tray)?
+                        .Ok(true)
+                    }
+                }
+            } catch { Bad { why } => .Err(why) }
+            match done {
+                .Ok(more) => if !more { break }
+                .Err(why) => note(feed, stop, why)
+            }
+        }
+    }
+}
+
+priv fn Task.by_frames(t: Task, from: Input, to: Output, feed: std.sync.Mutex<Feed>, stop: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let threads = t.workers(true)?
+    to.write(t.header)?
+    // Whoever has frame i waits for turn i % threads and hands on to the next one. No worker holds two frames, so the frame
+    // that has the same turn is always written before.
+    let turns = [std.sync.Semaphore.new(if i == 0 { 1 } else { 0 }) for i in 0..threads]
+    let _ = std.tasks.run_workers(threads) { _ =>
+        let desk = t.scaler.desk()
+        let raw = std.bytes.Bytes.with_capacity(t.scaler.bytes_in() + 64)
+        let made: Vec<u8> = Vec.filled(t.frame.len() + t.scaler.bytes_out(), 0)
+        for i in 0..t.frame.len() { made[i] = t.frame[i] }
+        while !stop.load(.Relaxed) {
+            let taken: Result<Option<(u64, u64)>, str> = feed.with(|mut f: Feed| -> Result<Option<(u64, u64)>, str> {
+                if f.ended { return .Ok(.None) }
+                let r: Result<Option<(u64, u64)>, str> = try { .Ok(if from is .File { fd, size, .. } { f.find(t, fd, size)? } else { f.read(t, from, mut raw)? }) } catch { Bad { why } => .Err(why) }
+                if !(r is .Ok(.Some(_))) { f.ended = true }
+                r
+            })
+            match taken {
+                .Err(why) => {
+                    // The frames before this one are still written.
+                    feed.with(|mut f: Feed| { if f.trouble is .None { f.trouble = .Some(why.clone()) } })
+                    break
+                }
+                .Ok(.None) => break
+                .Ok(.Some((number, at))) => {
+                    let ready: Result<(), str> = try {
+                        let body = at
+                        if from is .File { fd, .. } {
+                            read_at(fd, at, t.scaler.bytes_in(), mut raw)?
+                            body = 0
+                        }
+                        t.scaler.picture(raw.view_of()[body..body + t.scaler.bytes_in()], mut made.slice_mut(t.frame.len(), made.len()), mut desk)?
+                        .Ok(())
+                    } catch { Bad { why } => .Err(why) }
+                    turns[number % threads].acquire(1)
+                    if ready is .Err(why) { note(feed, stop, why) }
+                    // The turn is handed on in any case, or the others would wait for ever.
+                    if !stop.load(.Relaxed) { try { to.write(made)? } catch { Bad { why } => note(feed, stop, why) } }
+                    turns[(number + 1) % threads].release(1)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,44 @@
+{
+ "32 MB of sync words": {
+  "file_mb": 32.0,
+  "seconds": 0.04,
+  "mb": 3.4,
+  "exit": 1,
+  "says": "bbac3: neither AC-3 nor E-AC-3, nor an MP4 or Matroska file with such sound"
+ },
+ "32 MB of headers without frames behind them": {
+  "file_mb": 31.8,
+  "seconds": 0.13,
+  "mb": 3.4,
+  "exit": 0,
+  "says": "{\"codec\":\"eac3\",\"container\":\"elementary stream\",\"rate\":48000,\"stream\":\"L R C LFE Ls Rs\",\"channels\":\"L R C LFE Ls Rs\",\"samples\":1536,\"frames\":1,\"bad_frames\":0,\"e"
+ },
+ "a good frame and a million frames of 16 bytes": {
+  "file_mb": 16.0,
+  "seconds": 2.64,
+  "mb": 19.5,
+  "exit": 0,
+  "says": "bbac3: 1000000 of 1000001 frames are silent because they cannot be decoded; the first is number 1: wrong check word"
+ },
+ "a good frame and 2 GB of zeros": {
+  "file_mb": 2000.0,
+  "seconds": 0.76,
+  "mb": 3.4,
+  "exit": 0,
+  "says": "{\"codec\":\"eac3\",\"container\":\"elementary stream\",\"rate\":48000,\"stream\":\"L R C LFE Ls Rs\",\"channels\":\"L R C LFE Ls Rs\",\"samples\":1536,\"frames\":1,\"bad_frames\":0,\"e"
+ },
+ "an MP4 with a million chunks at the same place": {
+  "file_mb": 4.6,
+  "seconds": 0.02,
+  "mb": 6.5,
+  "exit": 1,
+  "says": "bbac3: the packets of the sound overlap"
+ },
+ "an MP4 with a million empty packets": {
+  "file_mb": 8.6,
+  "seconds": 0.03,
+  "mb": 10.1,
+  "exit": 1,
+  "says": "bbac3: 1001 of 1001 packets hold no frame"
+ }
+}

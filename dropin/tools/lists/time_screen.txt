@@ -1,0 +1,9 @@
+# For jobs_time.py: one picture of a screen of 1280x720 (display :77).
+way: -probesize 32 -analyzeduration 0
+way: -fflags nobuffer -probesize 32
+whole screen, png | -f x11grab -i :77 -frames:v 1 o.png
+whole screen, jpeg | -f x11grab -i :77 -frames:v 1 -q:v 2 o.jpg
+part, png | -f x11grab -framerate 30 -video_size 640x360 -i :77.0+100,50 -frames:v 1 o.png
+part, jpeg | -f x11grab -framerate 30 -video_size 640x360 -i :77.0+100,50 -frames:v 1 -q:v 3 o.jpg
+small part, png | -f x11grab -video_size 100x100 -i :77.0+600,300 -frames:v 1 o.png
+whole screen, half size | -f x11grab -i :77 -vf scale=640:360 -frames:v 1 o.png

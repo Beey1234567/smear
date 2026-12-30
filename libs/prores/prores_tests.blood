@@ -1,0 +1,414 @@
+namespace prores
+
+/// The generator of IEEE 1180: whole numbers from -l to h.
+priv struct Dice { x: u64 = 1 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut r: Dice, l: i64, h: i64) -> i64 {
+    r.x = (r.x * 1103515245 + 12345) & 0xFFFF_FFFF
+    let i = (r.x & 0x7FFF_FFFE).to_f64() / 2147483647.0
+    (i * (l + h + 1).to_f64()).to_i64() - l
+}
+
+@overflow(wrap)
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { r.roll(0, n.to_i64() - 1).to_u64() }
+
+test "code words are those of the document" {
+    // 7.1.1.1: exponential-Golomb of order 0 gives 1, 010, 011, 00100.
+    let e = Code { last: 0, rice: 0, exp: 1 }
+    assert e.word(0) == (1, 1)
+    assert e.word(1) == (2, 3)
+    assert e.word(2) == (3, 3)
+    assert e.word(3) == (4, 5)
+    // Golomb-Rice of order 0 up to two zeros, then two zeros, one more and an exponential-Golomb code of order 1.
+    let c = Code { last: 2, rice: 0, exp: 1 }
+    assert c.word(2) == (1, 3)
+    assert c.word(3) == (2, 5)
+    assert c.word(4) == (3, 5)
+    assert c.word(5) == (4, 7)
+    // Table 8.
+    for x in [(0i64, 0u64), (-1, 1), (1, 2), (-2, 3), (2, 4), (-3, 5), (3, 6)] {
+        assert unsigned(x.0) == x.1
+        assert signed(x.1) == x.0
+    }
+}
+
+test "every code reads what it writes" {
+    for set in [RUN_CODES.to_vec(), LEVEL_CODES.to_vec(), DC_CODES.to_vec(), [FIRST_DC]] {
+        for c in set {
+            let bad: u64 = 0
+            for n in 0..9000 {
+                let (w, size) = c.word(n)
+                let (m, read) = c.read((w << (64 - size)) | ((1u64 << (64 - size)) - 1))
+                if m != n || read != size { bad += 1 }
+            }
+            assert bad == 0
+        }
+    }
+    // Too many zeros are never a code.
+    assert LEVEL_CODES[5].read(1).1 == 64
+    assert LEVEL_CODES[5].read(0).1 == 64
+}
+
+test "planes come back as they were written" {
+    let (r, w) = (Reading.new(), Writing.new())
+    let dice = Dice {}
+    let out: Vec<u8> = Vec.zeroed_u8(PLANE_ROOM + 64)
+    for round in 0..600 {
+        let blocks = 2u64 << (round % 5)
+        let a: [i16; 4096] = [0; 4096]
+        // From nearly empty planes to full ones, with small and with large levels.
+        let rare = 1 + dice.below(if round % 3 == 0 { 300 } else { 6 })
+        let large = [2i64, 9, 200, 9000][round / 5 % 4]
+        for i in 0..blocks * 64 { if dice.below(rare) == 0 { a[i] = dice.roll(large, large).to_i16() } }
+        if round % 7 == 0 { a[blocks * 64 - 1] = -1 }
+        let start = round % 11
+        let end = w.plane(a, blocks, start, mut out)
+        let b: [i16; 4096] = [7; 4096]
+        let reach = r.plane(out, start, end, blocks, mut b)
+        let last = blocks
+        let same = true
+        for i in 0..blocks * 64 {
+            if a[i] != b[i] { same = false }
+            if a[i] != 0 && i >= blocks { last = i + 1 }
+        }
+        assert same
+        assert reach == last
+        // Up to three bytes with zeros may follow (5.3.2).
+        for i in 0..3 { out[end + i] = 0 }
+        assert r.plane(out, start, end + 3, blocks, mut b) == last
+    }
+}
+
+test "damaged planes are refused and leave nothing behind" {
+    let r = Reading.new()
+    let dice = Dice {}
+    let refused: u64 = 0
+    for round in 0..2000 {
+        let d: Vec<u8> = Vec.zeroed_u8(1 + dice.below(400))
+        for x in mut d { x = if round % 3 == 0 { (dice.below(256) & dice.below(256)).to_u8() } else { dice.below(256).to_u8() } }
+        let b: [i16; 4096] = [0; 4096]
+        let blocks = 2u64 << (round % 5)
+        let reach = r.plane(d, 0, d.len(), blocks, mut b)
+        assert reach <= blocks * 64
+        if reach == 0 { refused += 1 }
+        let left: u64 = 0
+        for i in (if reach == 0 { 0 } else { blocks * 64 })..4096 { if b[i] != 0 { left += 1 } }
+        assert left == 0
+    }
+    assert refused > 1500
+}
+
+/// One dimension of the transform by its formula, in 64 bits; `back` is the inverse.
+priv fn plain(x: [f64; 8], back: bool, table: [[f64; 8]; 8]) -> [f64; 8] {
+    let out: [f64; 8] = [0.0; 8]
+    for i in 0..8 {
+        let sum: f64 = 0.0
+        for k in 0..8 { sum += x[k] * (if back { table[k][i] } else { table[i][k] }) }
+        out[i] = sum
+    }
+    out
+}
+
+priv fn plain_2d(b: [f64; 64], back: bool, table: [[f64; 8]; 8]) -> [f64; 64] {
+    let t = b
+    for y in 0..8 {
+        let row: [f64; 8] = [0.0; 8]
+        for x in 0..8 { row[x] = t[y * 8 + x] }
+        let r = plain(row, back, table)
+        for x in 0..8 { t[y * 8 + x] = r[x] }
+    }
+    for x in 0..8 {
+        let column: [f64; 8] = [0.0; 8]
+        for y in 0..8 { column[y] = t[y * 8 + x] }
+        let r = plain(column, back, table)
+        for y in 0..8 { t[y * 8 + x] = r[y] }
+    }
+    t
+}
+
+/// table[u][x] = C(u) / 2 * cos((2x + 1) u pi / 16).
+priv fn cosines() -> [[f64; 8]; 8] {
+    let t: [[f64; 8]; 8] = [[0.0; 8]; 8]
+    for u in 0..8 {
+        for x in 0..8 {
+            let c = if u == 0 { 0.7071067811865476 } else { 1.0 }
+            t[u][x] = c / 2.0 * (((2 * x + 1) * u).to_f64() * 3.141592653589793 / 16.0).cos()
+        }
+    }
+    t
+}
+
+priv fn clip(x: f64) -> f64 { if x < -256.0 { -256.0 } else if x > 256.0 { 256.0 } else { x } }
+
+/// Annex A for one range of values and one sign, with 10,000 blocks. The numbers are how far each limit is used, 1 is the limit.
+priv fn qualify(l: i64, h: i64, sign: i64) -> [f64; 5] {
+    let table = cosines()
+    let weights = weights_back([2; 64], 1, 9)
+    let dice = Dice {}
+    let sum: [f64; 64] = [0.0; 64]
+    let square: [f64; 64] = [0.0; 64]
+    let peak: f64 = 0.0
+    for _ in 0..1250 {
+        let blocks: [[f64; 64]; 8] = [[0.0; 64]; 8]
+        for b in 0..8 {
+            for i in 0..64 { blocks[b][i] = (dice.roll(l, h) * sign).to_f64() / 8.0 }
+            blocks[b] = plain_2d(blocks[b], false, table)
+            // Quarters, from -2048 to 2047.75.
+            for i in 0..64 { blocks[b][i] = std.num.clamp((blocks[b][i] * 4.0 + 0.5).floor(), -8192.0, 8191.0) / 4.0 }
+        }
+        // The same two passes as in group_back, before rounding.
+        let middle: [[simd<f32, 8>; 8]; 8] = [[all(0.0); 8]; 8]
+        for u in 0..8 {
+            let x: [simd<f32, 8>; 8] = [all(0.0); 8]
+            for v in 0..8 {
+                let q: [i16; 8] = [0; 8]
+                // With a weight of 2 and a scale of 1 a level is a quarter.
+                for b in 0..8 { q[b] = (blocks[b][v * 8 + u] * 4.0).to_i16() }
+                x[v] = floats(std.simd.i16x8.from_array(q)) * all(weights[v * 8 + u])
+            }
+            middle[u] = inverse(x)
+        }
+        let expected = blocks
+        for b in 0..8 { expected[b] = plain_2d(blocks[b], true, table) }
+        for y in 0..8 {
+            let x: [simd<f32, 8>; 8] = [all(0.0); 8]
+            for u in 0..8 { x[u] = middle[u][y] }
+            let r = inverse(x)
+            for i in 0..8 {
+                let got = r[i].to_array()
+                for b in 0..8 {
+                    let e = clip(got[b].to_f64()) - clip(expected[b][y * 8 + i])
+                    sum[y * 8 + i] += e
+                    square[y * 8 + i] += e * e
+                    peak = std.num.max(peak, e.abs())
+                }
+            }
+        }
+    }
+    let out = [peak / 0.15, 0.0, 0.0, 0.0, 0.0]
+    let (all_sum, all_square) = (0.0f64, 0.0f64)
+    for i in 0..64 {
+        out[1] = std.num.max(out[1], square[i] / 10000.0 / 0.002)
+        out[3] = std.num.max(out[3], sum[i].abs() / 10000.0 / 0.0015)
+        all_sum += sum[i]
+        all_square += square[i]
+    }
+    out[2] = all_square / 640000.0 / 0.001
+    out[4] = all_sum.abs() / 640000.0 / 0.00015
+    out
+}
+
+test "the inverse transform passes annex A for 2048 and 2047" {
+    for s in [1i64, -1] { for x in qualify(2048, 2047, s) { assert x < 0.05 } }
+}
+
+test "the inverse transform passes annex A for 40" {
+    for s in [1i64, -1] { for x in qualify(40, 40, s) { assert x < 0.05 } }
+}
+
+test "the inverse transform passes annex A for 2400" {
+    for s in [1i64, -1] { for x in qualify(2400, 2400, s) { assert x < 0.05 } }
+}
+
+test "slices of a row are cut as in the example of section 4" {
+    let sizes = [slice_at(45, 3, j).1 for j in 0..slices_across(45, 3)]
+    assert sizes == [8, 8, 8, 8, 8, 4, 1]
+    for wide in 1..70 {
+        for size in 0..4 {
+            let next: u64 = 0
+            for j in 0..slices_across(wide, size) {
+                let (at, n) = slice_at(wide, size, j)
+                assert at == next && n > 0
+                next += n
+            }
+            assert next == wide
+        }
+    }
+}
+
+test "transparency is read as in tables 12 to 14" {
+    let out: [u16; 2048] = [0; 2048]
+    // 16 bits: 1 and 0xFFFF + 1 = 0x0000 is a step of +1 from -1; here an escape with 0x8001 gives 0x8000, then a run of 3; -1; the rest.
+    // 1 1000000000000001, 00010, 0 000000 1, 00000 00000001100 -> run 13
+    let bits = "1100000000000000100010000000010000000000001100"
+    let d: Vec<u8> = Vec.zeroed_u8((bits.len() + 7) / 8)
+    for i in 0..bits.len() { if bits.byte(i) == '1' { d[i / 8] = d[i / 8] | (0x80u8 >> (i % 8).to_u8()) } }
+    assert read_clear(d, 0, d.len(), 16, 16, 10, mut out)
+    assert out[0] == 512 && out[2] == 512 && out[3] == 511 && out[15] == 511
+    // A run that goes on behind the end is cut, and data that ends too early is refused.
+    assert read_clear(d, 0, d.len(), 16, 15, 10, mut out)
+    assert !read_clear(d, 0, 3, 16, 16, 10, mut out)
+}
+
+/// A frame with a slope, some edges and noise.
+priv fn picture(l: Layout, seed: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(l.size())
+    let dice = Dice { x: seed + 1 }
+    for k in 0..l.planes {
+        for y in 0..l.height {
+            for x in 0..l.across(k) {
+                let v = 200 + (x * 3 + y * 2 + seed * 40) % 500 + (if (x / 13 + y / 9) % 5 == 0 { 200u64 } else { 0 }) + dice.below(12)
+                std.bytes.store_u16_le_slice(mut out, l.start(k) + (y * l.across(k) + x) * 2, v.to_u16())
+            }
+        }
+    }
+    out
+}
+
+priv fn mean_error(a: [u8], b: [u8]) -> f64 {
+    let sum: u64 = 0
+    for i in 0..a.len() / 2 {
+        let d = std.bytes.load_u16_le(a, 2 * i).to_i64() - std.bytes.load_u16_le(b, 2 * i).to_i64()
+        sum += (d * d).to_u64()
+    }
+    sum.to_f64() / (a.len() / 2).to_f64()
+}
+
+test "frames of all sizes come back nearly as they were" {
+    let (e, w) = (Encoder.new(), Decoder.new())
+    for size in [(1u64, 1u64), (2, 2), (7, 3), (16, 16), (17, 33), (50, 18), (130, 47), (255, 64)] {
+        for profile in [Profile.Hq, Profile.Full] {
+            let s = Style { width: size.0, height: size.1, profile, aim: .Index(2) }
+            let l = s.layout()
+            let a = picture(l, size.0)
+            e.frame(a, s)?
+            let f = Frame.read(e.view())?
+            assert f.width == size.0 && f.height == size.1 && f.full == l.full
+            let b: Vec<u8> = Vec.zeroed_u8(l.size())
+            assert w.frame(e.view(), f, l, mut b)? is .None
+            // A few samples alone can be further off than the mean.
+            assert mean_error(a, b) < (if size.0 < 16 { 4.0 } else { 1.0 })
+        }
+    }
+}
+
+test "frames keep to the size that was asked for" {
+    let e = Encoder.new()
+    let s = Style { width: 640, height: 360, profile: .Hq, aim: .Size(0) }
+    let a = picture(s.layout(), 3)
+    for target in [60_000u64, 90_000, 150_000] {
+        e.frame(a, Style { aim: .Size(target), ..s })?
+        assert e.view().len() < target * 105 / 100
+        assert e.view().len() > target * 85 / 100
+    }
+}
+
+test "a cut or changed frame is refused, never read outside" {
+    let e = Encoder.new()
+    let s = Style { width: 100, height: 40, profile: .Hq, aim: .Index(4) }
+    let l = s.layout()
+    e.frame(picture(l, 1), s)?
+    let good = e.view().to_vec()
+    let w = Decoder.new()
+    let out: Vec<u8> = Vec.zeroed_u8(l.size())
+    let dice = Dice {}
+    for n in 0..good.len() { assert (try Frame.read(good.view_of()[0..n])).is_err() }
+    for _ in 0..3000 {
+        let d = good.clone()
+        for _ in 0..1 + dice.below(3) { d[dice.below(d.len())] = dice.below(256).to_u8() }
+        let f = try Frame.read(d)
+        if f is .Ok(h) {
+            if h.width == 100 && h.height == 40 && !h.full { let _ = try w.frame(d, h, l, mut out) }
+        }
+    }
+}
+
+test "the number of threads changes nothing" {
+    let s = Style { width: 200, height: 90, profile: .Hq, aim: .Size(30_000) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let one = many_frames(s, 1)
+        let four = many_frames(s, 4)
+        assert one.len() == 24
+        assert one == four
+    }
+}
+
+/// Encodes 12 frames and decodes them again, as another package would.
+priv fn many_frames(s: Style, threads: u64) -> Vec<Vec<u8>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<Vec<u8>> = []
+    let none: Option<std.os.Fd> = .None
+    let crew = Crew.new()
+    let line = Line.new(threads)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(none, none) }) } }
+        for i in 0..12 {
+            line.push(crew, Work.Encode(s), .Own(picture(s.layout(), i)))
+            while line.pull(crew, false, none, none) is .Some(d) {
+                out.push(d.bytes.view_of()[0..d.size].to_vec())
+                crew.give_back(move d)
+            }
+        }
+        while line.pull(crew, true, none, none) is .Some(d) {
+            out.push(d.bytes.view_of()[0..d.size].to_vec())
+            crew.give_back(move d)
+        }
+        for i in 0..12 { line.push(crew, Work.Decode(s.layout()), .Own(out[i].clone())); while line.pull(crew, false, none, none) is .Some(d) { out.push(d.bytes.clone()) } }
+        while line.pull(crew, true, none, none) is .Some(d) { out.push(d.bytes.clone()) }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    crew.close()
+    if move none is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    out
+}
+
+test "420 expansion preserves luma and handles both chroma phases and scalar tails" {
+    let s = Style { width: 38, height: 22, profile: .Hq, aim: .Index(4) }
+    let n = s.width * s.height
+    let src: Vec<u8> = Vec.filled(3 * n / 2, 128)
+    for i in 0..n { src[i] = (i % 256).to_u8() }
+    for x in 0..19u64 { src[n + 19 * 5 + x] = 0 }
+    let dst: Vec<u8> = []
+    expand420(src, s, mut dst)?
+    assert dst.len() == 4 * n
+    for i in 0..n { assert std.bytes.load_u16_le(dst, i * 2) == src[i].to_u16() * 4 }
+    for x in 0..19u64 {
+        for y in 0..22u64 {
+            let ref: u16 = match y { 7 | 14 => 526, 8 | 13 => 555, 9 | 12 => 389, 10 | 11 => 66, _ => 512 }
+            let at = 2 * (19 * y + x)
+            assert std.bytes.load_u16_le(dst, n * 2 + at) == ref
+            assert std.bytes.load_u16_le(dst, n * 3 + at) == 512
+        }
+    }
+    assert (try expand420(src.view_of()[1..], s, mut dst)).is_err()
+}
+
+test "interleaved PCM indexes individual frames including a short final packet" {
+    let s = Style { width: 32, height: 32, profile: .Hq, aim: .Index(4) }
+    let e = Encoder.new()
+    e.frame(picture(s.layout(), 0), s)?
+    provide { std.sys.MemFs } {
+        let out = Output.open("test.mov", 30, 1)?
+        out.languages = [0x1A41, 0x4E01] // fra, spa
+        let r = try {
+            out.add(e.view())?
+            out.add_pcm([1u8; 32], 48000, 2)?
+            out.add(e.view())?
+            out.add_pcm([2u8; 12], 48000, 2)?
+        }
+        out.close(s, true)?
+        r?
+        let fd = std.sys.Fs.open("test.mov", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let movie = mp4.Movie.read(fd)?
+        assert movie.tracks.len() == 2
+        assert movie.tracks[0].language == 0x1A41
+        assert movie.tracks[1].language == 0x4E01
+        assert mp4.count(movie, 0) == 2
+        assert movie.tracks[1].codec == "pcm_s16le"
+        assert movie.tracks[1].channels == 2
+        assert movie.tracks[1].sample_rate == 48000
+        let bytes = std.sys.Fs.read("test.mov")?
+        let walk = mp4.Samples.new(1)
+        let n: u64 = 0
+        while walk.next(movie)? is .Some(p) {
+            assert p.dts == n.to_i64()
+            assert p.size == p.duration * 4
+            assert bytes[p.pos] == (if n < 8 { 1u8 } else { 2 })
+            n += p.duration
+        }
+        assert n == 11
+    }
+}

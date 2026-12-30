@@ -1,0 +1,524 @@
+/// Deflate (RFC 1951) for filtered image rows.
+///
+/// Decoded video leaves rows with many runs of one pixel and, between them, small bytes that hardly ever repeat as longer
+/// strings. So a block is first made of runs and single bytes only; vectors find the runs. Where few single bytes are left,
+/// as with text and drawings, a search for repeated pixels is tried too, because it has little to do there and pays.
+namespace frames
+
+priv const WINDOW: u64 = 32768
+priv const LONGEST: u64 = 258
+priv const NEAR_BITS: u64 = 12
+priv const FAR_BITS: u64 = 13
+/// Shortest run that is taken as one.
+priv const SHORTEST: u64 = 6
+/// Bytes that must follow the data, so that loads of vectors stay inside.
+pub const PAD: u64 = 64
+/// Longest code for a literal or a length: four literals fit in one write.
+priv const MOST: u64 = 12
+/// The place of a code of no bits.
+priv const NOTHING: u64 = 286
+/// A block is written when it holds this many bytes.
+priv const BLOCK: u64 = 262144
+
+/// One way to write the bytes of a block.
+priv struct Draft {
+    /// Literals before the match (24 bits), length of the match (24), distance less one (16).
+    steps: Vec<u64>, count: u64,
+    /// Literals after the last match.
+    waiting: u64,
+    /// How often each literal and length symbol, each length and each distance symbol occurs.
+    lits: Vec<u32>, lens: Vec<u32>, dists: Vec<u32>,
+    lit_lens: Vec<u8>, dist_lens: Vec<u8>,
+    listing: Listing,
+    bits: u64,
+}
+
+priv fn Draft.new() -> Draft {
+    Draft { steps: [], count: 0, waiting: 0, lits: Vec.filled(1025, 0), lens: Vec.filled(512, 0), dists: Vec.filled(32, 0), lit_lens: Vec.filled(286, 0), dist_lens: Vec.filled(30, 0), listing: Listing.new(), bits: 0 }
+}
+
+priv fn Draft.clear(mut t: Draft) {
+    t.count = 0
+    t.waiting = 0
+    for x in mut t.lits { x = 0 }
+    for x in mut t.lens { x = 0 }
+    for x in mut t.dists { x = 0 }
+}
+
+/// The codes of the block being written, as code << 8 | bits; those of the lengths include the extra bits.
+priv struct Codes { lit: Vec<u32>, dist: Vec<u32>, len: Vec<u32> }
+
+/// The state of one compressed stream and its buffers, kept from picture to picture.
+pub struct Packer {
+    priv near: Vec<u16>, priv far: Vec<u16>,
+    priv runs: Draft, priv search: Draft,
+    /// Rows of the block, as places of their tags.
+    priv rows: Vec<u64>,
+    /// Bytes of the block that are not in runs, and how many of them were counted.
+    priv singles: u64, priv counted: u64,
+    /// Whether only some rows are counted. That is enough to choose codes by.
+    priv thin: bool,
+    /// For every byte of a row whether it equals the one a pixel before, and where runs begin.
+    priv equal: Vec<u64>, priv begin: Vec<u64>,
+    /// What a literal, a distance symbol and a match of one pixel cost in the last block that was searched.
+    priv lit_cost: Vec<u8>, priv dist_cost: Vec<u8>, priv short_cost: u64,
+    priv codes: Codes, priv sorter: Sorter,
+    /// Blocks to go before the search is tried again; it is set when the search gained too little.
+    priv rests: u64,
+    /// Blocks to wait after the next time.
+    priv patience: u64,
+    priv bpp: u64,
+    priv level: Level,
+    w: Bits,
+}
+
+pub fn Packer.new(level: Level) -> Packer {
+    Packer {
+        level,
+        near: Vec.filled(1 << NEAR_BITS, 0), far: Vec.filled(1 << FAR_BITS, 0), runs: Draft.new(), search: Draft.new(), rows: [], singles: 0, counted: 0, thin: false,
+        equal: [], begin: [], lit_cost: Vec.filled(256, 6), dist_cost: Vec.filled(32, 10), short_cost: 4,
+        codes: Codes { lit: Vec.filled(NOTHING + 1, 0), dist: Vec.filled(32, 0), len: Vec.filled(512, 0) }, sorter: Sorter.new(),
+        rests: 0, patience: 3, bpp: 3, w: Bits { at: 0, acc: 0, used: 0 },
+    }
+}
+
+/// Symbol, extra bits and value of the extra bits for the length of a match (RFC 1951, 3.2.5).
+priv fn length_symbol(len: u64) -> (u64, u64, u64) {
+    if len == 258 { return (285, 0, 0) }
+    let v = len - 3
+    if v < 8 { return (257 + v, 0, 0) }
+    let e = 61 - std.u64.leading_zeros(v)
+    (257 + 4 * e + (v >> e), e, v & ((1 << e) - 1))
+}
+
+/// Symbol and extra bits for a distance less one.
+@inline(always)
+@overflow(wrap)
+priv fn distance_symbol(v: u64) -> (u64, u64) {
+    if v < 2 { return (v, 0) }
+    let e = 62 - std.u64.leading_zeros(v)
+    (2 * e + (v >> e), e)
+}
+
+/// Starts a new stream of `size` bytes that writes from `at` on, for pixels of `bpp` bytes.
+/// Every block has its data at the start of the same buffer, so it stays in the cache; matches do not reach back further.
+pub fn Packer.start(mut p: Packer, at: u64, bpp: u64, size: u64) {
+    for x in mut p.near { x = 0 }
+    for x in mut p.far { x = 0 }
+    for x in mut p.lit_cost { x = 6 }
+    for x in mut p.dist_cost { x = 10 }
+    p.short_cost = 4
+    p.rests = 0
+    p.patience = 3
+    p.thin = p.level == .Fast && size >= 2 * BLOCK
+    p.singles = 0
+    p.counted = 0
+    p.bpp = bpp
+    p.rows.clear()
+    p.runs.clear()
+    p.w = Bits { at, acc: 0, used: 0 }
+}
+
+/// Collects one filtered row: `d[at]` is its tag, the pixels follow up to `end`. `d` goes on for PAD bytes or more.
+@overflow(wrap)
+pub fn Packer.row(mut p: Packer, d: [u8], at: u64, end: u64) {
+    p.rows.push(at)
+    // Two rows of eight, one even and one odd: colour is stored for pairs of rows, so the two kinds differ.
+    let nth = p.rows.len() & 7
+    let count_it = !p.thin || nth == 1 || nth == 4
+    let bpp = p.bpp
+    let first = at + 1 + bpp
+    if end < first + SHORTEST {
+        for i in at..end { p.runs.lits[d[i].to_u64()] += 1 }
+        p.runs.waiting += end - at
+        p.singles += end - at
+        p.counted += end - at
+        return
+    }
+    let bytes = end - first
+    let words = (bytes + 63) / 64
+    while p.equal.len() < words + 1 {
+        p.equal.push(0)
+        p.begin.push(0)
+    }
+    while p.runs.steps.len() < p.runs.count + bytes / SHORTEST + 2 { p.runs.steps.push(0) }
+    let equal: [u64] = p.equal.view_of_mut()
+    let begin: [u64] = p.begin.view_of_mut()
+    for k in 0..words {
+        let i = first + 64 * k
+        let lo = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i) == std.simd.u8x32.load_slice(d, i - bpp))
+        let hi = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, i + 32) == std.simd.u8x32.load_slice(d, i + 32 - bpp))
+        equal[k] = lo.to_u64() | (hi.to_u64() << 32)
+    }
+    if bytes & 63 != 0 { equal[words - 1] &= (1 << (bytes & 63)) - 1 }
+    equal[words] = 0
+    // A run begins where SHORTEST bits in a row are set: pairs first, then three pairs.
+    let two = equal[0] & ((equal[0] >> 1) | (equal[1] << 63))
+    for k in 0..words {
+        let after = if k + 1 < words { equal[k + 1] & ((equal[k + 1] >> 1) | (equal[k + 2] << 63)) } else { 0 }
+        begin[k] = two & ((two >> 2) | (after << 62)) & ((two >> 4) | (after << 60))
+        two = after
+    }
+    let steps: [u64] = p.runs.steps.view_of_mut()
+    let lits: [u32] = p.runs.lits.view_of_mut()
+    let lens: [u32] = p.runs.lens.view_of_mut()
+    if lits.len() < 1025 || lens.len() < 512 { return }
+    let count = p.runs.count
+    let waiting = p.runs.waiting
+    let done = at
+    let k: u64 = 0
+    let left = begin[0]
+    let singles: u64 = 0
+    loop {
+        while left == 0 {
+            k += 1
+            if k >= words { break }
+            left = begin[k]
+        }
+        if left == 0 { break }
+        let bit = std.u64.trailing_zeros(left)
+        let start = first + 64 * k + bit
+        let open = ~equal[k] & (0xffff_ffff_ffff_ffff << bit)
+        while open == 0 {
+            k += 1
+            open = ~equal[k]
+        }
+        let past = std.u64.trailing_zeros(open)
+        let stop = first + 64 * k + past
+        left = if k < words { begin[k] & (0xffff_ffff_ffff_ffff << past) } else { 0 }
+        if count_it { tally(d, done, start, mut lits) }
+        singles += start - done
+        let run = stop - start
+        steps[count] = (waiting + start - done) | (run << 24) | ((bpp - 1) << 48)
+        count += 1
+        waiting = 0
+        done = stop
+        while run > 0 {
+            let part = first_part(run)
+            lens[part & 511] += 1
+            run -= part
+        }
+    }
+    if count_it { tally(d, done, end, mut lits) }
+    singles += end - done
+    p.singles += singles
+    if count_it { p.counted += singles }
+    p.runs.count = count
+    p.runs.waiting = waiting + end - done
+}
+
+/// A long run is split into matches; no part may be shorter than 3.
+@inline(always)
+@overflow(wrap)
+priv fn first_part(run: u64) -> u64 { if run <= LONGEST { run } else if run < LONGEST + 3 { LONGEST - 3 } else { LONGEST } }
+
+/// Counts bytes, in four tables by turns: the same byte twice in a row would have to wait for its own count.
+@inline(always)
+@overflow(wrap)
+priv fn tally(d: [u8], from: u64, to: u64, mut lits: [u32]) {
+    let i = from
+    while i + 4 <= to {
+        let v = std.bytes.load_u32_le(d, i).to_u64()
+        lits[v & 255] += 1
+        lits[256 + ((v >> 8) & 255)] += 1
+        lits[512 + ((v >> 16) & 255)] += 1
+        lits[768 + (v >> 24)] += 1
+        i += 4
+    }
+    // What is left over, without a branch for each byte; index 1024 stands for nothing.
+    let rest = to - i
+    let v = std.bytes.load_u32_le(d, i).to_u64()
+    lits[if rest > 0 { v & 255 } else { 1024 }] += 1
+    lits[if rest > 1 { 256 + ((v >> 8) & 255) } else { 1024 }] += 1
+    lits[if rest > 2 { 512 + ((v >> 16) & 255) } else { 1024 }] += 1
+}
+
+/// How many bytes from a and b on are equal, at most `most`.
+@inline(always)
+@overflow(wrap)
+priv fn same_bytes(d: [u8], a: u64, b: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    while n < most {
+        let m = std.simd.boolx32.bitmask(std.simd.u8x32.load_slice(d, a + n) == std.simd.u8x32.load_slice(d, b + n))
+        if m != 0xffff_ffff {
+            let got = n + std.u32.trailing_zeros(~m).to_u64()
+            return if got < most { got } else { most }
+        }
+        n += 32
+    }
+    most
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn near_slot(px: u64) -> u64 { ((px * 0x9E3779B97F4A7C15) >> (64 - NEAR_BITS)) & ((1 << NEAR_BITS) - 1) }
+
+@inline(always)
+@overflow(wrap)
+priv fn far_slot(two: u64) -> u64 { ((two * 0x9E3779B97F4A7C15) >> (64 - FAR_BITS)) & ((1 << FAR_BITS) - 1) }
+
+/// Searches one row for repeated pixels: one table finds the last place with the same two pixels, another the last place
+/// with the same single one. Gray pictures are taken four pixels at a time.
+priv fn Packer.search_row(mut p: Packer, d: [u8], at: u64, end: u64) {
+    while p.search.steps.len() < p.search.count + (end - at) / 3 + 2 { p.search.steps.push(0) }
+    if p.bpp == 3 { p.pixels(d, at, end, 3, 0xff_ffff, 0xffff_ffff_ffff) } else { p.pixels(d, at, end, 4, 0xffff_ffff, 0xffff_ffff_ffff_ffff) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Packer.pixels(mut p: Packer, d: [u8], at: u64, end: u64, step: u64, one: u64, two: u64) {
+    let near: [u16] = p.near.view_of_mut()
+    let far: [u16] = p.far.view_of_mut()
+    let steps: [u64] = p.search.steps.view_of_mut()
+    let lits: [u32] = p.search.lits.view_of_mut()
+    let lens: [u32] = p.search.lens.view_of_mut()
+    let dists: [u32] = p.search.dists.view_of_mut()
+    let lit_cost: [u8] = p.lit_cost
+    let dist_cost: [u8] = p.dist_cost
+    if near.len() < (1 << NEAR_BITS) || far.len() < (1 << FAR_BITS) || lits.len() < 256 || lens.len() < 512 || dists.len() < 32 || lit_cost.len() < 256 || dist_cost.len() < 32 { return }
+    let short = p.short_cost
+    let count = p.search.count
+    let waiting = p.search.waiting + 1
+    lits[d[at].to_u64()] += 1
+    let i = at + 1
+    while i + step <= end {
+        let v = std.bytes.load_u64_le(d, i)
+        let ns = near_slot(v & one)
+        let fs = far_slot(v & two)
+        // The tables keep the low 16 bits of a position. Whatever they lead to is compared, so an old entry does no harm.
+        let dn = (i - near[ns].to_u64()) & 0xffff
+        let df = (i - far[fs].to_u64()) & 0xffff
+        near[ns] = i.to_u16()
+        far[fs] = i.to_u16()
+        let reach = if i <= WINDOW { i - 1 } else { WINDOW }
+        // The pixel before is always in the table, so a run needs no look of its own.
+        let far_good = df != 0 && df <= reach && ((std.bytes.load_u64_le(d, i - df) ^ v) & two) == 0
+        let back = if far_good { df } else if dn <= reach { dn } else { 0 }
+        let from = i - back
+        let x = std.bytes.load_u64_le(d, from) ^ v
+        let good = back != 0 && (x & one) == 0
+        let dist = back - 1
+        let (ds, _) = distance_symbol(dist)
+        let double = (x & two) == 0
+        if good && !double {
+            // A single pixel: only if that is cheaper than its bytes.
+            let as_lits = lit_cost[v & 255].to_u64() + lit_cost[(v >> 8) & 255].to_u64() + lit_cost[(v >> 16) & 255].to_u64() + (if step == 3 { 0 } else { lit_cost[(v >> 24) & 255].to_u64() })
+            good = dist_cost[ds & 31].to_u64() + short < as_lits
+        }
+        if good {
+            let len = step
+            if double {
+                let room = if end - i < LONGEST { end - i } else { LONGEST }
+                len = same_bytes(d, from, i, room)
+                len -= len % step
+            }
+            dists[ds & 31] += 1
+            lens[len & 511] += 1
+            steps[count] = waiting | (len << 24) | (dist << 48)
+            count += 1
+            waiting = 0
+            let stop = i + len
+            i += step
+            if len > 8 * step { i = stop - step }
+            while i < stop {
+                let q = std.bytes.load_u64_le(d, i)
+                near[near_slot(q & one)] = i.to_u16()
+                far[far_slot(q & two)] = i.to_u16()
+                i += step
+            }
+        } else {
+            lits[v & 255] += 1
+            lits[(v >> 8) & 255] += 1
+            lits[(v >> 16) & 255] += 1
+            if step == 4 { lits[(v >> 24) & 255] += 1 }
+            i += step
+            waiting += step
+        }
+    }
+    while i < end {
+        lits[d[i].to_u64()] += 1
+        i += 1
+        waiting += 1
+    }
+    p.search.count = count
+    p.search.waiting = waiting
+}
+
+/// Whether the block that ends at `at` is large enough to be written.
+pub fn Packer.full(p: Packer, at: u64) -> bool { at >= BLOCK }
+
+/// The most bytes a block can have, for rows of `row` bytes with their tags.
+pub fn block_room(row: u64) -> u64 { BLOCK + row + PAD }
+
+/// The most bytes that a stream of `n` bytes takes, with some room for writes that are longer than what they add.
+pub fn room_for(n: u64) -> u64 { n / 8 * MOST + (n / BLOCK + 1) * 400 + 1024 }
+
+/// Chooses the codes of a draft and works out its size.
+@overflow(wrap)
+priv fn Draft.plan(mut t: Draft, mut s: Sorter) {
+    for i in 0..256 {
+        t.lits[i] += t.lits[256 + i] + t.lits[512 + i] + t.lits[768 + i]
+        t.lits[256 + i] = 0
+    }
+    t.lits[256] = 1
+    for len in 3..259 {
+        if t.lens[len] > 0 {
+            let (sym, _, _) = length_symbol(len)
+            t.lits[sym] += t.lens[len]
+        }
+    }
+    code_lengths(t.lits.view_of()[0..286], MOST, 2, mut s, mut t.lit_lens)
+    code_lengths(t.dists.view_of()[0..30], MOST, 2, mut s, mut t.dist_lens)
+    t.listing.fill(t.lit_lens, t.dist_lens, mut s)
+    t.bits = t.listing.bits + 3
+    for i in 0..286 { t.bits += t.lits[i].to_u64() * (t.lit_lens[i].to_u64() + (if i >= 265 && i < 285 { (i - 261) / 4 } else { 0 })) }
+    for i in 0..30 { t.bits += t.dists[i].to_u64() * (t.dist_lens[i].to_u64() + (if i >= 4 { i / 2 - 1 } else { 0 })) }
+}
+
+/// Writes the block, `d[0..to]`. `last` ends the stream.
+@overflow(wrap)
+pub fn Packer.flush(mut p: Packer, d: [u8], to: u64, last: bool, mut out: [u8]) {
+    let size = to
+    if p.counted < p.singles {
+        // Every byte value needs a code, also one that was not seen.
+        for i in 0..256 { p.runs.lits[i] += 1 }
+    }
+    let matches: u64 = 0
+    for len in 3..259 { matches += p.runs.lens[len].to_u64() }
+    p.runs.dists[p.bpp - 1] = matches.to_u32()
+    p.runs.plan(mut p.sorter)
+    if p.counted < p.singles && p.counted > 0 {
+        let seen: u64 = 0
+        for i in 0..256 { seen += p.runs.lits[i].to_u64() * p.runs.lit_lens[i].to_u64() }
+        p.runs.bits += seen * p.singles / p.counted - seen
+    }
+    let searched = false
+    if p.rests > 0 { p.rests -= 1 } else if p.level == .Small || p.singles * 3 < size {
+        p.search.clear()
+        for k in 0..p.rows.len() { p.search_row(d, p.rows[k], if k + 1 < p.rows.len() { p.rows[k + 1] } else { to }) }
+        p.search.plan(mut p.sorter)
+        searched = p.search.bits < p.runs.bits
+        if p.level == .Fast && p.search.bits * 100 > p.runs.bits * 85 {
+            p.rests = p.patience
+            p.patience = 2 * p.patience + 1
+        }
+        for i in 0..256 { p.lit_cost[i] = if p.search.lit_lens[i] == 0 { MOST.to_u8() } else { p.search.lit_lens[i] } }
+        for i in 0..30 { p.dist_cost[i] = (if p.search.dist_lens[i] == 0 { MOST.to_u8() } else { p.search.dist_lens[i] }) + (if i >= 4 { (i / 2 - 1).to_u8() } else { 0 }) }
+        let l = p.search.lit_lens[if p.bpp == 3 { 257 } else { 258 }].to_u64()
+        p.short_cost = if l == 0 { MOST } else { l }
+    }
+    let w = p.w
+    let least = if searched { p.search.bits } else { p.runs.bits }
+    if least / 8 >= size { store_block(d[0..to], last, mut w, mut out) } else if searched { p.search.write(d, last, mut p.codes, mut w, mut out) } else { p.runs.write(d, last, mut p.codes, mut w, mut out) }
+    p.w = w
+    p.singles = 0
+    p.counted = 0
+    p.rows.clear()
+    p.runs.clear()
+}
+
+/// Data that does not get smaller, as it is.
+priv fn store_block(d: [u8], last: bool, mut w: Bits, mut out: [u8]) {
+    let at: u64 = 0
+    loop {
+        let n = if d.len() - at < 65535 { d.len() - at } else { 65535 }
+        let ends = at + n == d.len()
+        w.put(mut out, if last && ends { 1 } else { 0 }, 3)
+        w.align(mut out)
+        w.put(mut out, n | ((n ^ 0xffff) << 16), 32)
+        let _ = std.slice.copy_bytes(mut out[w.at..w.at + n], d[at..at + n])
+        w.at += n
+        at += n
+        if ends { break }
+    }
+}
+
+/// Writes the block.
+@overflow(wrap)
+priv fn Draft.write(t: Draft, d: [u8], last: bool, mut c: Codes, mut w: Bits, mut out: [u8]) {
+    w.put(mut out, (if last { 1 } else { 0 }) | 4, 3)
+    t.listing.write(mut w, mut out)
+    codes_of(t.lit_lens, mut c.lit)
+    codes_of(t.dist_lens, mut c.dist)
+    for len in 3..259 {
+        let (sym, e, x) = length_symbol(len)
+        let l = c.lit[sym]
+        c.len[len] = ((l >> 8) | (x.to_u32() << (l & 255))) << 8 | ((l & 255) + e.to_u32())
+    }
+    let steps: [u64] = t.steps.view_of()[0..t.count]
+    let lit: [u32] = c.lit
+    let dist: [u32] = c.dist
+    let lens: [u32] = c.len
+    if lit.len() <= NOTHING || dist.len() < 32 || lens.len() < 512 { return }
+    let b = w
+    let i: u64 = 0
+    for s in steps {
+        let n = s & 0xff_ffff
+        let len = (s >> 24) & 0xff_ffff
+        let v = s >> 48
+        let (ds, e) = distance_symbol(v)
+        let dc = dist[ds & 31].to_u64()
+        let far = (dc >> 8) | ((v & ((1 << e) - 1)) << (dc & 255))
+        let far_bits = (dc & 255) + e
+        let part = first_part(len)
+        let l = lens[part & 511].to_u64()
+        write_literals(d, i, n, lit, (l >> 8) | (far << (l & 255)), (l & 255) + far_bits, mut b, mut out)
+        i += n + len
+        while len > part {
+            len -= part
+            part = first_part(len)
+            l = lens[part & 511].to_u64()
+            b.put(mut out, (l >> 8) | (far << (l & 255)), (l & 255) + far_bits)
+        }
+    }
+    let end = lit[256].to_u64()
+    write_literals(d, i, t.waiting, lit, end >> 8, end & 255, mut b, mut out)
+    w = b
+}
+
+/// Four literals: their codes joined, and the number of bits.
+@inline(always)
+@overflow(wrap)
+priv fn four(c0: u64, c1: u64, c2: u64, c3: u64) -> (u64, u64) {
+    let l0 = c0 & 255
+    let l1 = l0 + (c1 & 255)
+    let l2 = c2 & 255
+    ((c0 >> 8) | ((c1 >> 8) << l0) | (((c2 >> 8) | ((c3 >> 8) << l2)) << l1), l1 + l2 + (c3 & 255))
+}
+
+/// Writes `n` literals and then `tail`, a code of at most 40 bits.
+@inline(always)
+@overflow(wrap)
+priv fn write_literals(d: [u8], from: u64, n: u64, lit: [u32], tail: u64, tail_bits: u64, mut b: Bits, mut out: [u8]) {
+    let i = from
+    let end = from + n
+    while i + 8 <= end {
+        let v = std.bytes.load_u64_le(d, i)
+        let (x, xn) = four(lit[v & 255].to_u64(), lit[(v >> 8) & 255].to_u64(), lit[(v >> 16) & 255].to_u64(), lit[(v >> 24) & 255].to_u64())
+        let (y, yn) = four(lit[(v >> 32) & 255].to_u64(), lit[(v >> 40) & 255].to_u64(), lit[(v >> 48) & 255].to_u64(), lit[v >> 56].to_u64())
+        if xn + yn <= 56 { b.put(mut out, x | (y << xn), xn + yn) } else {
+            b.put(mut out, x, xn)
+            b.put(mut out, y, yn)
+        }
+        i += 8
+    }
+    // Up to seven are left. Those that are not there get the empty code at NOTHING, which costs no branch.
+    let rest = end - i
+    let v = std.bytes.load_u64_le(d, i)
+    let (x, xn) = four(lit[if rest > 0 { v & 255 } else { NOTHING }].to_u64(), lit[if rest > 1 { (v >> 8) & 255 } else { NOTHING }].to_u64(),
+        lit[if rest > 2 { (v >> 16) & 255 } else { NOTHING }].to_u64(), lit[if rest > 3 { (v >> 24) & 255 } else { NOTHING }].to_u64())
+    let (y, yn) = four(lit[if rest > 4 { (v >> 32) & 255 } else { NOTHING }].to_u64(), lit[if rest > 5 { (v >> 40) & 255 } else { NOTHING }].to_u64(),
+        lit[if rest > 6 { (v >> 48) & 255 } else { NOTHING }].to_u64(), 0)
+    if xn + yn + tail_bits <= 56 { b.put(mut out, x | (y << xn) | (tail << (xn + yn)), xn + yn + tail_bits) } else {
+        b.put(mut out, x, xn)
+        b.put(mut out, y, yn)
+        b.put(mut out, tail, tail_bits)
+    }
+}
+
+/// Fills up the last byte after the last block.
+pub fn Packer.finish(mut p: Packer, mut out: [u8]) {
+    let w = p.w
+    w.align(mut out)
+    p.w = w
+}

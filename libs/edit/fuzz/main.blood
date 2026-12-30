@@ -1,0 +1,206 @@
+/// Feeds damaged PNG files, damaged Y4M headers and random edits to the package, inside one process. Every input depends only
+/// on its number, so a failure can be repeated: `fuzz FIRST COUNT SECONDS LOGO.png [LOGO.png...]`. A crash ends the program;
+/// so does an input that takes longer than five seconds.
+namespace edit.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that like to break things, and small ones.
+priv fn Dice.odd(mut r: Dice) -> u64 {
+    match r.below(12) { 0 => 0, 1 => std.u64.MAX, 2 => std.u64.MAX - r.below(9), 3 => 1u64 << r.below(64), 4 => edit.MOST_SIDE, 5 => edit.MOST_SIDE + 1, 6 => r.next(), _ => r.below(300) }
+}
+
+/// What came of the inputs.
+@derive(Copy)
+priv struct Tally { good: u64 = 0, refused: u64 = 0 }
+
+priv fn push_chunk(mut b: Vec<u8>, name: [u8], d: [u8]) {
+    for i in 0..4u64 { b.push(((d.len() >> (24 - i * 8)) & 255).to_u8()) }
+    let from = b.len()
+    b.push_bytes(name)
+    b.push_bytes(d)
+    let c = std.hash.crc32(b.view_of()[from..b.len()])
+    for i in 0..4u32 { b.push(((c >> (24 - i * 8)) & 255).to_u8()) }
+}
+
+/// A PNG file with random pixels of a random kind, every now and then with something wrong in it but right checksums.
+priv fn made_png(mut r: Dice) -> Vec<u8> {
+    let (w, h) = (1 + r.below(70), 1 + r.below(70))
+    let kind = [0u64, 2, 3, 4, 6][r.below(5)]
+    let depth = if kind == 3 { [1u64, 2, 4, 8][r.below(4)] } else if kind == 0 { [1u64, 2, 4, 8, 16][r.below(5)] } else { [8u64, 16][r.below(2)] }
+    let parts: u64 = match kind { 2 => 3, 4 => 2, 6 => 4, _ => 1 }
+    let row = (w * parts * depth + 7) / 8
+    let rows: Vec<u8> = []
+    for _ in 0..h {
+        rows.push((r.below(if r.below(200) == 0 { 256 } else { 5 })).to_u8())
+        for _ in 0..row { rows.push((r.next() & 255).to_u8()) }
+    }
+    if r.below(20) == 0 { rows.truncate(r.below(rows.len())) }
+    if r.below(20) == 0 { rows.push(1) }
+    let b: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+    let head: [u8; 13] = [0, 0, 0, w.to_u8(), 0, 0, 0, h.to_u8(), depth.to_u8(), kind.to_u8(), 0, 0, 0]
+    if r.below(8) == 0 { head[r.below(13)] = (r.next() & 255).to_u8() }
+    push_chunk(mut b, b"IHDR", head)
+    if kind == 3 || r.below(9) == 0 {
+        let p: Vec<u8> = []
+        for _ in 0..(if r.below(12) == 0 { r.below(900) } else { (1u64 << std.num.min(depth, 8)) * 3 }) { p.push((r.next() & 255).to_u8()) }
+        push_chunk(mut b, b"PLTE", p)
+    }
+    if r.below(3) == 0 {
+        let p: Vec<u8> = []
+        for _ in 0..r.below(300) { p.push((r.next() & 255).to_u8()) }
+        push_chunk(mut b, b"tRNS", p)
+    }
+    let z = std.compress.deflate.deflate_zlib(rows)
+    if r.below(6) == 0 { z[r.below(z.len())] = (r.next() & 255).to_u8() }
+    let cut = r.below(z.len())
+    push_chunk(mut b, b"IDAT", z.view_of()[0..cut])
+    push_chunk(mut b, b"IDAT", z.view_of()[cut..z.len()])
+    push_chunk(mut b, b"IEND", [])
+    b
+}
+
+priv fn damaged(mut r: Dice, from: Vec<u8>) -> Vec<u8> {
+    let b = from.clone()
+    for _ in 0..r.below(6) {
+        if b.is_empty() { break }
+        let at = if r.below(3) == 0 { r.below(std.num.min(64, b.len())) } else { r.below(b.len()) }
+        match r.below(4) {
+            0 => { b[at] = (r.next() & 255).to_u8() }
+            1 => { b[at] = b[at] ^ (1u8 << r.below(8).to_u8()) }
+            2 => b.truncate(at)
+            _ => { for i in at..std.num.min(at + 1 + r.below(8), b.len()) { b[i] = if r.below(2) == 0 { 255 } else { 0 } } }
+        }
+    }
+    b
+}
+
+priv fn a_header(mut r: Dice) -> str {
+    let s = "YUV4MPEG2"
+    for _ in 0..r.below(8) {
+        let n = if r.below(3) == 0 { "" } else { "${r.odd()}" }
+        s.push(" ")
+        s.push(match r.below(12) { 0 | 1 => "W$n", 2 | 3 => "H$n", 4 => "F$n:${r.odd()}", 5 => "A$n:", 6 => "C420", 7 => "C420p$n", 8 => "X", 9 => "", 10 => "F:$n:", _ => "I$n" })
+    }
+    s
+}
+
+/// A chain of edits with places and sizes that mostly fit, over a small picture; every sample is made.
+priv fn a_plan(mut r: Dice, logos: Vec<Vec<u8>>, mut t: Tally) fails { edit.Bad } {
+    let (w, h) = if r.below(30) == 0 { (r.odd(), 1 + r.below(20)) } else { (1 + r.below(200), 1 + r.below(200)) }
+    if w > edit.MOST_SIDE { edit.check_size("a picture", w, h)? }
+    let edits: Vec<edit.Edit> = []
+    let (nw, nh) = (w, h)
+    for _ in 0..r.below(8) {
+        let wild = r.below(12) == 0
+        edits.push(match r.below(7) {
+            0 => {
+                let e: edit.Edit = if wild { .Crop { w: r.odd(), h: r.odd(), x: r.odd(), y: r.odd() } } else {
+                    nw = 1 + r.below(nw)
+                    nh = 1 + r.below(nh)
+                    .Crop { w: nw, h: nh, x: 0, y: 0 }
+                }
+                e
+            }
+            1 => {
+                let q = r.below(9)
+                if q & 1 == 1 {
+                    let k = nw
+                    nw = nh
+                    nh = k
+                }
+                .Rotate { quarters: q }
+            }
+            2 => .FlipAcross
+            3 => .FlipDown
+            4 => {
+                let (pw, ph) = if wild { (r.odd(), r.odd()) } else { ((nw + r.below(50)) / 2 * 2, (nh + r.below(50)) / 2 * 2) }
+                // A border of 16384x16384 is fine for the tool but would only cost time here.
+                if pw * 1 <= 4096 && ph <= 4096 {
+                    if pw >= nw && ph >= nh && (nw | nh) & 1 == 0 {
+                        nw = pw
+                        nh = ph
+                    }
+                    .Pad { w: pw, h: ph, at: if r.below(2) == 0 { .None } else { .Some((r.odd(), r.odd())) }, colour: (1, 2, 3) }
+                } else { .FlipDown }
+            }
+            5 => {
+                let g = edit.Image.from_png(logos[r.below(logos.len())]) catch { edit.Bad { .. } => edit.Image { w: 1, h: 1, rgba: [1, 2, 3, 4] } }
+                .Logo { image: move g, x: r.odd().to_i64(), y: if r.below(2) == 0 { r.odd().to_i64() } else { -r.below(99).to_i64() }, opacity: if wild { 0.0 / 0.0 } else { r.below(11).to_f64() / 10.0 }, window: edit.Window { from: 0.0, to: r.odd().to_f64() } }
+            }
+            _ => .Fade { out: r.below(2) == 1, start: r.odd().to_f64(), length: if wild { r.odd().to_f64() } else { 1.0 + r.below(9).to_f64() } }
+        })
+    }
+    let p = edit.Plan.new(w, h, 1 + r.below(100), r.below(1000), edit.Matrix.named("auto", r.below(2) == 0, w, h)?, edits)?
+    let source: Vec<u8> = Vec.zeroed_u8(p.bytes_in())
+    for i in 0..std.num.min(source.len(), 100000) { source[i] = (i * 7 % 256).to_u8() }
+    let out: Vec<u8> = Vec.zeroed_u8(p.bytes_out())
+    let n = r.odd()
+    p.picture(n, source, mut out)?
+    let again: Vec<u8> = Vec.zeroed_u8(p.bytes_out())
+    for (from, to) in p.parts(1 + r.below(20000)) {
+        let (a, b) = p.needs(from, to)
+        p.make_lines(n, source.view_of()[a..b], a, from, to, mut again.slice_mut(p.line_at(from), p.line_at(to)))
+    }
+    assert out == again
+    t.good += 1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        if a.len() < 4 { return 2 }
+        let first = std.num.parse_u64(a[0]) ?? 0
+        let count = std.num.parse_u64(a[1]) ?? 0
+        let end = std.sys.Clock.now() + (std.num.parse_u64(a[2]) ?? 0) * 1000000000
+        let logos: Vec<Vec<u8>> = []
+        for i in 3..a.len() { logos.push(std.sys.Fs.read(a[i]) ?? []) }
+        let (png, line, plan) = (Tally {}, Tally {}, Tally {})
+        let slowest: u64 = 0
+        let i = first
+        while i < first + count && std.sys.Clock.now() < end {
+            let r = Dice { state: i }
+            let begun = std.sys.Clock.now()
+            let kind = r.below(10)
+            if kind < 5 {
+                let f = if r.below(20) == 0 { damaged(mut r, logos[r.below(logos.len())]) } else {
+                    let m = made_png(mut r)
+                    if r.below(2) == 0 { m } else { damaged(mut r, m) }
+                }
+                if (try edit.Image.from_png(f)) is .Ok(g) {
+                    assert g.rgba.len() == g.w * g.h * 4
+                    png.good += 1
+                } else { png.refused += 1 }
+            } else if kind < 7 {
+                if (try edit.Header.parse(a_header(mut r))) is .Ok(k) {
+                    assert k.w <= edit.MOST_SIDE && k.h <= edit.MOST_SIDE
+                    line.good += 1
+                } else { line.refused += 1 }
+            } else {
+                a_plan(mut r, logos, mut plan) catch { edit.Bad { .. } => { plan.refused += 1 } }
+            }
+            let took = std.sys.Clock.now() - begun
+            slowest = std.num.max(slowest, took)
+            if took > 5000000000 {
+                std.sys.Stdio.eprintln("input $i took ${took / 1000000} ms")
+                return 1
+            }
+            i += 1
+        }
+        std.sys.Stdio.eprintln("inputs $first to $i: PNG read ${png.good}, refused ${png.refused}; Y4M lines read ${line.good}, refused ${line.refused}; chains done ${plan.good}, refused ${plan.refused}; slowest ${slowest / 1000000} ms")
+        0
+    }
+}

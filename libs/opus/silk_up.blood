@@ -1,0 +1,90 @@
+/// From 8, 12 or 16 kHz to 48 kHz.
+///
+/// The RFC leaves the filter open but fixes its delay (section 4.2.9). This is the filter of the source listing (resampler.c,
+/// resampler_private_up2_HQ.c, resampler_private_IIR_FIR.c; copyright notice in tables.blood) with the change of RFC 8251,
+/// section 5: two chains of three all-pass sections give twice the rate, a table of twelve short filters the rest.
+///
+/// The functions run without overflow checks: the input has 16 bits, and the filters are stable with a gain near 1.
+namespace opus
+
+@derive(Copy)
+struct Upsampler {
+    rate: u64 = 0
+    /// The last samples, which come out with the next ones: the delays of the three rates are made equal in this way.
+    late: [i32; 7] = [0; 7]
+    s: [i32; 6] = [0; 6]
+    /// The last eight samples at twice the rate.
+    old: [i16; 8] = [0; 8]
+}
+
+/// Doubles the rate of `len` samples of `x`, from `from` on. `out` gets the last eight samples of before, then the new ones.
+@inline(never)
+@overflow(wrap)
+fn Upsampler.double(mut u: Upsampler, x: [i32], from: u64, len: u64, mut out: [i16]) {
+    let delay: u64 = if u.rate == 8 { 0 } else if u.rate == 12 { 4 } else { 7 }
+    for i in 0..8u64 { out[i] = u.old[i] }
+    let s0 = u.s[0]
+    let s1 = u.s[1]
+    let s2 = u.s[2]
+    let s3 = u.s[3]
+    let s4 = u.s[4]
+    let s5 = u.s[5]
+    for i in 0..len {
+        let v = (if i < delay { u.late[i] } else { x[from + i - delay] }) << 10
+        let d = v - s0
+        let m = mul_wb(d, 1746)
+        let a = s0 + m
+        s0 = v + m
+        d = a - s1
+        m = mul_wb(d, 14986)
+        let c = s1 + m
+        s1 = a + m
+        d = c - s2
+        m = d + mul_wb(d, 39083 - 65536)
+        out[8 + 2 * i] = clip16(shift_round(s2 + m, 10)).to_i16()
+        s2 = c + m
+        d = v - s3
+        m = mul_wb(d, 6854)
+        a = s3 + m
+        s3 = v + m
+        d = a - s4
+        m = mul_wb(d, 25769)
+        c = s4 + m
+        s4 = a + m
+        d = c - s5
+        m = d + mul_wb(d, 55542 - 65536)
+        out[9 + 2 * i] = clip16(shift_round(s5 + m, 10)).to_i16()
+        s5 = c + m
+    }
+    u.s = [s0, s1, s2, s3, s4, s5]
+    for i in 0..delay { u.late[i] = x[from + len - delay + i] }
+    for i in 0..8u64 { u.old[i] = out[2 * len + i] }
+}
+
+/// From twice the rate to 48 kHz: `b` has eight samples of before and then those of `len` samples at `rate` kHz. Adds the result
+/// to out[at..], at most `most` samples.
+@inline(never)
+@overflow(wrap)
+fn interpolate(rate: u64, b: [i16], len: u64, mut out: [f32], at: u64, most: u64) {
+    // The listing works through 1 ms and then 10 ms at a time and starts each at a whole sample, as is done here; its step is
+    // rounded up to 1/65536, which changes the row of the table only where it falls on an edge.
+    let step: u64 = if rate == 16 { 43691 } else if rate == 12 { 32768 } else { 21846 }
+    let done: u64 = 0
+    while done < len {
+        let n = if done == 0 { rate } else { std.num.min(len - done, 10 * rate) }
+        let to = at + done * 48 / rate
+        let count = std.num.min(n * 48 / rate, most - std.num.min(most, done * 48 / rate))
+        let place: u64 = 0
+        for o in 0..count {
+            let row = ((place & 65535) * 12) >> 16
+            let f = 2 * done + (place >> 16)
+            let y = b[f].to_i32() * UP_FRACTIONS[4 * row] + b[f + 1].to_i32() * UP_FRACTIONS[4 * row + 1]
+                + b[f + 2].to_i32() * UP_FRACTIONS[4 * row + 2] + b[f + 3].to_i32() * UP_FRACTIONS[4 * row + 3]
+                + b[f + 4].to_i32() * UP_FRACTIONS[47 - 4 * row] + b[f + 5].to_i32() * UP_FRACTIONS[46 - 4 * row]
+                + b[f + 6].to_i32() * UP_FRACTIONS[45 - 4 * row] + b[f + 7].to_i32() * UP_FRACTIONS[44 - 4 * row]
+            out[to + o] = out[to + o] + clip16(shift_round(y, 15)).to_f32()
+            place += step
+        }
+        done += n
+    }
+}

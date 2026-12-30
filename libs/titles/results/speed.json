@@ -1,0 +1,2720 @@
+{
+"files": {
+"pattern-1080": {
+"best": "ffmpeg drawtext, 2 at once",
+"best alone": "ffmpeg drawtext, y4m",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/pattern-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-1080.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.197,
+"cpu": 0.393,
+"mb": 13.4
+},
+{
+"wall": 0.2298,
+"cpu": 0.452,
+"mb": 13.4
+},
+{
+"wall": 0.2068,
+"cpu": 0.413,
+"mb": 13.4
+},
+{
+"wall": 0.2566,
+"cpu": 0.511,
+"mb": 13.4
+},
+{
+"wall": 0.2211,
+"cpu": 0.428,
+"mb": 13.4
+},
+{
+"wall": 0.1969,
+"cpu": 0.393,
+"mb": 13.4
+},
+{
+"wall": 0.217,
+"cpu": 0.429,
+"mb": 13.4
+},
+{
+"wall": 0.208,
+"cpu": 0.414,
+"mb": 13.4
+},
+{
+"wall": 0.2157,
+"cpu": 0.428,
+"mb": 13.4
+},
+{
+"wall": 0.2223,
+"cpu": 0.441,
+"mb": 13.4
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.5305,
+"cpu": 1.18,
+"mb": 119.0
+},
+{
+"wall": 0.696,
+"cpu": 1.309,
+"mb": 122.6
+},
+{
+"wall": 0.4796,
+"cpu": 1.023,
+"mb": 110.9
+},
+{
+"wall": 0.5517,
+"cpu": 1.16,
+"mb": 107.8
+},
+{
+"wall": 0.5856,
+"cpu": 1.061,
+"mb": 116.7
+},
+{
+"wall": 0.5439,
+"cpu": 1.276,
+"mb": 107.9
+},
+{
+"wall": 0.5998,
+"cpu": 1.245,
+"mb": 101.9
+},
+{
+"wall": 0.5129,
+"cpu": 1.072,
+"mb": 113.8
+},
+{
+"wall": 0.5521,
+"cpu": 1.246,
+"mb": 107.7
+},
+{
+"wall": 0.5776,
+"cpu": 1.27,
+"mb": 113.5
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.82,3.32)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.06,6.56)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.68,8.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.68,8.18)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.604,
+"cpu": 1.258,
+"mb": 130.9
+},
+{
+"wall": 0.4196,
+"cpu": 0.936,
+"mb": 95.3
+},
+{
+"wall": 0.4383,
+"cpu": 0.968,
+"mb": 104.2
+},
+{
+"wall": 0.4601,
+"cpu": 1.039,
+"mb": 113.1
+},
+{
+"wall": 0.5811,
+"cpu": 1.208,
+"mb": 121.8
+},
+{
+"wall": 0.5018,
+"cpu": 1.139,
+"mb": 101.2
+},
+{
+"wall": 0.527,
+"cpu": 1.134,
+"mb": 115.8
+},
+{
+"wall": 0.4429,
+"cpu": 1.028,
+"mb": 126.0
+},
+{
+"wall": 0.5268,
+"cpu": 1.107,
+"mb": 115.8
+},
+{
+"wall": 0.4935,
+"cpu": 1.098,
+"mb": 113.2
+}
+]
+},
+"ffmpeg drawtext, y4m": {
+"command": "ffmpeg -v error -nostdin -i /dev/shm/titles/pattern-1080.y4m -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.82,3.32)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.06,6.56)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.68,8.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.68,8.18)' -f yuv4mpegpipe -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.4423,
+"cpu": 0.863,
+"mb": 93.8
+},
+{
+"wall": 0.413,
+"cpu": 0.838,
+"mb": 97.0
+},
+{
+"wall": 0.4098,
+"cpu": 0.832,
+"mb": 97.0
+},
+{
+"wall": 0.4224,
+"cpu": 0.827,
+"mb": 88.0
+},
+{
+"wall": 0.4778,
+"cpu": 0.942,
+"mb": 85.2
+},
+{
+"wall": 0.6129,
+"cpu": 1.167,
+"mb": 82.3
+},
+{
+"wall": 0.4242,
+"cpu": 0.864,
+"mb": 97.1
+},
+{
+"wall": 0.553,
+"cpu": 1.019,
+"mb": 96.6
+},
+{
+"wall": 0.545,
+"cpu": 1.013,
+"mb": 96.8
+},
+{
+"wall": 0.5286,
+"cpu": 1.102,
+"mb": 76.2
+}
+]
+},
+"ffmpeg drawtext, 2 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -frames:v 120 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.82,3.32)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.06,6.56)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.68,8.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.68,8.18)' -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 373248000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -frames:v 120 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,-3.8,-2.3)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-3.8,-2.3)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-2.1799999999999997,-0.6800000000000002)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,-0.56,0.9400000000000004)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-0.56,0.9400000000000004)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.0599999999999996,2.5599999999999996)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,2.6799999999999997,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.6799999999999997,4.18)' -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.3925,
+"cpu": 1.288,
+"mb": 133.1
+},
+{
+"wall": 0.5055,
+"cpu": 1.549,
+"mb": 118.1
+},
+{
+"wall": 0.3669,
+"cpu": 1.206,
+"mb": 112.5
+},
+{
+"wall": 0.3774,
+"cpu": 1.174,
+"mb": 124.9
+},
+{
+"wall": 0.3821,
+"cpu": 1.238,
+"mb": 106.6
+},
+{
+"wall": 0.4063,
+"cpu": 1.326,
+"mb": 129.8
+},
+{
+"wall": 0.3901,
+"cpu": 1.289,
+"mb": 121.6
+},
+{
+"wall": 0.398,
+"cpu": 1.29,
+"mb": 124.5
+},
+{
+"wall": 0.4009,
+"cpu": 1.252,
+"mb": 118.6
+},
+{
+"wall": 0.427,
+"cpu": 1.221,
+"mb": 103.8
+}
+]
+},
+"ffmpeg subtitles, 3 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -frames:v 80 -vf subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 248832000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -frames:v 80 -vf setpts=PTS+80/30/TB,subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 497664000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -frames:v 80 -vf setpts=PTS+160/30/TB,subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.4167,
+"cpu": 1.447,
+"mb": 121.5
+},
+{
+"wall": 0.461,
+"cpu": 1.627,
+"mb": 124.4
+},
+{
+"wall": 0.409,
+"cpu": 1.442,
+"mb": 123.9
+},
+{
+"wall": 0.4109,
+"cpu": 1.44,
+"mb": 121.3
+},
+{
+"wall": 0.411,
+"cpu": 1.402,
+"mb": 118.6
+},
+{
+"wall": 0.3894,
+"cpu": 1.392,
+"mb": 112.8
+},
+{
+"wall": 0.4246,
+"cpu": 1.477,
+"mb": 121.7
+},
+{
+"wall": 0.3677,
+"cpu": 1.306,
+"mb": 118.7
+},
+{
+"wall": 0.3991,
+"cpu": 1.404,
+"mb": 124.7
+},
+{
+"wall": 0.4249,
+"cpu": 1.514,
+"mb": 124.8
+}
+]
+}
+}
+},
+"fractal-1080": {
+"best": "ffmpeg drawtext, 2 at once",
+"best alone": "ffmpeg drawtext, y4m",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/fractal-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-1080.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.2392,
+"cpu": 0.477,
+"mb": 13.3
+},
+{
+"wall": 0.195,
+"cpu": 0.391,
+"mb": 13.3
+},
+{
+"wall": 0.2122,
+"cpu": 0.429,
+"mb": 13.3
+},
+{
+"wall": 0.1987,
+"cpu": 0.4,
+"mb": 13.3
+},
+{
+"wall": 0.2333,
+"cpu": 0.465,
+"mb": 13.3
+},
+{
+"wall": 0.2217,
+"cpu": 0.447,
+"mb": 13.3
+},
+{
+"wall": 0.2251,
+"cpu": 0.459,
+"mb": 13.3
+},
+{
+"wall": 0.2393,
+"cpu": 0.489,
+"mb": 13.3
+},
+{
+"wall": 0.2176,
+"cpu": 0.435,
+"mb": 13.3
+},
+{
+"wall": 0.2355,
+"cpu": 0.478,
+"mb": 13.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.6046,
+"cpu": 1.21,
+"mb": 123.5
+},
+{
+"wall": 0.574,
+"cpu": 1.182,
+"mb": 117.6
+},
+{
+"wall": 0.6381,
+"cpu": 1.383,
+"mb": 115.2
+},
+{
+"wall": 0.5096,
+"cpu": 1.079,
+"mb": 121.2
+},
+{
+"wall": 0.5666,
+"cpu": 1.156,
+"mb": 126.9
+},
+{
+"wall": 0.6017,
+"cpu": 1.286,
+"mb": 117.2
+},
+{
+"wall": 0.5633,
+"cpu": 1.206,
+"mb": 110.6
+},
+{
+"wall": 0.6008,
+"cpu": 1.285,
+"mb": 115.0
+},
+{
+"wall": 0.6796,
+"cpu": 1.33,
+"mb": 117.8
+},
+{
+"wall": 0.6034,
+"cpu": 1.267,
+"mb": 123.4
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.66,3.36)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,4.3,5.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.94,6.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,7.58,8.28)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.503,
+"cpu": 1.068,
+"mb": 115.6
+},
+{
+"wall": 0.5218,
+"cpu": 1.056,
+"mb": 115.6
+},
+{
+"wall": 0.5813,
+"cpu": 1.264,
+"mb": 110.5
+},
+{
+"wall": 0.5601,
+"cpu": 1.1,
+"mb": 116.7
+},
+{
+"wall": 0.6153,
+"cpu": 1.19,
+"mb": 116.7
+},
+{
+"wall": 0.5584,
+"cpu": 1.216,
+"mb": 110.8
+},
+{
+"wall": 0.6057,
+"cpu": 1.275,
+"mb": 116.3
+},
+{
+"wall": 0.5687,
+"cpu": 1.128,
+"mb": 118.6
+},
+{
+"wall": 0.682,
+"cpu": 1.341,
+"mb": 110.7
+},
+{
+"wall": 0.5411,
+"cpu": 1.159,
+"mb": 118.7
+}
+]
+},
+"ffmpeg drawtext, y4m": {
+"command": "ffmpeg -v error -nostdin -i /dev/shm/titles/fractal-1080.y4m -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.66,3.36)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,4.3,5.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.94,6.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,7.58,8.28)' -f yuv4mpegpipe -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.4442,
+"cpu": 0.851,
+"mb": 97.3
+},
+{
+"wall": 0.4663,
+"cpu": 0.908,
+"mb": 97.5
+},
+{
+"wall": 0.542,
+"cpu": 1.01,
+"mb": 94.5
+},
+{
+"wall": 0.5772,
+"cpu": 1.077,
+"mb": 100.3
+},
+{
+"wall": 0.4935,
+"cpu": 0.971,
+"mb": 100.5
+},
+{
+"wall": 0.6854,
+"cpu": 1.2,
+"mb": 85.4
+},
+{
+"wall": 0.5162,
+"cpu": 1.019,
+"mb": 100.1
+},
+{
+"wall": 0.565,
+"cpu": 1.065,
+"mb": 97.3
+},
+{
+"wall": 0.6973,
+"cpu": 1.294,
+"mb": 82.6
+},
+{
+"wall": 0.4764,
+"cpu": 0.923,
+"mb": 97.6
+}
+]
+},
+"ffmpeg drawtext, 2 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -frames:v 120 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.66,3.36)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,4.3,5.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.94,6.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,7.58,8.28)' -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 373248000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -frames:v 120 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,-3.8,-3.1)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-3.8,-3.1)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-2.98,-2.2800000000000002)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,-2.16,-1.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-2.16,-1.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-1.3399999999999999,-0.6400000000000001)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,-0.52,0.17999999999999972)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,-0.52,0.17999999999999972)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2999999999999998,1.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.12,1.8200000000000003)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.12,1.8200000000000003)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.9400000000000004,2.6399999999999997)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,2.76,3.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.76,3.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.58,4.279999999999999)' -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.366,
+"cpu": 1.186,
+"mb": 124.5
+},
+{
+"wall": 0.3988,
+"cpu": 1.246,
+"mb": 113.0
+},
+{
+"wall": 0.387,
+"cpu": 1.179,
+"mb": 115.2
+},
+{
+"wall": 0.4175,
+"cpu": 1.335,
+"mb": 114.7
+},
+{
+"wall": 0.3984,
+"cpu": 1.247,
+"mb": 112.4
+},
+{
+"wall": 0.4085,
+"cpu": 1.256,
+"mb": 112.2
+},
+{
+"wall": 0.4379,
+"cpu": 1.409,
+"mb": 111.8
+},
+{
+"wall": 0.43,
+"cpu": 1.372,
+"mb": 106.6
+},
+{
+"wall": 0.5599,
+"cpu": 1.471,
+"mb": 121.4
+},
+{
+"wall": 0.3965,
+"cpu": 1.304,
+"mb": 129.9
+}
+]
+},
+"ffmpeg subtitles, 3 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -frames:v 80 -vf subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 248832000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -frames:v 80 -vf setpts=PTS+80/30/TB,subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 497664000 -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -frames:v 80 -vf setpts=PTS+160/30/TB,subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.3866,
+"cpu": 1.364,
+"mb": 125.2
+},
+{
+"wall": 0.549,
+"cpu": 1.855,
+"mb": 116.5
+},
+{
+"wall": 0.3977,
+"cpu": 1.373,
+"mb": 119.4
+},
+{
+"wall": 0.415,
+"cpu": 1.463,
+"mb": 110.4
+},
+{
+"wall": 0.4063,
+"cpu": 1.475,
+"mb": 128.5
+},
+{
+"wall": 0.4189,
+"cpu": 1.498,
+"mb": 122.4
+},
+{
+"wall": 0.4743,
+"cpu": 1.624,
+"mb": 122.3
+},
+{
+"wall": 0.406,
+"cpu": 1.455,
+"mb": 125.4
+},
+{
+"wall": 0.5144,
+"cpu": 1.485,
+"mb": 113.3
+},
+{
+"wall": 0.4708,
+"cpu": 1.614,
+"mb": 122.5
+}
+]
+}
+}
+},
+"pattern-2160": {
+"best": "ffmpeg drawtext, y4m",
+"best alone": "ffmpeg drawtext, y4m",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/pattern-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-2160.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.2935,
+"cpu": 0.588,
+"mb": 13.3
+},
+{
+"wall": 0.2758,
+"cpu": 0.552,
+"mb": 13.3
+},
+{
+"wall": 0.2501,
+"cpu": 0.504,
+"mb": 13.3
+},
+{
+"wall": 0.2841,
+"cpu": 0.563,
+"mb": 13.3
+},
+{
+"wall": 0.2701,
+"cpu": 0.539,
+"mb": 13.3
+},
+{
+"wall": 0.266,
+"cpu": 0.535,
+"mb": 13.3
+},
+{
+"wall": 0.2811,
+"cpu": 0.559,
+"mb": 13.3
+},
+{
+"wall": 0.3062,
+"cpu": 0.606,
+"mb": 13.3
+},
+{
+"wall": 0.308,
+"cpu": 0.606,
+"mb": 13.3
+},
+{
+"wall": 0.323,
+"cpu": 0.645,
+"mb": 13.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.5894,
+"cpu": 1.396,
+"mb": 305.1
+},
+{
+"wall": 0.5653,
+"cpu": 1.293,
+"mb": 316.7
+},
+{
+"wall": 0.608,
+"cpu": 1.331,
+"mb": 245.7
+},
+{
+"wall": 0.6439,
+"cpu": 1.447,
+"mb": 293.3
+},
+{
+"wall": 0.6724,
+"cpu": 1.547,
+"mb": 305.0
+},
+{
+"wall": 0.622,
+"cpu": 1.476,
+"mb": 328.5
+},
+{
+"wall": 0.6085,
+"cpu": 1.314,
+"mb": 257.5
+},
+{
+"wall": 0.5938,
+"cpu": 1.312,
+"mb": 257.5
+},
+{
+"wall": 0.6804,
+"cpu": 1.495,
+"mb": 293.5
+},
+{
+"wall": 0.6137,
+"cpu": 1.468,
+"mb": 328.6
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.84,2.54)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.6304,
+"cpu": 1.401,
+"mb": 346.9
+},
+{
+"wall": 0.5894,
+"cpu": 1.346,
+"mb": 347.1
+},
+{
+"wall": 0.6172,
+"cpu": 1.364,
+"mb": 311.6
+},
+{
+"wall": 0.6161,
+"cpu": 1.334,
+"mb": 276.3
+},
+{
+"wall": 0.6385,
+"cpu": 1.471,
+"mb": 331.3
+},
+{
+"wall": 0.6156,
+"cpu": 1.506,
+"mb": 275.8
+},
+{
+"wall": 0.615,
+"cpu": 1.367,
+"mb": 276.0
+},
+{
+"wall": 0.6207,
+"cpu": 1.395,
+"mb": 323.2
+},
+{
+"wall": 0.6474,
+"cpu": 1.448,
+"mb": 347.2
+},
+{
+"wall": 0.5356,
+"cpu": 1.307,
+"mb": 299.6
+}
+]
+},
+"ffmpeg drawtext, y4m": {
+"command": "ffmpeg -v error -nostdin -i /dev/shm/titles/pattern-2160.y4m -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.84,2.54)' -f yuv4mpegpipe -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.5553,
+"cpu": 1.098,
+"mb": 147.0
+},
+{
+"wall": 0.5234,
+"cpu": 1.025,
+"mb": 218.2
+},
+{
+"wall": 0.5171,
+"cpu": 1.041,
+"mb": 217.8
+},
+{
+"wall": 0.5472,
+"cpu": 1.082,
+"mb": 194.4
+},
+{
+"wall": 0.5607,
+"cpu": 1.133,
+"mb": 230.0
+},
+{
+"wall": 0.5987,
+"cpu": 1.187,
+"mb": 194.3
+},
+{
+"wall": 0.5675,
+"cpu": 1.119,
+"mb": 194.6
+},
+{
+"wall": 0.6378,
+"cpu": 1.208,
+"mb": 146.7
+},
+{
+"wall": 0.7044,
+"cpu": 1.316,
+"mb": 206.3
+},
+{
+"wall": 0.5997,
+"cpu": 1.176,
+"mb": 230.2
+}
+]
+},
+"ffmpeg drawtext, 2 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -frames:v 36 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.84,2.54)' -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 447897600 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -frames:v 36 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,-1.0,-0.29999999999999993)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,-1.0,-0.29999999999999993)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,-0.17999999999999994,0.52)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.6400000000000001,1.34)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.6400000000000001,1.34)' -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.7818,
+"cpu": 2.286,
+"mb": 369.8
+},
+{
+"wall": 0.5316,
+"cpu": 1.516,
+"mb": 239.5
+},
+{
+"wall": 0.7745,
+"cpu": 2.316,
+"mb": 310.7
+},
+{
+"wall": 0.6675,
+"cpu": 2.072,
+"mb": 308.5
+},
+{
+"wall": 0.5906,
+"cpu": 1.936,
+"mb": 275.3
+},
+{
+"wall": 0.6277,
+"cpu": 1.954,
+"mb": 298.7
+},
+{
+"wall": 0.5616,
+"cpu": 1.75,
+"mb": 261.7
+},
+{
+"wall": 0.6769,
+"cpu": 2.145,
+"mb": 298.7
+},
+{
+"wall": 0.7653,
+"cpu": 2.311,
+"mb": 322.6
+},
+{
+"wall": 0.6755,
+"cpu": 2.065,
+"mb": 298.7
+}
+]
+},
+"ffmpeg subtitles, 3 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -frames:v 24 -vf subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 298598400 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -frames:v 24 -vf setpts=PTS+24/30/TB,subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 597196800 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -frames:v 24 -vf setpts=PTS+48/30/TB,subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.574,
+"cpu": 1.993,
+"mb": 315.8
+},
+{
+"wall": 0.6037,
+"cpu": 2.099,
+"mb": 292.1
+},
+{
+"wall": 0.6838,
+"cpu": 2.384,
+"mb": 301.6
+},
+{
+"wall": 0.5904,
+"cpu": 1.987,
+"mb": 311.9
+},
+{
+"wall": 0.7955,
+"cpu": 2.795,
+"mb": 313.8
+},
+{
+"wall": 0.6182,
+"cpu": 2.205,
+"mb": 291.4
+},
+{
+"wall": 0.8366,
+"cpu": 2.84,
+"mb": 303.7
+},
+{
+"wall": 0.6743,
+"cpu": 2.368,
+"mb": 291.9
+},
+{
+"wall": 0.8025,
+"cpu": 2.739,
+"mb": 291.8
+},
+{
+"wall": 0.6256,
+"cpu": 2.167,
+"mb": 280.1
+}
+]
+}
+}
+},
+"fractal-2160": {
+"best": "ffmpeg drawtext, 2 at once",
+"best alone": "ffmpeg drawtext, y4m",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/fractal-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-2160.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.2997,
+"cpu": 0.607,
+"mb": 13.6
+},
+{
+"wall": 0.3058,
+"cpu": 0.602,
+"mb": 13.8
+},
+{
+"wall": 0.2818,
+"cpu": 0.564,
+"mb": 13.6
+},
+{
+"wall": 0.3537,
+"cpu": 0.716,
+"mb": 13.8
+},
+{
+"wall": 0.2963,
+"cpu": 0.604,
+"mb": 13.7
+},
+{
+"wall": 0.3006,
+"cpu": 0.606,
+"mb": 13.8
+},
+{
+"wall": 0.2907,
+"cpu": 0.591,
+"mb": 13.8
+},
+{
+"wall": 0.2946,
+"cpu": 0.609,
+"mb": 13.9
+},
+{
+"wall": 0.2605,
+"cpu": 0.533,
+"mb": 13.7
+},
+{
+"wall": 0.2775,
+"cpu": 0.56,
+"mb": 13.8
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.6504,
+"cpu": 1.398,
+"mb": 270.7
+},
+{
+"wall": 0.6386,
+"cpu": 1.392,
+"mb": 260.3
+},
+{
+"wall": 0.682,
+"cpu": 1.521,
+"mb": 307.6
+},
+{
+"wall": 0.6499,
+"cpu": 1.41,
+"mb": 295.8
+},
+{
+"wall": 0.6242,
+"cpu": 1.365,
+"mb": 282.0
+},
+{
+"wall": 0.7727,
+"cpu": 1.569,
+"mb": 272.1
+},
+{
+"wall": 0.6933,
+"cpu": 1.527,
+"mb": 258.7
+},
+{
+"wall": 0.7036,
+"cpu": 1.581,
+"mb": 280.6
+},
+{
+"wall": 0.627,
+"cpu": 1.357,
+"mb": 268.0
+},
+{
+"wall": 0.7039,
+"cpu": 1.591,
+"mb": 270.7
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.72,1.12)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.76,2.16)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,2.28,2.68)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,2.28,2.68)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.6711,
+"cpu": 1.485,
+"mb": 289.4
+},
+{
+"wall": 0.6676,
+"cpu": 1.43,
+"mb": 253.9
+},
+{
+"wall": 0.6395,
+"cpu": 1.432,
+"mb": 277.5
+},
+{
+"wall": 0.6611,
+"cpu": 1.447,
+"mb": 266.7
+},
+{
+"wall": 0.6041,
+"cpu": 1.306,
+"mb": 278.5
+},
+{
+"wall": 0.5801,
+"cpu": 1.367,
+"mb": 290.3
+},
+{
+"wall": 0.6237,
+"cpu": 1.391,
+"mb": 277.3
+},
+{
+"wall": 0.5487,
+"cpu": 1.295,
+"mb": 242.8
+},
+{
+"wall": 0.6065,
+"cpu": 1.421,
+"mb": 290.2
+},
+{
+"wall": 0.6835,
+"cpu": 1.445,
+"mb": 266.7
+}
+]
+},
+"ffmpeg drawtext, y4m": {
+"command": "ffmpeg -v error -nostdin -i /dev/shm/titles/fractal-2160.y4m -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.72,1.12)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.76,2.16)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,2.28,2.68)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,2.28,2.68)' -f yuv4mpegpipe -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.6315,
+"cpu": 1.179,
+"mb": 185.1
+},
+{
+"wall": 0.5943,
+"cpu": 1.172,
+"mb": 197.1
+},
+{
+"wall": 0.5686,
+"cpu": 1.101,
+"mb": 184.4
+},
+{
+"wall": 0.5213,
+"cpu": 1.053,
+"mb": 161.3
+},
+{
+"wall": 0.6449,
+"cpu": 1.208,
+"mb": 173.2
+},
+{
+"wall": 0.5925,
+"cpu": 1.186,
+"mb": 232.5
+},
+{
+"wall": 0.614,
+"cpu": 1.136,
+"mb": 173.3
+},
+{
+"wall": 0.5513,
+"cpu": 1.103,
+"mb": 160.6
+},
+{
+"wall": 0.568,
+"cpu": 1.142,
+"mb": 196.2
+},
+{
+"wall": 0.5669,
+"cpu": 1.07,
+"mb": 160.7
+}
+]
+},
+"ffmpeg drawtext, 2 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -frames:v 36 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.72,1.12)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.76,2.16)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,2.28,2.68)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,2.28,2.68)' -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 447897600 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -frames:v 36 -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,-1.0,-0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,-1.0,-0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,-0.48,-0.07999999999999985)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.040000000000000036,0.43999999999999995)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.040000000000000036,0.43999999999999995)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.56,0.9600000000000002)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.0799999999999998,1.4800000000000002)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.0799999999999998,1.4800000000000002)' -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.5538,
+"cpu": 1.696,
+"mb": 252.9
+},
+{
+"wall": 0.6046,
+"cpu": 1.915,
+"mb": 300.1
+},
+{
+"wall": 0.5472,
+"cpu": 1.715,
+"mb": 276.2
+},
+{
+"wall": 0.5038,
+"cpu": 1.586,
+"mb": 251.0
+},
+{
+"wall": 0.5381,
+"cpu": 1.684,
+"mb": 312.0
+},
+{
+"wall": 0.5288,
+"cpu": 1.641,
+"mb": 321.7
+},
+{
+"wall": 0.554,
+"cpu": 1.669,
+"mb": 288.3
+},
+{
+"wall": 0.5772,
+"cpu": 1.874,
+"mb": 265.2
+},
+{
+"wall": 0.5117,
+"cpu": 1.689,
+"mb": 274.4
+},
+{
+"wall": 0.5074,
+"cpu": 1.613,
+"mb": 311.9
+}
+]
+},
+"ffmpeg subtitles, 3 at once": {
+"command": "ffmpeg -v error -nostdin -skip_initial_bytes 0 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -frames:v 24 -vf subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 298598400 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -frames:v 24 -vf setpts=PTS+24/30/TB,subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo pipe:1 & ffmpeg -v error -nostdin -skip_initial_bytes 597196800 -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -frames:v 24 -vf setpts=PTS+48/30/TB,subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo pipe:1",
+"runs": [
+{
+"wall": 0.6443,
+"cpu": 2.288,
+"mb": 305.8
+},
+{
+"wall": 0.6569,
+"cpu": 2.293,
+"mb": 279.5
+},
+{
+"wall": 0.7327,
+"cpu": 2.563,
+"mb": 305.7
+},
+{
+"wall": 0.5627,
+"cpu": 1.99,
+"mb": 293.8
+},
+{
+"wall": 0.5655,
+"cpu": 1.953,
+"mb": 292.4
+},
+{
+"wall": 0.7196,
+"cpu": 2.449,
+"mb": 329.4
+},
+{
+"wall": 0.5736,
+"cpu": 2.011,
+"mb": 258.2
+},
+{
+"wall": 0.6262,
+"cpu": 2.222,
+"mb": 302.0
+},
+{
+"wall": 0.6236,
+"cpu": 2.19,
+"mb": 293.9
+},
+{
+"wall": 0.5926,
+"cpu": 2.066,
+"mb": 292.4
+}
+]
+}
+}
+}
+},
+"one": {
+"pattern-1080": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "taskset -c 1 /dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/pattern-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-1080.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.352,
+"cpu": 0.352,
+"mb": 13.2
+},
+{
+"wall": 0.451,
+"cpu": 0.45,
+"mb": 13.2
+},
+{
+"wall": 0.3954,
+"cpu": 0.395,
+"mb": 13.2
+},
+{
+"wall": 0.3394,
+"cpu": 0.339,
+"mb": 13.2
+},
+{
+"wall": 0.3699,
+"cpu": 0.369,
+"mb": 13.2
+},
+{
+"wall": 0.3524,
+"cpu": 0.352,
+"mb": 13.2
+},
+{
+"wall": 0.3387,
+"cpu": 0.338,
+"mb": 13.2
+},
+{
+"wall": 0.3439,
+"cpu": 0.343,
+"mb": 13.2
+},
+{
+"wall": 0.3671,
+"cpu": 0.366,
+"mb": 13.2
+},
+{
+"wall": 0.332,
+"cpu": 0.331,
+"mb": 13.2
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.8633,
+"cpu": 0.863,
+"mb": 80.1
+},
+{
+"wall": 1.1008,
+"cpu": 1.1,
+"mb": 86.8
+},
+{
+"wall": 0.9601,
+"cpu": 0.959,
+"mb": 80.1
+},
+{
+"wall": 0.9361,
+"cpu": 0.936,
+"mb": 77.1
+},
+{
+"wall": 1.0003,
+"cpu": 1.0,
+"mb": 83.1
+},
+{
+"wall": 0.8887,
+"cpu": 0.888,
+"mb": 80.6
+},
+{
+"wall": 0.8911,
+"cpu": 0.891,
+"mb": 80.2
+},
+{
+"wall": 0.9498,
+"cpu": 0.949,
+"mb": 80.1
+},
+{
+"wall": 0.9444,
+"cpu": 0.944,
+"mb": 83.0
+},
+{
+"wall": 0.8789,
+"cpu": 0.878,
+"mb": 77.3
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.82,3.32)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.06,6.56)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.68,8.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.68,8.18)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.8913,
+"cpu": 0.89,
+"mb": 77.5
+},
+{
+"wall": 1.1739,
+"cpu": 1.173,
+"mb": 83.5
+},
+{
+"wall": 0.932,
+"cpu": 0.931,
+"mb": 80.2
+},
+{
+"wall": 0.8847,
+"cpu": 0.883,
+"mb": 74.6
+},
+{
+"wall": 0.9126,
+"cpu": 0.912,
+"mb": 74.6
+},
+{
+"wall": 0.8918,
+"cpu": 0.891,
+"mb": 74.5
+},
+{
+"wall": 0.8635,
+"cpu": 0.863,
+"mb": 74.7
+},
+{
+"wall": 0.9895,
+"cpu": 0.989,
+"mb": 80.1
+},
+{
+"wall": 0.8804,
+"cpu": 0.879,
+"mb": 77.3
+},
+{
+"wall": 0.8654,
+"cpu": 0.865,
+"mb": 77.2
+}
+]
+}
+}
+},
+"fractal-1080": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "taskset -c 1 /dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/fractal-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-1080.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.3468,
+"cpu": 0.346,
+"mb": 13.4
+},
+{
+"wall": 0.3364,
+"cpu": 0.336,
+"mb": 13.4
+},
+{
+"wall": 0.3437,
+"cpu": 0.343,
+"mb": 13.4
+},
+{
+"wall": 0.3289,
+"cpu": 0.328,
+"mb": 13.4
+},
+{
+"wall": 0.3522,
+"cpu": 0.352,
+"mb": 13.4
+},
+{
+"wall": 0.3462,
+"cpu": 0.346,
+"mb": 13.4
+},
+{
+"wall": 0.3256,
+"cpu": 0.325,
+"mb": 13.4
+},
+{
+"wall": 0.3377,
+"cpu": 0.337,
+"mb": 13.4
+},
+{
+"wall": 0.37,
+"cpu": 0.37,
+"mb": 13.4
+},
+{
+"wall": 0.3645,
+"cpu": 0.364,
+"mb": 13.4
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.9878,
+"cpu": 0.987,
+"mb": 83.1
+},
+{
+"wall": 0.9172,
+"cpu": 0.917,
+"mb": 77.3
+},
+{
+"wall": 1.0015,
+"cpu": 1.001,
+"mb": 82.8
+},
+{
+"wall": 0.9992,
+"cpu": 0.999,
+"mb": 83.0
+},
+{
+"wall": 1.019,
+"cpu": 1.019,
+"mb": 80.3
+},
+{
+"wall": 0.9985,
+"cpu": 0.998,
+"mb": 77.3
+},
+{
+"wall": 0.9553,
+"cpu": 0.955,
+"mb": 83.4
+},
+{
+"wall": 0.9725,
+"cpu": 0.972,
+"mb": 83.1
+},
+{
+"wall": 0.9736,
+"cpu": 0.973,
+"mb": 80.4
+},
+{
+"wall": 0.9444,
+"cpu": 0.944,
+"mb": 76.9
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.66,3.36)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,4.3,5.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.94,6.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,7.58,8.28)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.8961,
+"cpu": 0.896,
+"mb": 83.6
+},
+{
+"wall": 0.896,
+"cpu": 0.895,
+"mb": 79.6
+},
+{
+"wall": 0.8723,
+"cpu": 0.872,
+"mb": 77.7
+},
+{
+"wall": 0.8851,
+"cpu": 0.884,
+"mb": 82.8
+},
+{
+"wall": 0.8774,
+"cpu": 0.877,
+"mb": 83.2
+},
+{
+"wall": 0.972,
+"cpu": 0.971,
+"mb": 80.1
+},
+{
+"wall": 0.9113,
+"cpu": 0.911,
+"mb": 79.6
+},
+{
+"wall": 0.9851,
+"cpu": 0.985,
+"mb": 79.8
+},
+{
+"wall": 1.0121,
+"cpu": 1.012,
+"mb": 80.7
+},
+{
+"wall": 1.0567,
+"cpu": 1.056,
+"mb": 83.4
+}
+]
+}
+}
+},
+"pattern-2160": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "taskset -c 1 /dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/pattern-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-2160.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.3907,
+"cpu": 0.389,
+"mb": 13.3
+},
+{
+"wall": 0.4083,
+"cpu": 0.408,
+"mb": 13.3
+},
+{
+"wall": 0.3945,
+"cpu": 0.394,
+"mb": 13.3
+},
+{
+"wall": 0.3937,
+"cpu": 0.393,
+"mb": 13.3
+},
+{
+"wall": 0.415,
+"cpu": 0.415,
+"mb": 13.3
+},
+{
+"wall": 0.3839,
+"cpu": 0.383,
+"mb": 13.3
+},
+{
+"wall": 0.4875,
+"cpu": 0.486,
+"mb": 13.3
+},
+{
+"wall": 0.3906,
+"cpu": 0.389,
+"mb": 13.3
+},
+{
+"wall": 0.4165,
+"cpu": 0.415,
+"mb": 13.3
+},
+{
+"wall": 0.4146,
+"cpu": 0.414,
+"mb": 13.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 1.3192,
+"cpu": 1.318,
+"mb": 215.0
+},
+{
+"wall": 1.2092,
+"cpu": 1.208,
+"mb": 191.3
+},
+{
+"wall": 1.1599,
+"cpu": 1.159,
+"mb": 191.5
+},
+{
+"wall": 1.2015,
+"cpu": 1.201,
+"mb": 203.2
+},
+{
+"wall": 1.2063,
+"cpu": 1.205,
+"mb": 220.5
+},
+{
+"wall": 1.2562,
+"cpu": 1.255,
+"mb": 203.3
+},
+{
+"wall": 1.2256,
+"cpu": 1.225,
+"mb": 203.3
+},
+{
+"wall": 1.2756,
+"cpu": 1.275,
+"mb": 167.6
+},
+{
+"wall": 1.26,
+"cpu": 1.259,
+"mb": 179.6
+},
+{
+"wall": 1.2493,
+"cpu": 1.248,
+"mb": 208.5
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.84,2.54)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 1.1184,
+"cpu": 1.118,
+"mb": 169.5
+},
+{
+"wall": 1.1394,
+"cpu": 1.13,
+"mb": 175.5
+},
+{
+"wall": 1.0464,
+"cpu": 1.046,
+"mb": 163.6
+},
+{
+"wall": 1.012,
+"cpu": 1.012,
+"mb": 157.8
+},
+{
+"wall": 0.9972,
+"cpu": 0.995,
+"mb": 157.7
+},
+{
+"wall": 1.0823,
+"cpu": 1.082,
+"mb": 157.7
+},
+{
+"wall": 1.0588,
+"cpu": 1.057,
+"mb": 157.8
+},
+{
+"wall": 1.1068,
+"cpu": 1.106,
+"mb": 163.6
+},
+{
+"wall": 1.0823,
+"cpu": 1.081,
+"mb": 163.6
+},
+{
+"wall": 1.0615,
+"cpu": 1.061,
+"mb": 157.8
+}
+]
+}
+}
+},
+"fractal-2160": {
+"best": "ffmpeg subtitles",
+"best alone": "ffmpeg subtitles",
+"cases": {
+"bbtitles": {
+"command": "taskset -c 1 /dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/fractal-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-2160.yuv -o /dev/shm/titles/out",
+"runs": [
+{
+"wall": 0.5546,
+"cpu": 0.553,
+"mb": 13.3
+},
+{
+"wall": 0.5003,
+"cpu": 0.5,
+"mb": 13.3
+},
+{
+"wall": 0.5779,
+"cpu": 0.577,
+"mb": 13.3
+},
+{
+"wall": 0.531,
+"cpu": 0.53,
+"mb": 13.3
+},
+{
+"wall": 0.5091,
+"cpu": 0.507,
+"mb": 13.3
+},
+{
+"wall": 0.4582,
+"cpu": 0.458,
+"mb": 13.3
+},
+{
+"wall": 0.4711,
+"cpu": 0.471,
+"mb": 13.3
+},
+{
+"wall": 0.5476,
+"cpu": 0.547,
+"mb": 13.3
+},
+{
+"wall": 0.4597,
+"cpu": 0.459,
+"mb": 13.3
+},
+{
+"wall": 0.4942,
+"cpu": 0.494,
+"mb": 13.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 1.34,
+"cpu": 1.339,
+"mb": 179.5
+},
+{
+"wall": 1.2377,
+"cpu": 1.237,
+"mb": 173.3
+},
+{
+"wall": 1.4416,
+"cpu": 1.441,
+"mb": 167.7
+},
+{
+"wall": 1.4517,
+"cpu": 1.45,
+"mb": 167.6
+},
+{
+"wall": 1.4432,
+"cpu": 1.442,
+"mb": 179.6
+},
+{
+"wall": 1.1992,
+"cpu": 1.199,
+"mb": 185.1
+},
+{
+"wall": 1.178,
+"cpu": 1.177,
+"mb": 173.3
+},
+{
+"wall": 1.324,
+"cpu": 1.323,
+"mb": 167.6
+},
+{
+"wall": 1.2332,
+"cpu": 1.232,
+"mb": 167.7
+},
+{
+"wall": 1.5346,
+"cpu": 1.534,
+"mb": 179.5
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "taskset -c 1 ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.72,1.12)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.76,2.16)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,2.28,2.68)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,2.28,2.68)' -f rawvideo -y /dev/shm/titles/out",
+"runs": [
+{
+"wall": 1.1234,
+"cpu": 1.121,
+"mb": 171.0
+},
+{
+"wall": 1.479,
+"cpu": 1.478,
+"mb": 176.6
+},
+{
+"wall": 1.351,
+"cpu": 1.35,
+"mb": 171.1
+},
+{
+"wall": 1.2158,
+"cpu": 1.215,
+"mb": 171.0
+},
+{
+"wall": 1.4422,
+"cpu": 1.441,
+"mb": 172.5
+},
+{
+"wall": 1.1801,
+"cpu": 1.179,
+"mb": 170.6
+},
+{
+"wall": 1.5747,
+"cpu": 1.574,
+"mb": 171.6
+},
+{
+"wall": 1.6811,
+"cpu": 1.676,
+"mb": 176.6
+},
+{
+"wall": 1.3926,
+"cpu": 1.392,
+"mb": 176.7
+},
+{
+"wall": 1.1838,
+"cpu": 1.183,
+"mb": 159.0
+}
+]
+}
+}
+}
+},
+"away": {
+"pattern-1080": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/pattern-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-1080.yuv -o -",
+"runs": [
+{
+"wall": 0.0578,
+"cpu": 0.193,
+"mb": 17.2
+},
+{
+"wall": 0.0578,
+"cpu": 0.203,
+"mb": 17.3
+},
+{
+"wall": 0.0604,
+"cpu": 0.2,
+"mb": 17.3
+},
+{
+"wall": 0.0624,
+"cpu": 0.195,
+"mb": 17.3
+},
+{
+"wall": 0.0582,
+"cpu": 0.186,
+"mb": 17.1
+},
+{
+"wall": 0.0518,
+"cpu": 0.168,
+"mb": 17.3
+},
+{
+"wall": 0.0618,
+"cpu": 0.197,
+"mb": 17.1
+},
+{
+"wall": 0.0736,
+"cpu": 0.22,
+"mb": 17.1
+},
+{
+"wall": 0.0607,
+"cpu": 0.208,
+"mb": 17.3
+},
+{
+"wall": 0.0663,
+"cpu": 0.206,
+"mb": 17.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf subtitles=/dev/shm/titles/pattern-1080.srt -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.5062,
+"cpu": 0.89,
+"mb": 104.9
+},
+{
+"wall": 0.6144,
+"cpu": 1.064,
+"mb": 95.8
+},
+{
+"wall": 0.498,
+"cpu": 0.891,
+"mb": 89.8
+},
+{
+"wall": 0.4822,
+"cpu": 0.877,
+"mb": 110.3
+},
+{
+"wall": 0.5104,
+"cpu": 0.897,
+"mb": 104.4
+},
+{
+"wall": 0.566,
+"cpu": 0.976,
+"mb": 107.2
+},
+{
+"wall": 0.5946,
+"cpu": 1.056,
+"mb": 98.7
+},
+{
+"wall": 0.6141,
+"cpu": 1.136,
+"mb": 95.5
+},
+{
+"wall": 0.6145,
+"cpu": 1.062,
+"mb": 98.6
+},
+{
+"wall": 0.6884,
+"cpu": 1.165,
+"mb": 101.7
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/pattern-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,1.7)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.82,3.32)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.44,4.94)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.06,6.56)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the river yet but the old':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.68,8.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.68,8.18)' -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.5605,
+"cpu": 0.979,
+"mb": 110.0
+},
+{
+"wall": 0.5172,
+"cpu": 0.926,
+"mb": 101.0
+},
+{
+"wall": 0.5261,
+"cpu": 0.93,
+"mb": 89.3
+},
+{
+"wall": 0.4731,
+"cpu": 0.853,
+"mb": 92.4
+},
+{
+"wall": 0.3845,
+"cpu": 0.755,
+"mb": 95.0
+},
+{
+"wall": 0.5406,
+"cpu": 0.983,
+"mb": 89.1
+},
+{
+"wall": 0.5339,
+"cpu": 1.036,
+"mb": 110.0
+},
+{
+"wall": 0.5288,
+"cpu": 0.999,
+"mb": 104.0
+},
+{
+"wall": 0.5277,
+"cpu": 0.987,
+"mb": 98.1
+},
+{
+"wall": 0.5666,
+"cpu": 0.994,
+"mb": 95.2
+}
+]
+}
+}
+},
+"fractal-1080": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 1920x1080 --fps 30 --subs /dev/shm/titles/fractal-1080.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-1080.yuv -o -",
+"runs": [
+{
+"wall": 0.0776,
+"cpu": 0.255,
+"mb": 20.3
+},
+{
+"wall": 0.082,
+"cpu": 0.249,
+"mb": 20.2
+},
+{
+"wall": 0.0742,
+"cpu": 0.236,
+"mb": 20.3
+},
+{
+"wall": 0.0765,
+"cpu": 0.241,
+"mb": 20.3
+},
+{
+"wall": 0.0665,
+"cpu": 0.234,
+"mb": 20.2
+},
+{
+"wall": 0.0742,
+"cpu": 0.234,
+"mb": 20.1
+},
+{
+"wall": 0.0609,
+"cpu": 0.212,
+"mb": 20.2
+},
+{
+"wall": 0.0705,
+"cpu": 0.23,
+"mb": 20.2
+},
+{
+"wall": 0.0767,
+"cpu": 0.242,
+"mb": 20.3
+},
+{
+"wall": 0.0755,
+"cpu": 0.244,
+"mb": 20.3
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf subtitles=/dev/shm/titles/fractal-1080.srt -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.6363,
+"cpu": 1.105,
+"mb": 103.2
+},
+{
+"wall": 0.5428,
+"cpu": 0.975,
+"mb": 103.1
+},
+{
+"wall": 0.584,
+"cpu": 1.017,
+"mb": 103.0
+},
+{
+"wall": 0.6277,
+"cpu": 1.072,
+"mb": 109.0
+},
+{
+"wall": 0.6122,
+"cpu": 1.081,
+"mb": 111.9
+},
+{
+"wall": 0.6164,
+"cpu": 1.097,
+"mb": 118.0
+},
+{
+"wall": 0.641,
+"cpu": 1.099,
+"mb": 109.1
+},
+{
+"wall": 0.5581,
+"cpu": 1.003,
+"mb": 100.2
+},
+{
+"wall": 0.6775,
+"cpu": 1.093,
+"mb": 94.2
+},
+{
+"wall": 0.5846,
+"cpu": 1.059,
+"mb": 109.0
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 1920x1080 -r 30 -i /dev/shm/titles/fractal-1080.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,2.66,3.36)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,3.48,4.18)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='but the old map says it must be':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,4.3,5.0)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='behind that hill We have been walking since':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the morning and nobody has seen the river':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.12,5.82)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='yet but the old map says it must':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,5.94,6.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='be behind that hill We have been walking':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=900:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='since the morning and nobody has seen the':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,6.76,7.46)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map says it':fontsize=67:fontcolor=white:borderw=3:x=(w-text_w)/2:y=980:enable='between(t,7.58,8.28)' -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.6612,
+"cpu": 1.118,
+"mb": 104.6
+},
+{
+"wall": 0.5273,
+"cpu": 0.983,
+"mb": 110.3
+},
+{
+"wall": 0.614,
+"cpu": 1.071,
+"mb": 104.5
+},
+{
+"wall": 0.6244,
+"cpu": 1.103,
+"mb": 113.4
+},
+{
+"wall": 0.6167,
+"cpu": 1.074,
+"mb": 101.5
+},
+{
+"wall": 0.5642,
+"cpu": 1.03,
+"mb": 104.8
+},
+{
+"wall": 0.6135,
+"cpu": 1.08,
+"mb": 104.5
+},
+{
+"wall": 0.6462,
+"cpu": 1.127,
+"mb": 101.3
+},
+{
+"wall": 0.5555,
+"cpu": 1.023,
+"mb": 98.8
+},
+{
+"wall": 0.581,
+"cpu": 0.974,
+"mb": 104.4
+}
+]
+}
+}
+},
+"pattern-2160": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/pattern-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/pattern-2160.yuv -o -",
+"runs": [
+{
+"wall": 0.096,
+"cpu": 0.303,
+"mb": 54.9
+},
+{
+"wall": 0.1048,
+"cpu": 0.305,
+"mb": 55.1
+},
+{
+"wall": 0.0885,
+"cpu": 0.28,
+"mb": 55.2
+},
+{
+"wall": 0.0994,
+"cpu": 0.322,
+"mb": 55.0
+},
+{
+"wall": 0.0976,
+"cpu": 0.308,
+"mb": 55.0
+},
+{
+"wall": 0.1046,
+"cpu": 0.325,
+"mb": 54.9
+},
+{
+"wall": 0.1071,
+"cpu": 0.333,
+"mb": 55.1
+},
+{
+"wall": 0.1063,
+"cpu": 0.326,
+"mb": 55.0
+},
+{
+"wall": 0.1048,
+"cpu": 0.334,
+"mb": 55.0
+},
+{
+"wall": 0.105,
+"cpu": 0.335,
+"mb": 55.2
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf subtitles=/dev/shm/titles/pattern-2160.srt -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.6292,
+"cpu": 1.095,
+"mb": 245.4
+},
+{
+"wall": 0.5904,
+"cpu": 1.125,
+"mb": 245.2
+},
+{
+"wall": 0.604,
+"cpu": 1.164,
+"mb": 257.2
+},
+{
+"wall": 0.5906,
+"cpu": 1.204,
+"mb": 241.6
+},
+{
+"wall": 0.6364,
+"cpu": 1.187,
+"mb": 245.6
+},
+{
+"wall": 0.5456,
+"cpu": 1.156,
+"mb": 257.3
+},
+{
+"wall": 0.6127,
+"cpu": 1.239,
+"mb": 269.2
+},
+{
+"wall": 0.5763,
+"cpu": 1.17,
+"mb": 233.7
+},
+{
+"wall": 0.5992,
+"cpu": 1.184,
+"mb": 245.4
+},
+{
+"wall": 0.6031,
+"cpu": 1.201,
+"mb": 245.5
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/pattern-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.9)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='river yet but the old map':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.02,1.72)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.84,2.54)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.84,2.54)' -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.5835,
+"cpu": 1.128,
+"mb": 239.9
+},
+{
+"wall": 0.524,
+"cpu": 1.074,
+"mb": 263.6
+},
+{
+"wall": 0.6259,
+"cpu": 1.253,
+"mb": 252.0
+},
+{
+"wall": 0.5521,
+"cpu": 1.128,
+"mb": 228.4
+},
+{
+"wall": 0.5483,
+"cpu": 1.145,
+"mb": 240.3
+},
+{
+"wall": 0.5601,
+"cpu": 1.14,
+"mb": 204.5
+},
+{
+"wall": 0.5503,
+"cpu": 1.083,
+"mb": 192.6
+},
+{
+"wall": 0.5383,
+"cpu": 1.143,
+"mb": 251.8
+},
+{
+"wall": 0.5834,
+"cpu": 1.183,
+"mb": 252.0
+},
+{
+"wall": 0.6001,
+"cpu": 1.164,
+"mb": 228.1
+}
+]
+}
+}
+},
+"fractal-2160": {
+"best": "ffmpeg drawtext",
+"best alone": "ffmpeg drawtext",
+"cases": {
+"bbtitles": {
+"command": "/dev/shm/titles/bbtitles --size 3840x2160 --fps 30 --subs /dev/shm/titles/fractal-2160.srt --font /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf /dev/shm/titles/fractal-2160.yuv -o -",
+"runs": [
+{
+"wall": 0.1099,
+"cpu": 0.341,
+"mb": 60.5
+},
+{
+"wall": 0.1146,
+"cpu": 0.341,
+"mb": 60.7
+},
+{
+"wall": 0.1203,
+"cpu": 0.348,
+"mb": 60.8
+},
+{
+"wall": 0.1076,
+"cpu": 0.313,
+"mb": 60.6
+},
+{
+"wall": 0.128,
+"cpu": 0.376,
+"mb": 60.6
+},
+{
+"wall": 0.0985,
+"cpu": 0.31,
+"mb": 60.6
+},
+{
+"wall": 0.0929,
+"cpu": 0.309,
+"mb": 60.6
+},
+{
+"wall": 0.108,
+"cpu": 0.34,
+"mb": 60.7
+},
+{
+"wall": 0.1154,
+"cpu": 0.361,
+"mb": 60.7
+},
+{
+"wall": 0.1097,
+"cpu": 0.356,
+"mb": 60.7
+}
+]
+},
+"ffmpeg subtitles": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf subtitles=/dev/shm/titles/fractal-2160.srt -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.6085,
+"cpu": 1.16,
+"mb": 248.2
+},
+{
+"wall": 0.6823,
+"cpu": 1.264,
+"mb": 248.2
+},
+{
+"wall": 0.6354,
+"cpu": 1.142,
+"mb": 236.4
+},
+{
+"wall": 0.6837,
+"cpu": 1.184,
+"mb": 248.2
+},
+{
+"wall": 0.6274,
+"cpu": 1.218,
+"mb": 248.0
+},
+{
+"wall": 0.6055,
+"cpu": 1.124,
+"mb": 248.3
+},
+{
+"wall": 0.594,
+"cpu": 1.208,
+"mb": 260.1
+},
+{
+"wall": 0.7136,
+"cpu": 1.26,
+"mb": 236.4
+},
+{
+"wall": 0.6295,
+"cpu": 1.163,
+"mb": 271.9
+},
+{
+"wall": 0.6048,
+"cpu": 1.152,
+"mb": 248.2
+}
+]
+},
+"ffmpeg drawtext": {
+"command": "ffmpeg -v error -nostdin -f rawvideo -pix_fmt yuv420p -s 3840x2160 -r 30 -i /dev/shm/titles/fractal-2160.yuv -vf drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='We have been walking since the morning and':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='nobody has seen the river yet but the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.2,0.6)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='old map says it must be behind that':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,0.72,1.12)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='hill We have been walking since the morning':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='and nobody has seen the river yet but':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.24,1.64)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='the old map says it must be behind':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,1.76,2.16)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='that hill We have been walking since the':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1816:enable='between(t,2.28,2.68)',drawtext=fontfile=/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf:text='morning and nobody has seen the river yet':fontsize=135:fontcolor=white:borderw=7:x=(w-text_w)/2:y=1978:enable='between(t,2.28,2.68)' -f rawvideo -y pipe:1",
+"runs": [
+{
+"wall": 0.5933,
+"cpu": 1.158,
+"mb": 266.4
+},
+{
+"wall": 0.6933,
+"cpu": 1.294,
+"mb": 265.6
+},
+{
+"wall": 0.6695,
+"cpu": 1.14,
+"mb": 230.7
+},
+{
+"wall": 0.5904,
+"cpu": 1.165,
+"mb": 231.1
+},
+{
+"wall": 0.6052,
+"cpu": 1.192,
+"mb": 251.7
+},
+{
+"wall": 0.6284,
+"cpu": 1.232,
+"mb": 265.2
+},
+{
+"wall": 0.6024,
+"cpu": 1.189,
+"mb": 241.6
+},
+{
+"wall": 0.6118,
+"cpu": 1.204,
+"mb": 266.3
+},
+{
+"wall": 0.6252,
+"cpu": 1.275,
+"mb": 278.1
+},
+{
+"wall": 0.7061,
+"cpu": 1.249,
+"mb": 244.4
+}
+]
+}
+}
+}
+}
+}

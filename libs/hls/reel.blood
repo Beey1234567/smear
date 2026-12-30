@@ -1,0 +1,456 @@
+namespace hls
+
+/// Stands for a time that is not known.
+priv const NEVER: i64 = -0x4000_0000_0000_0000
+/// The largest picture that is read.
+priv const UNIT_LIMIT: u64 = 32 * 1024 * 1024
+/// The most pictures and sound frames together, as for MP4 files that are copied.
+priv const PACKET_LIMIT: u64 = 1_500_000
+/// The most different decoder settings in one file.
+priv const SETTINGS_LIMIT: u64 = 64
+
+/// The times in a PES header. `number` counts the headers.
+@derive(Copy)
+priv struct Stamp { pts: i64 = NEVER, dts: i64 = NEVER, pos: u64 = 0, number: u64 = 0 }
+
+/// The layer of PES packets around a stream.
+priv struct Pes {
+    /// The part of a header that is there, while it is not complete.
+    head: Vec<u8> = []
+    inside: bool = false
+    /// Whether what follows is no content of the stream.
+    dead: bool = true
+    stamp: Stamp = Stamp {}
+    scrambled: bool = false
+}
+
+/// Reads the header of a PES packet, if there is one at `from`, and returns where the content starts.
+pub fn Pes.enter(mut x: Pes, d: [u8], from: u64, to: u64, mark: Option<u64>) -> u64 {
+    if mark is .Some(pos) {
+        x.head.clear()
+        x.inside = true
+        x.dead = false
+        x.stamp = Stamp { pos, number: x.stamp.number + 1 }
+    }
+    let at = from
+    while x.inside && at < to {
+        x.head.push(d[at])
+        at += 1
+        let n = x.head.len()
+        if n == 4 {
+            let id = x.head[3]
+            // Sound, picture, or one of the ids that both can have.
+            let known = (id >= 0xC0 && id <= 0xEF) || id == 0xBD || id == 0xFD
+            if x.head[0] != 0 || x.head[1] != 0 || x.head[2] != 1 || !known {
+                x.inside = false
+                x.dead = true
+            }
+        }
+        if n >= 9 && n == 9 + x.head[8].to_u64() {
+            x.inside = false
+            if x.head[6] & 0xC0 != 0x80 { x.dead = true }
+            if x.head[6] & 0x30 != 0 { x.scrambled = true }
+            let marks = x.head[7] >> 6
+            if marks >= 2 && n >= 14 {
+                x.stamp.pts = read_time(x.head, 9)
+                x.stamp.dts = if marks == 3 && n >= 19 { read_time(x.head, 14) } else { x.stamp.pts }
+            }
+        }
+    }
+    if x.dead { to } else { at }
+}
+
+/// A time of 33 bits in five bytes.
+priv fn read_time(d: [u8], at: u64) -> i64 {
+    let high: u64 = (d[at].to_u64() >> 1) & 7
+    let middle: u64 = std.bytes.load_u16_be(d, at + 1).to_u64() >> 1
+    let low: u64 = std.bytes.load_u16_be(d, at + 3).to_u64() >> 1
+    (high << 30 | middle << 15 | low).to_i64()
+}
+
+/// A NAL unit that is being copied. `place` is where its length is in the media data, `raw` where its start code
+/// is in the stream.
+@derive(Copy)
+priv struct Nal { place: u64, raw: u64, stamp: Stamp }
+
+/// An access unit: one picture, or one field of it, with all that belongs to it.
+@derive(Copy)
+priv struct Unit {
+    place: u64
+    raw: u64
+    stamp: Stamp
+    start: Start = .No
+    /// Whether a slice was there, and whether a recovery point was.
+    sliced: bool = false
+    recovers: bool = false
+}
+
+/// Decoder settings with the shape of the pictures.
+priv struct Setting { sets: Sets, shape: Shape }
+
+/// Turns the bytes of a picture stream into packets for MP4.
+pub struct Reel {
+    hevc: bool
+    /// Lists what is there: with sizes and places as in the source, and without leaving anything out.
+    lists: bool
+    pes: Pes = Pes {}
+    /// Bytes of the stream so far, and how many zeros are at the end.
+    raw: u64 = 0
+    zeros: u64 = 0
+    nal: Option<Nal> = .None
+    unit: Option<Unit> = .None
+    /// The last header whose time was given to a picture.
+    used: u64 = 0
+    now: Sets
+    settings: Vec<Setting> = []
+    /// The number of the settings that count, from 1 on.
+    entry: u64 = 0
+    packets: Vec<mp4.Packet> = []
+    /// Numbers of packets where times start anew.
+    breaks: Vec<u64> = []
+    dropped: u64 = 0
+}
+
+/// Takes the bytes from `from` up to `to`. `codes` are the start codes in `d`, of which `c` were passed.
+pub fn Reel.feed(mut r: Reel, mut a: Speech, mut out: mp4.Pour, d: [u8], codes: Vec<u32>, mut c: u64, from: u64, to: u64, mark: Option<u64>) fails { mp4.Bad } {
+    let begin = r.pes.enter(d, from, to, mark)
+    let at = begin
+    if at >= to { return }
+    // A start code that began in the run before.
+    if r.zeros >= 2 && d[at] == 1 {
+        r.next_nal(mut a, mut out, r.raw - std.num.min(r.zeros, 3))?
+        at += 1
+    } else if r.zeros >= 1 && to - at >= 2 && d[at] == 0 && d[at + 1] == 1 {
+        r.next_nal(mut a, mut out, r.raw - std.num.min(r.zeros, 2))?
+        at += 2
+    }
+    while c < codes.len() && codes[c].to_u64() < at { c += 1 }
+    while c < codes.len() && codes[c].to_u64() + 3 <= to {
+        let q: u64 = codes[c].to_u64()
+        c += 1
+        if q < at { continue }
+        if r.nal is .Some(_) { out.piece.push_bytes(d[at..q]) }
+        // The zero in front of a start code belongs to it.
+        let wide: u64 = if q > begin && d[q - 1] == 0 { 1 } else { 0 }
+        r.next_nal(mut a, mut out, r.raw + (q - begin) - wide)?
+        at = q + 3
+    }
+    if r.nal is .Some(_) { out.piece.push_bytes(d[at..to]) }
+    let n: u64 = 0
+    while n < 3 && n < to - at && d[to - 1 - n] == 0 { n += 1 }
+    r.zeros = if n == to - at && at == begin { std.num.min(r.zeros + n, 3) } else { n }
+    r.raw += to - begin
+    if r.unit is .Some(u) {
+        if out.place() - u.place > UNIT_LIMIT { fail mp4.Bad { why: "a picture is larger than ${UNIT_LIMIT / 1048576} MiB, which is not supported" } }
+    }
+}
+
+/// Ends the NAL unit before and starts one behind a start code.
+pub fn Reel.next_nal(mut r: Reel, mut a: Speech, mut out: mp4.Pour, raw: u64) fails { mp4.Bad } {
+    r.end_nal(mut a, mut out)?
+    r.nal = .Some(Nal { place: out.place(), raw, stamp: r.pes.stamp })
+    out.piece.push_u32_be(0)
+}
+
+/// Ends a NAL unit: sets its length and finds out whether a new picture starts with it.
+pub fn Reel.end_nal(mut r: Reel, mut a: Speech, mut out: mp4.Pour) fails { mp4.Bad } {
+    let .Some(n) = r.nal else { return }
+    r.nal = .None
+    let at = n.place - out.start()
+    // Zeros at the end only fill up.
+    let end = out.piece.len()
+    while end > at + 4 && out.piece.byte(end - 1) == 0 { end -= 1 }
+    out.piece.truncate(end)
+    let len = end - at - 4
+    let least: u64 = if r.hevc { 2 } else { 1 }
+    if len < least {
+        out.piece.truncate(at)
+        return
+    }
+    out.piece.put_u32_be(at, len.to_u32())
+    let d = out.piece.view_of()[at + 4..end]
+    let kind = nal_kind(d, r.hevc)
+    let slice = false
+    let starts = false
+    let set: Option<Vec<u8>> = .None
+    let recovers = false
+    let start = Start.No
+    let sliced = if r.unit is .Some(u) { u.sliced } else { false }
+    if r.hevc {
+        // Layers above the first belong to the picture that is there.
+        let base = d[0] & 1 == 0 && d[1] >> 3 == 0
+        slice = kind < 32 && base
+        starts = if slice { d.len() > 2 && d[2] & 0x80 != 0 } else {
+            base && ((kind >= H_VPS && kind <= H_DELIMITER) || kind == 39 || (kind >= 41 && kind <= 44) || kind >= 48 && kind <= 55)
+        }
+        if base && is_set(kind, true) { set = .Some(d.to_vec()) }
+    } else {
+        slice = kind >= SLICE && kind <= IDR
+        // A picture starts with the slice that has macroblock 0, whose number is a single set bit.
+        starts = if slice { kind != 3 && kind != 4 && d.len() > 1 && d[1] & 0x80 != 0 } else {
+            (kind >= SEI && kind <= DELIMITER) || (kind >= 14 && kind <= 18)
+        }
+        if is_set(kind, false) { set = .Some(d.to_vec()) }
+        if kind == SEI { recovers = has_recovery_point(d) }
+    }
+    if r.unit is .None || (starts && sliced) {
+        r.end_unit(mut a, mut out, n.place, n.raw)?
+        let stamp = Stamp { pos: n.stamp.pos }
+        if n.stamp.number != r.used {
+            stamp = n.stamp
+            r.used = n.stamp.number
+        }
+        // Sound that went in and pictures that were left out moved this unit.
+        r.unit = .Some(Unit { place: out.start() + out.piece.len() - 4 - len, raw: n.raw, stamp })
+    }
+    let .Some(u) = r.unit else { return }
+    let unit = u
+    if recovers { unit.recovers = true }
+    if slice {
+        if !unit.sliced {
+            let from = out.piece.len() - len
+            start = start_of_slice(out.piece.view_of()[from..], r.hevc, unit.recovers)
+            unit.start = start
+        }
+        unit.sliced = true
+    }
+    r.unit = .Some(unit)
+    if set is .Some(x) { r.keep_set(x) }
+}
+
+/// Remembers a parameter set, in place of the one with the same name.
+pub fn Reel.keep_set(mut r: Reel, x: Vec<u8>) {
+    if x.len() > SET_LIMIT || x.len() < 4 { return }
+    let name = set_name(x, r.hevc)
+    for i in 0..r.now.sets.len() {
+        if set_name(r.now.sets[i], r.hevc) == name {
+            if r.now.sets[i] != x { r.now.sets[i] = x.clone() }
+            return
+        }
+    }
+    // Names beyond the limits of the standard are no names.
+    if r.now.sets.len() < 256 && name.1 < 256 { r.now.sets.push(x.clone()) }
+}
+
+/// Ends the picture that is being built, which goes up to `end`.
+pub fn Reel.end_unit(mut r: Reel, mut a: Speech, mut out: mp4.Pour, end: u64, raw: u64) fails { mp4.Bad } {
+    let .Some(u) = r.unit else { return }
+    r.unit = .None
+    if r.lists {
+        if u.sliced {
+            if u.start != Start.No && shape_of(r.now) is .Some(s) && r.settings.is_empty() { r.settings.push(Setting { sets: Sets { hevc: r.hevc }, shape: s }) }
+            r.push(a, mp4.Packet { dts: u.stamp.dts, pts: u.stamp.pts, duration: 0, size: raw - u.raw, pos: u.stamp.pos, key: u.start != Start.No, entry: 1 })?
+        }
+        return
+    }
+    let good = u.sliced
+    if good && u.start != Start.No { r.choose_setting()? }
+    if r.entry == 0 { good = false }
+    if !good {
+        // Nothing can be decoded before the first keyframe with its settings.
+        if u.sliced { r.dropped += 1 }
+        cut_out(mut out.piece, u.place - out.start(), end - out.start())
+        return
+    }
+    r.push(a, mp4.Packet { dts: u.stamp.dts, pts: u.stamp.pts, duration: u.stamp.pos, size: end - u.place, pos: u.place, key: u.start != Start.No, entry: r.entry })?
+    if a.packets.len() - a.held >= HELD_FRAMES || a.hold.len() >= HELD_BYTES { a.release(mut out, end) }
+}
+
+pub fn Reel.push(mut r: Reel, a: Speech, p: mp4.Packet) fails { mp4.Bad } {
+    if r.packets.len() + a.packets.len() >= PACKET_LIMIT { fail too_many() }
+    r.packets.push(p)
+}
+
+@cold
+priv fn too_many() -> mp4.Bad { mp4.Bad { why: "the stream has more than $PACKET_LIMIT packets, which is not supported" } }
+
+/// Removes a range from the middle of `b`.
+priv fn cut_out(mut b: std.bytes.Bytes, from: u64, to: u64) {
+    b.copy_within(from, to, b.len() - to)
+    b.truncate(b.len() - (to - from))
+}
+
+/// Whether two lists of parameter sets have different sets of the same name.
+priv fn conflict(a: Sets, b: Sets) -> bool {
+    for x in a.sets {
+        let name = set_name(x, a.hevc)
+        for y in b.sets { if set_name(y, b.hevc) == name && x != y { return true } }
+    }
+    false
+}
+
+/// Finds the settings for a keyframe among those that are known, or adds them.
+pub fn Reel.choose_setting(mut r: Reel) fails { mp4.Bad } {
+    let .Some(shape) = shape_of(r.now) else { return }
+    if r.entry > 0 && !conflict(r.now, r.settings[r.entry - 1].sets) {
+        r.add_sets(r.entry - 1)
+        return
+    }
+    for i in 0..r.settings.len() {
+        if !conflict(r.now, r.settings[i].sets) {
+            r.entry = i + 1
+            r.add_sets(i)
+            return
+        }
+    }
+    if r.settings.len() == SETTINGS_LIMIT { fail mp4.Bad { why: "the settings of the picture change more than $SETTINGS_LIMIT times" } }
+    r.settings.push(Setting { sets: Sets { hevc: r.hevc, sets: r.now.sets.clone() }, shape })
+    r.entry = r.settings.len()
+}
+
+/// Adds the sets that a setting does not have yet.
+pub fn Reel.add_sets(mut r: Reel, i: u64) {
+    if r.settings[i].sets.sets.len() >= r.now.sets.len() { return }
+    for x in r.now.sets {
+        let kind = nal_kind(x, r.hevc)
+        let there = false
+        let n: u64 = 0
+        for y in r.settings[i].sets.sets {
+            if x == y { there = true }
+            if nal_kind(y, r.hevc) == kind { n += 1 }
+        }
+        // A box has five bits for the number of sequence parameter sets.
+        if !there && n < (if kind == SPS { 31u64 } else { 255 }) { r.settings[i].sets.sets.push(x.clone()) }
+    }
+}
+
+/// Ends everything that is open, where the stream ends or starts anew.
+pub fn Reel.flush(mut r: Reel, mut a: Speech, mut out: mp4.Pour) fails { mp4.Bad } {
+    r.end_nal(mut a, mut out)?
+    r.end_unit(mut a, mut out, out.place(), r.raw)?
+    r.pes = Pes { stamp: Stamp { number: r.pes.stamp.number } }
+    r.zeros = 0
+}
+
+/// Something went into the media data in front of the open picture.
+pub fn Reel.move_open(mut r: Reel, by: u64) {
+    if r.unit is .Some(u) { r.unit = .Some(Unit { place: u.place + by, ..u }) }
+    if r.nal is .Some(n) { r.nal = .Some(Nal { place: n.place + by, ..n }) }
+}
+
+/// How many bytes of the media data will not change any more.
+pub fn Reel.ready(r: Reel, out: mp4.Pour) -> u64 {
+    if r.unit is .Some(u) { return u.place - out.start() }
+    if r.nal is .Some(n) { return n.place - out.start() }
+    out.piece.len()
+}
+
+// Sound waits for the end of a picture. This much of it goes into the file together.
+priv const HELD_FRAMES: u64 = 24
+priv const HELD_BYTES: u64 = 65536
+/// Without the end of a picture, sound goes in front of it at this size.
+priv const HELD_MOST: u64 = 8 * 1024 * 1024
+
+/// Turns the bytes of an AAC stream in ADTS form into packets for MP4.
+pub struct Speech {
+    lists: bool
+    pes: Pes = Pes {}
+    /// Bytes that are not used yet, and where they start in the stream.
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw: u64 = 0
+    /// PES headers and where their content starts in the stream.
+    stamps: Vec<(u64, Stamp)> = []
+    /// Whether the last frame ended where the next one should start.
+    steady: bool = false
+    voices: Vec<Voice> = []
+    /// Frames that are not in the media data yet; `held` is the number of the first one.
+    hold: std.bytes.Bytes = std.bytes.Bytes.new()
+    held: u64 = 0
+    packets: Vec<mp4.Packet> = []
+    breaks: Vec<u64> = []
+    /// Bytes between frames.
+    skipped: u64 = 0
+}
+
+pub fn Speech.feed(mut a: Speech, pictures: u64, d: [u8], from: u64, to: u64, mark: Option<u64>) fails { mp4.Bad } {
+    let at = a.pes.enter(d, from, to, mark)
+    if at >= to { return }
+    if a.stamps.is_empty() || a.stamps[a.stamps.len() - 1].1.number != a.pes.stamp.number { a.stamps.push((a.raw + a.bytes.len(), a.pes.stamp)) }
+    a.bytes.push_bytes(d[at..to])
+    a.split(pictures, false)?
+}
+
+/// Takes complete frames from the bytes. At the `end` nothing follows.
+pub fn Speech.split(mut a: Speech, pictures: u64, end: bool) fails { mp4.Bad } {
+    let at: u64 = 0
+    let used: u64 = 0
+    let n = a.bytes.len()
+    while n - at >= 7 {
+        let d = a.bytes.view_of()
+        let .Some(f) = read_adts(d, at) else {
+            // The next byte with eight set bits can be a header.
+            let next = std.bytes.find_byte(d, at + 1, n, 0xFF)
+            a.skipped += next - at
+            a.steady = false
+            at = next
+            continue
+        }
+        if at + f.size > n { break }
+        if !a.steady {
+            // After a fault the header must have another one behind its frame.
+            let behind = at + f.size
+            if behind + 7 > n && !end { break }
+            let next = read_adts(d, behind)
+            let same = if next is .Some(g) { g.voice == f.voice } else { behind + 7 > n }
+            if !same {
+                a.skipped += 1
+                at += 1
+                continue
+            }
+        }
+        a.steady = true
+        // The first frame that starts behind a header has the time in it.
+        let stamp = Stamp {}
+        while used < a.stamps.len() && a.stamps[used].0 <= a.raw + at {
+            stamp = a.stamps[used].1
+            used += 1
+        }
+        if used > 0 && stamp.number == 0 { stamp.pos = a.stamps[used - 1].1.pos }
+        if f.size > f.head {
+            if f.blocks > 1 { fail mp4.Bad { why: "the sound has several blocks in one ADTS frame, which is not supported" } }
+            if f.voice.channels == 0 { fail mp4.Bad { why: "the sound describes its channels inside the frames, which is not supported" } }
+            if a.packets.len() + pictures >= PACKET_LIMIT { fail too_many() }
+            let voice: u64 = 0
+            while voice < a.voices.len() && a.voices[voice] != f.voice { voice += 1 }
+            if voice == a.voices.len() { a.voices.push(f.voice) }
+            let p = mp4.Packet { dts: stamp.pts, pts: stamp.pts, duration: stamp.pos, size: f.size, pos: stamp.pos, key: true, entry: voice + 1 }
+            if !a.lists {
+                p.size = f.size - f.head
+                p.pos = a.hold.len()
+                a.hold.push_bytes(a.bytes.view_range(at + f.head, at + f.size))
+            }
+            a.packets.push(p)
+        }
+        at += f.size
+    }
+    if end {
+        a.skipped += n - at
+        at = n
+    }
+    // The last header is kept: more frames of its packet can follow.
+    if used > 1 { a.stamps = a.stamps[used - 1..].to_vec() }
+    if used > 0 { a.stamps[0].1 = Stamp { pos: a.stamps[0].1.pos, number: a.stamps[0].1.number } }
+    a.bytes.consume(at)
+    a.raw += at
+}
+
+/// Puts the frames that wait into the media data at `place`.
+pub fn Speech.release(mut a: Speech, mut out: mp4.Pour, place: u64) {
+    let n = a.hold.len()
+    if n == 0 { return }
+    let at = place - out.start()
+    let old = out.piece.len()
+    out.piece.resize(old + n, 0)
+    out.piece.copy_within(at + n, at, old - at)
+    out.piece.copy_from_slice(at, a.hold, 0, n)
+    for i in a.held..a.packets.len() { a.packets[i].pos += place }
+    a.held = a.packets.len()
+    a.hold.clear()
+}
+
+pub fn Speech.flush(mut a: Speech, pictures: u64) fails { mp4.Bad } {
+    a.split(pictures, true)?
+    a.pes = Pes { stamp: Stamp { number: a.pes.stamp.number } }
+    a.stamps.clear()
+    a.steady = false
+}

@@ -1,0 +1,141 @@
+/// Frame rates, the choice of output frames, scene cuts, and the way into the converter's format.
+namespace smear
+
+fn phases(steps: [Step]) -> str {
+    let out = ""
+    for s in steps { out.push(" ${std.f64.round(s.phase.to_f64() * 100.0)}") }
+    out
+}
+
+test "rates" {
+    assert rate_near(29.97003) == Rate { num: 30000, den: 1001 }
+    assert rate_near(23.976) == Rate { num: 24000, den: 1001 }
+    assert rate_near(30.0) == Rate { num: 30, den: 1 }
+    assert rate_near(12.5) == Rate { num: 25, den: 2 }
+    assert parse_fps("60")? == Rate { num: 60, den: 1 }
+    assert parse_fps("59.94")? == Rate { num: 60000, den: 1001 }
+    assert parse_fps("60000/1001")? == Rate { num: 60000, den: 1001 }
+    for s in ["", "0", "-5", "nan", "inf", "1000", "60/0", "0/1", "60/", "a", "1/2/3", "1/5"] { assert (try parse_fps(s)).is_err() }
+}
+
+test "a wish close to a multiple of the source becomes that multiple" {
+    let ntsc = Rate { num: 30000, den: 1001 }
+    assert output_rate(ntsc, .Some(Rate { num: 60, den: 1 }), 1)? == Rate { num: 60000, den: 1001 }
+    assert output_rate(Rate { num: 30, den: 1 }, .Some(Rate { num: 60000, den: 1001 }), 1)? == Rate { num: 60, den: 1 }
+    assert output_rate(Rate { num: 25, den: 1 }, .Some(Rate { num: 60, den: 1 }), 1)? == Rate { num: 60, den: 1 }
+    assert output_rate(ntsc, .None, 2)? == ntsc
+    assert (try output_rate(Rate { num: 60, den: 1 }, .Some(Rate { num: 60, den: 1 }), 1)).is_err()
+    assert (try output_rate(Rate { num: 60, den: 1 }, .Some(Rate { num: 30, den: 1 }), 1)).is_err()
+    assert output_rate(Rate { num: 60, den: 1 }, .Some(Rate { num: 30, den: 1 }), 4)? == Rate { num: 30, den: 1 }
+}
+
+test "twice the frames" {
+    let t = Timeline { rate: Rate { num: 60, den: 1 }, slow: 1.0, start: 0.5 }
+    for i in 0u64..100 {
+        let a = 0.5 + i.to_f64() / 30.0
+        assert phases(t.between(a, a + 1.0 / 30.0, false)) == " 0.0 50.0"
+    }
+    assert t.next == 200
+    assert t.rest(0.5 + 101.0 / 30.0).len() == 2 && t.next == 202
+}
+
+test "at a cut a frame is repeated" {
+    let t = Timeline { rate: Rate { num: 120, den: 1 }, slow: 1.0, start: 0.0 }
+    assert phases(t.between(0.0, 1.0 / 30.0, true)) == " 0.0 0.0 0.0 100.0"
+}
+
+test "25 to 60, and slow motion" {
+    let t = Timeline { rate: Rate { num: 60, den: 1 }, slow: 1.0, start: 0.0 }
+    let all = ""
+    for i in 0u64..5 { all = "$all${phases(t.between(i.to_f64() / 25.0, (i + 1).to_f64() / 25.0, false))}" }
+    assert all == " 0.0 42.0 83.0 25.0 67.0 8.0 50.0 92.0 33.0 75.0 17.0 58.0"
+    let s = Timeline { rate: Rate { num: 25, den: 1 }, slow: 4.0, start: 0.0 }
+    assert phases(s.between(0.0, 0.04, false)) == " 0.0 25.0 50.0 75.0"
+}
+
+test "uneven times: jitter of a millisecond and a long still" {
+    let t = Timeline { rate: Rate { num: 60, den: 1 }, slow: 1.0, start: 0.0 }
+    let at: [f64; 5] = [0.0, 0.033, 0.067, 0.1, 0.6]
+    assert phases(t.between(at[0], at[1], false)) == " 0.0 51.0"
+    assert phases(t.between(at[1], at[2], false)) == " 0.0 50.0"
+    assert phases(t.between(at[2], at[3], false)) == " 0.0 49.0"
+    for s in t.between(at[3], at[4], false) { assert s.phase == 0.0 }
+    assert t.next == 36
+}
+
+fn corner(seed: u64, x: u64, y: u64) -> u64 { ((x * 7919 + y * 104729 + seed * 1299709) * 2654435761 % 4294967296) / 65536 % 200 }
+
+/// A small picture: areas of different brightness with coarse and fine detail in them, shifted,
+/// with a light and contrast of its own. Without the areas everything is found again somewhere.
+fn scene(c: CutFinder, seed: u64, shift: u64, dark: u64, light: u64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    for y in 0..c.height {
+        for x in 0..c.width {
+            let u = x + shift
+            let gx = u / 6
+            let gy = y / 6
+            let fx = u % 6
+            let fy = y % 6
+            let v = (corner(seed, gx, gy) * (6 - fx) * (6 - fy) + corner(seed, gx + 1, gy) * fx * (6 - fy)
+                + corner(seed, gx, gy + 1) * (6 - fx) * fy + corner(seed, gx + 1, gy + 1) * fx * fy) * 16 / 36
+            let fine = corner(seed + 100, u / 2, y / 2) * 4
+            let area = corner(seed + 200, u / 40, y / 24) * 40
+            out.push((((area + (v + fine) / 2) / dark) + light * 16).to_u16())
+        }
+    }
+    out
+}
+
+fn found(c: CutFinder) -> str {
+    let out = ""
+    for i in 0..c.count - 1 { if c.is_cut(i) { out.push(" ${i + 1}") } }
+    out
+}
+
+test "a cut is found, in the dark as well, motion is not one" {
+    for dark in [1u64, 12] {
+        let c = CutFinder.new(1920, 1080)
+        for i in 0u64..6 { c.push(scene(c, 1, i * 5, dark, 16)) }
+        for i in 0u64..6 { c.push(scene(c, 2, i * 5, dark, 16)) }
+        assert found(c) == " 6"
+    }
+}
+
+test "a flash is not a cut" {
+    let c = CutFinder.new(1920, 1080)
+    for i in 0u64..12 { c.push(scene(c, 3, i, if i == 5 || i == 6 { 4 } else { 1 }, if i == 5 || i == 6 { 180 } else { 16 })) }
+    assert found(c) == ""
+}
+
+test "small pictures of all shapes" {
+    for (width, height) in [(1920u64, 1080u64), (1080, 1920), (720, 576), (4096, 2160), (64, 64), (16, 4096)] {
+        let c = CutFinder.new(width, height)
+        assert c.width % 8 == 0 && c.height % 8 == 0 && c.width >= 8 && c.height >= 8 && c.width <= 128 && c.height <= 128
+    }
+}
+
+test "command line for the frame rate" {
+    let words: Vec<str> = ["--fps", "59.94", "a.mp4", "b.mp4"]
+    assert parse_options(words)?.changes_rate()
+    for line in ["--slow 1 a b", "--slow 9 a b", "--slow 1.5 a b", "--fps 0 a b", "--fps 60 --logo x.png a b", "--slow 2 --text x a b"] {
+        assert (try parse_options(line.split(" "))).is_err()
+    }
+}
+
+test "to half float and back" {
+    provide { Native, std.os.Libc } {
+        let f = make_frame(320, 180, 8)
+        let y: Vec<u8> = Vec.filled<u8>(320 * 180, 0)
+        let uv: Vec<u8> = Vec.filled<u8>(320 * 90, 0)
+        check(Native.rate_round_trip(320, 180, f.y, f.uv, mut y, mut uv))?
+        let d = compare(y, f.y)
+        std.os.eprint("round trip: luma max ${d.worst}, ${d.psnr} dB\n")?
+        // chroma is filtered twice on the way; that is checked on a plain area
+        assert d.worst <= 1 && d.psnr >= 60.0
+        let flat_y: Vec<u8> = Vec.filled<u8>(320 * 180, 235)
+        let flat_uv: Vec<u8> = []
+        for i in 0u64..320 * 45 { flat_uv.push(200); flat_uv.push(40) }
+        check(Native.rate_round_trip(320, 180, flat_y, flat_uv, mut y, mut uv))?
+        assert compare(y, flat_y).worst <= 1 && compare(uv, flat_uv).worst <= 1
+    }
+}

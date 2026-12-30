@@ -1,0 +1,169 @@
+/// The filters and their weights: which input samples make an output sample, and with what share.
+namespace scale
+
+pub struct Bad { why: str }
+
+@derive(Copy, Eq)
+pub enum Filter { Bilinear, Bicubic, Lanczos }
+
+/// How far a filter reaches to each side, in samples of the coarser grid.
+pub fn Filter.reach(f: Filter) -> f64 {
+    match f { .Bilinear => 1.0, .Bicubic => 2.0, .Lanczos => 3.0 }
+}
+
+priv const PI: f64 = 3.14159265358979323846
+
+priv fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { std.f64.sin(PI * x) / (PI * x) } }
+
+/// The value of a filter at a distance. Bicubic is Keys 1981 with a = -0.5, Lanczos has three lobes.
+pub fn Filter.at(f: Filter, distance: f64) -> f64 {
+    let x = if distance < 0.0 { 0.0 - distance } else { distance }
+    if x >= f.reach() { return 0.0 }
+    match f {
+        .Bilinear => 1.0 - x
+        .Bicubic => if x < 1.0 { (1.5 * x - 2.5) * x * x + 1.0 } else { ((2.5 - 0.5 * x) * x - 4.0) * x + 2.0 }
+        .Lanczos => sinc(x) * sinc(x / 3.0)
+    }
+}
+
+/// A weight of 1.0. It does not fit into 16 bits, so a single weight is at most [[ONE]] - 1.
+pub const ONE: i32 = 32768
+
+/// The most that the weights of a sample add up to when their signs are ignored, 1.7 * [[ONE]]. The three filters stay
+/// below it at every position; the arithmetic of plane.blood depends on it, so Axis.new checks it.
+pub const SPREAD: i32 = 55705
+
+/// More taps than this are refused; Lanczos needs them for a picture 682 times smaller.
+pub const MOST_TAPS: u64 = 4096
+
+/// The largest width and height.
+pub const MOST_SIDE: u64 = 65535
+
+/// The weights of one direction. Output sample j is the sum over k below `taps` of weight[j * taps + k] times input
+/// sample start[j] + k. These places can lie outside the picture, where its last sample repeats: at most `before`
+/// samples before the first one and `after` samples past the last one.
+/// Output sample j + every has the weights of sample j, `skip` input samples further on.
+pub struct Axis { from: u64, to: u64, taps: u64, start: Vec<i64>, weight: Vec<i16>, before: u64, after: u64, every: u64, skip: u64 }
+
+priv fn common(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y > 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+/// Weights for `to` samples made of `from` samples. The whole picture has `big_from` and `big_to` samples in this
+/// direction. Both grids place sample i at i + place in units of their own samples, so `place` is 0.5 for samples in the
+/// middle of their area and 0.25 for halved chroma on the left luma sample.
+pub fn Axis.new(from: u64, to: u64, big_from: u64, big_to: u64, place: f64, f: Filter) -> Axis fails { Bad } {
+    for n in [from, to, big_from, big_to] {
+        if n == 0 || n > MOST_SIDE { fail Bad { why: "width and height must be from 1 to $MOST_SIDE" } }
+    }
+    let ratio = big_from.to_f64() / big_to.to_f64()
+    let wide = if ratio > 1.0 { ratio } else { 1.0 }
+    let reach = f.reach() * wide
+    // An open interval of this length holds at most so many whole numbers.
+    let taps = std.f64.ceil(2.0 * reach).to_u64()
+    if taps > MOST_TAPS { fail Bad { why: "from $big_from to $big_to samples is too much at once for this filter" } }
+    // The weights repeat: as many output samples as input samples after division by what they have in common.
+    let both = common(big_from, big_to)
+    let (every, skip) = (big_to / both, big_from / both)
+    let a = Axis { from, to, taps, start: Vec.with_capacity(to), weight: Vec.filled(to * taps, 0), before: 0, after: 0, every, skip }
+    let w: Vec<f64> = Vec.filled(taps, 0.0)
+    for j in 0..to {
+        if j >= every {
+            // Taken from the sample before, so that they are really the same and not only nearly.
+            a.start.push(a.start[j - every] + skip.to_i64())
+            for k in 0..taps { a.weight[j * taps + k] = a.weight[(j - every) * taps + k] }
+            continue
+        }
+        let at = (j.to_f64() + place) * ratio - place
+        let first = std.f64.floor(at - reach).to_i64() + 1
+        let sum = 0.0
+        for k in 0..taps {
+            w[k] = f.at(((first + k.to_i64()).to_f64() - at) / wide)
+            sum += w[k]
+        }
+        a.start.push(first)
+        // Rounding hands its error on to the next weight, so the sum stays exact and even areas stay even.
+        let owed = 0.0
+        let spread: i32 = 0
+        for k in 0..taps {
+            let want = w[k] / sum * ONE.to_f64() + owed
+            let got = std.num.clamp(std.f64.floor(want + 0.5), -32767.0, 32767.0)
+            owed = want - got
+            a.weight[j * taps + k] = got.to_i16()
+            spread += if got < 0.0 { (0.0 - got).to_i32() } else { got.to_i32() }
+        }
+        if spread > SPREAD { fail Bad { why: "the weights of this filter are too large" } }
+    }
+    a.trim()
+    for s in a.start {
+        if s < 0 { a.before = std.num.max(a.before, (0 - s).to_u64()) }
+        let end = s + a.taps.to_i64() - from.to_i64()
+        if end > 0 { a.after = std.num.max(a.after, end.to_u64()) }
+    }
+    move a
+}
+
+/// Drops taps at both ends that are 0 for every sample.
+priv fn Axis.trim(mut a: Axis) {
+    let n = a.taps
+    let used: Vec<bool> = Vec.filled(n, false)
+    let i: u64 = 0
+    for x in a.weight {
+        if x != 0 { used[i % n] = true }
+        i += 1
+    }
+    let first: u64 = 0
+    while first + 1 < n && !used[first] { first += 1 }
+    let last = n - 1
+    while last > first && !used[last] { last -= 1 }
+    let kept = last - first + 1
+    if kept == n { return }
+    let w: Vec<i16> = Vec.with_capacity(a.to * kept)
+    for j in 0..a.to {
+        for k in first..=last { w.push(a.weight[j * n + k]) }
+        a.start[j] = a.start[j] + first.to_i64()
+    }
+    a.weight = move w
+    a.taps = kept
+}
+
+/// What `high` in lanes.blood takes off the sum of each output sample on average, because it rounds down: per tap half a
+/// unit, less if the product often has nothing to round. `zeros` is the number of low bits that are 0 in every input value.
+pub fn Axis.losses(a: Axis, zeros: u64) -> Vec<i16> {
+    let r: Vec<i16> = Vec.with_capacity(a.to)
+    for j in 0..a.to {
+        // In 131072nds. For a weight whose lowest set bit is 2 to the power of b, the part that is cut off is evenly spread over the
+        // multiples of 2 to the power of b + zeros below 65536.
+        let sum: u64 = 0
+        for k in 0..a.taps {
+            let w = a.weight[j * a.taps + k].to_i64()
+            if w == 0 { continue }
+            let step: u64 = 1u64 << zeros
+            while step < 65536 && w % 2 == 0 {
+                w = w / 2
+                step = step * 2
+            }
+            sum += 65536 - std.num.min(step, 65536)
+        }
+        r.push(((sum + 65536) / 131072).to_i16())
+    }
+    move r
+}
+
+/// How many low bits are 0 in every scaled value, given those that are 0 in every input value.
+pub fn Axis.zeros(a: Axis, zeros: u64) -> u64 {
+    let all: i64 = 0
+    for w in a.weight { all = all | w.to_i64() }
+    let n = zeros
+    while n < 32 && all & 1 == 0 {
+        all = all >> 1
+        n += 1
+    }
+    if n > 16 { n - 16 } else { 0 }
+}

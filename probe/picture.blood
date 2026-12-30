@@ -1,0 +1,57 @@
+/// Pictures in files of their own: of JPEG and PNG only the kind and the size are told, which is what scripts ask for. Everything else goes to ffprobe.
+namespace probe
+
+/// The entries that are told.
+priv const TOLD: str = "index codec_name codec_long_name codec_type width height"
+
+pub fn report_of_picture(name: str, path: str, fd: std.os.Fd, size: u64) -> Report needs { std.sys.Fs } fails { Hand } {
+    let odd = hand("the picture is of a rare form")
+    // ffprobe goes by the name too, and takes some signs in it for the numbers of many pictures.
+    let letters: [u8] = path
+    for x in letters { if x == '%' || x == '*' || x == '?' || x == '[' || x == '{' { fail odd } }
+    let s = Stream { kind: .Video, known: TOLD.split(" ") }
+    let b = read_some(fd, 0, 33)?
+    let d = b.view_of()
+    if d.len() < 33 || size < 60 { fail odd }
+    let low = path.lower()
+    if std.bytes.eq(d[..8], b"\x89PNG\r\n\x1A\n") {
+        // The first part is the head with the size (ISO/IEC 15948, 11.2.2), the last one is empty.
+        let end = read_some(fd, size - 12, 12)?
+        if !low.ends_with(".png") || !std.bytes.eq(d[8..16], b"\x00\x00\x00\x0DIHDR") || !std.bytes.eq(end.view_of()[..8], b"\x00\x00\x00\x00IEND") { fail odd }
+        // Parts up to the first one with samples. One that says how many pictures there are makes it another codec.
+        let at: u64 = 33
+        loop {
+            let h = read_some(fd, at, 8)?
+            if h.len() < 8 { fail odd }
+            let kind = h.view_of()[4..]
+            if std.bytes.eq(kind, b"IDAT") { break }
+            if std.bytes.eq(kind, b"acTL") { fail hand("the picture moves") }
+            at += 12 + std.bytes.load_u32_be(h, 0).to_u64()
+        }
+        s.codec = "png"
+        s.width = std.bytes.load_u32_be(d, 16).to_u64()
+        s.height = std.bytes.load_u32_be(d, 20).to_u64()
+    } else {
+        let end = read_some(fd, size - 2, 2)?
+        if !(low.ends_with(".jpg") || low.ends_with(".jpeg")) || !std.bytes.eq(end.view_of(), b"\xFF\xD9") { fail odd }
+        s.codec = "mjpeg"
+        // Parts with their lengths up to the one with the size, for pictures in one pass or in several (ITU-T T.81, B.2.2).
+        let at: u64 = 2
+        for _ in 0..200u64 {
+            let h = read_some(fd, at, 10)?
+            if h.len() < 10 || h.byte(0) != 0xFF { fail odd }
+            let kind = h.byte(1)
+            if kind == 0xC0 || kind == 0xC2 {
+                if h.byte(4) != 8 { fail odd }
+                s.height = std.bytes.load_u16_be(h, 5).to_u64()
+                s.width = std.bytes.load_u16_be(h, 7).to_u64()
+                break
+            }
+            if kind < 0xC4 || kind == 0xD8 || kind == 0xD9 || kind == 0xDA || (kind > 0xC4 && kind < 0xDB) { fail odd }
+            at += 2 + std.bytes.load_u16_be(h, 2).to_u64()
+        }
+    }
+    if s.width == 0 || s.height == 0 || s.width > 16384 || s.height > 16384 { fail odd }
+    s.vague = "the packets of pictures are not listed here"
+    Report { name: name.clone(), format: "", format_long: "", size, bare: true, streams: [move s] }
+}

@@ -1,0 +1,115 @@
+/// Who does which job, and the measurement behind it. This is the one table of these decisions.
+///
+/// A job that is not named here is never done by this program. `Ours` means: at least as fast as ffmpeg and with the same result, or one that is measured to
+/// be as good. `Theirs` means: it can be done here, but ffmpeg does it better or faster; SMEAR_USE=ours asks for it all the same.
+namespace dropin
+
+@derive(Copy, Eq)
+pub enum Who { Ours, Theirs }
+
+pub struct Rule { pub job: str, pub who: Who, pub why: str }
+
+fn rules() -> Vec<Rule> { [
+    // Copying.
+    Rule { job: "copy", who: .Ours, why: "0.44 to 0.50 of ffmpeg's time for 2 GB in memory (docs/mp4.md)" },
+    // Reading sound.
+    Rule { job: "wav", who: .Ours, why: "samples are copied" },
+    Rule { job: "mp3 read", who: .Ours, why: "14 times as fast, within the limits of ISO 11172-4 (docs/mp3.md)" },
+    Rule { job: "aac read", who: .Ours, why: "9 times as fast, below one step of 16 bits (docs/aac.md)" },
+    Rule { job: "flac read", who: .Ours, why: "exact, and checked against the sum in the file (docs/flac.md)" },
+    Rule { job: "opus read", who: .Ours, why: "6.9 to 8.1 times as fast (docs/opus.md)" },
+    Rule { job: "vorbis read", who: .Ours, why: "8.2 to 8.8 times as fast, within 0.024 steps of libvorbis (docs/vorbis.md)" },
+    Rule { job: "ac3 read", who: .Ours, why: "5.4 times as fast, within 0.58 steps of 16 bits but for the noise that the format leaves to chance (docs/ac3.md)" },
+    Rule { job: "dts read", who: .Ours, why: "7.6 times as fast, within 0.092 steps of 16 bits (docs/dts.md)" },
+    // Writing sound.
+    Rule { job: "flac write", who: .Ours, why: "exact (docs/flac.md)" },
+    Rule { job: "aac write", who: .Ours, why: "at 128 and 192 kbit/s in stereo and 64 in mono as good as ffmpeg's encoder by two meters: medians 0.00 to 0.06 above by ViSQOL and 0.13 to 0.89 by PEAQ, worst clip 0.21 below (docs/aac.md)" },
+    Rule { job: "aac write, other rates", who: .Theirs, why: "not measured, or a clip 0.55 below by PEAQ at 96 kbit/s (docs/aac.md)" },
+    Rule { job: "mp3 write", who: .Theirs, why: "fast native CBR and VBR, but the listening-model tests have not been repeated after the quantizer changes (docs/mp3.md)" },
+    Rule { job: "opus write", who: .Theirs, why: "by PEAQ a little below libopus, and up to 0.7 on single clips (docs/opus.md)" },
+    // Changing sound.
+    Rule { job: "sample rate", who: .Ours, why: "4.7 to 5.1 times as fast, less aliasing than ffmpeg's usual filter (docs/resample.md)" },
+    Rule { job: "volume", who: .Ours, why: "within one step of exact arithmetic (docs/sound.md)" },
+    Rule { job: "loudnorm", who: .Ours, why: "one-pass normalization of mono and stereo files at 192 kHz (docs/loudness.md)" },
+    // Films.
+    Rule { job: "film to hevc: medium", who: .Ours, why: "medium HEVC, calibrated near CRF 28 (docs/everyday.md)" },
+    Rule { job: "film to hevc: other qualities", who: .Theirs, why: "qualities away from 24 to 32 have no comparison" },
+    Rule { job: "PNG sequence to h264", who: .Ours, why: "numbered RGB PNG images to H.264 (docs/everyday.md)" },
+    Rule { job: "film to prores", who: .Ours, why: "ProRes 422 HQ encoding (docs/prores.md)" },
+    Rule { job: "film to vp9", who: .Ours, why: "VP9 with Opus in WebM (docs/vp9enc.md)" },
+    Rule { job: "film to h264", who: .Theirs, why: "1.00 to 1.08 times as fast as x264's fastest preset at about the same quality, and more memory (docs/convert.md); slower presets make smaller files" },
+    Rule { job: "film to h264: medium", who: .Ours, why: "native quick search (docs/everyday.md)" },
+    Rule { job: "film to h264: fast", who: .Ours, why: "native quick search (docs/everyday.md)" },
+    Rule { job: "film to h264: medium, other qualities", who: .Theirs, why: "there is no end-to-end comparison for these settings" },
+    Rule { job: "film to h264: slow", who: .Theirs, why: "the slower search has no end-to-end comparison" },
+    Rule { job: "film to h264: slow, other qualities", who: .Theirs, why: "there is no end-to-end comparison for these settings" },
+    Rule { job: "film to h264: slower", who: .Theirs, why: "there is no end-to-end comparison for these settings" },
+    Rule { job: "film to h264: faster presets", who: .Theirs, why: "there is no end-to-end comparison for these settings" },
+    Rule { job: "film to h264, bit rate", who: .Theirs, why: "there is no end-to-end comparison for these settings" },
+    // Files on servers.
+    Rule { job: "far file", who: .Ours, why: "1.3 to 7 times as fast, with fewer bytes (docs/dropin.md, docs/net.md)" },
+    Rule { job: "far playlist", who: .Ours, why: "no piece lost, also from servers that spoil answers (docs/net.md)" },
+    // The screen.
+    Rule { job: "screenshot", who: .Ours, why: "2.2 to 3 times as fast: one picture without the look at several that ffmpeg takes first (docs/dropin.md)" },
+    // Subtitles.
+    Rule { job: "subtitles", who: .Ours, why: "the same bytes, 1.8 to 28 times as fast (docs/dropin.md)" },
+    // Pictures out of films, by the kind of film: see [[ask_film]]. The numbers are times faster than the best ffmpeg command, 20 s of 1080p (docs/dropin.md, "Films of every kind").
+    Rule { job: "h264: one picture", who: .Ours, why: "1.9 to 3.2" },
+    Rule { job: "h264: png", who: .Ours, why: "1.7; making PNG files is 4.2 times as fast (docs/frames.md), and the pixels are the same when the size stays" },
+    Rule { job: "h264: jpeg", who: .Ours, why: "1.2 to 1.5; the same step sizes as in ffmpeg's files, so the same quality (docs/dropin.md)" },
+    Rule { job: "h264: gif", who: .Ours, why: "from raw pictures 10 to 16 times as fast as ffmpeg's best palette, 1.5 dB closer to the film and 14 to 23 % smaller (docs/gif.md)" },
+    Rule { job: "h264: raw", who: .Theirs, why: "0.96 to 1.08" },
+    Rule { job: "h264, other forms: one picture", who: .Ours, why: "1.3 to 2.8" },
+    Rule { job: "h264, other forms: png", who: .Ours, why: "1.1 to 1.5" },
+    Rule { job: "h264, other forms: jpeg", who: .Theirs, why: "0.89 to 0.94" },
+    Rule { job: "h264, other forms: gif", who: .Theirs, why: "0.84 to 0.88" },
+    Rule { job: "h264, other forms: raw", who: .Theirs, why: "0.36 to 0.95" },
+    Rule { job: "hevc: one picture", who: .Ours, why: "1.3 to 2.7" },
+    Rule { job: "hevc: png", who: .Ours, why: "1.8 to 2.4" },
+    Rule { job: "hevc: jpeg", who: .Ours, why: "1.3 to 1.5" },
+    Rule { job: "hevc: gif", who: .Ours, why: "1.1 to 1.2, and the better palette of docs/gif.md" },
+    Rule { job: "hevc: raw", who: .Ours, why: "1.15 to 1.35" },
+    Rule { job: "hevc: raw, other samples out of 10 bits", who: .Theirs, why: "0.80 to 0.99" },
+    Rule { job: "vp9: one picture", who: .Ours, why: "1.5 to 4.0" },
+    Rule { job: "vp9: png", who: .Ours, why: "1.3" },
+    Rule { job: "vp9: jpeg", who: .Theirs, why: "0.97" },
+    Rule { job: "vp9: gif", who: .Theirs, why: "the decoder wins nothing: 0.98 for raw pictures" },
+    Rule { job: "vp9: raw", who: .Theirs, why: "0.98 to 1.08" },
+    Rule { job: "av1: one picture", who: .Theirs, why: "0.77 to 0.97: dav1d, which ffmpeg uses, is faster" },
+    Rule { job: "av1: png", who: .Theirs, why: "0.97" },
+    Rule { job: "av1: jpeg", who: .Theirs, why: "0.81" },
+    Rule { job: "av1: gif", who: .Theirs, why: "0.72" },
+    Rule { job: "av1: raw", who: .Theirs, why: "0.76 to 0.86" },
+    // Pictures.
+    Rule { job: "picture to png", who: .Ours, why: "the same pixels (docs/frames.md)" },
+    Rule { job: "picture to jpeg", who: .Ours, why: "the same step sizes as in ffmpeg's files (docs/dropin.md)" },
+    Rule { job: "graphics to webp", who: .Ours, why: "at default quality, higher luma PSNR and SSIM on ten generated colour graphics with flat areas and detailed edges (docs/webp.md)" },
+    Rule { job: "picture to webp", who: .Theirs, why: "with the same -q:v the pictures are 0.4 to 2.3 dB further from the source than those of libwebp, median of 4 pictures in 3 sizes (docs/dropin.md)" },
+    Rule { job: "picture to webp, lossless", who: .Ours, why: "exact, 5 times as fast as libwebp (docs/webp.md)" },
+] }
+
+/// Fails when the job is not for us. `ours` as the wish of the user lifts the rules that say `Theirs`.
+pub fn ask(w: Wish, job: str) fails { Hand } {
+    for r in rules() {
+        if r.job != job { continue }
+        if w == .Standalone && (job == "mp3 write" || job == "opus write" || job == "picture to webp") { return }
+        if r.who == .Theirs && w != .Ours { fail hand("$job is a job for ffmpeg: ${r.why}") }
+        return
+    }
+    fail hand("there is no rule for '$job'")
+}
+
+/// A job that decodes a film: `png`, `jpeg`, `gif` or `raw`. A few single pictures are a job of their own, because there the start counts most. `other` says that raw samples become those of another
+/// kind.
+pub struct Request { pub w: Wish, pub job: str, pub most: Option<u64> = .None, pub other: bool = false }
+
+/// Whether a film of this kind is for us. The headers are enough to know that, and it is asked before the packets are listed, which takes a while for a long film.
+pub fn Request.ask(r: Request, codec: Coded, l: Option<Looks>) fails { Hand } {
+    let deep = l is .Some(x) && x.samples.ends_with("10le")
+    let odd = deep || (l is .Some(x) && (x.fields || x.samples.starts_with("yuv422") || x.samples.starts_with("yuvj422")))
+    let kind = if codec == .H264 && odd { "h264, other forms" } else { codec.name() }
+    if r.most is .Some(n) { if n <= FEW { return ask(r.w, "$kind: one picture")? } }
+    ask(r.w, if codec == .Hevc && r.job == "raw" && r.other && deep { "hevc: raw, other samples out of 10 bits" } else { "$kind: ${r.job}" })?
+}
+
+priv const FEW: u64 = 3

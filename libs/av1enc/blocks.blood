@@ -1,0 +1,444 @@
+/// The blocks of a picture, and the motion vectors that a block can start from (7.10). The latter is the counterpart of libs/av1/motion.blood, without what this encoder
+/// never uses: global motion, motion of earlier pictures, tiles, and blocks smaller than 8 x 8, so that the map of blocks needs a place only for each 8 x 8 samples.
+///
+/// Calculated without overflow checks: vectors have 16 bits, places in a picture 12, and weights stay below 2^12 because only a few neighbours are looked at.
+/// Every access to memory is checked all the same.
+namespace av1enc
+
+/// A motion vector in 1/8 samples. Both numbers are kept in one.
+@derive(Copy, Eq)
+pub struct Mv { v: u32 = 0 }
+
+/// Both numbers have to fit into 16 bits.
+@inline(always)
+pub fn mv(y: i32, x: i32) -> Mv { Mv { v: (y.to_u32() << 16) | (x.to_u32() & 0xFFFF) } }
+
+@inline(always)
+pub fn Mv.y(m: Mv) -> i32 { m.v.to_i32() >> 16 }
+
+@inline(always)
+pub fn Mv.x(m: Mv) -> i32 { m.v.to_i16().to_i32() }
+
+// How a block is predicted (YMode): 0 to 12 are the intra modes, 13 is chroma from luma.
+pub const FLAT: u8 = 0
+pub const VERTICAL: u8 = 1
+pub const HORIZONTAL: u8 = 2
+pub const LEAN_67: u8 = 8
+pub const SMOOTH_BOTH: u8 = 9
+pub const SMOOTH_DOWN: u8 = 10
+pub const SMOOTH_ACROSS: u8 = 11
+pub const PAETH: u8 = 12
+pub const FROM_LUMA: u8 = 13
+pub const NEAREST: u8 = 14
+pub const NEAR: u8 = 15
+pub const GLOBAL: u8 = 16
+pub const NEW: u8 = 17
+pub const NEAREST_NEAREST: u8 = 18
+pub const NEAR_NEAR: u8 = 19
+pub const NEAREST_NEW: u8 = 20
+pub const NEW_NEAREST: u8 = 21
+pub const NEAR_NEW: u8 = 22
+pub const NEW_NEAR: u8 = 23
+pub const NEW_NEW: u8 = 25
+
+// Block sizes (BLOCK_*).
+pub const B8: u8 = 3
+pub const B16: u8 = 6
+pub const B32: u8 = 9
+pub const B64: u8 = 12
+
+/// The two references that are used: LAST_FRAME for the one before, BWDREF_FRAME for the one after or for an older one.
+pub const REF_A: i8 = 1
+pub const REF_B: i8 = 5
+
+/// Nothing is known about a place yet.
+priv const NOWHERE: u32 = 0xFFFF_FFFF
+
+/// A block of the picture that is predicted in one way.
+@derive(Copy)
+pub struct Block {
+    /// Its place in units of 4 samples, and its size (BLOCK_*).
+    pub row: u16 = 0
+    pub col: u16 = 0
+    pub size: u8 = 0
+    /// Whether it has no coefficients.
+    pub skip: bool = false
+    pub skip_mode: bool = false
+    pub inter: bool = false
+    pub mode: u8 = 0
+    pub uv_mode: u8 = 0
+    pub angle: i8 = 0
+    pub uv_angle: i8 = 0
+    pub cfl_u: i8 = 0
+    pub cfl_v: i8 = 0
+    /// How often the largest transform size is divided.
+    pub depth: u8 = 0
+    /// The transform size of luma, and the kind of transform.
+    pub tx: u8 = 0
+    pub kind: u8 = 0
+    /// The references: 0 is this picture, -1 is none.
+    pub ref0: i8 = 0
+    pub ref1: i8 = -1
+    /// The quantizer.
+    pub q: u8 = 0
+    pub mv0: Mv = Mv {}
+    pub mv1: Mv = Mv {}
+    /// What the vectors are coded relative to.
+    pub from0: Mv = Mv {}
+    pub from1: Mv = Mv {}
+    /// RefMvIdx, how many candidates there are, and the contexts that follow from the neighbours: of new_mv, zero_mv, ref_mv, and of drl_mode for the first
+    /// three candidates.
+    pub pick: u8 = 0
+    pub count: u8 = 0
+    pub new_context: u8 = 0
+    pub ref_context: u8 = 0
+    pub drl: [u8; 3] = [0; 3]
+    /// Where its levels begin in [[Plan.levels]], and which of its transform blocks have some; each has its number of coefficients there first.
+    pub at: u32 = 0
+}
+
+/// What is decided about a picture, until it is written.
+pub struct Plan {
+    pub cols: u64 = 0
+    pub rows: u64 = 0
+    pub blocks: Vec<Block> = []
+    /// Which block covers each 8 x 8 samples.
+    pub grid: Vec<u32> = []
+    /// For each transform block in the order in which they are written: how many coefficients there are up to the last one, and if there are some, all levels by
+    /// columns.
+    pub levels: Vec<i16> = []
+    /// How many of these count.
+    pub used: u64 = 0
+    /// For each superblock its first block, its quantizer and its strength of CDEF.
+    pub first: Vec<u32> = []
+    pub q: Vec<u8> = []
+    pub cdef: Vec<i8> = []
+}
+
+pub fn Plan.clear(mut p: Plan, s: Shape) {
+    p.cols = s.cols
+    p.rows = s.rows
+    p.blocks.clear()
+    p.used = 0
+    // All coefficients of a picture, and a number in front of each transform block, the smallest of which have 4 x 4 samples.
+    let most = s.wide * s.high * (6144 + 384) + 64
+    if p.levels.len() != most { p.levels = Vec.filled(most, 0i16) }
+    p.first.clear()
+    let n = (s.cols >> 1) * (s.rows >> 1)
+    if p.grid.len() == n { std.slice.fill(mut p.grid.slice_mut(0, n), NOWHERE) } else { p.grid = Vec.filled(n, NOWHERE) }
+    let m = s.wide * s.high
+    p.q = Vec.filled(m, 0u8)
+    p.cdef = Vec.filled(m, -1i8)
+}
+
+/// The block that covers this place, in units of 4 samples.
+@inline(always)
+@overflow(wrap)
+pub fn Plan.at(p: Plan, row: u64, col: u64) -> Block { p.blocks[p.grid[(row >> 1) * (p.cols >> 1) + (col >> 1)].to_u64()] }
+
+/// Appends a block and notes where it is.
+@inline
+@overflow(wrap)
+pub fn Plan.add(mut p: Plan, b: Block) {
+    let me = p.blocks.len().to_u32()
+    let line = p.cols >> 1
+    let (row, col) = (b.row.to_u64() >> 1, b.col.to_u64() >> 1)
+    let to_row = std.num.min(row + (av1.HIGH4[b.size.to_u64()] >> 1).to_u64(), p.rows >> 1)
+    let to_col = std.num.min(col + (av1.WIDE4[b.size.to_u64()] >> 1).to_u64(), line)
+    for y in row..to_row { for i in y * line + col..y * line + to_col { p.grid[i] = me } }
+    p.blocks.push(b)
+}
+
+/// The motion vectors a block can start from.
+pub struct Near {
+    pub a: [Mv; 10] = [Mv {}; 10]
+    /// The second vectors, for pairs.
+    pub b: [Mv; 10] = [Mv {}; 10]
+    priv weight: [u32; 10] = [0; 10]
+    pub count: u64 = 0
+    priv fresh: bool = false
+    priv found: bool = false
+    pub new_context: u64 = 0
+    pub ref_context: u64 = 0
+}
+
+/// Adds a candidate, or its weight when it is there already.
+@inline
+@overflow(wrap)
+priv fn Near.put(mut c: Near, a: Mv, b: Mv, weight: u32) {
+    let n = c.count
+    for i in 0..n {
+        if c.a[i] == a && c.b[i] == b {
+            c.weight[i] += weight
+            return
+        }
+    }
+    if n < 8 {
+        c.a[n] = a
+        c.b[n] = b
+        c.weight[n] = weight
+        c.count = n + 1
+    }
+}
+
+/// Whether a mode has a vector of its own (has_newmv).
+@inline(always)
+priv fn is_new(mode: u8) -> bool { mode == NEW || mode == NEW_NEW || (mode >= NEAREST_NEW && mode <= NEW_NEAR) }
+
+/// lower_mv_precision, for pictures without the finest steps.
+@inline(always)
+@overflow(wrap)
+pub fn Mv.lowered(m: Mv, fine: bool) -> Mv {
+    if fine || m.v & 0x0001_0001 == 0 { return m }
+    let (y, x) = (m.y(), m.x())
+    mv(if y & 1 == 0 { y } else if y > 0 { y - 1 } else { y + 1 }, if x & 1 == 0 { x } else if x > 0 { x - 1 } else { x + 1 })
+}
+
+/// The add reference motion vector process (7.10.2.7) for the block `q` beside one with references `ref0` and `ref1`.
+@inline
+@overflow(wrap)
+priv fn Near.look(mut c: Near, ref0: i8, ref1: i8, fine: bool, q: Block, weight: u32) {
+    if !q.inter { return }
+    if ref1 > 0 {
+        if q.ref0 != ref0 || q.ref1 != ref1 { return }
+        c.found = true
+        if is_new(q.mode) { c.fresh = true }
+        c.put(q.mv0.lowered(fine), q.mv1.lowered(fine), weight)
+        return
+    }
+    if q.ref0 == ref0 {
+        c.found = true
+        if is_new(q.mode) { c.fresh = true }
+        c.put(q.mv0.lowered(fine), Mv {}, weight)
+    }
+    if q.ref1 == ref0 {
+        c.found = true
+        if is_new(q.mode) { c.fresh = true }
+        c.put(q.mv1.lowered(fine), Mv {}, weight)
+    }
+}
+
+/// The scan row process (7.10.2.2).
+@overflow(wrap)
+priv fn Near.scan_row(mut c: Near, p: Plan, b: Block, fine: bool, up: i64) {
+    let wide = av1.WIDE4[b.size.to_u64()].to_u64()
+    let end = std.num.min(std.num.min(wide, p.cols - b.col.to_u64()), 16)
+    let (dr, dc) = (0 - up, 0i64)
+    if up > 1 {
+        dr += (b.row & 1).to_i64()
+        dc = 1 - (b.col & 1).to_i64()
+    }
+    let row = b.row.to_i64() + dr
+    if row < 0 { return }
+    let i: u64 = 0
+    while i < end {
+        let col = b.col.to_i64() + dc + i.to_i64()
+        if col >= p.cols.to_i64() { break }
+        let q: view Block = p.blocks[p.grid[(row.to_u64() >> 1) * (p.cols >> 1) + (col.to_u64() >> 1)].to_u64()]
+        let n = std.num.min(wide, av1.WIDE4[q.size.to_u64()].to_u64())
+        if dr < -1 { n = std.num.max(2, n) }
+        if wide >= 16 { n = std.num.max(4, n) }
+        c.look(b.ref0, b.ref1, fine, q, (n * 2).to_u32())
+        i += n
+    }
+}
+
+/// The scan col process (7.10.2.3).
+@overflow(wrap)
+priv fn Near.scan_col(mut c: Near, p: Plan, b: Block, fine: bool, away: i64) {
+    let high = av1.HIGH4[b.size.to_u64()].to_u64()
+    let end = std.num.min(std.num.min(high, p.rows - b.row.to_u64()), 16)
+    let (dr, dc) = (0i64, 0 - away)
+    if away > 1 {
+        dr = 1 - (b.row & 1).to_i64()
+        dc += (b.col & 1).to_i64()
+    }
+    let col = b.col.to_i64() + dc
+    if col < 0 { return }
+    let i: u64 = 0
+    while i < end {
+        let row = b.row.to_i64() + dr + i.to_i64()
+        if row >= p.rows.to_i64() { break }
+        let q: view Block = p.blocks[p.grid[(row.to_u64() >> 1) * (p.cols >> 1) + (col.to_u64() >> 1)].to_u64()]
+        let n = std.num.min(high, av1.HIGH4[q.size.to_u64()].to_u64())
+        if dc < -1 { n = std.num.max(2, n) }
+        if high >= 16 { n = std.num.max(4, n) }
+        c.look(b.ref0, b.ref1, fine, q, (n * 2).to_u32())
+        i += n
+    }
+}
+
+/// The scan point process (7.10.2.4).
+@overflow(wrap)
+priv fn Near.scan_point(mut c: Near, p: Plan, b: Block, fine: bool, dr: i64, dc: i64) {
+    let (row, col) = (b.row.to_i64() + dr, b.col.to_i64() + dc)
+    if row < 0 || col < 0 || row >= p.rows.to_i64() || col >= p.cols.to_i64() { return }
+    let i = p.grid[(row.to_u64() >> 1) * (p.cols >> 1) + (col.to_u64() >> 1)]
+    if i != NOWHERE { c.look(b.ref0, b.ref1, fine, p.blocks[i.to_u64()], 4) }
+}
+
+/// The sorting process (7.10.2.11).
+@overflow(wrap)
+priv fn Near.sort(mut c: Near, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let last = from
+        for i in from + 1..end {
+            if c.weight[i - 1] >= c.weight[i] { continue }
+            let (a, b, w) = (c.a[i], c.b[i], c.weight[i])
+            c.a[i] = c.a[i - 1]
+            c.b[i] = c.b[i - 1]
+            c.weight[i] = c.weight[i - 1]
+            c.a[i - 1] = a
+            c.b[i - 1] = b
+            c.weight[i - 1] = w
+            last = i
+        }
+        end = last
+    }
+}
+
+/// The extra search process (7.10.2.12), when fewer than two candidates were found. `later` says for each reference whether it comes after this picture.
+@overflow(wrap)
+priv fn Near.search_more(mut c: Near, p: Plan, b: Block, later: [bool; 8]) {
+    let pair = b.ref1 > 0
+    let same: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let other: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let (same_n, other_n) = ([0u64; 2], [0u64; 2])
+    let wide = std.num.min(std.num.min(16, av1.WIDE4[b.size.to_u64()].to_u64()), p.cols - b.col.to_u64())
+    let high = std.num.min(std.num.min(16, av1.HIGH4[b.size.to_u64()].to_u64()), p.rows - b.row.to_u64())
+    let n = std.num.min(wide, high)
+    for pass in 0..2u64 {
+        let i: u64 = 0
+        while i < n && c.count < 2 {
+            let row = if pass == 0 { b.row.to_i64() - 1 } else { b.row.to_i64() + i.to_i64() }
+            let col = if pass == 0 { b.col.to_i64() + i.to_i64() } else { b.col.to_i64() - 1 }
+            if row < 0 || col < 0 { break }
+            let q: view Block = p.blocks[p.grid[(row.to_u64() >> 1) * (p.cols >> 1) + (col.to_u64() >> 1)].to_u64()]
+            for list in 0..2u64 {
+                let r = if list == 0 { q.ref0 } else { q.ref1 }
+                if r <= 0 { continue }
+                let m = if list == 0 { q.mv0 } else { q.mv1 }
+                if pair {
+                    for k in 0..2u64 {
+                        let mine = if k == 0 { b.ref0 } else { b.ref1 }
+                        if r == mine && same_n[k] < 2 {
+                            same[k][same_n[k]] = m
+                            same_n[k] += 1
+                        } else if other_n[k] < 2 {
+                            other[k][other_n[k]] = if later[r.to_u64()] != later[mine.to_u64()] { mv(0 - m.y(), 0 - m.x()) } else { m }
+                            other_n[k] += 1
+                        }
+                    }
+                } else {
+                    let x = if later[r.to_u64()] != later[b.ref0.to_u64()] { mv(0 - m.y(), 0 - m.x()) } else { m }
+                    let known = false
+                    for j in 0..c.count { if c.a[j] == x { known = true } }
+                    if !known { c.put(x, Mv {}, 2) }
+                }
+            }
+            i += if pass == 0 { av1.WIDE4[q.size.to_u64()].to_u64() } else { av1.HIGH4[q.size.to_u64()].to_u64() }
+        }
+    }
+    if !pair {
+        for i in c.count..2 { c.a[i] = Mv {} }
+        return
+    }
+    let both: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    for k in 0..2u64 {
+        let m: u64 = 0
+        for i in 0..same_n[k] {
+            both[m][k] = same[k][i]
+            m += 1
+        }
+        for i in 0..other_n[k] {
+            if m == 2 { break }
+            both[m][k] = other[k][i]
+            m += 1
+        }
+    }
+    if c.count == 1 {
+        let first: u64 = if both[0][0] == c.a[0] && both[0][1] == c.b[0] { 1 } else { 0 }
+        c.a[1] = both[first][0]
+        c.b[1] = both[first][1]
+        c.weight[1] = 2
+    } else {
+        for i in 0..2u64 {
+            c.a[i] = both[i][0]
+            c.b[i] = both[i][1]
+            c.weight[i] = 2
+        }
+    }
+    c.count = 2
+}
+
+/// clamp_mv_row and clamp_mv_col.
+@inline(always)
+@overflow(wrap)
+priv fn within(x: i32, at: u16, size: i32, all: u64) -> i32 {
+    let low = 0 - at.to_i32() * 32 - 128 - size * 32
+    let high = (all.to_i32() - size - at.to_i32()) * 32 + 128 + size * 32
+    std.num.min(std.num.max(x, low), high)
+}
+
+/// The find MV stack process (7.10.2) for block `b`, of which place, size and references count.
+@inline(never)
+@overflow(wrap)
+pub fn Near.find(mut c: Near, p: Plan, b: Block, fine: bool, later: [bool; 8]) {
+    let wide = av1.WIDE4[b.size.to_u64()].to_i32()
+    let high = av1.HIGH4[b.size.to_u64()].to_i32()
+    c.count = 0
+    c.fresh = false
+    c.found = false
+    c.scan_row(p, b, fine, 1)
+    let above = c.found
+    c.found = false
+    c.scan_col(p, b, fine, 1)
+    let left = c.found
+    c.found = false
+    if std.num.max(wide, high) <= 16 { c.scan_point(p, b, fine, -1, wide.to_i64()) }
+    above = above || c.found
+    let close = (if above { 1u64 } else { 0 }) + (if left { 1 } else { 0 })
+    let nearest = c.count
+    let fresh: u64 = if c.fresh { 1 } else { 0 }
+    for i in 0..nearest { c.weight[i] += 640 }
+    c.found = false
+    c.scan_point(p, b, fine, -1, -1)
+    c.scan_row(p, b, fine, 3)
+    above = above || c.found
+    c.found = false
+    c.scan_col(p, b, fine, 3)
+    left = left || c.found
+    c.found = false
+    c.scan_row(p, b, fine, 5)
+    above = above || c.found
+    c.found = false
+    c.scan_col(p, b, fine, 5)
+    left = left || c.found
+    let total = (if above { 1u64 } else { 0 }) + (if left { 1 } else { 0 })
+    c.sort(0, nearest)
+    c.sort(nearest, c.count)
+    if c.count < 2 { c.search_more(p, b, later) }
+    for i in 0..std.num.max(c.count, 2) {
+        c.a[i] = mv(within(c.a[i].y(), b.row, high, p.rows), within(c.a[i].x(), b.col, wide, p.cols))
+        if b.ref1 > 0 { c.b[i] = mv(within(c.b[i].y(), b.row, high, p.rows), within(c.b[i].x(), b.col, wide, p.cols)) }
+    }
+    if close == 0 {
+        c.new_context = std.num.min(total, 1)
+        c.ref_context = total
+    } else if close == 1 {
+        c.new_context = 3 - fresh
+        c.ref_context = 2 + total
+    } else {
+        c.new_context = 5 - fresh
+        c.ref_context = 5
+    }
+}
+
+/// The context of drl_mode for candidate `i` (DrlCtxStack).
+@inline(always)
+pub fn Near.context(c: Near, i: u64) -> u8 {
+    if i + 1 >= c.count { return 0 }
+    if c.weight[i] < 640 { return 2 }
+    if c.weight[i + 1] < 640 { 1 } else { 0 }
+}

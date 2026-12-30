@@ -1,0 +1,283 @@
+/// One macroblock with its neighbours, and everything that is done to it: prediction (RFC 6386, section 12), the transforms back
+/// (section 14). Reading and writing share it.
+///
+/// A cell has rows of [[LINE]] bytes. Luma lies from [[LUMA]] on, Cb and Cr side by side from [[CB]] and [[CR]] on. The row above
+/// each and the column on its left belong to the neighbours; luma has four more samples above on the right.
+namespace webp
+
+pub const LINE: u64 = 32
+pub const LUMA: u64 = 40
+pub const CB: u64 = 584
+pub const CR: u64 = 600
+
+/// The way modes are numbered: DC, TM, V, H for whole blocks, and the ten of section 11.2 for blocks of 4x4.
+pub const DC: u8 = 0
+pub const TM: u8 = 1
+pub const VE: u8 = 2
+pub const HE: u8 = 3
+
+/// Moves the last column of the cell to where the left neighbour of the next one is. The corner is taken from the row above.
+@overflow(wrap)
+pub fn step_right(mut c: [u8; 1024]) {
+    for y in 0..17 { c[LUMA - 33 + y * LINE] = c[LUMA - 17 + y * LINE] }
+    for y in 0..9 {
+        c[CB - 33 + y * LINE] = c[CB - 25 + y * LINE]
+        c[CR - 33 + y * LINE] = c[CR - 25 + y * LINE]
+    }
+}
+
+/// The left neighbour of the first macroblock of a row: 129, and 127 above the picture.
+@overflow(wrap)
+pub fn left_edge(mut c: [u8; 1024], top: bool) {
+    for y in 0..17 { c[LUMA - 33 + y * LINE] = 129 }
+    for y in 0..9 {
+        c[CB - 33 + y * LINE] = 129
+        c[CR - 33 + y * LINE] = 129
+    }
+    if top {
+        c[LUMA - 33] = 127
+        c[CB - 33] = 127
+        c[CR - 33] = 127
+    }
+}
+
+/// Predicts a square of `n` samples (4, 8 or 16) at `at`. `left` and `above` say which neighbours are in the picture; only DC asks.
+@overflow(wrap)
+pub fn predict_square(mut c: [u8; 1024], at: u64, n: u64, mode: u8, left: bool, above: bool) {
+    let up = at - LINE
+    match mode {
+        1 => {
+            let corner = std.simd.i16x16.splat(c[(up - 1) & 1023].to_i16())
+            let row = std.simd.i16x16.widen_u8(std.simd.u8x16.load(c, up)) - corner
+            for y in 0..n {
+                let k = at + y * LINE
+                let v = pack(clip_16(row + std.simd.i16x16.splat(c[(k - 1) & 1023].to_i16())))
+                put_row(mut c, k, n, v)
+            }
+        }
+        2 => {
+            let v = std.simd.u8x16.load(c, up)
+            for y in 0..n { put_row(mut c, at + y * LINE, n, v) }
+        }
+        3 => {
+            for y in 0..n {
+                let k = at + y * LINE
+                put_row(mut c, k, n, std.simd.u8x16.splat(c[(k - 1) & 1023]))
+            }
+        }
+        _ => {
+            let sum: u32 = 0
+            if above { for i in 0..n { sum += c[(up + i) & 1023].to_u32() } }
+            if left { for i in 0..n { sum += c[(at + i * LINE - 1) & 1023].to_u32() } }
+            let v = if above && left { (sum + n.to_u32()) / (2 * n.to_u32()) } else if above || left { (sum + n.to_u32() / 2) / n.to_u32() } else { 128 }
+            for y in 0..n { put_row(mut c, at + y * LINE, n, std.simd.u8x16.splat(v.to_u8())) }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_row(mut c: [u8; 1024], at: u64, n: u64, v: simd<u8, 16>) {
+    if n == 16 { v.store(mut c, at) } else {
+        let t: [u8; 16] = [0; 16]
+        v.store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut c, at, std.bytes.load_u64_le(t, 0))
+    }
+}
+
+/// Weighted mean of three samples in the middle of a row.
+@inline(always)
+@overflow(wrap)
+priv fn mean_3(a: u8, b: u8, c: u8) -> u32 { (a.to_u32() + 2 * b.to_u32() + c.to_u32() + 2) >> 2 }
+
+@inline(always)
+@overflow(wrap)
+priv fn mean_2(a: u8, b: u8) -> u32 { (a.to_u32() + b.to_u32() + 1) >> 1 }
+
+/// Four samples as a row.
+@inline(always)
+priv fn row_4(a: u32, b: u32, c: u32, d: u32) -> u32 { a | (b << 8) | (c << 16) | (d << 24) }
+
+/// Predicts a block of 4x4 at `at` (section 12.3) and returns its rows. `e` are the edges: left from below to above, the corner, and
+/// the eight samples above, 13 in all.
+@overflow(wrap)
+pub fn predict_small(e: [u8; 16], mode: u8) -> [u32; 4] {
+    match mode {
+        0 => {
+            let sum: u32 = 4
+            for i in 0..4u64 { sum += e[i].to_u32() + e[5 + i].to_u32() }
+            [(sum >> 3) * 0x01010101; 4]
+        }
+        1 => {
+            let r: [u32; 4] = [0; 4]
+            for y in 0..4u64 {
+                let k = e[3 - y].to_i32() - e[4].to_i32()
+                for x in 0..4u64 { r[y] |= std.num.clamp(k + e[5 + x].to_i32(), 0, 255).to_u32() << (8 * x).to_u32() }
+            }
+            r
+        }
+        2 => [row_4(mean_3(e[4], e[5], e[6]), mean_3(e[5], e[6], e[7]), mean_3(e[6], e[7], e[8]), mean_3(e[7], e[8], e[9])); 4]
+        3 => [mean_3(e[4], e[3], e[2]) * 0x01010101, mean_3(e[3], e[2], e[1]) * 0x01010101, mean_3(e[2], e[1], e[0]) * 0x01010101, mean_3(e[1], e[0], e[0]) * 0x01010101]
+        4 => {
+            // Down to the left: each row is the one above, one sample further.
+            let v: u64 = 0
+            for i in 0..6u64 { v |= mean_3(e[5 + i], e[6 + i], e[7 + i]).to_u64() << (8 * i) }
+            v |= mean_3(e[11], e[12], e[12]).to_u64() << 48
+            [v.to_u32(), (v >> 8).to_u32(), (v >> 16).to_u32(), (v >> 24).to_u32()]
+        }
+        5 => {
+            // Down to the right.
+            let v: u64 = 0
+            for i in 0..7u64 { v |= mean_3(e[i], e[i + 1], e[i + 2]).to_u64() << (8 * i) }
+            [(v >> 24).to_u32(), (v >> 16).to_u32(), (v >> 8).to_u32(), v.to_u32()]
+        }
+        6 => {
+            let a = row_4(mean_2(e[4], e[5]), mean_2(e[5], e[6]), mean_2(e[6], e[7]), mean_2(e[7], e[8]))
+            let b = row_4(mean_3(e[3], e[4], e[5]), mean_3(e[4], e[5], e[6]), mean_3(e[5], e[6], e[7]), mean_3(e[6], e[7], e[8]))
+            [a, b, (a << 8) | mean_3(e[2], e[3], e[4]), (b << 8) | mean_3(e[1], e[2], e[3])]
+        }
+        7 => {
+            let a = row_4(mean_2(e[5], e[6]), mean_2(e[6], e[7]), mean_2(e[7], e[8]), mean_2(e[8], e[9]))
+            let b = row_4(mean_3(e[5], e[6], e[7]), mean_3(e[6], e[7], e[8]), mean_3(e[7], e[8], e[9]), mean_3(e[8], e[9], e[10]))
+            [a, b, (a >> 8) | (mean_3(e[9], e[10], e[11]) << 24), (b >> 8) | (mean_3(e[10], e[11], e[12]) << 24)]
+        }
+        8 => {
+            // Pairs of a mean of two and one of three, from below to above.
+            let v: u64 = 0
+            for i in 0..4u64 { v |= (mean_2(e[i], e[i + 1]) | (mean_3(e[i], e[i + 1], e[i + 2]) << 8)).to_u64() << (16 * i) }
+            let last = mean_3(e[4], e[5], e[6]) | (mean_3(e[5], e[6], e[7]) << 8)
+            [(v >> 48).to_u32() | (last << 16), (v >> 32).to_u32(), (v >> 16).to_u32(), v.to_u32()]
+        }
+        _ => {
+            let (l0, l1, l2, l3) = (e[3], e[2], e[1], e[0])
+            let v = mean_2(l0, l1).to_u64() | (mean_3(l0, l1, l2).to_u64() << 8) | (mean_2(l1, l2).to_u64() << 16) | (mean_3(l1, l2, l3).to_u64() << 24)
+                | (mean_2(l2, l3).to_u64() << 32) | (mean_3(l2, l3, l3).to_u64() << 40) | (l3.to_u64() * 0x0101 << 48)
+            [v.to_u32(), (v >> 16).to_u32(), (v >> 32).to_u32(), l3.to_u32() * 0x01010101]
+        }
+    }
+}
+
+/// The edges of the block at `at` for [[predict_small]].
+@inline(always)
+@overflow(wrap)
+pub fn edges(c: [u8; 1024], at: u64) -> [u8; 16] {
+    let e: [u8; 16] = [0; 16]
+    e[0] = c[(at + 95) & 1023]
+    e[1] = c[(at + 63) & 1023]
+    e[2] = c[(at + 31) & 1023]
+    e[3] = c[(at - 1) & 1023]
+    e[4] = c[(at - 33) & 1023]
+    std.bytes.store_u64_le_slice(mut e, 5, std.bytes.load_u64_le(c, at - 32))
+    e
+}
+
+pub fn put_small(mut c: [u8; 1024], at: u64, r: [u32; 4]) {
+    for y in 0..4u64 { std.bytes.store_u32_le_slice(mut c, at + y * LINE, r[y]) }
+}
+
+/// Where the sixteen blocks of luma begin.
+@inline(always)
+@overflow(wrap)
+pub fn small_at(i: u64) -> u64 { LUMA + (i >> 2) * 128 + (i & 3) * 4 }
+
+/// The Walsh-Hadamard transform back (section 14.3). The results are the first coefficients of the sixteen blocks of luma.
+@overflow(wrap)
+pub fn walsh_back(v: [i16; 16]) -> [i16; 16] {
+    let r: [i16; 16] = [0; 16]
+    let t: [i32; 16] = [0; 16]
+    for i in 0..4u64 {
+        let a = v[i].to_i32() + v[12 + i].to_i32()
+        let b = v[4 + i].to_i32() + v[8 + i].to_i32()
+        let c = v[4 + i].to_i32() - v[8 + i].to_i32()
+        let d = v[i].to_i32() - v[12 + i].to_i32()
+        t[i] = a + b
+        t[4 + i] = c + d
+        t[8 + i] = a - b
+        t[12 + i] = d - c
+    }
+    for i in 0..4u64 {
+        let k = i * 4
+        let a = t[k] + t[k + 3]
+        let b = t[k + 1] + t[k + 2]
+        let c = t[k + 1] - t[k + 2]
+        let d = t[k] - t[k + 3]
+        r[k] = ((a + b + 3) >> 3).to_i16()
+        r[k + 1] = ((c + d + 3) >> 3).to_i16()
+        r[k + 2] = ((a - b + 3) >> 3).to_i16()
+        r[k + 3] = ((d - c + 3) >> 3).to_i16()
+    }
+    r
+}
+
+/// x * sqrt(2) * sin(pi / 8) and x * sqrt(2) * cos(pi / 8), rounded as section 14.4 says.
+@inline(always)
+@overflow(wrap)
+priv fn by_sin(x: i32) -> i32 { (x * 35468) >> 16 }
+
+@inline(always)
+@overflow(wrap)
+priv fn by_cos(x: i32) -> i32 { x + ((x * 20091) >> 16) }
+
+@inline(always)
+@overflow(wrap)
+priv fn limited(x: u8, more: i32) -> u8 { std.num.clamp(x.to_i32() + more, 0, 255).to_u8() }
+
+/// The cosine transform back (section 14.4), added to the block at `at`.
+@overflow(wrap)
+pub fn cosine_back(v: [i16; 400], from: u64, mut c: [u8; 1024], at: u64) {
+    let t: [i32; 16] = [0; 16]
+    let from = from & 384 | (from & 112)
+    for i in 0..4u64 {
+        let (p, q, r, s) = (v[from + i].to_i32(), v[from + 4 + i].to_i32(), v[from + 8 + i].to_i32(), v[from + 12 + i].to_i32())
+        let (a, b) = (p + r, p - r)
+        let (e, f) = (by_sin(q) - by_cos(s), by_cos(q) + by_sin(s))
+        t[i] = a + f
+        t[4 + i] = b + e
+        t[8 + i] = b - e
+        t[12 + i] = a - f
+    }
+    for y in 0..4u64 {
+        let (p, q, r, s) = (t[y * 4], t[y * 4 + 1], t[y * 4 + 2], t[y * 4 + 3])
+        let (a, b) = (p + r + 4, p - r + 4)
+        let (e, f) = (by_sin(q) - by_cos(s), by_cos(q) + by_sin(s))
+        let k = at + y * LINE
+        c[k & 1023] = limited(c[k & 1023], (a + f) >> 3)
+        c[(k + 1) & 1023] = limited(c[(k + 1) & 1023], (b + e) >> 3)
+        c[(k + 2) & 1023] = limited(c[(k + 2) & 1023], (b - e) >> 3)
+        c[(k + 3) & 1023] = limited(c[(k + 3) & 1023], (a - f) >> 3)
+    }
+}
+
+/// The same when only the first coefficient is there.
+@inline
+@overflow(wrap)
+pub fn cosine_flat(dc: i16, mut c: [u8; 1024], at: u64) {
+    let v = std.simd.i16x16.splat(((dc.to_i32() + 4) >> 3).to_i16())
+    let r = pack(clip_16(std.simd.i16x16.widen_u8(four_in(c, at, LINE)) + v))
+    four_rows(mut c, at, LINE, r)
+}
+
+/// The cosine transform back for four blocks that lie side by side in the cell, or for two of Cb and two of Cr if `second` is another
+/// place. Their coefficients begin at `from`, sixteen for each.
+@overflow(wrap)
+pub fn cosine_four(v: [i16; 400], from: [u64; 4], mut c: [u8; 1024], at: u64, second: u64) {
+    let r = [words(0), words(0), words(0), words(0)]
+    for y in 0..4u64 {
+        let t: [i16; 16] = [0; 16]
+        for b in 0..4u64 {
+            let k = from[b] + y * 4
+            for x in 0..4u64 { t[b * 4 + x] = v[k + x] }
+        }
+        r[y] = std.simd.i16x16.from_array(t)
+    }
+    let d = back(r)
+    for y in 0..4u64 {
+        let (p, q) = (at + y * LINE, second + y * LINE)
+        let o: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut o, 0, std.bytes.load_u64_le(c, p))
+        std.bytes.store_u64_le_slice(mut o, 8, std.bytes.load_u64_le(c, q))
+        pack(clip_16(std.simd.i16x16.widen_u8(std.simd.u8x16.load(o, 0)) + d[y])).store(mut o, 0)
+        std.bytes.store_u64_le_slice(mut c, p, std.bytes.load_u64_le(o, 0))
+        std.bytes.store_u64_le_slice(mut c, q, std.bytes.load_u64_le(o, 8))
+    }
+}

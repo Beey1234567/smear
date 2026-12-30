@@ -1,0 +1,322 @@
+/// The three headers of a stream (Vorbis I, section 4.2, and the headers of the floors and residues in sections 6 to 8).
+///
+/// Every number is checked here, so that decoding a packet can rely on it: numbers of books, floors, residues, mappings and
+/// channels exist, positions of a floor are different, books that have to give values do.
+namespace vorbis
+
+pub const MOST_CHANNELS: u64 = 8
+/// The longest block.
+pub const MOST_BLOCK: u64 = 8192
+/// No book.
+const NONE: u32 = 0xFFFF
+
+/// The first header.
+@derive(Copy, Eq)
+pub struct Head { pub channels: u64, pub rate: u64, pub short: u64, pub long: u64 }
+
+/// How the rough shape of a spectrum is stored. `kind` 0 is a filter, 1 a line of straight pieces.
+struct Floor {
+    kind: u64
+    // Kind 1.
+    /// The class of each part, and for each class: values in it, bits that choose a book, the book for these bits, the books.
+    parts: Vec<u8> = []
+    dims: [u64; 16] = [0; 16]
+    subs: [u64; 16] = [0; 16]
+    master: [u32; 16] = [NONE; 16]
+    books: [u32; 128] = [NONE; 128]
+    factor: u64 = 0
+    /// Positions of the points, in the order in which they are stored; their order from left to right; and for each point its
+    /// neighbours among those that come before it in the file.
+    x: Vec<u32> = []
+    sorted: Vec<u8> = []
+    left: Vec<u8> = []
+    right: Vec<u8> = []
+    // Kind 0.
+    order: u64 = 0
+    amp_bits: u64 = 0
+    amp_offset: f64 = 0.0
+    list: Vec<u32> = []
+    /// For short and long blocks: where a run of equal lines ends, and twice the cosine that belongs to it.
+    ends: [Vec<u32>; 2] = [[], []]
+    turns: [Vec<f32>; 2] = [[], []]
+}
+
+/// How the fine structure is stored.
+struct Residue {
+    kind: u64
+    begin: u64
+    end: u64
+    part: u64
+    classes: u64
+    class_book: u64
+    /// The book of each class in each of eight passes.
+    books: Vec<u32>
+    /// Whether any class has a book in a pass, and in any of them.
+    busy: [bool; 8]
+    any: bool
+    /// Behind this line all vectors are 0. It is `end`, unless a book does not divide a part and goes beyond it.
+    reach: u64
+}
+
+/// What belongs to which channel.
+struct Mapping {
+    submaps: u64
+    /// Pairs of channels, magnitude and angle.
+    pairs: Vec<(u8, u8)>
+    mux: [u8; 8]
+    floors: [u8; 16]
+    residues: [u8; 16]
+}
+
+@derive(Copy)
+struct Mode { long: bool, mapping: u64 }
+
+pub struct Setup {
+    pub head: Head
+    books: Vec<Book> = []
+    floors: Vec<Floor> = []
+    residues: Vec<Residue> = []
+    mappings: Vec<Mapping> = []
+    modes: Vec<Mode> = []
+    /// Bits of the number of a mode.
+    mode_bits: u64 = 0
+    /// Sums could leave the range of single precision: large values, or couplings that double a number many times.
+    wild: bool = false
+}
+
+/// Reads the first header.
+pub fn read_head(b: [u8]) -> Head fails { Bad } {
+    if b.len() < 30 || !std.bytes.starts_with(b, b"\x01vorbis") { fail Bad { why: "the first header of the Vorbis stream is damaged" } }
+    let version = std.bytes.load_u32_le(b, 7)
+    if version != 0 { fail Bad { why: "version $version of Vorbis; version 0 is the only one" } }
+    let channels: u64 = b[11].to_u64()
+    let rate: u64 = std.bytes.load_u32_le(b, 12).to_u64()
+    if channels == 0 || rate == 0 { fail Bad { why: "a Vorbis stream without channels or without a rate" } }
+    if channels > MOST_CHANNELS { fail Bad { why: "$channels channels; 1 to $MOST_CHANNELS are supported" } }
+    // A WAV file has 32 bits for the bytes in a second.
+    if rate > 100_000_000 { fail Bad { why: "$rate samples per second" } }
+    let short = (b[28] & 15).to_u64()
+    let long = (b[28] >> 4).to_u64()
+    if short < 6 || long > 13 || short > long { fail Bad { why: "blocks of 2^$short and 2^$long samples; Vorbis has 64 to 8192" } }
+    if b[29] & 1 == 0 { fail Bad { why: "the first header of the Vorbis stream does not end as it should" } }
+    Head { channels, rate, short: 1u64 << short, long: 1u64 << long }
+}
+
+/// Reads the third header. `b` is the packet and [[GUARD]] bytes, `len` the length of the packet.
+pub fn read_setup(head: Head, b: [u8], len: u64) -> Setup fails { Bad } {
+    if len < 8 || b.len() < len + GUARD || !std.bytes.starts_with(b, b"\x05vorbis") { fail Bad { why: "the third header of the Vorbis stream is damaged" } }
+    let p = Bits { at: 56, end: 8 * len }
+    let s = Setup { head }
+    let room = Room {}
+    for _ in 0..p.take(b, 8) + 1 { s.books.push(read_book(b, mut p, mut room)?) }
+    for _ in 0..p.take(b, 6) + 1 { if p.take(b, 16) != 0 { fail Bad { why: "a transform of an unknown kind" } } }
+    for _ in 0..p.take(b, 6) + 1 {
+        let kind = p.take(b, 16)
+        if p.over() { fail cut_short() }
+        if kind > 1 { fail Bad { why: "a floor of kind $kind" } }
+        s.floors.push(if kind == 0 { read_floor0(s, b, mut p)? } else { read_floor1(s, b, mut p)? })
+    }
+    for _ in 0..p.take(b, 6) + 1 { s.residues.push(read_residue(s, b, mut p)?) }
+    for _ in 0..p.take(b, 6) + 1 { s.mappings.push(read_mapping(s, b, mut p)?) }
+    for _ in 0..p.take(b, 6) + 1 {
+        let long = p.take(b, 1) == 1
+        let window = p.take(b, 16)
+        let kind = p.take(b, 16)
+        let mapping = p.take(b, 8)
+        if p.over() { fail cut_short() }
+        if window != 0 || kind != 0 || mapping >= s.mappings.len() { fail Bad { why: "a mode with a window, transform or mapping that does not exist" } }
+        s.modes.push(Mode { long, mapping })
+    }
+    if p.take(b, 1) != 1 { fail if p.over() { cut_short() } else { Bad { why: "the setup of the Vorbis stream does not end as it should" } } }
+    s.mode_bits = ilog(s.modes.len() - 1)
+    for k in s.books { s.wild = s.wild || k.wild }
+    for m in s.mappings { s.wild = s.wild || m.pairs.len() > 16 }
+    s
+}
+
+/// A number of a book that exists.
+priv fn book_number(s: Setup, b: [u8], mut p: Bits, values: bool) -> u32 fails { Bad } {
+    let n = p.take(b, 8)
+    if p.over() { fail cut_short() }
+    if n >= s.books.len() { fail Bad { why: "the setup names codebook $n and has ${s.books.len()}" } }
+    if values && !s.books[n].has_values { fail Bad { why: "codebook $n has no values, and they are needed" } }
+    n.to_u32()
+}
+
+/// The scale of the ear (section 6.2.3).
+priv fn bark(x: f64) -> f64 { 13.1 * std.f64.atan(0.00074 * x) + 2.24 * std.f64.atan(0.0000000185 * x * x) + 0.0001 * x }
+
+priv fn read_floor0(s: Setup, b: [u8], mut p: Bits) -> Floor fails { Bad } {
+    let f = Floor { kind: 0 }
+    f.order = p.take(b, 8)
+    let rate = p.take(b, 16).to_f64()
+    let size = p.take(b, 16)
+    f.amp_bits = p.take(b, 6)
+    f.amp_offset = p.take(b, 8).to_f64()
+    let count = p.take(b, 4) + 1
+    if p.over() { fail cut_short() }
+    if f.order == 0 || rate == 0.0 || size == 0 { fail Bad { why: "a floor of kind 0 with a size of 0" } }
+    for _ in 0..count { f.list.push(book_number(s, b, mut p, true)?) }
+    for which in 0..2u64 {
+        let n = (if which == 0 { s.head.short } else { s.head.long }) / 2
+        let last: u64 = 0
+        for i in 0..n {
+            let x = std.f64.floor(bark(rate * i.to_f64() / (2 * n).to_f64()) * size.to_f64() / bark(0.5 * rate)).to_u64()
+            let place = std.num.min(x, size - 1)
+            if i > 0 && place == last {
+                f.ends[which][f.ends[which].len() - 1] = (i + 1).to_u32()
+                continue
+            }
+            last = place
+            f.ends[which].push((i + 1).to_u32())
+            f.turns[which].push((2.0 * std.f64.cos(std.f64.PI * place.to_f64() / size.to_f64())).to_f32())
+        }
+    }
+    f
+}
+
+priv fn read_floor1(s: Setup, b: [u8], mut p: Bits) -> Floor fails { Bad } {
+    let f = Floor { kind: 1 }
+    let count = p.take(b, 5)
+    let classes: u64 = 0
+    for _ in 0..count {
+        let c = p.take(b, 4)
+        f.parts.push(c.to_u8())
+        classes = std.num.max(classes, c + 1)
+    }
+    for c in 0..classes {
+        f.dims[c] = p.take(b, 3) + 1
+        f.subs[c] = p.take(b, 2)
+        if f.subs[c] > 0 { f.master[c] = book_number(s, b, mut p, false)? }
+        for j in 0..1u64 << f.subs[c] {
+            // One is added in the file, so that 0 is no book.
+            let n = p.take(b, 8)
+            if n > s.books.len() { fail Bad { why: "the setup names codebook ${n - 1} and has ${s.books.len()}" } }
+            if n > 0 { f.books[8 * c + j] = (n - 1).to_u32() }
+        }
+    }
+    f.factor = p.take(b, 2) + 1
+    let bits = p.take(b, 4)
+    f.x.push(0)
+    f.x.push(1u32 << bits.to_u32())
+    for c in f.parts { for _ in 0..f.dims[c.to_u64()] { f.x.push(p.take(b, bits).to_u32()) } }
+    if p.over() { fail cut_short() }
+    let n = f.x.len()
+    if n > 65 { fail Bad { why: "a floor with $n points; 65 are the most" } }
+    let order: Vec<u8> = []
+    for i in 0..n { order.push(i.to_u8()) }
+    order.sort_by({ i, j => std.Ord.cmp(f.x[i.to_u64()], f.x[j.to_u64()]) })
+    for i in 1..n { if f.x[order[i].to_u64()] == f.x[order[i - 1].to_u64()] { fail Bad { why: "a floor with two points at the same place" } } }
+    f.sorted = move order
+    for i in 0..n {
+        let low: u64 = 0
+        let high: u64 = 1
+        for j in 0..i {
+            if f.x[j] < f.x[i] && f.x[j] > f.x[low] { low = j }
+            if f.x[j] > f.x[i] && f.x[j] < f.x[high] { high = j }
+        }
+        // All other points lie between the first two.
+        if i > 1 && f.x[i] >= f.x[1] { fail Bad { why: "a point of a floor lies outside of it" } }
+        f.left.push(low.to_u8())
+        f.right.push(high.to_u8())
+    }
+    f
+}
+
+priv fn read_residue(s: Setup, b: [u8], mut p: Bits) -> Residue fails { Bad } {
+    let kind = p.take(b, 16)
+    if kind > 2 { fail Bad { why: "a residue of kind $kind" } }
+    let begin = p.take(b, 24)
+    let end = p.take(b, 24)
+    let part = p.take(b, 24) + 1
+    let classes = p.take(b, 6) + 1
+    let class_book = book_number(s, b, mut p, false)?.to_u64()
+    let passes: Vec<u64> = []
+    for _ in 0..classes {
+        let low = p.take(b, 3)
+        passes.push(if p.take(b, 1) == 1 { p.take(b, 5) * 8 + low } else { low })
+    }
+    let r = Residue { kind, begin, end, part, classes, class_book, books: [], busy: [false; 8], any: false, reach: end }
+    for c in 0..classes {
+        for i in 0..8u64 {
+            if passes[c] >> i & 1 == 0 {
+                r.books.push(NONE)
+                continue
+            }
+            let n = book_number(s, b, mut p, true)?
+            if part % s.books[n.to_u64()].dims != 0 { r.reach = MOST_CHANNELS * MOST_BLOCK }
+            r.books.push(n)
+            r.busy[i] = true
+            r.any = true
+        }
+    }
+    if p.over() { fail cut_short() }
+    // One word stands for the classes of several parts.
+    let k = s.books[class_book]
+    let ways: u64 = 1
+    for _ in 0..k.dims {
+        ways *= classes
+        if classes == 1 || ways > k.words { break }
+    }
+    if ways > k.words { fail Bad { why: "a residue with more classes than its codebook has words" } }
+    r
+}
+
+priv fn read_mapping(s: Setup, b: [u8], mut p: Bits) -> Mapping fails { Bad } {
+    if p.take(b, 16) != 0 { fail Bad { why: "a mapping of an unknown kind" } }
+    let m = Mapping { submaps: 1, pairs: [], mux: [0; 8], floors: [0; 16], residues: [0; 16] }
+    let channels = s.head.channels
+    if p.take(b, 1) == 1 { m.submaps = p.take(b, 4) + 1 }
+    if p.take(b, 1) == 1 {
+        let bits = ilog(channels - 1)
+        for _ in 0..p.take(b, 8) + 1 {
+            let x = p.take(b, bits)
+            let y = p.take(b, bits)
+            if p.over() { fail cut_short() }
+            if x == y || x >= channels || y >= channels { fail Bad { why: "a mapping couples channels $x and $y of $channels" } }
+            m.pairs.push((x.to_u8(), y.to_u8()))
+        }
+    }
+    if p.take(b, 2) != 0 { fail Bad { why: "a mapping with an unknown extension" } }
+    if m.submaps > 1 {
+        for c in 0..channels {
+            let n = p.take(b, 4)
+            if n >= m.submaps { fail Bad { why: "a channel belongs to a part of the mapping that does not exist" } }
+            m.mux[c] = n.to_u8()
+        }
+    }
+    for i in 0..m.submaps {
+        let _ = p.take(b, 8)
+        let f = p.take(b, 8)
+        let r = p.take(b, 8)
+        if p.over() { fail cut_short() }
+        if f >= s.floors.len() || r >= s.residues.len() { fail Bad { why: "a mapping names a floor or residue that does not exist" } }
+        m.floors[i] = f.to_u8()
+        m.residues[i] = r.to_u8()
+    }
+    m
+}
+
+/// What the first bits of a packet say (section 4.3.1).
+@derive(Copy)
+pub struct Lead { pub block: u64, mode: u64, bits: u64 }
+
+/// Reads them; none if this is no packet with sound. `b` holds at least the first two bytes of the packet, or all of it.
+pub fn Setup.lead(s: Setup, b: [u8]) -> Option<Lead> {
+    if b.is_empty() || b[0] & 1 == 1 { return .None }
+    let w: u64 = b[0].to_u64() | (if b.len() > 1 { b[1].to_u64() << 8 } else { 0 })
+    let mode = w >> 1 & ((1u64 << s.mode_bits) - 1)
+    if mode >= s.modes.len() { return .None }
+    let long = s.modes[mode].long
+    // Long blocks say which windows they meet. The lengths of the blocks around tell the same.
+    let bits = 1 + s.mode_bits + if long { 2 } else { 0 }
+    if bits > 8 * b.len() { return .None }
+    .Some(Lead { block: if long { s.head.long } else { s.head.short }, mode, bits })
+}
+
+/// Words and values that were worked out for this setup.
+fn Setup.work(s: Setup) -> u64 {
+    let sum: u64 = 0
+    for k in s.books { sum += k.words + k.values.len() }
+    sum
+}

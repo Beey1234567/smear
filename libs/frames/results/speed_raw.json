@@ -1,0 +1,1118 @@
+{
+"raw, 4 processors, memory": {
+"pattern": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.2806,
+0.253,
+0.2439,
+0.2268,
+0.1939,
+0.2083,
+0.1745,
+0.221,
+0.1875,
+0.2068
+],
+"bytes": 38038789
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.3452,
+0.3048,
+0.3115,
+0.315,
+0.2652,
+0.2671,
+0.2343,
+0.279,
+0.2516,
+0.2905
+],
+"bytes": 35911311
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 60 -compression_level 4 -pred up -start_number 1 /dev/shm/frames_opponent/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 60 -compression_level 4 -pred up -start_number 61 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.9641,
+0.9465,
+0.9346,
+0.9496,
+0.8527,
+0.8865,
+0.7852,
+0.8399,
+0.834,
+0.9187
+],
+"bytes": 39207437
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.2681,
+1.1815,
+1.1507,
+1.11,
+1.0602,
+1.0736,
+0.9763,
+1.0567,
+1.1094,
+1.1022
+],
+"bytes": 43348498
+},
+"pictures": 120
+},
+"fractal": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.2632,
+0.2869,
+0.3147,
+0.3023,
+0.265,
+0.2913,
+0.3257,
+0.2705,
+0.2847,
+0.255
+],
+"bytes": 179243473
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.5913,
+0.638,
+0.6928,
+0.6683,
+0.6396,
+0.6082,
+0.6678,
+0.6098,
+0.7511,
+0.6085
+],
+"bytes": 163538394
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 60 -compression_level 1 -pred up -start_number 1 /dev/shm/frames_opponent/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 60 -compression_level 1 -pred up -start_number 61 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.2328,
+1.1616,
+1.2892,
+1.2791,
+1.1967,
+1.1261,
+1.3203,
+1.1647,
+1.2271,
+1.1445
+],
+"bytes": 184146380
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.4299,
+2.3738,
+2.5584,
+2.3254,
+2.3156,
+2.4357,
+2.3227,
+2.2652,
+2.2069,
+2.2666
+],
+"bytes": 217235895
+},
+"pictures": 120
+},
+"noise": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.3491,
+0.3233,
+0.3298,
+0.3446,
+0.4395,
+0.359,
+0.3935,
+0.391,
+0.3082,
+0.4282
+],
+"bytes": 467282814
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.9669,
+0.996,
+1.0265,
+1.009,
+1.182,
+1.0611,
+1.0978,
+1.131,
+0.9968,
+1.0572
+],
+"bytes": 464746284
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/noise.rgb -frames:v 120 -compression_level 1 -pred none -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.1645,
+3.3922,
+3.4663,
+3.393,
+3.8276,
+3.573,
+3.6193,
+3.6843,
+3.3406,
+3.0212
+],
+"bytes": 512645118
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/noise.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+8.8858,
+8.6483,
+8.6416,
+8.6297,
+9.6038,
+9.0525,
+9.0595,
+8.7143,
+9.1584,
+8.0
+],
+"bytes": 486492400
+},
+"pictures": 120
+},
+"screen": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.4021,
+0.3431,
+0.3147,
+0.3076,
+0.3417,
+0.3087,
+0.3274,
+0.3517,
+0.332,
+0.3153
+],
+"bytes": 77025355
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.4136,
+0.3775,
+0.3388,
+0.3406,
+0.376,
+0.3679,
+0.3374,
+0.3611,
+0.3938,
+0.3669
+],
+"bytes": 73565245
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/screen.rgb -frames:v 60 -compression_level 2 -pred none -start_number 1 /dev/shm/frames_opponent/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/screen.rgb -frames:v 60 -compression_level 2 -pred none -start_number 61 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.8655,
+0.713,
+0.7125,
+0.7063,
+0.7081,
+0.7111,
+0.6763,
+0.7027,
+0.798,
+0.709
+],
+"bytes": 84295331
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/screen.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.4887,
+1.3316,
+1.3199,
+1.4234,
+1.3054,
+1.3165,
+1.3475,
+1.402,
+1.4461,
+1.352
+],
+"bytes": 80649790
+},
+"pictures": 120
+},
+"steel": {
+"bbframes": {
+"command": "./bbframes png --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.1939,
+0.1813,
+0.1879,
+0.1945,
+0.183,
+0.2062,
+0.2284,
+0.2159,
+0.2454,
+0.2347
+],
+"bytes": 184972095
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.5538,
+0.5286,
+0.5541,
+0.5509,
+0.5447,
+0.6279,
+0.6181,
+0.648,
+0.6623,
+0.6389
+],
+"bytes": 151346502
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x800 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/steel.rgb -frames:v 120 -compression_level 1 -pred up -threads 8 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.9273,
+0.986,
+0.9987,
+0.92,
+0.9637,
+1.0537,
+1.1018,
+1.0894,
+1.3313,
+1.0929
+],
+"bytes": 166810117
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x800 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/steel.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.1599,
+2.294,
+2.3242,
+2.335,
+2.4818,
+2.4934,
+2.5827,
+2.7291,
+2.7687,
+2.5929
+],
+"bytes": 234616182
+},
+"pictures": 120
+},
+"bunny": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.296,
+0.2753,
+0.2644,
+0.2575,
+0.2561,
+0.2575,
+0.2648,
+0.2681,
+0.2598,
+0.2459
+],
+"bytes": 174043635
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.6021,
+0.5897,
+0.5941,
+0.5861,
+0.6012,
+0.6166,
+0.609,
+0.5971,
+0.5994,
+0.5829
+],
+"bytes": 138799595
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/bunny.rgb -frames:v 120 -compression_level 1 -pred up -threads 8 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.0232,
+1.0095,
+1.0468,
+1.0036,
+0.9914,
+1.0137,
+1.0073,
+1.0063,
+1.0017,
+0.9848
+],
+"bytes": 159465381
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/bunny.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.31,
+2.3105,
+2.436,
+2.2277,
+2.2634,
+2.2856,
+2.3183,
+2.3143,
+2.2864,
+2.4939
+],
+"bytes": 231423505
+},
+"pictures": 120
+}
+},
+"raw, 1 processor, memory": {
+"pattern": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.7292,
+0.6504,
+0.6201,
+0.611,
+0.5862,
+0.5595,
+0.5626,
+0.5769,
+0.5641,
+0.5053
+],
+"bytes": 38038789
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.9841,
+0.9464,
+0.8461,
+0.9205,
+0.8957,
+0.8017,
+0.7821,
+0.7985,
+0.8565,
+0.8081
+],
+"bytes": 35911311
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 120 -compression_level 4 -pred up -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.0576,
+3.0326,
+3.0171,
+2.7292,
+2.7499,
+2.6364,
+2.6433,
+2.6288,
+2.5045,
+2.4766
+],
+"bytes": 39207437
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.5176,
+3.5927,
+3.7507,
+3.5527,
+3.3859,
+3.2999,
+3.3609,
+3.4124,
+3.0031,
+2.9738
+],
+"bytes": 43348498
+},
+"pictures": 120
+},
+"fractal": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.008,
+1.0084,
+0.996,
+1.1473,
+1.2328,
+1.0849,
+0.9138,
+0.9532,
+1.1151,
+1.0301
+],
+"bytes": 179243473
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.5507,
+2.2894,
+2.4877,
+2.4941,
+2.598,
+2.3145,
+2.3932,
+2.2459,
+2.194,
+2.516
+],
+"bytes": 163538394
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 120 -compression_level 1 -pred up -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+4.6833,
+4.5703,
+4.588,
+4.5252,
+4.7571,
+4.4696,
+4.0824,
+4.0996,
+4.34,
+4.5633
+],
+"bytes": 184146380
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+9.4909,
+8.8568,
+9.7458,
+8.8793,
+9.1593,
+9.0977,
+8.4647,
+8.8108,
+8.9605,
+9.3589
+],
+"bytes": 217235895
+},
+"pictures": 120
+},
+"noise": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.1158,
+1.0804,
+0.9923,
+1.2159,
+1.2323,
+1.262,
+1.1709,
+1.285,
+1.0107,
+1.0977
+],
+"bytes": 467282814
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.7575,
+3.4619,
+3.3161,
+3.7168,
+3.8326,
+3.8859,
+3.888,
+3.6483,
+3.7112,
+3.6323
+],
+"bytes": 464746284
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/noise.rgb -frames:v 120 -compression_level 1 -pred none -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+11.8934,
+11.3766,
+11.4381,
+12.3552,
+11.9496,
+12.6307,
+12.4298,
+11.4056,
+11.8216,
+11.6782
+],
+"bytes": 512645118
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/noise.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+29.5118,
+30.2712,
+31.1949,
+31.6182,
+30.0392,
+32.5868,
+32.0401,
+30.2044,
+31.2631,
+30.0972
+],
+"bytes": 486492400
+},
+"pictures": 120
+},
+"screen": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.1522,
+1.0842,
+1.0984,
+1.0422,
+1.0312,
+0.9673,
+0.9595,
+0.9481,
+0.9457,
+0.9534
+],
+"bytes": 77025355
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+1.3796,
+1.1771,
+1.2454,
+1.0989,
+1.1328,
+1.0686,
+1.0704,
+1.0487,
+1.0648,
+1.0623
+],
+"bytes": 73565245
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/screen.rgb -frames:v 120 -compression_level 2 -pred none -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.5002,
+2.3366,
+2.2846,
+2.2485,
+2.2002,
+2.1146,
+2.0905,
+2.0777,
+2.1849,
+2.1162
+],
+"bytes": 84295331
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/screen.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+4.8183,
+4.7168,
+4.564,
+4.5709,
+4.422,
+4.402,
+4.3448,
+4.3237,
+4.4935,
+4.3756
+],
+"bytes": 80649790
+},
+"pictures": 120
+},
+"steel": {
+"bbframes": {
+"command": "./bbframes png --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.8336,
+0.7893,
+0.7475,
+0.7502,
+0.67,
+0.6746,
+0.6683,
+0.6981,
+0.6834,
+0.6769
+],
+"bytes": 184972095
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.3705,
+2.2554,
+2.2527,
+2.281,
+2.0356,
+2.0757,
+2.0428,
+2.0271,
+2.0072,
+2.0217
+],
+"bytes": 151346502
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x800 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/steel.rgb -frames:v 120 -compression_level 1 -pred up -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.804,
+3.8052,
+3.7286,
+3.6298,
+3.4977,
+3.4265,
+3.4254,
+3.3565,
+3.3704,
+3.4564
+],
+"bytes": 166810117
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x800 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/steel.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+9.2279,
+9.0745,
+9.1243,
+8.7831,
+8.47,
+8.5144,
+8.6027,
+8.3519,
+8.5941,
+8.5497
+],
+"bytes": 234616182
+},
+"pictures": 120
+},
+"bunny": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+0.8599,
+0.8649,
+0.9961,
+0.9184,
+0.8564,
+0.871,
+0.9585,
+1.0087,
+1.205,
+1.1889
+],
+"bytes": 174043635
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+2.0873,
+2.0878,
+2.2055,
+2.3612,
+2.096,
+2.1448,
+2.2767,
+2.2254,
+2.6018,
+2.3266
+],
+"bytes": 138799595
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/bunny.rgb -frames:v 120 -compression_level 1 -pred up -threads 1 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+3.479,
+3.5532,
+3.4423,
+3.7596,
+3.5149,
+3.8408,
+4.0815,
+4.2448,
+4.0907,
+3.8601
+],
+"bytes": 159465381
+},
+"ffmpeg default": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/bunny.rgb -frames:v 120 -start_number 1 /dev/shm/frames_opponent/out/%05d.png",
+"seconds": [
+8.2988,
+8.6686,
+8.6032,
+8.3213,
+8.3379,
+8.8713,
+8.6379,
+10.154,
+9.5497,
+8.9365
+],
+"bytes": 231423505
+},
+"pictures": 120
+}
+},
+"raw, 4 processors, disk": {
+"pattern": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.1611,
+0.1421,
+0.1475,
+0.1465,
+0.1623,
+0.1609,
+0.1804,
+0.1795,
+0.1737,
+0.144
+],
+"bytes": 38038789
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/pattern.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.2075,
+0.207,
+0.2244,
+0.2098,
+0.2236,
+0.2236,
+0.2315,
+0.2186,
+0.2233,
+0.209
+],
+"bytes": 35911311
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 60 -compression_level 4 -pred up -start_number 1 /home/user/w/disk/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/pattern.rgb -frames:v 60 -compression_level 4 -pred up -start_number 61 /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.6602,
+0.6704,
+0.7277,
+0.7383,
+0.8211,
+0.7455,
+0.7271,
+0.7431,
+0.7055,
+0.6781
+],
+"bytes": 39207437
+},
+"pictures": 120
+},
+"fractal": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.3441,
+0.3135,
+0.3196,
+0.2642,
+0.3203,
+0.3185,
+0.3289,
+0.3491,
+0.3307,
+0.3469
+],
+"bytes": 179243473
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/fractal.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.6794,
+0.6361,
+0.5902,
+0.6183,
+0.6958,
+0.6846,
+0.706,
+0.714,
+0.7318,
+0.7157
+],
+"bytes": 163538394
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 60 -compression_level 1 -pred up -start_number 1 /home/user/w/disk/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/fractal.rgb -frames:v 60 -compression_level 1 -pred up -start_number 61 /home/user/w/disk/out/%05d.png",
+"seconds": [
+1.2787,
+1.1908,
+1.0966,
+1.266,
+1.2965,
+1.3468,
+1.3699,
+1.3617,
+1.3607,
+1.2953
+],
+"bytes": 184146380
+},
+"pictures": 120
+},
+"noise": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.3596,
+0.3325,
+0.3423,
+0.4899,
+0.624,
+0.5755,
+0.4737,
+0.5093,
+0.3507,
+2.2865
+],
+"bytes": 467282814
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/noise.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.8959,
+0.9329,
+0.9323,
+0.9942,
+0.9692,
+0.9406,
+0.9902,
+0.9238,
+0.9331,
+0.9264
+],
+"bytes": 464746284
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/noise.rgb -frames:v 120 -compression_level 1 -pred none -start_number 1 /home/user/w/disk/out/%05d.png",
+"seconds": [
+3.1293,
+3.2745,
+3.2723,
+3.4831,
+3.187,
+3.3852,
+3.213,
+3.2071,
+3.1785,
+2.9974
+],
+"bytes": 512645118
+},
+"pictures": 120
+},
+"screen": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.2675,
+0.2628,
+0.2669,
+0.2876,
+0.2645,
+0.2598,
+0.2621,
+0.2596,
+0.2654,
+0.269
+],
+"bytes": 77025355
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/screen.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.2879,
+0.2885,
+0.3082,
+0.3042,
+0.2915,
+0.2926,
+0.2924,
+0.2915,
+0.2885,
+0.2884
+],
+"bytes": 73565245
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/screen.rgb -frames:v 60 -compression_level 2 -pred none -start_number 1 /home/user/w/disk/out/%05d.png & ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 373248000 -i /dev/shm/frames_opponent/screen.rgb -frames:v 60 -compression_level 2 -pred none -start_number 61 /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.6036,
+0.606,
+0.6424,
+0.613,
+0.6395,
+0.6078,
+0.5946,
+0.5835,
+0.5902,
+0.6021
+],
+"bytes": 84295331
+},
+"pictures": 120
+},
+"steel": {
+"bbframes": {
+"command": "./bbframes png --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.1919,
+0.1987,
+0.2154,
+0.2064,
+0.2522,
+0.223,
+0.2253,
+0.2296,
+0.2126,
+0.2157
+],
+"bytes": 184972095
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x800 /dev/shm/frames_opponent/steel.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.5509,
+0.547,
+0.5581,
+0.5639,
+0.6743,
+0.5572,
+0.6074,
+0.6138,
+0.5875,
+0.5945
+],
+"bytes": 151346502
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x800 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/steel.rgb -frames:v 120 -compression_level 1 -pred up -threads 8 -start_number 1 /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.9687,
+0.9773,
+0.9948,
+1.0964,
+0.9998,
+1.0327,
+1.0313,
+1.0281,
+1.0084,
+1.0117
+],
+"bytes": 166810117
+},
+"pictures": 120
+},
+"bunny": {
+"bbframes": {
+"command": "./bbframes png --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.2611,
+0.2984,
+0.3598,
+0.28,
+0.2727,
+0.3142,
+0.3008,
+0.2501,
+0.2684,
+0.2974
+],
+"bytes": 174043635
+},
+"bbframes small": {
+"command": "./bbframes png --level small --size 1920x1080 /dev/shm/frames_opponent/bunny.rgb -o /home/user/w/disk/out/%05d.png",
+"seconds": [
+0.6114,
+0.6681,
+0.901,
+0.6253,
+0.5975,
+0.6502,
+0.6331,
+0.5921,
+0.5818,
+0.6683
+],
+"bytes": 138799595
+},
+"ffmpeg best": {
+"command": "ffmpeg -hide_banner -loglevel error -nostdin -y -f rawvideo -pix_fmt rgb24 -s 1920x1080 -skip_initial_bytes 0 -i /dev/shm/frames_opponent/bunny.rgb -frames:v 120 -compression_level 1 -pred up -threads 8 -start_number 1 /home/user/w/disk/out/%05d.png",
+"seconds": [
+1.1008,
+1.2513,
+1.0799,
+1.0534,
+1.1228,
+1.1017,
+1.0267,
+0.9967,
+1.0315,
+1.163
+],
+"bytes": 159465381
+},
+"pictures": 120
+}
+}
+}

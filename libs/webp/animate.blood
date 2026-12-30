@@ -1,0 +1,160 @@
+/// Writing animations. Each picture is compared with the one before, and only the smallest rectangle around what has changed is
+/// written.
+namespace webp
+
+@derive(Copy, Eq)
+priv struct Rect { x: u64, y: u64, w: u64, h: u64 }
+
+/// Bytes of a pixel in the first plane.
+priv fn Wish.pixel(q: Wish) -> u64 { match q.format { .Rgb => 3, .Rgba => 4, .Yuv => 1 } }
+
+/// The columns of a plane in which `a` and `b` differ, and the rows; nothing if they are the same.
+priv fn difference(a: [u8], b: [u8], row: u64) -> Option<(u64, u64, u64, u64)> {
+    let h = a.len() / row
+    let (left, right, top, bottom) = (row, 0u64, h, 0u64)
+    for y in 0..h {
+        let (p, q) = (a[y * row..(y + 1) * row], b[y * row..(y + 1) * row])
+        if p == q { continue }
+        top = std.num.min(top, y)
+        bottom = y + 1
+        let x: u64 = 0
+        while x < left && p[x] == q[x] { x += 1 }
+        left = x
+        let x = row
+        while x > right && p[x - 1] == q[x - 1] { x -= 1 }
+        right = x
+    }
+    if bottom == 0 { return .None }
+    .Some((left, right, top, bottom))
+}
+
+/// The smallest rectangle around what differs. It begins at an even place, as the file wants it.
+priv fn changed(a: [u8], b: [u8], q: Wish) -> Option<Rect> {
+    let size = q.pixel()
+    let n = q.w * q.h * size
+    let r = difference(a[0..n], b[0..n], q.w * size)
+    let (x0, x1, y0, y1) = if r is .Some((l, r, t, b)) { (l / size, (r + size - 1) / size, t, b) } else { (q.w, 0u64, q.h, 0u64) }
+    if q.format == .Yuv {
+        let cw = (q.w + 1) / 2
+        let half = cw * ((q.h + 1) / 2)
+        for i in 0..2u64 {
+            if difference(a[n + i * half..n + (i + 1) * half], b[n + i * half..n + (i + 1) * half], cw) is .Some((l, r, t, b)) {
+                x0 = std.num.min(x0, l * 2)
+                x1 = std.num.max(x1, std.num.min(r * 2, q.w))
+                y0 = std.num.min(y0, t * 2)
+                y1 = std.num.max(y1, std.num.min(b * 2, q.h))
+            }
+        }
+    }
+    if x1 == 0 { return .None }
+    // Whole pairs for the planes of colour, unless the picture ends there.
+    let (x, y) = (x0 & ~1u64, y0 & ~1u64)
+    .Some(Rect { x, y, w: std.num.min(x1 + (x1 & 1), q.w) - x, h: std.num.min(y1 + (y1 & 1), q.h) - y })
+}
+
+/// Cuts a rectangle out of a raw picture.
+priv fn cut_out(px: [u8], q: Wish, r: Rect) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let size = q.pixel()
+    for y in r.y..r.y + r.h { out.push_bytes(px[(y * q.w + r.x) * size..(y * q.w + r.x + r.w) * size]) }
+    if q.format == .Yuv {
+        let cw = (q.w + 1) / 2
+        for i in 0..2u64 {
+            let at = q.w * q.h + i * cw * ((q.h + 1) / 2)
+            for y in r.y / 2..r.y / 2 + (r.h + 1) / 2 { out.push_bytes(px[at + y * cw + r.x / 2..at + y * cw + r.x / 2 + (r.w + 1) / 2]) }
+        }
+    }
+    out
+}
+
+/// Milliseconds from the start to picture `i`.
+priv fn time_of(i: u64, rate: (u64, u64)) -> u64 { (i * 1000 * rate.1 + rate.0 / 2) / rate.0 }
+
+/// Writes all pictures as one animation. `rate` is pictures per second as a fraction.
+pub fn animate(q: Wish, path: str, stdin: bool, data: [u8], rate: (u64, u64), loops: u64, threads: u64) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $part: ${kind.message()}" } }
+    let made: Result<Report, str> = try { .Ok(animate_to(q, fd, stdin, data, rate, loops, threads)?) } catch {
+        Bad { why } => .Err(why)
+        std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}")
+    }
+    let closed: Result<(), str> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    let named: Result<(), str> = if made is .Ok(_) && closed is .Ok(_) {
+        try { .Ok(std.sys.Fs.rename(part, path)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot name $path: ${kind.message()}") }
+    } else { .Ok(()) }
+    let trouble: Option<str> = match made { .Err(why) => .Some(why.clone()), .Ok(_) => match closed { .Err(why) => .Some(why.clone()), .Ok(_) => match named { .Err(why) => .Some(why.clone()), .Ok(_) => .None } } }
+    if trouble is .Some(why) {
+        std.sys.Fs.remove_os(std.path.OsPath.from_str(part)) ?? ()
+        fail Bad { why: why.clone() }
+    }
+    match made { .Ok(r) => Report { pictures: r.pictures, bytes: r.bytes }, .Err(why) => fail Bad { why: why.clone() } }
+}
+
+/// A batch of as many pictures as there are workers is read, coded side by side, and written in order.
+priv fn animate_to(q: Wish, fd: std.os.Fd, stdin: bool, data: [u8], rate: (u64, u64), loops: u64, threads: u64) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let size = q.size()
+    if !stdin && data.len() % size != 0 { fail Bad { why: "the input ends in the middle of picture ${data.len() / size + 1}: ${data.len() % size} of $size bytes are there" } }
+    let workers = workers_for(threads, q)
+    let feed = Feed { stdin }
+    let before: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    animation_begin(mut out, q.w, q.h, loops)
+    let (written, count, alpha) = (0u64, 0u64, false)
+    // The last picture that differs, waiting until it is known how long it is shown.
+    let waiting: Option<(Coded, Rect, u64)> = .None
+    loop {
+        let batch: Vec<Vec<u8>> = []
+        while batch.len() < workers {
+            let buf = std.bytes.Bytes.new()
+            match feed.next_picture(size, data, mut buf) {
+                .Ok(.Some(i)) => {
+                    if !stdin { buf.push_bytes(data[i * size..(i + 1) * size]) }
+                    batch.push(std.bytes.Bytes.into_vec(move buf))
+                }
+                .Ok(.None) => break
+                .Err(why) => fail Bad { why: why.clone() }
+            }
+        }
+        if batch.is_empty() { break }
+        let first = count
+        let coded = std.tasks.for_n_bounded(batch.len(), workers) { i =>
+            let r: Option<Rect> = if first + i == 0 { .Some(Rect { x: 0, y: 0, w: q.w, h: q.h }) } else { changed(if i == 0 { before.view_of() } else { batch[i - 1].view_of() }, batch[i], q) }
+            let done: Result<Option<(Coded, Rect)>, str> = try {
+                match r {
+                    .None => .Ok(.None)
+                    .Some(r) => {
+                        let m = Maker.new()
+                        let c = m.code(cut_out(batch[i], q, r), Wish { w: r.w, h: r.h, ..q }, if batch.len() == 1 { threads } else { 1 })?
+                        .Ok(.Some((move c, r)))
+                    }
+                }
+            } catch { Bad { why } => .Err(why) }
+            done
+        }
+        for c in move coded {
+            match move c {
+                .Err(why) => fail Bad { why: why.clone() }
+                .Ok(.None) => ()
+                .Ok(.Some((c, r))) => {
+                    if move waiting is .Some((w, place, since)) {
+                        animation_picture(mut out, w, Place { x: place.x, y: place.y, w: place.w, h: place.h, duration: time_of(count, rate) - time_of(since, rate) })?
+                    }
+                    alpha = alpha || c.alpha
+                    waiting = .Some((move c, r, count))
+                }
+            }
+            count += 1
+        }
+        std.sys.Fs.write_all(fd, out.view_of())?
+        written += out.len()
+        out.clear()
+        before = batch.pop() ?? []
+    }
+    if move waiting is .Some((w, place, since)) {
+        animation_picture(mut out, w, Place { x: place.x, y: place.y, w: place.w, h: place.h, duration: time_of(count, rate) - time_of(since, rate) })?
+    } else { fail Bad { why: "the input has no picture in it" } }
+    std.sys.Fs.write_all(fd, out.view_of())?
+    written += out.len()
+    if std.sys.Fs.write_at(fd, 0, animation_head(written, alpha)?)? != 21 { fail Bad { why: "cannot write the header of the animation" } }
+    Report { pictures: count, bytes: written }
+}

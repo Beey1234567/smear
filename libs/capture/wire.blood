@@ -1,0 +1,284 @@
+/// Messages of the X11 protocol (X.Org, "X Window System Protocol", X11R6.8 and later, and the documents of the extensions MIT-SHM, XFIXES,
+/// DAMAGE and RANDR). Only what a recorder needs. Nothing here talks to a server: requests are made as bytes, and answers are read
+/// from bytes that may say anything. All numbers are sent with the low byte first, which the client may choose.
+namespace capture
+
+/// What went wrong, in words.
+pub struct Bad { pub why: str }
+
+/// The longest answer that is taken. The largest one that is asked for is the picture of a pointer.
+pub const MOST_ANSWER: u64 = 8 * 1024 * 1024
+
+@inline
+pub fn u16_at(d: [u8], at: u64) -> u64 fails { Bad } {
+    if at > d.len() || d.len() - at < 2 { fail Bad { why: "an answer of the X server is too short" } }
+    std.bytes.load_u16_le(d, at).to_u64()
+}
+
+@inline
+pub fn u32_at(d: [u8], at: u64) -> u64 fails { Bad } {
+    if at > d.len() || d.len() - at < 4 { fail Bad { why: "an answer of the X server is too short" } }
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+priv fn u8_at(d: [u8], at: u64) -> u64 fails { Bad } {
+    if at >= d.len() { fail Bad { why: "an answer of the X server is too short" } }
+    d[at].to_u64()
+}
+
+/// A number with a sign in 16 bits.
+priv fn i16_at(d: [u8], at: u64) -> i64 fails { Bad } { u16_at(d, at)?.to_u16().to_i16().to_i64() }
+
+/// Rounds up to whole words of four bytes.
+priv fn padded(n: u64) -> u64 { (n + 3) / 4 * 4 }
+
+/// Where the server of a display is reached, such as `:0` or `unix:1.0`.
+pub struct Display {
+    pub number: u64
+    pub screen: u64
+}
+
+/// Reads the name of a display. Only servers on this machine can share memory, so others are refused.
+pub fn Display.read(name: str) -> Display fails { Bad } {
+    let b = std.bytes.of_str(name)
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    if name == "" { fail Bad { why: "there is no X display: DISPLAY is not set, and --display says none" } }
+    if colon == b.len() || !(colon == 0 || std.slice.eq(b.view_of()[0..colon], b"unix")) {
+        fail Bad { why: "the display '$name' is not on this machine; only a local X server can be recorded" }
+    }
+    let rest = b.view_of()[colon + 1..]
+    let dot = std.bytes.find_byte(rest, 0, rest.len(), '.')
+    Display { number: digits(rest[0..dot], name)?, screen: if dot == rest.len() { 0 } else { digits(rest[dot + 1..], name)? } }
+}
+
+priv fn digits(d: [u8], name: str) -> u64 fails { Bad } {
+    if d.is_empty() || d.len() > 5 { fail Bad { why: "'$name' is not the name of an X display" } }
+    let x: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { fail Bad { why: "'$name' is not the name of an X display" } }
+        x = x * 10 + (c - '0').to_u64()
+    }
+    x
+}
+
+/// The secret for a display from an authority file (Xau(3), "Xauthority file format"): the best entry, or nothing. An entry for
+/// this machine by its name comes before one for any machine. What cannot be read ends the search.
+pub fn cookie_of(d: [u8], display: u64, host: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    let found: Vec<u8> = []
+    let wanted = std.bytes.of_str("$display")
+    while d.len() - at >= 10 {
+        let family = std.bytes.load_u16_be(d, at)
+        at += 2
+        // Address, number of the display, name of the method, secret; each has its length in front.
+        let part: [(u64, u64); 4] = [(0, 0); 4]
+        for i in 0..4u64 {
+            if d.len() - at < 2 { return found }
+            let n = std.bytes.load_u16_be(d, at).to_u64()
+            if d.len() - at - 2 < n { return found }
+            part[i] = (at + 2, at + 2 + n)
+            at += 2 + n
+        }
+        if !std.slice.eq(d[part[2].0..part[2].1], b"MIT-MAGIC-COOKIE-1") { continue }
+        let number = d[part[1].0..part[1].1]
+        if !(number.is_empty() || std.slice.eq(number, wanted)) { continue }
+        // 256 is a name of this machine, 65535 any machine.
+        if family == 256 && std.slice.eq(d[part[0].0..part[0].1], host) { return d[part[3].0..part[3].1].to_vec() }
+        if (family == 65535 || family == 256) && found.is_empty() { found = d[part[3].0..part[3].1].to_vec() }
+    }
+    found
+}
+
+/// The first message to a server.
+pub fn hello(cookie: [u8]) -> std.bytes.Bytes {
+    let method: [u8] = if cookie.is_empty() { b"" } else { b"MIT-MAGIC-COOKIE-1" }
+    let secret = cookie[0..std.num.min(cookie.len(), 256)]
+    let b = std.bytes.Bytes.new()
+    b.push_byte('l')
+    b.push_byte(0)
+    b.push_u16_le(11)
+    b.push_u16_le(0)
+    b.push_u16_le(method.len().to_u16())
+    b.push_u16_le(secret.len().to_u16())
+    b.push_u16_le(0)
+    b.push_bytes(method)
+    b.resize(12 + padded(method.len()), 0)
+    b.push_bytes(secret)
+    let n = b.len()
+    b.resize(padded(n), 0)
+    b
+}
+
+/// How long the whole answer to [[hello]] is, from its first eight bytes.
+pub fn welcome_length(d: [u8]) -> u64 fails { Bad } { 8 + 4 * u16_at(d, 6)? }
+
+/// What a recorder needs to know about a server.
+@derive(Copy)
+pub struct Welcome {
+    /// Names for new things: this number, and the bits that may be set in it.
+    pub base: u64
+    pub mask: u64
+    pub root: u64
+    pub width: u64
+    pub height: u64
+    /// Whether a pixel is stored as blue, green, red and an unused byte.
+    pub plain: bool
+}
+
+/// Reads the answer to [[hello]].
+pub fn Welcome.read(d: [u8], screen: u64) -> Welcome fails { Bad } {
+    let state = u8_at(d, 0)?
+    if state != 1 {
+        let n = std.num.min(u8_at(d, 1)?, d.len() - std.num.min(d.len(), 8))
+        let words = if state == 0 && n > 0 { clean(d[8..8 + n]) } else { "it wants another way to sign in" }
+        fail Bad { why: "the X server refuses: $words" }
+    }
+    let vendor = u16_at(d, 24)?
+    let screens = u8_at(d, 28)?
+    let formats = u8_at(d, 29)?
+    let low_first = u8_at(d, 30)? == 0
+    if screen >= screens { fail Bad { why: "the X server has no screen $screen" } }
+    let at = 40 + padded(vendor)
+    let wide = false
+    for i in 0..formats {
+        // Depth, bits of a pixel, and to how many bits a row is filled up.
+        if u8_at(d, at + 8 * i)? == 24 && u8_at(d, at + 8 * i + 1)? == 32 { wide = true }
+    }
+    at += 8 * formats
+    for i in 0..screens {
+        let root = u32_at(d, at)?
+        let (width, height) = (u16_at(d, at + 20)?, u16_at(d, at + 22)?)
+        let visual = u32_at(d, at + 32)?
+        let depth = u8_at(d, at + 38)?
+        let depths = u8_at(d, at + 39)?
+        at += 40
+        let usual = false
+        for _ in 0..depths {
+            let visuals = u16_at(d, at + 2)?
+            for k in 0..visuals {
+                let v = at + 8 + 24 * k
+                if u32_at(d, v)? == visual && u32_at(d, v + 8)? == 0xFF0000 && u32_at(d, v + 12)? == 0xFF00 && u32_at(d, v + 16)? == 0xFF { usual = true }
+            }
+            at += 8 + 24 * visuals
+        }
+        if i == screen {
+            return Welcome { base: u32_at(d, 12)?, mask: u32_at(d, 16)?, root, width, height, plain: usual && wide && low_first && depth == 24 }
+        }
+    }
+    fail Bad { why: "the X server has no screen $screen" }
+}
+
+/// Text from outside, for a message: plain characters only, and not many.
+pub fn clean(d: [u8]) -> str {
+    let s = ""
+    for c in d[0..std.num.min(d.len(), 200)] {
+        if c == 0 { break }
+        s.push(if c >= ' ' && c < 127 { std.bytes.to_str([c]) ?? "?" } else { "?" })
+    }
+    s.trim()
+}
+
+/// One message from the server.
+pub enum Message {
+    /// An answer: the low 16 bits of the number of its request, and where the whole message is.
+    Answer { number: u64, len: u64 }
+    /// An error: number of the request, code, and the codes of the request.
+    Trouble { number: u64, code: u64, major: u64, minor: u64 }
+    /// Something happened: its kind, and two numbers that say for DAMAGE how wide and high the drawn part is.
+    Event { kind: u64, wide: u64, high: u64 }
+}
+
+/// The message at the start of `d` and its length, or nothing if not all of it is there.
+pub fn next_message(d: [u8]) -> Option<(Message, u64)> fails { Bad } {
+    if d.len() < 32 { return .None }
+    let number = std.bytes.load_u16_le(d, 2).to_u64()
+    let more = std.bytes.load_u32_le(d, 4).to_u64() * 4
+    let kind = (d[0] & 127).to_u64()
+    if d[0] == 0 {
+        return .Some((.Trouble { number, code: d[1].to_u64(), major: d[10].to_u64(), minor: std.bytes.load_u16_le(d, 8).to_u64() }, 32))
+    }
+    if d[0] == 1 || kind == 35 {
+        if more > MOST_ANSWER { fail Bad { why: "the X server sends an answer of $more bytes, which is more than is sensible" } }
+        let len = 32 + more
+        if d.len() < len { return .None }
+        return .Some((if d[0] == 1 { .Answer { number, len } } else { .Event { kind, wide: 0, high: 0 } }, len))
+    }
+    .Some((.Event { kind, wide: std.bytes.load_u16_le(d, 20).to_u64(), high: std.bytes.load_u16_le(d, 22).to_u64() }, 32))
+}
+
+/// A request. `extra` is the byte behind the code: a small argument, or the code within an extension. The words follow.
+pub fn request(mut out: std.bytes.Bytes, code: u64, extra: u64, words: [u64]) {
+    out.push_byte(code.to_u8())
+    out.push_byte(extra.to_u8())
+    out.push_u16_le((1 + words.len()).to_u16())
+    for w in words { out.push_u32_le(w.to_u32()) }
+}
+
+/// Two numbers of 16 bits in one word.
+pub fn both(low: u64, high: u64) -> u64 { (low & 0xFFFF) | (high & 0xFFFF) << 16 }
+
+/// QueryExtension.
+pub fn ask_extension(mut out: std.bytes.Bytes, name: str) {
+    let b = std.bytes.of_str(name)
+    out.push_byte(98)
+    out.push_byte(0)
+    out.push_u16_le((2 + padded(b.len()) / 4).to_u16())
+    out.push_u16_le(b.len().to_u16())
+    out.push_u16_le(0)
+    out.push_bytes(b)
+    out.push_bytes([0u8; 3][0..padded(b.len()) - b.len()])
+}
+
+/// An extension of the server: the code of its requests and of its first event.
+@derive(Copy)
+pub struct Extension { pub code: u64, pub event: u64 }
+
+pub fn Extension.read(d: [u8]) -> Option<Extension> fails { Bad } {
+    if u8_at(d, 8)? == 0 { return .None }
+    .Some(Extension { code: u8_at(d, 9)?, event: u8_at(d, 10)? & 127 })
+}
+
+/// The pointer as XFixesGetCursorImage tells it. Its pixels are 32 bits with the opacity on top, and the colours are multiplied with it.
+pub struct Pointer {
+    /// Where its picture begins on the screen; this may lie outside.
+    pub x: i64 = 0
+    pub y: i64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub serial: u64 = 0
+    pub pixels: Vec<u8> = []
+}
+
+pub fn Pointer.read(d: [u8]) -> Pointer fails { Bad } {
+    let (width, height) = (u16_at(d, 12)?, u16_at(d, 14)?)
+    if d.len() < 32 || width * height * 4 > d.len() - 32 { fail Bad { why: "the X server sends a pointer that is not complete" } }
+    Pointer {
+        x: i16_at(d, 8)? - u16_at(d, 16)?.to_i64(), y: i16_at(d, 10)? - u16_at(d, 18)?.to_i64(), width, height, serial: u32_at(d, 20)?,
+        pixels: d[32..32 + width * height * 4].to_vec(),
+    }
+}
+
+/// Width and height from the answer to GetGeometry.
+pub fn size_of(d: [u8]) -> (u64, u64) fails { Bad } { (u16_at(d, 16)?, u16_at(d, 18)?) }
+
+/// A part of the screen with a name, usually one for each display device.
+pub struct Monitor { pub name: u64, pub x: i64, pub y: i64, pub width: u64, pub height: u64, pub first: bool }
+
+/// The answer to RRGetMonitors.
+pub fn Monitor.read_all(d: [u8]) -> Vec<Monitor> fails { Bad } {
+    let out: Vec<Monitor> = []
+    let at: u64 = 32
+    for _ in 0..std.num.min(u32_at(d, 12)?, 64) {
+        let outputs = u16_at(d, at + 6)?
+        out.push(Monitor { name: u32_at(d, at)?, first: u8_at(d, at + 4)? != 0, x: i16_at(d, at + 8)?, y: i16_at(d, at + 10)?, width: u16_at(d, at + 12)?, height: u16_at(d, at + 14)? })
+        at += 24 + 4 * outputs
+    }
+    out
+}
+
+/// The answer to GetAtomName.
+pub fn atom_name(d: [u8]) -> str fails { Bad } {
+    let n = u16_at(d, 8)?
+    if d.len() < 32 || n > d.len() - 32 { fail Bad { why: "an answer of the X server is too short" } }
+    clean(d[32..32 + n])
+}

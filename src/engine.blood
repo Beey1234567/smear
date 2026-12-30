@@ -1,0 +1,67 @@
+/// Builds a configured GPU object: filter tables, colour constants and overlay.
+namespace smear
+
+/// A frame size and layout change, with everything that happens to the picture.
+pub struct Picture {
+    pub source: SourceInfo
+    pub width: u64
+    pub height: u64
+    pub kernel: Kernel = .Lanczos
+    pub to_sdr: bool = false
+    pub peak: f64 = 0.0
+}
+
+pub struct Engine { pub gpu: GpuHandle, pub config: GpuConfig, pub plan: ColorPlan }
+
+pub fn Engine.close(e: Engine) -> () needs { Native } { Native.gpu_free(e.gpu) }
+
+/// The four tables: luma across and down, chroma across and down. Only the direct path keeps
+/// chroma at half size; the others need it at every output pixel. Output chroma is left-sited.
+pub fn tables(p: Picture, mode: Mode) -> Vec<Table> {
+    let s = p.source
+    let w = s.width.to_u64()
+    let h = s.height.to_u64()
+    let half = mode == .Direct
+    let step = if half { 2u64 } else { 1u64 }
+    let down = if half { 1i32 } else { 0i32 }
+    [
+        Axis { src_luma: w, dst_luma: p.width }.table(p.kernel),
+        Axis { src_luma: h, dst_luma: p.height }.table(p.kernel),
+        Axis { src_luma: w, dst_luma: p.width, src_step: 2, dst_step: step, src_offset2: s.chroma_x2 }.table(p.kernel),
+        Axis { src_luma: h, dst_luma: p.height, src_step: 2, dst_step: step, src_offset2: s.chroma_y2, dst_offset2: down }.table(p.kernel),
+    ]
+}
+
+pub fn Engine.open(p: Picture, overlay: Option<Image>) -> Engine needs { Native } fails { Error } {
+    let s = p.source
+    if p.width % 2 != 0 || p.height % 2 != 0 || p.width < 16 || p.height < 16 || p.width > 4096 || p.height > 4096 {
+        fail Error { message: "output size ${p.width}x${p.height}: both sides must be even, from 16 to 4096" }
+    }
+    if s.width % 2 != 0 || s.height % 2 != 0 || s.width < 16 || s.height < 16 {
+        fail Error { message: "input size ${s.width}x${s.height} is not supported" }
+    }
+    let plan = plan_color(s, p.to_sdr, p.peak)?
+    let t = tables(p, plan.mode)
+    let config = GpuConfig {
+        src_width: s.width
+        src_height: s.height
+        src_depth: s.bit_depth
+        dst_width: p.width.to_i32()
+        dst_height: p.height.to_i32()
+        mode: plan.mode.code()
+        overlay: if overlay is .Some(_) { 1 } else { 0 }
+        taps_lh: t[0].taps.to_i32()
+        taps_lv: t[1].taps.to_i32()
+        taps_ch: t[2].taps.to_i32()
+        taps_cv: t[3].taps.to_i32()
+        color: plan.params
+    }
+    let .Some(gpu) = Native.gpu_new(config) else { fail native_error() }
+    errdefer Native.gpu_free(gpu)
+    for i in 0u64..4 { check(Native.gpu_set_axis(gpu, i.to_i32(), t[i].starts, t[i].weights))? }
+    if overlay is .Some(img) {
+        let planes = img.planes()
+        check(Native.gpu_set_overlay(gpu, planes.luma, planes.chroma))?
+    }
+    Engine { gpu, config, plan }
+}

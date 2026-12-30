@@ -1,0 +1,287 @@
+/// How far two blocks of samples are apart. Widths are 4, 8, 16, 32 or 64. Sums stay below 2^31: a block has at most 4096 samples and each
+/// square is at most 65,025.
+namespace vp9enc
+
+/// Two rows of sixteen samples.
+@inline(always)
+priv fn two_16(s: [u8], at: u64, line: u64) -> simd<u8, 32> { h264enc.both(std.simd.u8x16.load(s, at), std.simd.u8x16.load(s, at + line)) }
+
+/// The mean, rounded up. Written like this the compiler does not mix it up with what is done with the result, as it does with [[h264enc.mean]].
+@inline(always)
+@overflow(wrap)
+priv fn mean_32(a: simd<u8, 32>, b: simd<u8, 32>) -> simd<u8, 32> { (a | b) - ((a ^ b) >> std.simd.u8x32.splat(1)) }
+
+/// The sum of absolute differences of the first eight of sixteen samples.
+@inline(always)
+@overflow(wrap)
+priv fn apart_8(a: simd<u8, 16>, b: simd<u8, 16>) -> u32 {
+    let (p, q) = (a.to_array(), b.to_array())
+    let sum: u32 = 0
+    for x in 0..8 {
+        let d = p[x].to_i32() - q[x].to_i32()
+        sum += (if d < 0 { 0 - d } else { d }).to_u32()
+    }
+    sum
+}
+
+/// The sum of absolute differences of `w` x `n` samples. When it is seen to pass `most` it may end early with a sum above that.
+@inline(always)
+@overflow(wrap)
+pub fn sad_until(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, w: u64, n: u64, most: u32) -> u32 {
+    if w == 16 { return sad_16(a, i, line_a, b, k, line_b, n, most) }
+    if w == 64 { return sad_64(a, i, line_a, b, k, line_b, n, most) }
+    if w == 32 { return sad_32(a, i, line_a, b, k, line_b, n, most) }
+    if w == 8 { return sad_8(a, i, line_a, b, k, line_b, n) }
+    let sum: u32 = 0
+    for y in 0..n { for x in 0..w { sum += std.num.max(a[i + y * line_a + x], b[k + y * line_b + x]).to_u32() - std.num.min(a[i + y * line_a + x], b[k + y * line_b + x]).to_u32() } }
+    sum
+}
+
+@inline
+pub fn sad(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, w: u64, n: u64) -> u32 { sad_until(a, i, line_a, b, k, line_b, w, n, 0xFFFF_FFFF) }
+
+@inline(never)
+@overflow(wrap)
+priv fn sad_8(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    let (p, q) = (a[i..i + (n - 1) * line_a + 16], b[k..k + (n - 1) * line_b + 16])
+    for y in 0..n { sum += apart_8(std.simd.u8x16.load(p, y * line_a), std.simd.u8x16.load(q, y * line_b)) }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sad_16(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, n: u64, most: u32) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q) = (a[i + y * line_a..i + (y + 7) * line_a + 16], b[k + y * line_b..k + (y + 7) * line_b + 16])
+        for z in 0..4 { sum += h264enc.apart(two_16(p, 2 * z * line_a, line_a), two_16(q, 2 * z * line_b, line_b)) }
+        if sum > most { return sum }
+        y += 8
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sad_32(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, n: u64, most: u32) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q) = (a[i + y * line_a..i + (y + 7) * line_a + 32], b[k + y * line_b..k + (y + 7) * line_b + 32])
+        for z in 0..8 { sum += h264enc.apart(std.simd.u8x32.load(p, z * line_a), std.simd.u8x32.load(q, z * line_b)) }
+        if sum > most { return sum }
+        y += 8
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn sad_64(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, n: u64, most: u32) -> u32 {
+    // Every second row counts twice: with so many samples that is as good.
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q) = (a[i + y * line_a..i + (y + 14) * line_a + 64], b[k + y * line_b..k + (y + 14) * line_b + 64])
+        for z in 0..8 {
+            sum += h264enc.apart(std.simd.u8x32.load(p, 2 * z * line_a), std.simd.u8x32.load(q, 2 * z * line_b)) * 2
+            sum += h264enc.apart(std.simd.u8x32.load(p, 2 * z * line_a + 32), std.simd.u8x32.load(q, 2 * z * line_b + 32)) * 2
+        }
+        if sum > most { return sum }
+        y += 16
+    }
+    sum
+}
+
+/// The sum of the absolute sums and differences of a Hadamard transform of 8x8 samples each, divided by 4: closer to what coding costs than plain differences.
+/// `w` and `n` are multiples of 8.
+@inline(never)
+@overflow(wrap)
+pub fn rough_cost(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64, w: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let x: u64 = 0
+        while x < w {
+            sum += if w == 8 { hadamard_8(a, i + y * line_a, line_a, b, k + y * line_b, line_b) } else { hadamard_16(a, i + y * line_a + x, line_a, b, k + y * line_b + x, line_b) }
+            x += 16
+        }
+        y += 8
+    }
+    sum >> 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn hadamard(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (a, b, c, d) = (v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7])
+    let (e, f, g, h) = (v[0] - v[4], v[1] - v[5], v[2] - v[6], v[3] - v[7])
+    let (p, q, r, s) = (a + c, b + d, a - c, b - d)
+    let (t, u, x, y) = (e + g, f + h, e - g, f - h)
+    [p + q, p - q, r + s, r - s, t + u, t - u, x + y, x - y]
+}
+
+/// The sum of sizes of eight vectors; each number is at most 64 * 255.
+@inline(always)
+@overflow(wrap)
+priv fn sizes(v: [simd<i16, 16>; 8]) -> u32 {
+    let sum = std.simd.i32x8.splat(0)
+    for x in v { sum = sum + size_16(x).madd(all(1)) }
+    sum.reduce_add().to_u32()
+}
+
+/// Two blocks of 8x8 side by side.
+@inline(never)
+@overflow(wrap)
+priv fn hadamard_16(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64) -> u32 {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for y in 0..8 { v[y] = load_16(a, i + y * line_a) - load_16(b, k + y * line_b) }
+    sizes(hadamard(h264enc.turn_8(hadamard(v))))
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn hadamard_8(a: [u8], i: u64, line_a: u64, b: [u8], k: u64, line_b: u64) -> u32 {
+    let v: [simd<i16, 16>; 8] = [all(0); 8]
+    for y in 0..8 { v[y] = std.simd.i16x16.widen_u8(load_8_8(a, i + y * line_a, 0)) - std.simd.i16x16.widen_u8(load_8_8(b, k + y * line_b, 0)) }
+    // Both halves have the same block.
+    sizes(hadamard(h264enc.turn_8(hadamard(v)))) >> 1
+}
+
+// --- Places between samples ---
+
+/// Where the samples for a vector are found roughly, to a quarter of a sample: one place in the planes of [[Picture.halves]], or two whose mean counts.
+@derive(Copy)
+pub struct Spot { a: u64, b: u64 }
+
+/// `at` is the place of the block in luma, counted from the first sample.
+@inline(always)
+@overflow(wrap)
+pub fn spot(p: Picture, at: i64, x: i32, y: i32) -> Spot {
+    let (qx, qy) = ((x >> 1) & 3, (y >> 1) & 3)
+    let home = at + (y >> 3).to_i64() * p.stride.to_i64() + (x >> 3).to_i64()
+    // The corners around it on the grid of halves; for a place in the middle of four, the two that lie halfway in one direction only.
+    let (x0, x1) = (qx >> 1, (qx + 1) >> 1)
+    let (y0, y1) = (qy >> 1, (qy + 1) >> 1)
+    let turn = qx & qy & 1 == 1 && (x0 + y0) & 1 == 0
+    let (ya, yb) = if turn { (y1, y0) } else { (y0, y1) }
+    Spot { a: corner(p, home, x0, ya), b: corner(p, home, x1, yb) }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn corner(p: Picture, home: i64, x: i32, y: i32) -> u64 {
+    let plane = ((x & 1) | ((y & 1) << 1)).to_u64()
+    (p.halves[plane & 3].to_i64() + home + (x >> 1).to_i64() + (y >> 1).to_i64() * p.stride.to_i64()).to_u64()
+}
+
+/// The sum of absolute differences of a block in the buffer for the superblock and one between the samples; see [[sad_until]] for `most`.
+@inline
+@overflow(wrap)
+pub fn sad_spot(now: [u8], i: u64, p: Picture, s: Spot, w: u64, n: u64, most: u32) -> u32 {
+    if s.a == s.b { return sad_until(now, i, LINE, p.samples, s.a, p.stride, w, n, most) }
+    if w == 8 { return spot_8(now, i, p.samples, s, p.stride, n) }
+    if w == 16 { return spot_16(now, i, p.samples, s, p.stride, n, most) }
+    if w == 32 { return spot_32(now, i, p.samples, s, p.stride, n, most) }
+    spot_64(now, i, p.samples, s, p.stride, n, most)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spot_8(now: [u8], i: u64, d: [u8], s: Spot, line: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    let (p, q, r) = (now[i..i + (n - 1) * LINE + 16], d[s.a..s.a + (n - 1) * line + 16], d[s.b..s.b + (n - 1) * line + 16])
+    for y in 0..n { sum += apart_8(std.simd.u8x16.load(p, y * LINE), mean_16(std.simd.u8x16.load(q, y * line), std.simd.u8x16.load(r, y * line))) }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spot_16(now: [u8], i: u64, d: [u8], s: Spot, line: u64, n: u64, most: u32) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q, r) = (now[i + y * LINE..i + (y + 7) * LINE + 16], d[s.a + y * line..s.a + (y + 7) * line + 16], d[s.b + y * line..s.b + (y + 7) * line + 16])
+        for z in 0..4 { sum += h264enc.apart(two_16(p, 2 * z * LINE, LINE), mean_32(two_16(q, 2 * z * line, line), two_16(r, 2 * z * line, line))) }
+        if sum > most { return sum }
+        y += 8
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spot_32(now: [u8], i: u64, d: [u8], s: Spot, line: u64, n: u64, most: u32) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q, r) = (now[i + y * LINE..i + (y + 7) * LINE + 32], d[s.a + y * line..s.a + (y + 7) * line + 32], d[s.b + y * line..s.b + (y + 7) * line + 32])
+        for z in 0..8 { sum += h264enc.apart(std.simd.u8x32.load(p, z * LINE), mean_32(std.simd.u8x32.load(q, z * line), std.simd.u8x32.load(r, z * line))) }
+        if sum > most { return sum }
+        y += 8
+    }
+    sum
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn spot_64(now: [u8], i: u64, d: [u8], s: Spot, line: u64, n: u64, most: u32) -> u32 {
+    let sum: u32 = 0
+    let y: u64 = 0
+    while y < n {
+        let (p, q, r) = (now[i + y * LINE..i + (y + 14) * LINE + 64], d[s.a + y * line..s.a + (y + 14) * line + 64], d[s.b + y * line..s.b + (y + 14) * line + 64])
+        for z in 0..8 {
+            let (k, l) = (2 * z * LINE, 2 * z * line)
+            sum += h264enc.apart(std.simd.u8x32.load(p, k), mean_32(std.simd.u8x32.load(q, l), std.simd.u8x32.load(r, l))) * 2
+            sum += h264enc.apart(std.simd.u8x32.load(p, k + 32), mean_32(std.simd.u8x32.load(q, l + 32), std.simd.u8x32.load(r, l + 32))) * 2
+        }
+        if sum > most { return sum }
+        y += 16
+    }
+    sum
+}
+
+/// The same for the mean of blocks from two pictures.
+@inline(never)
+@overflow(wrap)
+pub fn sad_both(now: [u8], i: u64, p: Picture, s: Spot, q: Picture, t: Spot, w: u64, n: u64) -> u32 {
+    let sum: u32 = 0
+    let (one, two): ([u8], [u8]) = (p.samples, q.samples)
+    let line = p.stride
+    if w >= 32 {
+        let step: u64 = if w == 64 { 2 } else { 1 }
+        for z in 0..n / step {
+            let y = z * step
+            let x: u64 = 0
+            while x < w {
+                let k = y * line + x
+                let a = mean_32(std.simd.u8x32.load(one, s.a + k), std.simd.u8x32.load(one, s.b + k))
+                let b = mean_32(std.simd.u8x32.load(two, t.a + k), std.simd.u8x32.load(two, t.b + k))
+                sum += h264enc.apart(std.simd.u8x32.load(now, i + y * LINE + x), mean_32(a, b))
+                x += 32
+            }
+        }
+        return sum * step.to_u32()
+    }
+    let y: u64 = 0
+    while y < n {
+        let k = y * line
+        if w == 16 {
+            let a = mean_32(two_16(one, s.a + k, line), two_16(one, s.b + k, line))
+            let b = mean_32(two_16(two, t.a + k, line), two_16(two, t.b + k, line))
+            sum += h264enc.apart(two_16(now, i + y * LINE, LINE), mean_32(a, b))
+            y += 2
+        } else {
+            for z in 0..4 {
+                let (k, l) = ((y + z) * line, i + (y + z) * LINE)
+                let a = mean_16(std.simd.u8x16.load(one, s.a + k), std.simd.u8x16.load(one, s.b + k))
+                let b = mean_16(std.simd.u8x16.load(two, t.a + k), std.simd.u8x16.load(two, t.b + k))
+                sum += apart_8(std.simd.u8x16.load(now, l), mean_16(a, b))
+            }
+            y += 4
+        }
+    }
+    sum
+}

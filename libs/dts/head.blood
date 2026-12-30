@@ -1,0 +1,189 @@
+/// Frame headers of the core (clause 5.4.2) in the four ways of packing.
+namespace dts
+
+/// Whole 16-bit words or 14 bits in each of them, highest or lowest byte first.
+@derive(Copy, Eq)
+pub enum Packing { Big16, Little16, Big14, Little14 }
+
+pub fn Packing.name(p: Packing) -> str {
+    match p {
+        .Big16 => "16 bits, high byte first"
+        .Little16 => "16 bits, low byte first"
+        .Big14 => "14 bits, high byte first"
+        .Little14 => "14 bits, low byte first"
+    }
+}
+
+/// Bytes at the start of a frame that [[find_head]] looks at.
+pub const LOOK: u64 = 20
+
+const CORE_SYNC: u64 = 0x7FFE8001
+
+/// What the frame header says, as far as it matters here.
+@derive(Copy)
+pub struct Head {
+    pub packing: Packing
+    /// Bytes of the frame once it is unpacked, and in the file.
+    pub size: u64
+    pub stored: u64
+    /// Time steps of 32 samples.
+    pub steps: u64
+    pub mode: u64
+    pub channels: u64
+    pub rate: u64
+    pub rate_code: u64
+    pub ranges: bool
+    pub time: bool
+    pub more: bool
+    pub extension: u64
+    pub extended: bool
+    /// A check word behind every subsubframe.
+    pub checks: bool
+    pub low: u64
+    pub history: bool
+    pub crc: bool
+    pub perfect: bool
+    pub front_sum: bool
+    pub back_sum: bool
+    pub depth: u64
+    /// The source has a centre surround channel mixed into both surround channels (the bit ES).
+    pub surround: bool
+    /// Where the rest of the frame begins, in bits.
+    pub at: u64
+}
+
+const RATES: [u64; 16] = [0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000, 0, 0]
+/// Main channels for each AMODE. More than five need extensions and are refused.
+const MODE_CHANNELS: [u64; 10] = [1, 2, 2, 2, 2, 3, 3, 4, 4, 5]
+
+/// How a frame that begins here is packed, by its first bytes. With 14 bits the first six bits behind the sync word are known, too.
+@inline
+pub fn packing_at(b: [u8], at: u64) -> Option<Packing> {
+    let w = std.bytes.load_u32_be(b, at)
+    if w == 0x7FFE8001 { return .Some(.Big16) }
+    if w == 0xFE7F0180 { return .Some(.Little16) }
+    if w == 0x1FFFE800 && (b[at + 4] & 0xFC) == 0x04 { return .Some(.Big14) }
+    if w == 0xFF1F00E8 && (b[at + 5] & 0xFC) == 0x04 { return .Some(.Little14) }
+    .None
+}
+
+/// Unpacks into bytes with the highest bit first. `b` holds whole 16-bit words. Returns the bytes added.
+pub fn unpack(b: [u8], p: Packing, mut out: std.bytes.Bytes) -> u64 {
+    let before = out.len()
+    match p {
+        .Big16 => out.push_bytes(b)
+        .Little16 => {
+            for i in 0..b.len() / 2 {
+                out.push_byte(b[2 * i + 1])
+                out.push_byte(b[2 * i])
+            }
+        }
+        _ => {
+            let hold: u64 = 0
+            let have: u32 = 0
+            for i in 0..b.len() / 2 {
+                let w = if p == .Big14 { std.bytes.load_u16_be(b, 2 * i) } else { std.bytes.load_u16_le(b, 2 * i) }
+                hold = (hold & 0xFF) << 14 | (w & 0x3FFF).to_u64()
+                have += 14
+                while have >= 8 {
+                    have -= 8
+                    out.push_byte(((hold >> have) & 0xFF).to_u8())
+                }
+            }
+        }
+    }
+    out.len() - before
+}
+
+/// Reads the header of a frame that begins at `at` in `b`, where [[LOOK]] bytes must be. `.None` if none begins there or it is not
+/// one that can be decoded.
+pub fn find_head(b: [u8], at: u64) -> Option<Head> {
+    let packing = packing_at(b, at) ?? return .None
+    if packing == .Big16 { return read_head(b[at..at + LOOK], packing) }
+    let out = std.bytes.Bytes.with_capacity(LOOK)
+    let _ = unpack(b[at..at + LOOK], packing, mut out)
+    read_head(out.view_of(), packing)
+}
+
+/// `d` holds at least 17 unpacked bytes; the header takes at most 15.
+priv fn read_head(d: [u8], packing: Packing) -> Option<Head> {
+    let r = Reader { at: 0, end: 0 }
+    if bit_run(d, mut r, 32) != CORE_SYNC { return .None }
+    let normal = bit_run(d, mut r, 1) == 1
+    let short = bit_run(d, mut r, 5)
+    // A normal frame has nothing missing at its end.
+    if normal && short != 31 { return .None }
+    let crc = bit_run(d, mut r, 1) == 1
+    let steps = bit_run(d, mut r, 7) + 1
+    let size = bit_run(d, mut r, 14) + 1
+    let mode = bit_run(d, mut r, 6)
+    let rate = RATES[bit_run(d, mut r, 4)]
+    let rate_code = bit_run(d, mut r, 5)
+    let _ = bit_run(d, mut r, 1)
+    let ranges = bit_run(d, mut r, 1) == 1
+    let time = bit_run(d, mut r, 1) == 1
+    let more = bit_run(d, mut r, 1) == 1
+    let _ = bit_run(d, mut r, 1)
+    let extension = bit_run(d, mut r, 3)
+    let extended = bit_run(d, mut r, 1) == 1
+    let checks = bit_run(d, mut r, 1) == 1
+    let low = bit_run(d, mut r, 2)
+    let history = bit_run(d, mut r, 1) == 1
+    if crc { r.at += 16 }
+    let perfect = bit_run(d, mut r, 1) == 1
+    let version = bit_run(d, mut r, 4)
+    let _ = bit_run(d, mut r, 2)
+    let resolution = bit_run(d, mut r, 3)
+    let front_sum = bit_run(d, mut r, 1) == 1
+    let back_sum = bit_run(d, mut r, 1) == 1
+    r.at += 4
+    if steps < 6 || size < 96 || mode > 9 || rate == 0 || low == 3 || version > 7 || resolution == 4 || resolution == 7 { return .None }
+    let stored = match packing {
+        .Big16 | .Little16 => size
+        // Eight bytes for every seven, in whole words.
+        _ => (size * 8 + 13) / 14 * 2
+    }
+    .Some(Head {
+        packing, size, stored, steps, mode, channels: MODE_CHANNELS[mode], rate, rate_code, ranges, time, more, extension, extended, checks, low, history, crc,
+        perfect, front_sum, back_sum, depth: if resolution < 2 { 16 } else if resolution < 4 { 20 } else { 24 }, surround: resolution % 2 == 1, at: r.at,
+    })
+}
+
+/// Bits from a short slice, one after the other.
+priv fn bit_run(d: [u8], mut r: Reader, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n {
+        v = v << 1 | ((d[r.at >> 3] >> (7 - (r.at & 7)).to_u8()) & 1).to_u64()
+        r.at += 1
+    }
+    v
+}
+
+/// The loudspeakers of the output, one bit each as in WAVE_FORMAT_EXTENSIBLE, lowest first.
+pub fn speakers(mode: u64, low: bool) -> u32 {
+    let main: u32 = match mode {
+        0 => 0x4
+        1 | 2 | 3 | 4 => 0x3
+        5 => 0x7
+        6 => 0x103
+        7 => 0x107
+        8 => 0x603
+        _ => 0x607
+    }
+    main | if low { 8 } else { 0 }
+}
+
+/// For each loudspeaker of the output, lowest bit first, the coded channel that belongs to it. The LFE channel has number 5.
+pub fn places(mode: u64, low: bool) -> Vec<u64> {
+    let out: Vec<u64> = match mode {
+        0 => [0]
+        1 | 2 | 3 | 4 => [0, 1]
+        5 => [1, 2, 0]
+        6 => [0, 1, 2]
+        7 => [1, 2, 0, 3]
+        8 => [0, 1, 2, 3]
+        _ => [1, 2, 0, 3, 4]
+    }
+    if low { out.insert(match mode { 0 => 1, 5 | 7 | 9 => 3, _ => 2 }, 5) ?? () }
+    out
+}

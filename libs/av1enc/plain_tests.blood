@@ -1,0 +1,254 @@
+/// Tests of the small parts.
+namespace av1enc
+
+/// Numbers that look random.
+@overflow(wrap)
+pub fn next(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    s
+}
+
+test "symbols come back from the decoder" {
+    for seed in 1..60u64 {
+        let s = seed * 7919
+        let p = Pen {}
+        p.start()
+        let _ = std.slice.copy_from(mut p.cdf, first_odds(100))
+        let kinds: Vec<(u64, u64, u64)> = []
+        // Few symbols, so that the end falls on every bit, and many; and values that are likely, so that long carries come up.
+        let count = if seed < 30 { seed } else { 20_000 }
+        for _ in 0..count {
+            let k = next(mut s) % 6
+            let (at, n, x) = match k {
+                0 => (0u64, 2u64, next(mut s) & 1),
+                1 => (av1.P_SKIP, 2u64, if next(mut s) % 16 == 0 { 1u64 } else { 0u64 }),
+                2 => (av1.P_BASE + 8 * (next(mut s) % 40), 4u64, next(mut s) & 3),
+                3 => (av1.P_KEY_Y_MODE, 13u64, next(mut s) % 13),
+                4 => (av1.P_PART_16, 10u64, if next(mut s) % 8 == 0 { next(mut s) % 10 } else { 9u64 }),
+                _ => (av1.P_TX_INTER1, 16u64, next(mut s) % 16),
+            }
+            kinds.push((at, n, x))
+            if at == 0 { p.bool(x) } else if n == 2 { p.two(at, x) } else if n == 4 { p.four(at, x) } else { p.symbol(at, n, x) }
+        }
+        p.odds(3000, 1)
+        p.finish()
+        let d = p.data().to_vec()
+        let cdf: [i16; 11_136] = [0; 11_136]
+        let _ = std.slice.copy_from(mut cdf, first_odds(100))
+        let a = av1.Arith.new(d, 0, d.len(), true)
+        let wrong: u64 = 0
+        for (at, n, x) in kinds {
+            let y = if at == 0 { a.bool(d) } else if n == 2 { a.two(d, mut cdf, at) } else if n == 4 { a.four(d, mut cdf, at) } else { a.symbol(d, mut cdf, at, n) }
+            if y != x { wrong += 1 }
+        }
+        assert wrong == 0
+        assert a.odds(d, 3000) == 1
+        assert a.finish(d)
+        assert d[d.len() - 1] != 0
+    }
+}
+
+test "headers come back from the decoder" {
+    let s = Shape.new(1920, 1080, 30000, 1001)?
+    assert s.level == 8
+    let d = s.sequence()
+    let r = av1.Reader.new(0, d.len())
+    let q = av1.Sequence.read(d, mut r)?
+    assert q.wide == 1920 && q.high == 1080 && q.order && q.cdef && !q.restore && !q.ref_mvs
+}
+
+/// One inverse transform of a line with the decoder's own code, which has 32 bits.
+@overflow(wrap)
+priv fn plain_line(mut v: [i32; 64], log: u64, kind: u64) {
+    let (lo, hi) = (words(-32768), words(32767))
+    let t: [simd<i32, 8>; 64] = [words(0); 64]
+    for i in 0..64u64 { t[i] = words(v[i]) }
+    let n = 1u64 << log
+    if kind == 0 {
+        match log {
+            2 => av1.dct_4_4(mut t, lo, hi),
+            3 => av1.dct_8_8(mut t, lo, hi),
+            4 => av1.dct_16_16(mut t, lo, hi),
+            5 => av1.dct_32_32(mut t, lo, hi),
+            _ => av1.dct_64_32(mut t, lo, hi),
+        }
+    } else if kind == 1 {
+        if log == 2 {
+            let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+            t[0] = words((a * 1321 + c * 3803 + d * 2482 + b * 3344 + 2048) >> 12)
+            t[1] = words((a * 2482 - c * 1321 - d * 3803 + b * 3344 + 2048) >> 12)
+            t[2] = words(((a - c + d) * 3344 + 2048) >> 12)
+            t[3] = words((a * 3803 + c * 2482 - d * 1321 - b * 3344 + 2048) >> 12)
+        } else if log == 3 { av1.adst_8_8(mut t, lo, hi) } else { av1.adst_16_16(mut t, lo, hi) }
+    } else {
+        for i in 0..n {
+            t[i] = words(match log {
+                2 => (v[i] * 5793 + 2048) >> 12,
+                3 => std.num.clamp(v[i] * 2, -32768, 32767),
+                4 => (v[i] * 11586 + 2048) >> 12,
+                _ => std.num.clamp(v[i] * 4, -32768, 32767),
+            })
+        }
+    }
+    for i in 0..64u64 { v[i] = std.simd.i32x8.lane(t[i], 0) }
+}
+
+/// The differences that a decoder gets from coefficients, one line after the other.
+@overflow(wrap)
+priv fn plain_back(c: [i16; 1056], t: u64, kind: u8) -> [i32; 4096] {
+    let (wl, hl) = (av1.TX_WIDE_LOG[t].to_u64(), av1.TX_HIGH_LOG[t].to_u64())
+    let (cw, ch) = coded(t)
+    let r: [i32; 4096] = [0; 4096]
+    let way = if kind == IDENTITY { (2u64, 2u64) } else { ((kind & 1).to_u64(), (kind >> 1).to_u64()) }
+    let shift = av1.ROW_SHIFT[t].to_i32()
+    for y in 0..ch {
+        let v: [i32; 64] = [0; 64]
+        for x in 0..cw {
+            v[x] = c[x * ch + y].to_i32()
+            if wl != hl { v[x] = (v[x] * 2896 + 2048) >> 12 }
+        }
+        plain_line(mut v, wl, way.1)
+        for x in 0..1u64 << wl { r[y * 64 + x] = std.num.clamp(if shift > 0 { (v[x] + (1i32 << (shift - 1))) >> shift } else { v[x] }, -32768, 32767) }
+    }
+    for x in 0..1u64 << wl {
+        let v: [i32; 64] = [0; 64]
+        for y in 0..ch { v[y] = r[y * 64 + x] }
+        plain_line(mut v, hl, way.0)
+        for y in 0..1u64 << hl { r[y * 64 + x] = (v[y] + 8) >> 4 }
+    }
+    r
+}
+
+/// Fills differences: noise, extreme noise, a slope with a little noise, or one flat number.
+@overflow(wrap)
+priv fn fill(mut d: [i16; 4160], how: u64, mut s: u64) {
+    let (a, b, c) = ((next(mut s) % 7).to_i64() - 3, (next(mut s) % 7).to_i64() - 3, (next(mut s) % 201).to_i64() - 100)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let n = next(mut s)
+            d[y * 64 + x] = std.num.clamp(match how {
+                0 => (n % 511).to_i64() - 255,
+                1 => (n & 1).to_i64() * 510 - 255,
+                2 => a * x.to_i64() + b * y.to_i64() + c + (n % 9).to_i64(),
+                _ => 255,
+            }, -255, 255).to_i16()
+        }
+    }
+}
+
+test "transforms give back what was put in, and the decoder agrees" {
+    let d = Desk.new()
+    let s: u64 = 99
+    for round in 0..40u64 {
+        for t in 0..13u64 {
+            for kind in [DCT, ADST_DOWN, ADST_ACROSS, ADST_BOTH, IDENTITY] {
+                let (w, h) = (1u64 << av1.TX_WIDE_LOG[t].to_u64(), 1u64 << av1.TX_HIGH_LOG[t].to_u64())
+                if (std.num.max(w, h) > 16 && kind != DCT && kind != IDENTITY) || (std.num.max(w, h) > 32 && kind != DCT) { continue }
+                fill(mut d.diff, round & 3, mut s)
+                d.ahead(t, kind)
+                let less: i64 = if w * h > 1024 { 2 } else if w * h > 256 { 1 } else { 0 }
+                let step = [4i64, 9, 40, 300, 1828][next(mut s) % 5]
+                let (cw, ch) = coded(t)
+                let f = d.quantise(t, Steps.new(step, step + 1, less, 32, 32))
+                // The error is what the levels leave.
+                let sum: i64 = 0
+                let eob: u64 = 0
+                for i in 0..cw * ch {
+                    let e = d.coef[i].to_i64() - d.back[i].to_i64()
+                    sum += e * e
+                    let q = if i == 0 { step } else { step + 1 }
+                    let v = ((d.level[i].to_i64() * (if d.level[i] < 0 { 0 - q } else { q })) >> less) * if d.level[i] < 0 { -1 } else { 1 }
+                    assert v == d.back[i].to_i64()
+                    assert e * e <= q * q
+                    if d.level[i] != 0 { eob = std.num.max(eob, d.order[t].place[i].to_u64()) }
+                }
+                assert (sum & 0xFFFF_FFFF) == f.error
+                assert eob == f.eob
+                if eob == 0 { continue }
+                let want = plain_back(d.back, t, kind)
+                let line: u64 = 80
+                let out = Vec.filled(line * 64, 0u8)
+                for y in 0..64u64 { for x in 0..80u64 { out[y * line + x] = ((x * 5 + y * 3) & 255).to_u8() } }
+                d.add_back(t, kind, f.eob, mut out, 0, line)
+                let (wrong, far) = (0u64, 0i64)
+                for y in 0..64u64 {
+                    for x in 0..80u64 {
+                        let base = ((x * 5 + y * 3) & 255).to_i64()
+                        let r = if x < w && y < h { want[y * 64 + x].to_i64() } else { 0 }
+                        if out[y * line + x].to_i64() != std.num.clamp(base + r, 0, 255) { wrong += 1 }
+                        if x < w && y < h && w <= 32 && h <= 32 { far = std.num.max(far, abs(r - d.diff[y * 64 + x].to_i64())) }
+                    }
+                }
+                assert wrong == 0
+                // With the smallest step nearly nothing is lost.
+                if step == 4 { assert far <= 3 }
+            }
+        }
+    }
+}
+
+
+/// The directional intra prediction process (7.11.2.4) without filters for the edges, one sample at a time.
+@overflow(wrap)
+priv fn plain_direction(e: Edges, angle: i64, w: u64, h: u64, mut out: Sheet) {
+    if angle < 90 || angle > 180 {
+        let d = av1.SLOPE[(if angle < 90 { angle } else { 270 - angle }).to_u64()].to_u64()
+        for y in 0..h {
+            for x in 0..w {
+                // Along the edge, and away from it.
+                let (a, b) = if angle < 90 { (x, y) } else { (y, x) }
+                let k = (b + 1) * d
+                let i = std.num.min((k >> 6) + a, w + h - 1)
+                let s = ((k >> 1) & 31).to_u32()
+                let j = std.num.min(i + 1, w + h - 1)
+                let (p, q) = if angle < 90 { (e.up[E0 + i], e.up[E0 + j]) } else { (e.side[E0 + i], e.side[E0 + j]) }
+                out.d[y * 64 + x] = ((p.to_u32() * (32 - s) + q.to_u32() * s + 16) >> 5).to_u8()
+            }
+        }
+        return
+    }
+    let dx = av1.SLOPE[(180 - angle).to_u64()].to_i64()
+    let dy = av1.SLOPE[(angle - 90).to_u64()].to_i64()
+    let zero = E0.to_i64()
+    for y in 0..h {
+        let start = 0 - (y.to_i64() + 1) * dx
+        // The first place that lies on the edge above; those before it lie on the left one.
+        let x: u64 = 0
+        while x < w && ((x.to_i64() << 6) + start) >> 6 < -1 {
+            let i = (y.to_i64() << 6) - (x.to_i64() + 1) * dy
+            let (k, s) = ((zero + (i >> 6)).to_u64(), ((i >> 1) & 31).to_u32())
+            out.d[y * 64 + x] = ((e.side[k].to_u32() * (32 - s) + e.side[k + 1].to_u32() * s + 16) >> 5).to_u8()
+            x += 1
+        }
+        let idx = (x.to_i64() << 6) + start
+        let (k, s) = ((zero + (idx >> 6)).to_u64(), ((idx >> 1) & 31).to_u32())
+        for i in x..w { out.d[y * 64 + i] = ((e.up[k + i - x].to_u32() * (32 - s) + e.up[k + 1 + i - x].to_u32() * s + 16) >> 5).to_u8() }
+    }
+}
+
+test "directions are the same as sample by sample" {
+    let s: u64 = 5
+    let (e, room, a, b) = (Edges { has_up: true, has_left: true }, Sheet {}, Sheet {}, Sheet {})
+    let wrong: u64 = 0
+    for round in 0..40u64 {
+        for i in 0..176u64 {
+            e.up[i] = next(mut s).to_u8()
+            e.side[i] = next(mut s).to_u8()
+        }
+        e.side[E0 - 1] = e.up[E0 - 1]
+        for (wl, hl) in [(2u64, 2u64), (3, 3), (4, 4), (5, 5), (6, 6), (3, 2), (2, 3), (4, 5)] {
+            for m in 1..9u64 {
+                for delta in -3i64..4 {
+                    let angle = av1.MODE_ANGLE[m].to_i64() + 3 * delta
+                    if angle == 90 || angle == 180 { continue }
+                    e.predict(m.to_u8(), delta.to_i8(), wl, hl, mut room, mut a)
+                    plain_direction(e, angle, 1 << wl, 1 << hl, mut b)
+                    for y in 0..1u64 << hl { for x in 0..1u64 << wl { if a.d[y * 64 + x] != b.d[y * 64 + x] { wrong += 1 } } }
+                }
+            }
+        }
+    }
+    assert wrong == 0
+}

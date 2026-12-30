@@ -1,0 +1,250 @@
+/// Sound from PulseAudio, or from PipeWire, which speaks the same language. The library is used without its callbacks for recording: this
+/// program asks it again and again, and it never waits. Only the list of devices needs a callback.
+///
+/// What keeps this right: handles are numbers that the library gave and that are used only until they are given back, all from one
+/// thread; [[Ear.take]] copies from the piece that the library lends before it gives it back, and checks its length first.
+namespace capture.border
+
+pub shareable extern service Pulse {
+    fn loop_new() -> u64 = "pa_mainloop_new"
+    fn loop_free(l: u64) = "pa_mainloop_free"
+    fn loop_api(l: u64) -> u64 = "pa_mainloop_get_api"
+    fn loop_turn(l: u64, wait: i32, result: u64) -> i32 = "pa_mainloop_iterate"
+    fn context_new(api: u64, name: std.ffi.CStr) -> u64 = "pa_context_new"
+    fn context_connect(c: u64, server: u64, flags: i32, spawn: u64) -> i32 = "pa_context_connect"
+    fn context_state(c: u64) -> i32 = "pa_context_get_state"
+    fn context_error(c: u64) -> i32 = "pa_context_errno"
+    fn context_disconnect(c: u64) = "pa_context_disconnect"
+    fn context_unref(c: u64) = "pa_context_unref"
+    fn words(code: i32) -> std.ffi.CStr = "pa_strerror"
+    fn stream_new(c: u64, name: std.ffi.CStr, format: Format, map: u64) -> u64 = "pa_stream_new"
+    fn stream_record(s: u64, device: std.ffi.CStr, sizes: Sizes, flags: i32) -> i32 = "pa_stream_connect_record"
+    fn stream_state(s: u64) -> i32 = "pa_stream_get_state"
+    fn stream_peek(s: u64, mut data: Word, mut n: Word) -> i32 = "pa_stream_peek"
+    fn stream_drop(s: u64) -> i32 = "pa_stream_drop"
+    fn stream_latency(s: u64, mut micro: Word, mut negative: Flag) -> i32 = "pa_stream_get_latency"
+    fn stream_device(s: u64) -> u64 = "pa_stream_get_device_name"
+    fn stream_disconnect(s: u64) -> i32 = "pa_stream_disconnect"
+    fn stream_unref(s: u64) = "pa_stream_unref"
+    fn sources(c: u64, found: std.ffi.CFn<u64>, more: u64) -> u64 = "pa_context_get_source_info_list"
+    @c_symbol("bbcapture_source")
+    fn listener() -> std.ffi.CFn<u64>;
+    fn operation_state(o: u64) -> i32 = "pa_operation_get_state"
+    fn operation_unref(o: u64) = "pa_operation_unref"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Word { v: u64 }
+
+@repr(C)
+@derive(Copy)
+pub struct Flag { v: i32 }
+
+/// pa_sample_spec.
+@repr(C)
+@derive(Copy)
+pub struct Format { kind: i32, rate: u32, channels: u8 }
+
+/// pa_buffer_attr: how much is kept, and in what pieces it comes.
+@repr(C)
+@derive(Copy)
+pub struct Sizes { most: u32, target: u32, before: u32, least: u32, piece: u32 }
+
+/// How long a connection may take, in turns of 10 ms.
+priv const PATIENCE: u64 = 300
+
+/// A connection to the sound server.
+priv linear struct Line { loop_: u64, context: u64 }
+
+priv fn trouble(l: Line) -> str needs { Pulse } { Pulse.words(Pulse.context_error(l.context)).to_str() ?? "unknown" }
+
+priv fn Line.open() -> Line needs { Pulse, std.sys.Clock } fails { capture.Bad } {
+    let loop_ = Pulse.loop_new()
+    let context = if loop_ == 0 { 0 } else { Pulse.context_new(Pulse.loop_api(loop_), c"bbcapture") }
+    let l = Line { loop_, context }
+    if context == 0 {
+        l.close()
+        fail capture.Bad { why: "the client library for sound does not start" }
+    }
+    // 1: do not start a server if there is none. The variable PULSE_SERVER counts, as for every program.
+    if Pulse.context_connect(context, 0, 1, 0) >= 0 {
+        for _ in 0..PATIENCE {
+            let _ = Pulse.loop_turn(loop_, 0, 0)
+            let state = Pulse.context_state(context)
+            if state == 4 { return move l }
+            if state >= 5 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    let why = trouble(l)
+    l.close()
+    fail capture.Bad { why: "no connection to PulseAudio or PipeWire: $why" }
+}
+
+priv fn Line.close(move l: Line) needs { Pulse } {
+    let Line { loop_, context } = move l
+    if context != 0 {
+        Pulse.context_disconnect(context)
+        Pulse.context_unref(context)
+    }
+    if loop_ != 0 { Pulse.loop_free(loop_) }
+}
+
+/// A device that is being recorded, as 32 bit float.
+pub linear struct Ear {
+    priv line: Line
+    priv stream: u64
+    pub rate: u64
+    pub channels: u64
+}
+
+/// Starts to record from a device by its name. @DEFAULT_SOURCE@ is the microphone that is set in the system, and @DEFAULT_MONITOR@ what the
+/// loudspeakers play.
+/// `asked` is the rate that the server is asked for; it differs from `rate` only in tests, to be like a device whose clock is wrong.
+pub fn Ear.open(device: str, rate: u64, asked: u64, channels: u64) -> Ear needs { Pulse, std.sys.Clock } fails { capture.Bad } {
+    if rate == 0 || rate > 384_000 || asked == 0 || asked > 384_000 || channels == 0 || channels > 2 { fail capture.Bad { why: "this rate or number of channels cannot be recorded" } }
+    let line = Line.open()?
+    // 5 is float with the low byte first.
+    let stream = Pulse.stream_new(line.context, c"recording", Format { kind: 5, rate: asked.to_u32(), channels: channels.to_u8() }, 0)
+    let begun = stream != 0
+    if begun {
+        let all: u32 = 0xFFFF_FFFF
+        // Pieces of 10 ms. The device adapts to that (0x2000), and the server tells its delays regularly (8) with what lies between worked out (2).
+        let sizes = Sizes { most: all, target: all, before: all, least: all, piece: (rate / 100 * channels * 4).to_u32() }
+        provide { std.mem.Arena } {
+            begun = try { Pulse.stream_record(stream, std.ffi.CStr.from_str(device)?, sizes, 0x200A) >= 0 } catch { std.Malformed { .. } => false }
+        }
+    }
+    let e = Ear { line: move line, stream, rate, channels }
+    for _ in 0..PATIENCE {
+        if !begun { break }
+        let _ = Pulse.loop_turn(e.line.loop_, 0, 0)
+        let state = Pulse.stream_state(stream)
+        if state == 2 { return move e }
+        if state >= 3 { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let why = trouble(e.line)
+    e.close()
+    fail capture.Bad { why: "cannot record from '$device': $why" }
+}
+
+/// The name of the device that is really recorded.
+pub fn Ear.device(e: Ear) -> str needs { Pulse, Kernel } { text_at(Pulse.stream_device(e.stream)) }
+
+/// At most 300 characters of a text that C code owns.
+priv fn text_at(addr: u64) -> str needs { Kernel } {
+    if addr == 0 { return "" }
+    let d: [u8; 300] = [0; 300]
+    let n = std.num.min(Kernel.length(addr, 300), 300)
+    if n > 0 { let _ = Kernel.copy_out(mut d[0..n], addr, n) }
+    capture.clean(d[0..n])
+}
+
+/// Takes the pieces that have come since the last time. The result is the time in ns after the last sample, or nothing if there was none.
+pub fn Ear.take(mut e: Ear, mut raw: std.bytes.Bytes, mut out: Vec<f32>) -> Option<u64> needs { Pulse, Kernel, std.sys.Clock } fails { capture.Bad } {
+    // What has arrived is read from the socket, but nothing is waited for. The number of rounds is limited, as each does a little.
+    for _ in 0..100 { if Pulse.loop_turn(e.line.loop_, 0, 0) <= 0 { break } }
+    if Pulse.stream_state(e.stream) != 2 {
+        let why = trouble(e.line)
+        fail capture.Bad { why: "the sound device is gone: $why" }
+    }
+    let frame = e.channels * 4
+    let some = false
+    for _ in 0..1000 {
+        let (data, n) = (Word { v: 0 }, Word { v: 0 })
+        if Pulse.stream_peek(e.stream, mut data, mut n) < 0 || n.v == 0 { break }
+        // 16 MB would be 40 seconds, and more than the server keeps.
+        let size = std.num.min(n.v, 1 << 24) / frame * frame
+        if size > 0 {
+            raw.clear()
+            raw.resize(size, 0)
+            // A hole has a length, but no data; it is silence already.
+            if data.v != 0 { let _ = Kernel.copy_out(mut raw.slice_mut(0, size), data.v, size) }
+            for i in 0..size / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(raw, 4 * i))) }
+            some = true
+        }
+        let _ = Pulse.stream_drop(e.stream)
+    }
+    if !some { return .None }
+    let now = std.sys.Clock.now()
+    // How long ago the next sample to be read was recorded: positive, or negative for what the loudspeakers play later.
+    let (micro, negative) = (Word { v: 0 }, Flag { v: 0 })
+    if Pulse.stream_latency(e.stream, mut micro, mut negative) < 0 || micro.v > 10_000_000 { return .Some(now) }
+    .Some(if negative.v != 0 { now + micro.v * 1000 } else { now.saturating_sub(micro.v * 1000) })
+}
+
+pub fn Ear.close(move e: Ear) needs { Pulse } {
+    let Ear { line, stream, .. } = move e
+    if stream != 0 {
+        let _ = Pulse.stream_disconnect(stream)
+        Pulse.stream_unref(stream)
+    }
+    line.close()
+}
+
+/// Room for the list of devices.
+priv const LIST: u64 = 65536
+
+/// Called by the library for each device. `info` is a pa_source_info: its name is the first field, and the description the third, at byte 16.
+/// Both are copied into the memory at `more`, whose first eight bytes say how much of it is used.
+@c_fn("bbcapture_source")
+fn found(_context: u64, info: u64, end: i32, more: u64) -> () needs { Kernel } {
+    if end != 0 || info == 0 || more == 0 { return }
+    let used = number_at(more)
+    for field in [0u64, 16] {
+        let text = number_at(info + field)
+        let n = if text == 0 { 0 } else { Kernel.length(text, 300) }
+        if used + n + 1 > LIST - 8 { return }
+        if n > 0 { let _ = Kernel.copy_raw(more + 8 + used, text, n) }
+        // The memory was full of zeros, so the text has its end.
+        used += n + 1
+    }
+    let b: [u8; 8] = [0; 8]
+    for i in 0..8u64 { b[i] = (used >> (8 * i)).to_u8() }
+    let _ = Kernel.copy_in(more, b, 8)
+}
+
+priv fn number_at(addr: u64) -> u64 needs { Kernel } {
+    let b: [u8; 8] = [0; 8]
+    let _ = Kernel.copy_out(mut b, addr, 8)
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// The devices that sound can be recorded from: name and description.
+pub fn sound_devices() -> Vec<(str, str)> needs { Pulse, Kernel, std.sys.Clock } fails { capture.Bad } {
+    let line = Line.open()?
+    let opened = try Shared.own(LIST)
+    let room = match move opened {
+        .Ok(x) => move x
+        .Err(capture.Bad { why }) => {
+            line.close()
+            fail capture.Bad { why: why.clone() }
+        }
+    }
+    let o = Pulse.sources(line.context, Pulse.listener(), room.address())
+    if o != 0 {
+        for _ in 0..PATIENCE {
+            let _ = Pulse.loop_turn(line.loop_, 0, 0)
+            if Pulse.operation_state(o) != 0 { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        Pulse.operation_unref(o)
+    }
+    line.close()
+    let all: Vec<u8> = Vec.zeroed_u8(LIST)
+    let _ = room.read(0, mut all)
+    room.close()
+    let used = std.num.min(std.bytes.load_u64_le(all, 0), LIST - 8)
+    let out: Vec<(str, str)> = []
+    let at: u64 = 8
+    while at < 8 + used {
+        let a = std.bytes.find_byte(all, at, all.len(), 0)
+        if a + 1 >= all.len() { break }
+        let b = std.bytes.find_byte(all, a + 1, all.len(), 0)
+        out.push((capture.clean(all.view_of()[at..a]), capture.clean(all.view_of()[a + 1..b])))
+        at = b + 1
+    }
+    out
+}

@@ -1,0 +1,200 @@
+/// Whole streams: what the encoder says its pictures are must be what the decoder of this repository shows.
+namespace vp9enc
+
+/// Encodes pictures and returns an IVF file and the encoder's own pictures one after the other.
+priv fn made(o: Options, pictures: Vec<Vec<u8>>) -> (Vec<u8>, std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
+    let o = o.clone()
+    o.keep = true
+    made_as(o, pictures)?
+}
+
+/// The same; without [[Options.keep]] there are no pictures, and what is no longer needed is dropped as early as in the tool.
+priv fn made_as(o: Options, pictures: Vec<Vec<u8>>) -> (Vec<u8>, std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
+    let size = o.size()?
+    let threads = o.threads
+    let film = Film { size, rate: 25, per: 1 }
+    let crew = Crew.new()
+    let e = Encoder.new(o.clone(), size)
+    let file = ivf_head(film, 0)
+    let seen = std.bytes.Bytes.new()
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(size) }) } }
+        let r = try all_of(mut e, crew, pictures, mut file, mut seen)
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    e.close(crew)
+    crew.close()
+    r?
+    (file.into_vec(), move seen)
+}
+
+priv fn all_of(mut e: Encoder, crew: Crew, pictures: Vec<Vec<u8>>, mut file: std.bytes.Bytes, mut seen: std.bytes.Bytes) fails { Bad } {
+    for p in pictures {
+        e.push(crew, p)?
+        take(mut e, crew, false, mut file, mut seen)
+    }
+    e.end(crew)
+    take(mut e, crew, true, mut file, mut seen)
+}
+
+priv fn take(mut e: Encoder, crew: Crew, all: bool, mut file: std.bytes.Bytes, mut seen: std.bytes.Bytes) {
+    while e.pull(crew, all) is .Some(p) {
+        file.push_u32_le(p.data.len().to_u32())
+        file.push_u64_le(p.number)
+        file.push_bytes(p.data)
+        if e.options.keep { e.look(p.id, mut seen) }
+    }
+}
+
+/// What the decoder makes of a file, or why it does not.
+priv fn shown(d: Vec<u8>) -> std.bytes.Bytes fails { vp9.Bad } {
+    let packets = vp9.Packets.of_ivf(d)?
+    let crew = vp9.Crew.new()
+    let v = vp9.Video.new(move packets, vp9.Options { threads: 1 })
+    let out = std.bytes.Bytes.new()
+    let r = try {
+        while v.next(crew, d)? is .Some(f) {
+            f.write(mut out)
+            crew.give_back(move f)
+        }
+    }
+    v.close(crew)
+    crew.close()
+    r?
+    move out
+}
+
+/// Pictures with something in them: a sky with slow changes, a texture that moves, a square that jumps, noise in one corner, and a new scene now and then.
+priv fn scene(width: u64, height: u64, count: u64, cut: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let seed: u64 = 11
+    for n in 0..count {
+        let d: Vec<u8> = []
+        let look = if cut > 0 { n / cut } else { 0 }
+        for y in 0..height {
+            for x in 0..width {
+                let (px, py) = (x + 3 * n + look * 77, y + n + look * 31)
+                let v = if y < height / 3 { 90 + (x + y + n) / 4 } else { ((px * px / 7) ^ (py * 13)) & 127 }
+                let (sx, sy) = ((n * 5) % (width + 1), (n * 3) % (height + 1))
+                if x >= sx && x < sx + 16 && y >= sy && y < sy + 16 { v = 235 }
+                if x > width * 3 / 4 && y > height * 3 / 4 { v = draw(mut seed) & 255 }
+                d.push(v.to_u8())
+            }
+        }
+        for c in 0..2 { for y in 0..(height + 1) / 2 { for x in 0..(width + 1) / 2 { d.push((100 + 30 * c + ((x + n) ^ y) % 40 + look * 9).to_u8()) } } }
+        out.push(move d)
+    }
+    move out
+}
+
+priv fn same(o: Options, pictures: Vec<Vec<u8>>) -> bool needs { std.tasks.Tasks } fails { Bad, vp9.Bad } {
+    let (file, seen) = made(o, pictures)?
+    let real = shown(file)?
+    real.view_of().eq(seen.view_of()) && seen.len() == pictures.len() * pictures[0].len()
+}
+
+test "all sizes from 1 to 34 and some odd ones come back as the encoder has them" {
+    provide { std.tasks.PoolTasks } {
+        let bad = ""
+        for i in 1..35 { if !same(Options { width: i, height: 35 - i, rate: 25, quality: 20 + i, speed: i % 10 }, scene(i, 35 - i, 5, 0))? { bad.push("$i ") } }
+        for (w, h) in [(65u64, 63u64), (64, 64), (130, 71), (200, 9), (7, 300)] { if !same(Options { width: w, height: h, rate: 25, quality: 30 }, scene(w, h, 9, 0))? { bad.push("${w}x$h ") } }
+        assert bad == ""
+    }
+}
+
+test "all speeds, very good and very bad qualities, and noise" {
+    provide { std.tasks.PoolTasks } {
+        let bad = ""
+        let pictures = scene(160, 96, 18, 0)
+        for speed in 0..10 { if !same(Options { width: 160, height: 96, rate: 25, quality: 1 + speed * 6, speed }, pictures)? { bad.push("speed $speed ") } }
+        // Samples of 0 and 255 without any order are the hardest for the transforms.
+        let seed: u64 = 5
+        let hard: Vec<Vec<u8>> = []
+        for _ in 0..4 {
+            let d: Vec<u8> = []
+            for _ in 0..96 * 96 * 3 / 2 { d.push(if draw(mut seed) & 1 == 0 { 0 } else { 255 }) }
+            hard.push(move d)
+        }
+        for q in [1u64, 2, 9, 40, 63] { if !same(Options { width: 96, height: 96, rate: 25, quality: q, speed: 3 }, hard)? { bad.push("noise $q ") } }
+        assert bad == ""
+    }
+}
+
+test "new scenes, short groups, key pictures and columns of tiles" {
+    provide { std.tasks.PoolTasks } {
+        assert same(Options { width: 128, height: 80, rate: 25 }, scene(128, 80, 40, 13))?
+        assert same(Options { width: 128, height: 80, rate: 25, gop: 1 }, scene(128, 80, 4, 0))?
+        assert same(Options { width: 128, height: 80, rate: 25, gop: 7 }, scene(128, 80, 23, 0))?
+        assert same(Options { width: 1040, height: 48, rate: 25, tile_cols: .Some(2) }, scene(1040, 48, 6, 0))?
+    }
+}
+
+test "the same bytes with one, two and four threads" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = scene(192, 112, 45, 21)
+        let (one, _) = made(Options { width: 192, height: 112, rate: 25, threads: 1 }, pictures)?
+        for threads in [2u64, 4] {
+            let (more, _) = made(Options { width: 192, height: 112, rate: 25, threads }, pictures)?
+            assert more == one
+        }
+        // A bit rate follows from the sizes of finished pictures, and still must not depend on who was first.
+        let (one, _) = made(Options { width: 192, height: 112, rate: 25, bitrate: .Some(300_000), threads: 1 }, pictures)?
+        let (more, _) = made(Options { width: 192, height: 112, rate: 25, bitrate: .Some(300_000), threads: 4 }, pictures)?
+        assert more == one
+    }
+}
+
+test "a long video with a bit rate: nothing is forgotten that the rate still counts" {
+    provide { std.tasks.PoolTasks } {
+        // What is known of pictures is dropped in portions of 256; with many threads that happened while the sizes of a group were still awaited.
+        let pictures = scene(24, 16, 900, 0)
+        let (one, _) = made_as(Options { width: 24, height: 16, rate: 25, bitrate: .Some(300_000), speed: 9, gop: 20, threads: 1 }, pictures)?
+        for _ in 0..8 {
+            let (more, _) = made_as(Options { width: 24, height: 16, rate: 25, bitrate: .Some(300_000), speed: 9, gop: 20, threads: 8 }, pictures)?
+            assert more == one
+        }
+    }
+}
+
+test "impossible wishes are refused" {
+    assert (try Options { width: 0, height: 9, rate: 25 }.size()) is .Err(_)
+    assert (try Options { width: 20000, height: 9, rate: 25 }.size()) is .Err(_)
+    assert (try Options { width: 16000, height: 16000, rate: 25 }.size()) is .Err(_)
+    assert (try Options { width: 64, height: 64, rate: 25, quality: 0 }.size()) is .Err(_)
+    assert (try Options { width: 64, height: 64, rate: 25, quality: 64 }.size()) is .Err(_)
+    assert (try Options { width: 64, height: 64, rate: 25, speed: 10 }.size()) is .Err(_)
+    assert (try Options { width: 64, height: 64, rate: 25, gop: 0 }.size()) is .Err(_)
+}
+
+test "WebM keeps the Opus packet starting at video end when its first samples are audible" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        // One 20 ms picture and 960 audible samples. With 120 samples of pre-skip,
+        // the last 120 samples come from the second Opus packet.
+        let tables = opus.checksum_tables()
+        let ogg = opus.head_pages(tables, 1, 48000)
+        let serial = std.bytes.load_u32_le(ogg, 14)
+        opus.push_page(tables, mut ogg, 4, 1080, serial, 2, [3, 3], b"\xF8\xFF\xFE\xF8\xFF\xFE")
+        std.sys.Fs.write("a.opus", ogg.into_vec())?
+        let f = Film { size: Size.new(64, 64)?, rate: 50, per: 1, languages: [0x1A41, 0x4E01] }
+        let out = Output.open("av.webm", f, "a.opus")?
+        let r = try {
+            out.add(Packet { key: true, number: 0, id: 0, data: std.bytes.Bytes.from_vec(b"picture".to_vec()) })?
+            let (end, bytes) = out.complete_sound()?
+            assert end == 22 && bytes == 6
+        }
+        out.close()?
+        r?
+        let fd = std.sys.Fs.open("av.webm", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let parsed = opus.read_source(fd)?
+        assert parsed.links.len() == 1
+        assert parsed.links[0].skip == 120
+        assert parsed.links[0].heard == 960
+        let movie = mkv.File.read(fd, .Webm)?
+        assert movie.tracks[0].language == "fra"
+        assert movie.tracks[1].language == "spa"
+    }
+}

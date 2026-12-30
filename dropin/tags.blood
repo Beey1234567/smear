@@ -1,0 +1,385 @@
+/// Titles and the like: read from one kind of sound file and written into another, under the names that ffmpeg has for them.
+///
+/// Only the ten names below are carried. A file with another one is ffmpeg's job, unless the new file could not hold it with ffmpeg either.
+namespace dropin
+
+@derive(Copy, Eq)
+pub enum Name { Title, Artist, AlbumArtist, Album, Date, Genre, Track, Disc, Comment, Composer, Copyright }
+
+pub struct Tag { pub name: Name, pub text: str }
+
+pub struct Tags {
+    pub list: Vec<Tag> = []
+    /// What stands in the file and is not carried: a name, or nothing.
+    pub odd: str = ""
+    pub cover: bool = false
+    /// They stand in the form of QuickTime.
+    pub quicktime: bool = false
+    /// All texts that ffmpeg shows, in the order of the file and under its names, for [[Page]].
+    pub said: Vec<(str, str)> = []
+}
+
+/// The name that ffmpeg has for a text.
+priv fn word_of(n: Name) -> str {
+    match n {
+        .Title => "title", .Artist => "artist", .AlbumArtist => "album_artist", .Album => "album", .Date => "date", .Genre => "genre", .Track => "track", .Disc => "disc", .Comment => "comment",
+        .Composer => "composer", .Copyright => "copyright",
+    }
+}
+
+/// The names in MP4 (`ilst`), ID3v2, Vorbis comments and WAV (`INFO`).
+priv fn names() -> Vec<(Name, str, str, str, str)> { [
+    (.Title, "nam", "TIT2", "TITLE", "INAM"),
+    (.Artist, "ART", "TPE1", "ARTIST", "IART"),
+    (.AlbumArtist, "aART", "TPE2", "ALBUM_ARTIST", ""),
+    (.Album, "alb", "TALB", "ALBUM", "IPRD"),
+    (.Date, "day", "TDRC", "DATE", "ICRD"),
+    (.Genre, "gen", "TCON", "GENRE", "IGNR"),
+    (.Track, "trkn", "TRCK", "TRACKNUMBER", "IPRT"),
+    (.Disc, "disk", "TPOS", "DISCNUMBER", ""),
+    (.Comment, "cmt", "COMM", "COMMENT", "ICMT"),
+    (.Composer, "wrt", "TCOM", "COMPOSER", ""),
+    (.Copyright, "cprt", "TCOP", "COPYRIGHT", "ICOP"),
+] }
+
+/// Longer texts are left to ffmpeg.
+priv const LONGEST_TEXT: u64 = 4000
+
+fn Tags.add(mut t: Tags, name: Name, text: str) {
+    if text == "" { return }
+    for x in t.list { if x.name == name { t.odd = "a second title or the like" } }
+    if text.len() > LONGEST_TEXT { t.odd = "a very long text" }
+    // Control characters come out differently in each kind of file.
+    let b: [u8] = text
+    for x in b { if x < 32 { t.odd = "a text of several lines" } }
+    t.list.push(Tag { name, text: text.clone() })
+    t.said.push((word_of(name), text.clone()))
+}
+
+/// Adds a text under a name as Vorbis comments and free frames of ID3 have it, in letters of any size.
+fn Tags.add_named(mut t: Tags, key: str, text: str) {
+    let up = ""
+    let letters: [u8] = key
+    for x in letters { if x < 128 { up.push_byte(if x >= 'a' && x <= 'z' { x - 32 } else { x }) } }
+    if up == "ENCODER" || up == "WAVEFORMATEXTENSIBLE_CHANNEL_MASK" || up == "MAJOR_BRAND" || up == "MINOR_VERSION" || up == "COMPATIBLE_BRANDS" {
+        t.said.push((key.clone(), text.clone()))
+        return
+    }
+    let known: Option<Name> = .None
+    for x in names() { if x.3 == up { known = .Some(x.0) } }
+    if up == "ALBUMARTIST" { known = .Some(.AlbumArtist) }
+    // ffmpeg writes a comment under this name and reads both.
+    if up == "DESCRIPTION" { known = .Some(.Comment) }
+    if known is .Some(k) {
+        t.add(k, text)
+        // These have another name in ffmpeg; the others keep their letters.
+        let renamed = up == "ALBUMARTIST" || up == "TRACKNUMBER" || up == "DISCNUMBER" || up == "DESCRIPTION"
+        if !renamed && !t.said.is_empty() { t.said[t.said.len() - 1].0 = key.clone() }
+    } else { t.odd = "the comment $up" }
+}
+
+/// Text of `d`, or a remark that it is none.
+fn Tags.words(mut t: Tags, d: [u8]) -> str {
+    std.text.from_utf8_slice(d) catch { _ => {
+        t.odd = "a text that is not UTF-8"
+        ""
+    } }
+}
+
+/// The metadata of a movie: `udta/meta/ilst`.
+pub fn tags_of_movie(m: mp4.Movie) -> Tags {
+    let t = Tags {}
+    let d = m.head.view_of()
+    if m.user.len == 0 { return t }
+    let .Some(meta) = mp4.find_atom(d, m.user, mp4.tag("meta")) else { return tags_of_quicktime(d, m.user) }
+    if meta.len < 4 { return t }
+    let .Some(list) = mp4.find_atom(d, mp4.Span { at: meta.at + 4, len: meta.len - 4 }, mp4.tag("ilst")) else { return t }
+    let at = list.at
+    let end = list.at + list.len
+    loop {
+        let next = mp4.next_atom(d, mut at, end) catch { _ => {
+            t.odd = "damaged metadata"
+            return t
+        } }
+        let .Some(x) = next else { break }
+        let kind = d[x.body.at - 4..x.body.at]
+        let plain = if kind[0] == 0xA9 { std.text.from_utf8_lossy(kind[1..]) } else { std.text.from_utf8_lossy(kind) }
+        if plain == "too" {
+            if mp4.find_atom(d, x.body, mp4.tag("data")) is .Some(v) { if v.len > 8 { t.said.push(("encoder", std.text.from_utf8_lossy(d[v.at + 8..v.at + v.len]))) } }
+            continue
+        }
+        if plain == "covr" {
+            t.cover = true
+            continue
+        }
+        let known: Option<Name> = .None
+        for n in names() { if n.1 == plain { known = .Some(n.0) } }
+        let data = mp4.find_atom(d, x.body, mp4.tag("data"))
+        match (known, data) {
+            (.Some(n), .Some(v)) if v.len >= 8 => {
+                let body = d[v.at + 8..v.at + v.len]
+                if n == .Track || n == .Disc {
+                    if body.len() < 6 { continue }
+                    let (a, b) = (std.bytes.load_u16_be(body, 2), std.bytes.load_u16_be(body, 4))
+                    t.add(n, if b > 0 { "$a/$b" } else { "$a" })
+                } else {
+                    let s = t.words(body)
+                    t.add(n, s)
+                }
+            }
+            _ => t.odd = "the metadata '$plain'"
+        }
+    }
+    t
+}
+
+/// The metadata of a QuickTime file: each text is an atom of its own, with its length and a language in front (QuickTime File Format, "User Data Text Strings").
+priv fn tags_of_quicktime(d: [u8], user: mp4.Span) -> Tags {
+    let t = Tags { quicktime: true }
+    let twin: Option<str> = .None
+    let at = user.at
+    loop {
+        let next = mp4.next_atom(d, mut at, user.at + user.len) catch { _ => {
+            t.odd = "damaged metadata"
+            return t
+        } }
+        let .Some(x) = next else { break }
+        let kind = d[x.body.at - 4..x.body.at]
+        let name = std.text.from_utf8_lossy(kind[1..])
+        // The program that wrote the file.
+        if kind[0] == 0xA9 && (name == "swr" || name == "too" || name == "enc") {
+            if x.body.len > 4 { t.said.push(("encoder", std.text.from_utf8_lossy(d[x.body.at + 4..x.body.at + x.body.len]))) }
+            continue
+        }
+        let known: Option<Name> = .None
+        for n in names() { if n.1 == name { known = .Some(n.0) } }
+        if name == "cpy" { known = .Some(.Copyright) }
+        // ffmpeg writes a comment under two names.
+        if name == "des" {
+            let long = x.body.len >= 4 && std.bytes.load_u16_be(d, x.body.at).to_u64() + 4 == x.body.len
+            twin = .Some(if long { t.words(d[x.body.at + 4..x.body.at + x.body.len]) } else { "" })
+            continue
+        }
+        let n = if x.body.len >= 4 { std.bytes.load_u16_be(d, x.body.at).to_u64() } else { 0 }
+        // One language only; more than one is one text behind the other.
+        if kind[0] != 0xA9 || known is .None || n + 4 != x.body.len {
+            t.odd = "metadata of an old form"
+            continue
+        }
+        let s = t.words(d[x.body.at + 4..x.body.at + 4 + n])
+        if known is .Some(k) { t.add(k, s) }
+    }
+    if twin is .Some(w) {
+        let same = false
+        for x in t.list { if x.name == .Comment && x.text == w { same = true } }
+        if !same { t.odd = "a description" }
+    }
+    t
+}
+
+/// One text of an ID3v2 frame, up to its end or a zero.
+priv fn Tags.id3_text(mut t: Tags, coding: u8, d: [u8]) -> str {
+    if coding == 3 || coding == 0 {
+        let end = std.bytes.find_byte(d, 0, d.len(), 0)
+        if end + 1 < d.len() { t.odd = "a text of several parts" }
+        if coding == 0 { for x in d[..end] { if x >= 128 { t.odd = "a text in an old code" } } }
+        return t.words(d[..end])
+    }
+    t.odd = "a text in UTF-16"
+    ""
+}
+
+/// The size of an ID3v2 tag with its header, or zero.
+pub fn id3_size(d: [u8]) -> u64 {
+    if d.len() < 10 || d[0] != 'I' || d[1] != 'D' || d[2] != '3' { return 0 }
+    10 + ((d[6] & 127).to_u64() << 21 | (d[7] & 127).to_u64() << 14 | (d[8] & 127).to_u64() << 7 | (d[9] & 127).to_u64())
+}
+
+/// An ID3v2 tag of version 3 or 4 at the start of `d`.
+pub fn tags_of_id3(d: [u8]) -> Tags {
+    let t = Tags {}
+    let size = id3_size(d)
+    if size == 0 { return t }
+    if (d[3] != 3 && d[3] != 4) || d[5] != 0 || size > d.len() {
+        t.odd = "an ID3 tag of an unusual form"
+        return t
+    }
+    let at: u64 = 10
+    while at + 10 <= size && d[at] != 0 {
+        let n = if d[3] == 4 { id3_size([73u8, 68, 51, 0, 0, 0, d[at + 4], d[at + 5], d[at + 6], d[at + 7]]) - 10 } else { std.bytes.load_u32_be(d, at + 4).to_u64() }
+        let id = std.text.from_utf8_lossy(d[at..at + 4])
+        if n < 1 || n > size - at - 10 || d[at + 9] != 0 {
+            t.odd = "a damaged ID3 tag"
+            return t
+        }
+        let body = d[at + 10..at + 10 + n]
+        at += 10 + n
+        if id == "TSSE" {
+            if n > 1 {
+                let coder = t.id3_text(body[0], body[1..])
+                t.said.push(("encoder", coder))
+            }
+            continue
+        }
+        if id == "APIC" {
+            t.cover = true
+            continue
+        }
+        if id == "TXXX" {
+            // A name, a zero, and the text.
+            let end = std.bytes.find_byte(body, 1, n, 0)
+            if (body[0] != 0 && body[0] != 3) || end == n {
+                t.odd = "an ID3 frame of an unusual form"
+                continue
+            }
+            let key = t.id3_text(3, body[1..end])
+            let text = t.id3_text(body[0], body[end + 1..])
+            t.add_named(key, text)
+            continue
+        }
+        let known: Option<Name> = .None
+        for x in names() { if x.2 == id { known = .Some(x.0) } }
+        if id == "TYER" { known = .Some(.Date) }
+        let .Some(name) = known else {
+            t.odd = "the ID3 frame $id"
+            continue
+        }
+        let text = if id == "COMM" {
+            // Language, a description that must be empty, and the text.
+            if n < 5 || body[4] != 0 || body[0] == 1 || body[0] == 2 {
+                t.odd = "a comment with a description"
+                continue
+            }
+            t.id3_text(body[0], body[5..])
+        } else { t.id3_text(body[0], body[1..]) }
+        if name == .Genre && text != "" { if text.byte(0) == '(' || (text.byte(0) >= '0' && text.byte(0) <= '9') { t.odd = "a genre given as a number" } }
+        t.add(name, text)
+    }
+    t
+}
+
+/// A block of Vorbis comments.
+pub fn tags_of_comments(d: [u8]) -> Tags {
+    let t = Tags {}
+    let r = std.bytes.Reader.new(d)
+    let vendor = r.u32_le() ?? 0
+    if r.skip(vendor.to_u64()) is .None { return t }
+    let count = r.u32_le() ?? 0
+    for _ in 0..count {
+        let .Some(n) = r.u32_le() else { break }
+        let .Some(b) = r.take(n.to_u64()) else { break }
+        let s = t.words(b)
+        let (key, text) = split_at(s, "=")
+        t.add_named(key, text)
+    }
+    t
+}
+
+/// The INFO list of a WAV file. `d` is what stands behind the word INFO.
+pub fn tags_of_info(d: [u8]) -> Tags {
+    let t = Tags {}
+    let at: u64 = 0
+    while at + 8 <= d.len() {
+        let id = std.text.from_utf8_lossy(d[at..at + 4])
+        let n = std.bytes.load_u32_le(d, at + 4).to_u64()
+        at += 8
+        if n > d.len() - at { break }
+        if id == "ISFT" { t.said.push(("encoder", std.text.from_utf8_lossy(d[at..std.bytes.find_byte(d, at, at + n, 0)]))) } else {
+            let end = std.bytes.find_byte(d, at, at + n, 0)
+            let s = t.words(d[at..end])
+            let known: Option<Name> = .None
+            for x in names() { if x.4 == id { known = .Some(x.0) } }
+            if known is .Some(k) { t.add(k, s) } else { t.odd = "the note $id" }
+        }
+        at += n + n % 2
+    }
+    t
+}
+
+/// Boxes for the end of a movie header: `udta` without its own head.
+pub fn Tags.for_movie(t: Tags) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    for x in t.list {
+        for n in names() {
+            if n.0 != x.name { continue }
+            let data = std.bytes.Bytes.new()
+            if x.name == .Track || x.name == .Disc {
+                let (a, b) = split_at(x.text, "/")
+                data.push_u64_be(0)
+                data.push_u16_be(0)
+                data.push_u16_be((std.num.parse_u64(a) ?? 0).to_u16())
+                data.push_u16_be((std.num.parse_u64(b) ?? 0).to_u16())
+                if x.name == .Track { data.push_u16_be(0) }
+            } else {
+                data.push_u64_be(0x1_0000_0000)
+                data.push_str(x.text)
+            }
+            let inner = mp4.boxed("data", data)
+            list.push_u32_be((inner.len() + 8).to_u32())
+            // Three letters stand behind the sign for copyright, which is one byte here.
+            if n.1.len() == 3 { list.push_byte(0xA9) }
+            list.push_str(n.1)
+            list.push_bytes(inner)
+        }
+    }
+    let meta = std.bytes.Bytes.new()
+    meta.push_u32_be(0)
+    meta.push_bytes(mp4.boxed("hdlr", b"\x00\x00\x00\x00\x00\x00\x00\x00mdirappl\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
+    meta.push_bytes(mp4.boxed("ilst", list))
+    mp4.boxed("meta", meta)
+}
+
+/// An ID3v2.4 tag.
+pub fn Tags.for_mp3(t: Tags) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for x in t.list {
+        for n in names() {
+            if n.0 != x.name { continue }
+            let size = x.text.len() + (if x.name == .Comment { 5 } else { 1 })
+            body.push_str(n.2)
+            push_seven(mut body, size)
+            body.push_u16_be(0)
+            body.push_byte(3)
+            if x.name == .Comment { body.push_bytes(b"und\x00") }
+            body.push_str(x.text)
+        }
+    }
+    if body.is_empty() { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"ID3\x04\x00\x00")
+    push_seven(mut out, body.len())
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// A length in four bytes of seven bits. Texts have at most [[LONGEST_TEXT]] bytes, so it fits.
+priv fn push_seven(mut out: std.bytes.Bytes, n: u64) { for s in [21u64, 14, 7, 0] { out.push_byte((n >> s & 127).to_u8()) } }
+
+/// A LIST chunk for a WAV file, or nothing.
+pub fn Tags.for_wav(t: Tags) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for x in t.list {
+        for n in names() {
+            if n.0 != x.name || n.4 == "" { continue }
+            body.push_str(n.4)
+            body.push_u32_le((x.text.len() + 1).to_u32())
+            body.push_str(x.text)
+            body.push_byte(0)
+            if x.text.len() % 2 == 0 { body.push_byte(0) }
+        }
+    }
+    if body.is_empty() { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_str("LIST")
+    out.push_u32_le((body.len() + 4).to_u32())
+    out.push_str("INFO")
+    out.push_bytes(body.view_of())
+    out.into_vec()
+}
+
+/// The texts under the names of Vorbis comments.
+pub fn Tags.for_flac(t: Tags) -> Vec<flac.Tag> {
+    let out: Vec<flac.Tag> = []
+    for x in t.list { for n in names() { if n.0 == x.name { out.push(flac.Tag { name: n.3.clone(), text: x.text.clone() }) } } }
+    out
+}

@@ -1,0 +1,112 @@
+# Files on servers. dropin/tools/server.py has to run on port 8123 with the folder of `media.py films`, into which the files of `media.py small` were copied too. Each live address stands here once: the clock of the server starts with the first question.
+-y -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/b.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/a.mov -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/a.mov -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mov -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/full.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/full.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/full.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/x_8.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/x_8.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/x_8.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/nob.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/m2.mp4 -c copy o.mp4
+-y -ss 2 -t 1.5 -i http://127.0.0.1:8123/m2.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/m2.mp4 -vn -c:a copy o.m4a
+-y -i http://127.0.0.1:8123/a.mp4 -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.mp4 -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/b.mp4 -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/b.mp4 -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.m4a -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.m4a -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.mp3 -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.mp3 -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/vbr.mp3 -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/vbr.mp3 -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.flac -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.flac -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.ogg -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.ogg -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/s16.wav -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/s16.wav -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.opus -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.opus -vn -c:a flac o.flac
+-y -i http://127.0.0.1:8123/a.ac3 -vn o.wav
+-y -ss 1 -t 2 -i http://127.0.0.1:8123/a.ac3 -vn -c:a flac o.flac
+-y -ss 3 -i http://127.0.0.1:8123/a.mp4 -frames:v 1 o.png
+-y -ss 3 -i http://127.0.0.1:8123/a.mp4 -frames:v 1 -q:v 2 o.jpg
+-y -ss 1 -t 3 -i http://127.0.0.1:8123/b.mp4 -vf fps=2 o%d.png
+-y -i http://127.0.0.1:8123/b.mp4 -vf fps=1 -frames:v 3 o%d.png
+-y -ss 1 -i http://127.0.0.1:8123/x_10.mp4 -frames:v 3 o%d.png
+-y -ss 1 -t 1 -i http://127.0.0.1:8123/a.mp4 -vf fps=5,scale=160:-1 o.gif
+-y -i http://127.0.0.1:8123/a.mp4 -c copy -movflags +faststart o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -an -c:v copy o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -map 0:a -c copy o.m4a
+-y -i http://127.0.0.1:8123/a.mp4 -c copy -t 2 o.mov
+-y -ss 1 -to 3 -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4
+-v error -y -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-v warning -y -i http://127.0.0.1:8123/a.mp3 -ac 1 -ar 16000 o.wav
+-y -i http://127.0.0.1:8123/a.mp4 -vn -ac 1 -ar 16000 -c:a pcm_s16le o.wav
+-y -i http://127.0.0.1:8123/a.mp4 -i http://127.0.0.1:8123/a.m4a -map 0:v -map 1:a -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -i s16.wav -map 0:v -map 1:a -c:v copy o.mp4
+-y -i a.mp4 -i http://127.0.0.1:8123/a.m4a -map 0:v -map 1:a -c copy o.mp4
+-y -i http://127.0.0.1:8123/moved/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/whole/a.mp4 -c copy o.mp4
+-y -ss 3 -i http://127.0.0.1:8123/whole/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/whole/a.mp3 o.wav
+-y -i http://127.0.0.1:8123/slow/a.mp3 o.wav
+-y -i "http://127.0.0.1:8123/a.mp4?token=abc&x=1" -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.m3u8 -c copy -bsf:a aac_adtstoasc o.mp4
+-v error -y -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4
+-y -i http://127.0.0.1:8123/moved/a.m3u8 -c copy o.mp4
+-v error -y -i http://127.0.0.1:8123/live/4/1/tv.m3u8 -c copy o.mp4
+-v error -y -i "http://127.0.0.1:8123/live/6/1/tv.m3u8?2" -c copy o.mp4
+-v warning -y -i "http://127.0.0.1:8123/live/5/1/tv.m3u8?3" -t 4 -c copy o.mp4
+-v error -y -t 3 -i "http://127.0.0.1:8123/live/5/1/tv.m3u8?4" -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.m3u8 -c copy -t 3 o.mp4
+-y -ss 2 -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.m3u8 -vn o.wav
+-y -i http://127.0.0.1:8123/a.m3u8 -c copy o.ts
+-y -i http://127.0.0.1:8123/a.ts -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mkv -c copy o.mp4
+-y -i http://127.0.0.1:8123/h_8.mkv -frames:v 1 o.png
+-y -i http://127.0.0.1:8123/words.srt o.vtt
+-y -i http://127.0.0.1:8123/a.mp4 -i http://127.0.0.1:8123/words.srt -c copy -c:s mov_text o.mp4
+-y -i http://127.0.0.1:8123/nothing.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/e500/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/e404/a.mp3 o.wav
+-y -i http://127.0.0.1:9/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/cut/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/cut/a.mp3 o.wav
+-y -i http://127.0.0.1:8123/lies/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/trash.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/short.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -c copy -f mpegts o.ts
+-y -i http://127.0.0.1:8123/a.mp4 -c copy o.mkv
+-y -i http://127.0.0.1:8123/a.mp4 -c:v libx264 -t 0.4 o.mp4
+-y -headers "X-A: b" -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -user_agent me -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -seekable 0 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -reconnect 1 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -timeout 5000000 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -i "http://127.0.0.1:8123/a b.mp4" -c copy o.mp4
+-y -i http://me:pass@127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -i ftp://127.0.0.1:9/a.mp4 -c copy o.mp4
+-y -i http://127.0.0.1:8123/a.mp4 -c copy http://127.0.0.1:8123/o.mp4
+-y -re -i http://127.0.0.1:8123/a.mp4 -t 0.3 -c copy o.mp4
+-y -stream_loop 1 -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4
+-n -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -protocol_whitelist file -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -f mp4 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4
+-y -live_start_index 0 -i http://127.0.0.1:8123/tv.m3u8 -t 2 -c copy o.mp4
+-y -http_persistent 0 -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4
+-y -i http://127.0.0.1:8123/list.txt -c copy o.mp4
+-y -f concat -safe 0 -protocol_whitelist file,http,tcp -i http://127.0.0.1:8123/list.txt -c copy o.mp4

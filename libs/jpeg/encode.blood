@@ -1,0 +1,414 @@
+/// JPEG files from raw pictures.
+namespace jpeg
+
+/// How raw pictures lie in memory: three bytes for each pixel, or whole planes one after the other, with colour planes of half
+/// size rounded up where the name says so. Samples of planes are written as they are: JPEG files mean the full range from 0 to 255.
+@derive(Copy, Eq)
+pub enum Format { Rgb24, Yuv420, Yuv422, Yuv444, Gray }
+
+/// How much smaller the colour planes of the file are.
+@derive(Copy, Eq)
+pub enum Subsampling { S420, S422, S444 }
+
+@derive(Copy, Eq)
+pub struct Shape { w: u64, h: u64, format: Format }
+
+/// Bytes of a picture.
+pub fn Shape.bytes(s: Shape) -> u64 {
+    let (cw, ch) = ((s.w + 1) / 2, (s.h + 1) / 2)
+    match s.format {
+        .Rgb24 | .Yuv444 => s.w * s.h * 3
+        .Yuv420 => s.w * s.h + 2 * cw * ch
+        .Yuv422 => s.w * s.h + 2 * cw * s.h
+        .Gray => s.w * s.h
+    }
+}
+
+/// `quality` from 1 to 100 means about what it means to libjpeg: the same number gives the same SSIM or a little more.
+/// With `steps` the quality does not count: these are the step sizes of all components, in rows from the upper left.
+/// `restart`: after how many rows of units the coder starts afresh, so that parts can be read and written alone; 0 for never.
+@derive(Copy)
+pub struct Options { shape: Shape, quality: u64 = 85, subsampling: Subsampling = .S420, restart: u64 = 0, steps: Option<[u8; 64]> = .None }
+
+/// The layout of the units: samples that belong to one, across and down, and blocks in it.
+@derive(Copy)
+priv struct Units { x: u64, y: u64, across: u64, down: u64, blocks: u64 }
+
+priv fn Options.units(o: Options) -> Units {
+    let (x, y): (u64, u64) = if o.shape.format == .Gray { (1, 1) } else { match o.subsampling { .S420 => (2, 2), .S422 => (2, 1), .S444 => (1, 1) } }
+    Units { x, y, across: (o.shape.w + 8 * x - 1) / (8 * x), down: (o.shape.h + 8 * y - 1) / (8 * y), blocks: if o.shape.format == .Gray { 1 } else { x * y + 2 } }
+}
+
+/// Fails if a picture of this kind cannot be written.
+pub fn Options.check(o: Options) fails { Bad } {
+    if o.shape.w == 0 || o.shape.h == 0 { fail Bad { why: "a picture has at least one pixel" } }
+    if o.shape.w > 65535 || o.shape.h > 65535 { fail Bad { why: "a JPEG file has at most 65535 pixels in each direction, not ${o.shape.w}x${o.shape.h}" } }
+    if o.quality < 1 || o.quality > 100 { fail Bad { why: "the quality is a number from 1 to 100" } }
+    if o.steps is .Some(x) { for v in x { if v == 0 { fail Bad { why: "a step size is at least 1" } } } }
+    let fits = match o.shape.format { .Yuv420 => o.subsampling == .S420, .Yuv422 => o.subsampling == .S422, .Yuv444 => o.subsampling == .S444, .Rgb24 => true, .Gray => true }
+    if !fits { fail Bad { why: "planes are written as they are, so the subsampling must be that of the raw pictures" } }
+}
+
+/// Units transformed at a time; their blocks fit into [[Batch]], their samples into a tile.
+priv const AT_ONCE: u64 = 16
+
+/// Rows of a picture that are in memory: the number of the first one, and where the first sample of each component lies.
+@derive(Copy)
+priv struct Window { top: u64, luma: u64, cb: u64, cr: u64 }
+
+/// A row of units that was counted: its tokens and the first coefficients of its last blocks.
+@derive(Copy)
+priv struct Counted { from: u64, to: u64, last: [i32; 3] }
+
+/// One worker's buffers for a part of a picture: some rows of units.
+pub struct Band {
+    priv batch: Batch, priv tokens: Vec<u16>, priv used: u64, priv last: [i32; 3]
+    priv counted: Vec<Counted>
+    priv tally: Tally
+    /// The samples of each component for the units at hand, filled up at the edges.
+    priv luma: [u8; 4096], priv cb: [u8; 4096], priv cr: [u8; 4096]
+    /// Two lines of pixels, filled up.
+    priv edge: Vec<u8>
+    /// Rows that were read from a file.
+    priv rows: std.bytes.Bytes
+}
+
+pub fn Band.new() -> Band {
+    Band {
+        batch: Batch.new(), tokens: [], used: 0, last: [0, 0, 0], counted: [], tally: Tally.new(),
+        luma: [0; 4096], cb: [0; 4096], cr: [0; 4096], edge: Vec.filled(2 * 3 * TILE, 0), rows: std.bytes.Bytes.new(),
+    }
+}
+
+/// From so many rows of units on, only every eighth one is counted, and from twice as many on every sixteenth.
+priv const MANY_ROWS: u64 = 32
+
+priv fn sampled(u: Units) -> bool { u.down >= MANY_ROWS }
+
+/// Whether row `r` of units is counted.
+priv fn counts(u: Units, r: u64) -> bool { if u.down < MANY_ROWS { true } else if u.down < 2 * MANY_ROWS { r % 8 == 3 } else { r % 16 == 7 } }
+
+/// Copies `n` samples of row `y` from column `x` on into row `row` of a tile. Behind the edges of the plane, which begins at
+/// `from` and is `w` times `h`, its last samples are repeated.
+@overflow(wrap)
+priv fn put_line(px: [u8], from: u64, w: u64, h: u64, x: u64, y: u64, n: u64, mut tile: [u8; 4096], row: u64) {
+    let line = from + (if y < h { y } else { h - 1 }) * w
+    let to = (row & 15) * TILE
+    let i: u64 = 0
+    while i + 16 <= n && x + i + 16 <= w {
+        std.simd.u8x16.load(px, line + x + i).store(mut tile, to + (i & 240))
+        i += 16
+    }
+    while i < n {
+        tile[to + (i & 255)] = px[line + (if x + i < w { x + i } else { w - 1 })]
+        i += 1
+    }
+}
+
+/// Loads `count` units from `i` on in row `r` of units, filled up at the edges.
+@overflow(wrap)
+priv fn Band.load(mut b: Band, o: Options, u: Units, px: [u8], at: Window, r: u64, i: u64, count: u64) {
+    // Rows are counted from the top of the window from here on.
+    let (w, h) = (o.shape.w, o.shape.h - at.top)
+    if o.shape.format == .Rgb24 {
+        b.load_rgb(u, px, w, h, r - at.top / (8 * u.y), i, count)
+        return
+    }
+    for y in 0..8 * u.y { put_line(px, at.luma, w, h, i * 8 * u.x, r * 8 * u.y - at.top + y, count * 8 * u.x, mut b.luma, y) }
+    if u.blocks == 1 { return }
+    let (cw, ch) = ((w + u.x - 1) / u.x, (h + u.y - 1) / u.y)
+    for y in 0..8u64 {
+        let line = r * 8 - at.top / u.y + y
+        put_line(px, at.cb, cw, ch, i * 8, line, count * 8, mut b.cb, y)
+        put_line(px, at.cr, cw, ch, i * 8, line, count * 8, mut b.cr, y)
+    }
+}
+
+/// The same from pixels.
+@overflow(wrap)
+priv fn Band.load_rgb(mut b: Band, u: Units, px: [u8], w: u64, h: u64, r: u64, i: u64, count: u64) {
+    // Whole vectors of 32 pixels; what lies behind the units is not used.
+    let n = (count * 8 * u.x + 31) / 32 * 32
+    let x = i * 8 * u.x
+    let whole = x + n <= w
+    for y in 0..8u64 {
+        let top = std.num.min((r * 8 + y) * u.y, h - 1)
+        let below = std.num.min((r * 8 + y) * u.y + u.y - 1, h - 1)
+        if !whole {
+            for (k, line) in [(0u64, top), (3 * TILE, below)] {
+                b.edge.copy_from_slice(k, px, (line * w + x) * 3, (w - x) * 3)
+                for j in (w - x) * 3..3 * n { b.edge[k + j] = b.edge[k + j - 3] }
+            }
+        }
+        let one: [u8] = if whole { px[(top * w + x) * 3..(top * w + x + n) * 3] } else { b.edge.view_of()[0..3 * n] }
+        let two: [u8] = if whole { px[(below * w + x) * 3..(below * w + x + n) * 3] } else { b.edge.view_of()[3 * TILE..3 * TILE + 3 * n] }
+        jpeg.rgb.convert(one, two, n, u.x == 2, u.y == 2, mut b.luma, y * u.y * TILE, mut b.cb, mut b.cr, y * TILE)
+    }
+}
+
+/// Rows of units that are read at once. Few enough for them to stay in the cache until they are used: this takes less time
+/// than mapping the file or reading whole pictures.
+priv const ROWS_AT_ONCE: u64 = 4
+
+/// What to do with rows of units.
+@derive(Copy, Eq)
+priv enum Pass { Count, Write }
+
+/// One pass over the rows `from` to `to` of units, which are whole restart intervals. The first pass makes tokens of the rows that
+/// are counted and counts them. The second one writes all rows to `k`. The picture is in `px`.
+priv fn Band.over(mut b: Band, o: Options, d: [Divider; 2], px: [u8], pass: Pass, from: u64, to: u64, s: Script, mut k: Sink) {
+    let u = o.units()
+    let luma = o.shape.w * o.shape.h
+    let colour = ((o.shape.w + u.x - 1) / u.x) * ((o.shape.h + u.y - 1) / u.y)
+    let at = Window { top: 0, luma: 0, cb: luma, cr: luma + colour }
+    b.begin(pass)
+    let nth: u64 = 0
+    for r in from..to { b.row(o, u, d, px, at, pass, r, s, mut k, mut nth) }
+    if pass == .Write { k.align() }
+}
+
+/// The same for a picture that is still in a file: `read` appends so many bytes of the picture from a place on, and says whether it could.
+priv fn Band.over_file(mut b: Band, o: Options, d: [Divider; 2], read: (u64, u64, mut std.bytes.Bytes) -> bool, pass: Pass, s: Script, mut k: Sink) -> bool {
+    let u = o.units()
+    let (w, h) = (o.shape.w, o.shape.h)
+    let (cw, ch) = ((w + u.x - 1) / u.x, (h + u.y - 1) / u.y)
+    let rows = std.mem.replace(mut b.rows, std.bytes.Bytes.new())
+    b.begin(pass)
+    let nth: u64 = 0
+    let r: u64 = 0
+    let good = true
+    while r < u.down && good {
+        // Rows that are counted are read in the first pass only, all others in the second only.
+        let mine = counts(u, r) == (pass == .Count)
+        let end = r + 1
+        while end < u.down && end < r + ROWS_AT_ONCE && counts(u, end) == counts(u, r) { end += 1 }
+        let (top, below) = (r * 8 * u.y, std.num.min(end * 8 * u.y, h))
+        let at = Window { top, luma: 0, cb: 0, cr: 0 }
+        rows.clear()
+        if mine {
+            let pixel: u64 = if o.shape.format == .Rgb24 { 3 } else { 1 }
+            good = read(top * w * pixel, (below - top) * w * pixel, mut rows)
+            if u.blocks > 1 && o.shape.format != .Rgb24 {
+                let (first, count) = (r * 8 * cw, (std.num.min(end * 8, ch) - r * 8) * cw)
+                at.cb = rows.len()
+                good = good && read(w * h + first, count, mut rows)
+                at.cr = rows.len()
+                good = good && read(w * h + cw * ch + first, count, mut rows)
+            }
+        }
+        if good { for i in r..end { b.row(o, u, d, rows, at, pass, i, s, mut k, mut nth) } }
+        r = end
+    }
+    b.rows = move rows
+    if pass == .Write { k.align() }
+    good
+}
+
+priv fn Band.begin(mut b: Band, pass: Pass) {
+    b.last = [0, 0, 0]
+    if pass == .Count {
+        b.used = 0
+        b.counted.clear()
+        b.tally.clear()
+    }
+}
+
+/// Row `r` of units. `nth` counts the counted rows.
+priv fn Band.row(mut b: Band, o: Options, u: Units, d: [Divider; 2], px: [u8], at: Window, pass: Pass, r: u64, s: Script, mut k: Sink, mut nth: u64) {
+    if pass == .Count {
+        if !counts(u, r) { return }
+        let need = b.used + u.across * u.blocks * BLOCK_TOKENS + 1024
+        if b.tokens.len() < need { b.tokens = grown(b.tokens, need * 3 / 2) }
+        let from = b.used
+        // Rows of a sample are counted as if nothing came before them, see [[follow]]. If all rows are counted, they follow each other, because
+        // then only symbols that were counted have codes.
+        if sampled(u) || (o.restart > 0 && r % o.restart == 0) { b.last = [0, 0, 0] }
+        b.units(o, u, d, px, at, pass, r, s, mut k)
+        b.counted.push(Counted { from, to: b.used, last: b.last })
+        b.tally.add(b.tokens.view_of()[from..b.used])
+        return
+    }
+    if o.restart > 0 && r % o.restart == 0 {
+        k.align()
+        // A marker stands before every interval but the first of the picture (B.2.1).
+        if r > 0 { k.out.push([255, 0xD0 + ((r / o.restart - 1) % 8).to_u8()]) }
+        b.last = [0, 0, 0]
+    }
+    if counts(u, r) {
+        let c = b.counted[nth]
+        nth += 1
+        if sampled(u) { follow(mut b.tokens, c.from, u.blocks > 1, b.last) }
+        k.tokens(s, b.tokens.view_of()[c.from..c.to])
+        b.last = c.last
+    } else {
+        b.units(o, u, d, px, at, pass, r, s, mut k)
+    }
+}
+
+/// The units of row `r`, to tokens or to `k`.
+priv fn Band.units(mut b: Band, o: Options, u: Units, d: [Divider; 2], px: [u8], at: Window, pass: Pass, r: u64, s: Script, mut k: Sink) {
+    let (w, h) = (o.shape.w, o.shape.h)
+    let cw = (w + u.x - 1) / u.x
+    let i: u64 = 0
+    while i < u.across {
+        let count = std.num.min(u.across - i, AT_ONCE)
+        // Planes are read where they are, unless blocks reach over an edge. Units are transformed in pairs.
+        let pairs = (count + 1) / 2 * 2
+        if o.shape.format != .Rgb24 && (i + pairs) * 8 * u.x <= w && (r + 1) * 8 * u.y <= h {
+            let line = (r * 8 - at.top / u.y) * cw + i * 8
+            transform_units(mut b.batch, u, d, count, px, at.luma + (r * 8 * u.y - at.top) * w + i * 8 * u.x, w, px, at.cb + line, px, at.cr + line, cw)
+        } else {
+            b.load(o, u, px, at, r, i, count)
+            transform_units(mut b.batch, u, d, count, b.luma, 0, TILE, b.cb, 0, b.cr, 0, TILE)
+        }
+        if pass == .Write {
+            k.blocks(s, b.batch, count, u.x * u.y, u.blocks > 1, mut b.last)
+        } else {
+            let to = b.used
+            for q in 0..count {
+                for j in 0..u.blocks {
+                    let part = if j < u.x * u.y { 0 } else { j - u.x * u.y + 1 }
+                    to = b.batch.tokens(q * u.blocks + j, if part == 0 { 0 } else { 1 }, mut b.last[part], mut b.tokens, to)
+                }
+            }
+            b.used = to
+        }
+        i += AT_ONCE
+    }
+}
+
+priv fn grown(old: Vec<u16>, n: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.filled(n, 0)
+    std.buf.copy_from_slice(mut v.items, 0, old, 0, old.len())
+    v
+}
+
+/// Transforms units into the batch. The first sample of each component is at `at`, `cb_at` and `cr_at`; `sy` and `sc` are the
+/// distances of rows. Slots: for each unit its luma blocks, then Cb, then Cr. One more unit may be transformed than there is.
+priv fn transform_units(mut b: Batch, u: Units, d: [Divider; 2], count: u64, luma: [u8], at: u64, sy: u64, cb: [u8], cb_at: u64, cr: [u8], cr_at: u64, sc: u64) {
+    let pairs = (count + 1) / 2
+    let n = u.blocks
+    if u.x == 2 {
+        for y in 0..u.y { b.fill(Pairs { slot: 2 * y, apart: 1, next: n, at: at + y * 8 * sy, count }, luma, sy, d[0]) }
+    } else {
+        b.fill(Pairs { slot: 0, apart: n, next: 2 * n, at, count: pairs }, luma, sy, d[0])
+    }
+    if n > 1 {
+        b.fill(Pairs { slot: n - 2, apart: n, next: 2 * n, at: cb_at, count: pairs }, cb, sc, d[1])
+        b.fill(Pairs { slot: n - 1, apart: n, next: 2 * n, at: cr_at, count: pairs }, cr, sc, d[1])
+    }
+}
+
+priv fn put_codes(name: u8, c: Codes, mut v: std.bytes.Bytes) {
+    v.push_bytes([255, 0xC4])
+    v.push_u16_be((19 + c.symbols.len()).to_u16())
+    v.push_byte(name)
+    v.push_bytes(c.counts)
+    v.push_bytes(c.symbols)
+}
+
+/// Everything before the coded data (T.81, annex B; T.871, section 10.1).
+priv fn header(o: Options, u: Units, steps: [[u8; 64]; 2], c: Coding, mut out: Output) {
+    let gray = u.blocks == 1
+    let n: u64 = if gray { 1 } else { 3 }
+    let v: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024)
+    // JFIF 1.02, square pixels, no preview.
+    v.push_bytes(b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    for t in 0..(if gray { 1u64 } else { 2u64 }) {
+        v.push_bytes([255, 0xDB, 0, 67, t.to_u8()])
+        for k in 0..64u64 { v.push_byte(steps[t][ZIGZAG[k].to_u64()]) }
+    }
+    v.push_bytes([255, 0xC0])
+    v.push_u16_be((8 + 3 * n).to_u16())
+    v.push_byte(8)
+    v.push_u16_be(o.shape.h.to_u16())
+    v.push_u16_be(o.shape.w.to_u16())
+    v.push_byte(n.to_u8())
+    for i in 0..n { v.push_bytes([(i + 1).to_u8(), if i == 0 { (u.x * 16 + u.y).to_u8() } else { 0x11 }, if i == 0 { 0 } else { 1 }]) }
+    for t in 0..(if gray { 1u64 } else { 2u64 }) {
+        put_codes(t.to_u8(), c.dc[t], mut v)
+        put_codes(16 + t.to_u8(), c.ac[t], mut v)
+    }
+    if o.restart > 0 {
+        v.push_bytes([255, 0xDD, 0, 4])
+        v.push_u16_be((o.restart * u.across).to_u16())
+    }
+    v.push_bytes([255, 0xDA])
+    v.push_u16_be((6 + 2 * n).to_u16())
+    v.push_byte(n.to_u8())
+    for i in 0..n { v.push_bytes([(i + 1).to_u8(), if i == 0 { 0 } else { 0x11 }]) }
+    v.push_bytes([0, 63, 0])
+    out.push(v.view_of())
+}
+
+/// Makes files on one core, with buffers that are used again and again.
+pub struct Maker { priv o: Options, priv steps: [[u8; 64]; 2], priv d: [Divider; 2], priv band: Band, priv script: Script, priv sink: Sink }
+
+/// The options must have passed [[Options.check]].
+pub fn Maker.new(o: Options) -> Maker {
+    let steps = if o.steps is .Some(x) { [x, x] } else { [steps_for(LUMA_STEPS, o.quality), steps_for(CHROMA_STEPS, o.quality)] }
+    Maker { o: Options { ..o }, steps, d: [Divider.new(steps[0]), Divider.new(steps[1])], band: Band.new(), script: Script.new(), sink: Sink.new() }
+}
+
+/// A picture as a file. `px` has as many bytes as the shape says. The result is good until the next call.
+pub fn Maker.make(mut m: Maker, px: [u8]) -> [u8] {
+    let down = m.o.units().down
+    m.band.over(m.o, m.d, px, .Count, 0, down, m.script, mut m.sink)
+    m.begin_file()
+    m.band.over(m.o, m.d, px, .Write, 0, down, m.script, mut m.sink)
+    m.sink.out.push([255, 0xD9])
+    m.sink.out.view()
+}
+
+/// The same for a picture that is still in a file: `read` appends so many bytes of the picture from a place on, and says whether it
+/// could. Nothing if it could not.
+pub fn Maker.make_from(mut m: Maker, read: (u64, u64, mut std.bytes.Bytes) -> bool) -> Option<[u8]> {
+    if !m.band.over_file(m.o, m.d, read, .Count, m.script, mut m.sink) { return .None }
+    m.begin_file()
+    if !m.band.over_file(m.o, m.d, read, .Write, m.script, mut m.sink) { return .None }
+    m.sink.out.push([255, 0xD9])
+    .Some(m.sink.out.view())
+}
+
+/// Makes the codes from what was counted, and everything in front of the coded data.
+priv fn Maker.begin_file(mut m: Maker) {
+    let c = m.band.tally.coding(sampled(m.o.units()))
+    m.script.prepare(c)
+    m.sink.out.used = 0
+    header(m.o, m.o.units(), m.steps, c, mut m.sink.out)
+}
+
+/// The same file as [[Maker.make]] makes, on several cores. This needs restart intervals; without them it is one core's work.
+pub fn encode_wide(o: Options, px: [u8], threads: u64) -> Vec<u8> needs { std.tasks.Tasks } {
+    let m = Maker.new(o)
+    let u = m.o.units()
+    // Bands of whole intervals, a few for each thread, because some parts of a picture take longer than others.
+    let intervals = if o.restart == 0 { 1 } else { (u.down + o.restart - 1) / o.restart }
+    let bands = std.num.min(intervals, if threads < 2 { 1 } else { threads * 4 })
+    let edges: Vec<u64> = []
+    for i in 0..bands { edges.push(intervals * i / bands * o.restart) }
+    edges.push(u.down)
+    let d = m.d
+    let nothing = Script.new()
+    let most = std.num.max(threads, 1)
+    let parts = std.tasks.for_n_bounded(bands, most) { i =>
+        let b = Band.new()
+        let k = Sink.new()
+        b.over(o, d, px, .Count, edges[i], edges[i + 1], nothing, mut k)
+        b
+    }
+    for b in parts { m.band.tally.join(b.tally) }
+    m.begin_file()
+    let script = std.mem.replace(mut m.script, move nothing)
+    let coded = std.tasks.for_n_bounded(bands, most) { i =>
+        let b = Band { tokens: parts[i].tokens.clone(), counted: parts[i].counted.clone(), ..Band.new() }
+        let k = Sink.new()
+        b.over(o, d, px, .Write, edges[i], edges[i + 1], script, mut k)
+        k
+    }
+    let all: Vec<u8> = []
+    all.push_bytes(m.sink.out.view())
+    for k in coded { all.push_bytes(k.out.view()) }
+    all.push_bytes([255, 0xD9])
+    all
+}

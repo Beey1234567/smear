@@ -1,0 +1,137 @@
+/// Whole pictures: what planes they have, and scaling one of them on the calling thread.
+namespace scale
+
+/// How samples lie in a picture. Planes follow one another without gaps. Chroma planes have half the width, or half the
+/// width and height, rounded up. Samples of more than 8 bits take two bytes, little endian.
+@derive(Copy, Eq)
+pub enum Format { Yuv420p, Yuv422p, Yuv444p, Yuv420p10le, Yuv422p10le, Yuv444p10le, Rgb24, Gray, Gray10le }
+
+pub const FORMATS: [Format; 9] = [.Yuv420p, .Yuv422p, .Yuv444p, .Yuv420p10le, .Yuv422p10le, .Yuv444p10le, .Rgb24, .Gray, .Gray10le]
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Yuv420p => "yuv420p"
+        .Yuv422p => "yuv422p"
+        .Yuv444p => "yuv444p"
+        .Yuv420p10le => "yuv420p10le"
+        .Yuv422p10le => "yuv422p10le"
+        .Yuv444p10le => "yuv444p10le"
+        .Rgb24 => "rgb24"
+        .Gray => "gray"
+        .Gray10le => "gray10le"
+    }
+}
+
+pub fn Format.named(s: str) -> Option<Format> {
+    for f in FORMATS { if f.name() == s { return .Some(f) } }
+    .None
+}
+
+pub fn Format.bits(f: Format) -> u64 { if f is .Yuv420p10le | .Yuv422p10le | .Yuv444p10le | .Gray10le { 10 } else { 8 } }
+
+priv fn Format.planes(f: Format) -> u64 { if f is .Rgb24 | .Gray | .Gray10le { 1 } else { 3 } }
+
+/// Whether chroma has half the width and half the height.
+priv fn Format.halved(f: Format) -> (bool, bool) {
+    match f {
+        .Yuv420p | .Yuv420p10le => (true, true)
+        .Yuv422p | .Yuv422p10le => (true, false)
+        _ => (false, false)
+    }
+}
+
+/// Where chroma samples sit across if there is one for two columns: on the left one, as in H.264 and nearly all video,
+/// or between the two, as in JPEG and MPEG-1. Down they sit between two rows, except for TopLeft, where they are on the
+/// upper left sample, as in much HDR video.
+@derive(Copy, Eq)
+pub enum Place { Left, Centre, TopLeft }
+
+/// One plane in a picture: its place in bytes, its size in samples and the bytes of a row.
+@derive(Copy)
+pub struct Plane { at: u64, w: u64, h: u64, row: u64 }
+
+/// Plane `i` of a picture. `w` and `h` are at most 65535, so nothing overflows.
+pub fn Format.plane(f: Format, w: u64, h: u64, i: u64) -> Plane {
+    let size = if f.bits() > 8 { 2u64 } else { 1u64 }
+    let gap = if f == .Rgb24 { 3u64 } else { 1u64 }
+    if i == 0 { return Plane { at: 0, w, h, row: w * gap * size } }
+    let (x, y) = f.halved()
+    let cw = if x { (w + 1) / 2 } else { w }
+    let ch = if y { (h + 1) / 2 } else { h }
+    Plane { at: w * h * size + (i - 1) * cw * ch * size, w: cw, h: ch, row: cw * size }
+}
+
+/// Bytes of a picture.
+pub fn Format.bytes(f: Format, w: u64, h: u64) -> u64 {
+    let p = f.plane(w, h, f.planes() - 1)
+    p.at + p.row * p.h
+}
+
+/// Everything for scaling pictures of one kind. It is only read, so all threads can share it.
+pub struct Scaler { format: Format, from: (u64, u64), to: (u64, u64), plans: Vec<Plan> }
+
+/// Memory for one thread.
+pub struct Desk { works: Vec<Work> }
+
+/// A picture, input or output, takes at most so many bytes.
+pub const MOST_BYTES: u64 = 536870912
+
+pub fn Scaler.new(format: Format, from: (u64, u64), to: (u64, u64), filter: Filter, place: Place) -> Scaler fails { Bad } {
+    for n in [from.0, from.1, to.0, to.1] {
+        if n == 0 || n > MOST_SIDE { fail Bad { why: "width and height must be from 1 to $MOST_SIDE" } }
+    }
+    if format.bytes(from.0, from.1) > MOST_BYTES || format.bytes(to.0, to.1) > MOST_BYTES { fail Bad { why: "a picture may take at most $MOST_BYTES bytes" } }
+    let plans: Vec<Plan> = []
+    // Both chroma planes have the same plan.
+    for i in 0..std.num.min(format.planes(), 2) {
+        let (a, b) = (format.plane(from.0, from.1, i), format.plane(to.0, to.1, i))
+        // Chroma samples of pictures with an odd size lie on the same grid as others, so the ratio is that of the picture.
+        plans.push(Plan.new(Shape { from: (a.w, a.h), to: (b.w, b.h), big_from: from, big_to: to, gap: if format == .Rgb24 { 3 } else { 1 }, bits: format.bits(), left: i > 0 && format.halved().0 && place != .Centre, top: i > 0 && format.halved().1 && place == .TopLeft }, filter)?)
+    }
+    Scaler { format, from, to, plans: move plans }
+}
+
+pub fn Scaler.planes(s: Scaler) -> u64 { s.format.planes() }
+pub fn Scaler.plane_in(s: Scaler, i: u64) -> Plane { s.format.plane(s.from.0, s.from.1, i) }
+pub fn Scaler.plane_out(s: Scaler, i: u64) -> Plane { s.format.plane(s.to.0, s.to.1, i) }
+pub fn Scaler.bytes_in(s: Scaler) -> u64 { s.format.bytes(s.from.0, s.from.1) }
+pub fn Scaler.bytes_out(s: Scaler) -> u64 { s.format.bytes(s.to.0, s.to.1) }
+
+/// Which plan and work memory a plane has.
+pub fn Scaler.kind(s: Scaler, i: u64) -> u64 { std.num.min(i, s.plans.len() - 1) }
+
+pub fn Scaler.desk(s: Scaler) -> Desk {
+    let works: Vec<Work> = []
+    for p in s.plans { works.push(p.work()) }
+    Desk { works: move works }
+}
+
+/// The memory that desk() takes, in bytes.
+pub fn Scaler.desk_bytes(s: Scaler) -> u64 {
+    let n: u64 = 0
+    for p in s.plans { n += p.work_bytes() }
+    n
+}
+
+/// Scales one picture. `src` and `dst` have exactly the bytes of a picture.
+pub fn Scaler.picture(s: Scaler, src: [u8], mut dst: [u8], mut desk: Desk) fails { Bad } {
+    if src.len != s.bytes_in() || dst.len != s.bytes_out() { fail Bad { why: "a picture has another size than was said" } }
+    for i in 0..s.planes() {
+        let (a, b) = (s.plane_in(i), s.plane_out(i))
+        let k = s.kind(i)
+        s.plans[k].band(src[a.at..a.at + a.row * a.h], a.row, 0, b.h, mut dst[b.at..b.at + b.row * b.h], b.row, mut desk.works[k])?
+    }
+}
+
+/// The missing side of a size: -2 stands for the even number that keeps the shape best.
+pub fn size_for(from: (u64, u64), w: Option<u64>, h: Option<u64>) -> (u64, u64) fails { Bad } {
+    match (w, h) {
+        (.Some(x), .Some(y)) => (x, y)
+        (.Some(x), .None) => (x, even_side(from.1, x, from.0))
+        (.None, .Some(y)) => (even_side(from.0, y, from.1), y)
+        (.None, .None) => fail Bad { why: "only one of width and height can be -2" }
+    }
+}
+
+/// a * b / c to the nearest even number, at least 2. All are at most 65535.
+priv fn even_side(a: u64, b: u64, c: u64) -> u64 { std.num.max((a * b + c) / (2 * c), 1) * 2 }

@@ -1,0 +1,7 @@
+bbmp3                         0.315 s (0.277 to 0.364)   1.00 x  cpu   1.20 s    13.3 MB  {'bytes': 635040044, 'samples_off_by_more_than_1': 0}
+ffmpeg                        4.520 s (4.223 to 4.951)  14.34 x  cpu   5.66 s    52.0 MB  {'bytes': 635040078, 'samples_off_by_more_than_1': 0}
+ffmpeg -threads 1             4.446 s (3.755 to 4.882)  14.11 x  cpu   5.52 s    52.1 MB  {'bytes': 635040078, 'samples_off_by_more_than_1': 0}
+mpg123                        2.017 s (1.940 to 2.130)   6.40 x  cpu   2.02 s    13.3 MB  {'bytes': 635040044, 'samples_off_by_more_than_1': 0}
+bbmp3 --threads 1             1.049 s (0.960 to 1.165)   3.33 x  cpu   1.05 s    13.3 MB  {'bytes': 635040044, 'samples_off_by_more_than_1': 0}
+ffmpeg in 4 parts             2.050 s (1.458 to 2.294)   6.51 x  cpu   6.40 s   204.3 MB  {'bytes': 635040044, 'samples_off_by_more_than_1': 12878}
+ffmpeg in 8 parts             1.735 s (1.277 to 1.969)   5.50 x  cpu   6.38 s   413.9 MB  {'bytes': 635040044, 'samples_off_by_more_than_1': 24848}

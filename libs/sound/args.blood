@@ -1,0 +1,95 @@
+/// Times, levels and names on the command line.
+namespace sound
+
+/// A time in seconds and billionths, exact.
+@derive(Copy, Eq)
+pub struct Time { secs: u64, nanos: u64 }
+
+/// Seconds at most, 31 years.
+const MAX_SECS: u64 = 1000000000
+
+/// The nearest frame.
+pub fn Time.frames(t: Time, rate: u64) -> u64 { t.secs * rate + (t.nanos * rate + 500000000) / 1000000000 }
+
+priv fn digits(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { return .None }
+        n = n * 10 + (c - 48).to_u64()
+    }
+    .Some(n)
+}
+
+/// `12`, `12.5`, `1:02.25` or `1:00:02`: seconds, or minutes and hours before them. At most nine places after the point.
+pub fn read_time(s: str) -> Option<Time> {
+    if s.len() > 64 { return .None }
+    let parts = s.split(":")
+    if parts.len() > 3 { return .None }
+    let secs: u64 = 0
+    let nanos: u64 = 0
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        if i + 1 == parts.len() {
+            let halves = p.split(".")
+            if halves.len() > 2 { return .None }
+            if halves.len() == 2 {
+                let f = halves[1].clone()
+                let .Some(n) = digits(f) else { return .None }
+                if f.len() > 9 { return .None }
+                nanos = n
+                for _ in f.len()..9 { nanos = nanos * 10 }
+            }
+            p = halves[0].clone()
+            if p.is_empty() && halves.len() == 2 { p = "0" }
+        }
+        let .Some(n) = digits(p) else { return .None }
+        if i > 0 && n >= 60 { return .None }
+        secs = secs * 60 + n
+        if secs > MAX_SECS { return .None }
+    }
+    .Some(Time { secs, nanos })
+}
+
+/// A number of decibels, with or without `dB` behind it, from -200 to 60.
+pub fn read_db(s: str) -> Option<f64> {
+    if s.len() > 64 { return .None }
+    let t = if s.ends_with("dB") { s[0..s.len() - 2].clone() } else { s.clone() }
+    // Only plain numbers, no `nan` or `inf`.
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if !((c >= 48 && c <= 57) || c == 43 || c == 45 || c == 46) { return .None }
+    }
+    let x = std.num.parse_f64(t) catch { _ => return .None }
+    if x >= -200.0 && x <= 60.0 { .Some(x) } else { .None }
+}
+
+/// 0 dB is exactly 1.
+pub fn factor(db: f64) -> f64 { if db == 0.0 { 1.0 } else { std.f64.pow(10.0, db / 20.0) } }
+
+/// An input of `mix`: `NAME`, `NAME:GAIN` or `NAME:GAIN:START`. Both may be empty, so `NAME::` is the way to write a name
+/// that itself ends like that.
+pub struct Voice { name: str, gain: f64, start: Time }
+
+pub fn read_voice(s: str) -> Voice {
+    let parts = s.split(":")
+    let n = parts.len()
+    let zero = Time { secs: 0, nanos: 0 }
+    if n >= 3 {
+        let g: Option<f64> = if parts[n - 2].is_empty() { .Some(0.0) } else { read_db(parts[n - 2]) }
+        let t: Option<Time> = if parts[n - 1].is_empty() { .Some(zero) } else { read_time(parts[n - 1]) }
+        match (g, t) {
+            (.Some(g), .Some(t)) => {
+                let tail = parts[n - 2].len() + parts[n - 1].len() + 2
+                return Voice { name: s[0..s.len() - tail].clone(), gain: g, start: t }
+            }
+            _ => {}
+        }
+    }
+    if n >= 2 {
+        let g: Option<f64> = if parts[n - 1].is_empty() { .Some(0.0) } else { read_db(parts[n - 1]) }
+        if g is .Some(x) { return Voice { name: s[0..s.len() - parts[n - 1].len() - 1].clone(), gain: x, start: zero } }
+    }
+    Voice { name: s.clone(), gain: 0.0, start: zero }
+}

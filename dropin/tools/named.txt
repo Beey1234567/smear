@@ -1,0 +1,79 @@
+# Differences that docs/dropin.md names: job and command | difference | how large it may be | why. The first two are regular expressions; the second one
+# must fit all of "name: text". Limits: see fits() in compare.py.
+by smear: copied | tag encoder: .* | - | the tag says who wrote the source; ffmpeg puts its own name there
+by smear: copied | tag compatible_brands: .* | - | the list of brands in the file type box is that of the package mp4
+by smear: (copied|remuxed( with subtitles)?) | stream tag (vendor_id|language): .* | - | a MOV file says the language "und" and keeps the vendor of the source, where ffmpeg leaves the language out and writes its own
+by smear: [\w-]+ to \w+ | tag encoder: .* | - | ffmpeg writes its own name into the file
+by smear: [\w-]+ to AAC | (tag compatible_brands|stream tag handler_name): .* | - | the list of brands and the name of the track are those of the package aac
+by smear: (MP3|AAC|Opus|Vorbis|DTS) to (WAV|FLAC) | sound .* | mean 0.05 | two decoders round differently
+by smear: AAC to .*(song|sound|film|noise|\b[rsvw]\d+)\. | sound .* | share 0.25 | these files have noise that every decoder makes itself (ISO/IEC 14496-3, 4.6.13)
+by smear: AC-3 to | sound .* | share 0.1 | a decoder of AC-3 puts noise of its own into lines without bits: docs/ac3.md
+by smear: Opus to | sound .* | share 0.12 | ours is within one step of libopus; the decoder of ffmpeg itself is not
+by smear: .* -ss \S+ .*-i \S+\.(mp3|m4a|opus|mp4|ogg|ac3|dts) | sound .* | later 0.05 | after a jump ffmpeg begins to decode at that packet, so up to 0.1 s lacks what came before; ours are those of the whole sound (docs/dropin.md)
+by smear: .* -ss \S+ .*-i \S+\.(mp3|m4a|opus|mp4|ogg|ac3|dts) .*-ar | sound .* | later 0.05: | both of these
+by smear: .* -ss \S+ .*-i \S+\.(mp3|m4a|opus|mp4|ogg|ac3|dts) .*volume= | sound .* | later 0.75 | both the start after a jump and the rounding below
+by smear: .* -ac 2 | sound .* | most 1 | one channel becomes two with a factor of 0.71, rounded in another way
+by smear: .* -ar | sound .* | share 0.05 | another filter: docs/resample.md
+by smear: .* -ar | samples: .* | near 1 | when the length does not divide, the last sample is counted here; ffmpeg counts it sometimes
+by smear: .*volume= | sound .* | most 1 | a value that lies half way between two steps is rounded the other way below zero
+by smear: [\w-]+ to AAC | sound .* | share 0.35 | another encoder: docs/aac.md
+by smear: [\w-]+ to AAC | hidden packets: .* | - | the same
+by smear: (joined|remuxed( with subtitles)?) | (tag (encoder|compatible_brands)|stream tag (encoder|handler_name)): .* | - | the names of programs and tracks are not carried from Matroska; the list of brands is that of the package mp4
+by smear: remuxed .*mkv | (dts_time: .* by .*) | by 0.1 | Matroska has no decode times; ffmpeg guesses later ones than are needed
+by smear: remuxed .*(mkv|webm) | (field_order|sample_aspect_ratio|display_aspect_ratio): .* None not (progressive|1:1|[\d:]+) | - | the new file does not say what is usual anyway
+by smear: remuxed .*(webm|mkv) | (pts_time|dts_time): .* | by 0.0235 | the new file begins with the first thing that is shown and hides the start that only prepares the decoder; ffmpeg plays that too
+by smear: remuxed .*(webm|mkv) | (duration|start_time): .* | near 0.0235 | the same
+by smear: cut into pieces | (pts_time|dts_time): .* | by 0.41 | all times by the same amount: streams begin at 1 s instead of 1.4
+by smear: cut into pieces | stream tag language: .* | - | it is only written when there is one
+by smear: cut into pieces | start_time: .* | near 0.41 | the same, and the language is only written when there is one
+by smear: joined | (pts_time|dts_time): .* | by 0.0235 | the hidden start of the first sound stays hidden; ffmpeg moves everything behind it
+by smear: joined | (duration|start_time): .* | near 0.0235 | the same
+by smear: joined | samples: .* | near 2048 | the same
+by smear: joined | (hidden packets|packets|picture h264|picture hevc): .* packets more and .* | - | ffmpeg repeats the settings for the decoder in front of key pictures
+by smear: [\w-]+ to png | pixel shape: .* None not .* | - | the file does not say that its pixels are square
+by smear: [\w-]+ to \w+ .*scale= | picture (PNG|JPEG): .* | dB 40 | another rounding of the same filter: docs/scale.md
+by smear: copied .*/whole/ | .* | - | from a server that cannot send parts ffmpeg reads the headers behind the film and then finds no picture; here the whole file is loaded first
+by smear: \w+ to ass .*-f ass - | stdout: standard output has \d+ bytes, not \d+ | - | the line that names the program
+by smear: film to png .*(h_10|h_422|h_42210|x_10|v_10|a_10|ten|v0[567]|x10|h10)\. | picture PNG: .* | dB 45 | 10 bits or 4:2:2: ffmpeg rounds twice on the way to RGB, ours once (docs/dropin.md)
+by smear: film to (rawvideo|wrapped_avframe) .*(scale=|pix_fmt) | raw samples: .* | dB 42 | other sizes and other kinds of samples: rounded in another way (docs/dropin.md); samples as the film has them are always the same
+by smear: (film to (rawvideo|wrapped_avframe)|copied) .*-progress | (stdout|text): (standard output has \d+ bytes, not \d+|no (frame|time)=.*) | - | ffmpeg may tell the state before it has begun, as time allows
+by smear: film to mjpeg .*h_422 | subsampling: .* | - | half the colour across, written as 2x1 and 1x1 instead of 2x2 and 1x2
+by smear: | text: no \[libdav1d @ 0x\] libdav1d [\d.]+( \[\d+ files\])? | - | the name of a library that is not used here
+by smear: [\w-]+ to mjpeg | picture JPEG: .* | dB 36 | the same step sizes, but samples are rounded in another way (dropin/tools/jpeg_quality.py)
+by smear: picture to mjpeg | subsampling: .* | - | full colour, written as 1x1 instead of 1x2 for every plane
+by smear: picture to png .*scale= | picture PNG: .* | dB 40 | another rounding of the filter: docs/scale.md
+by smear: film to gif | picture GIF: .* | dB 17 | another colour table and another way to mix colours; which is closer to the film: dropin/tools/gif_quality.py
+by smear: film to gif | (length|delays): .* | - | the last picture may stand for a hundredth of a second more or less
+by smear: WAV to (WAV|FLAC) .*f32 | sound .* | mean 0.25 | a value that lies half way between two steps is rounded to the even one by ffmpeg
+by smear: cut into pieces | no (pts_time|dts_time): .* | - | sound is put into groups of another size; only the first packet of a group has a time
+by smear: remuxed .*mkv | duration: .* | near 0.0235 | times in Matroska are whole milliseconds; ours are those of the sound itself, and the last packet stays whole
+by smear: remuxed .*mkv | samples: .* | near 1024 | the same
+by smear: (copied|joined|remuxed( with subtitles)?) | avg_frame_rate: .* | near 0.01 | the time of the last picture, which counts in this mean, comes from the input and not from the usual distance
+by smear: copied .*mov | tag (composer|album_artist|genre|track|disc): .* not None | - | ffmpeg does not write these into MOV files; ours keep what the source has
+by smear: cut into pieces | last piece: length .* | near 0.13 | the last piece is as long as its last picture is shown; ffmpeg counts to the picture that was decoded last
+by smear: AAC to .*-i r\db\dc\d\d\.mp4 | sound .* | later 0.05 | the packet before the first one was cut away with the film, so its first 1024 samples cannot be right in any decoder; the two guess in different ways
+by smear: | text: no (\[swscaler @ 0x\] )+(deprecated pixel format used, make sure you did set range correctly|No accelerated colorspace conversion found from \w+ to \w+\.)( \[\d+ files\])? | - | remarks of the library that turns colours, as many as it has threads; there is none here
+by smear: | text: no +Last message repeated \d+ times( \[\d+ files\])? | - | the same
+by smear: | text: no \[Parsed_palettegen_\d @ 0x\] .* | - | how many colours the filter counted; the colour table is made in another way here
+by smear: | text: no \[aac @ 0x\] Qavg: .* | - | a number that only the encoder of ffmpeg has
+by smear: joined | text: no \[mov,mp4,m4a,3gp,3g2,mj2 @ 0x\] Auto-inserting h264_mp4toannexb bitstream filter( \[\d+ files\])? | - | a step inside of ffmpeg that is not needed here
+by smear: ([\w-]+ to|film to|picture to) | text: \[out#0/(gif|image2|webp|flac|ipod|mp4) @ 0x\] .* not \[out#0/.* | - | the sizes that other encoders reach
+by smear: joined | text: no \[mp4 @ 0x\] Non-monotonic DTS in output stream .* | - | at a seam ffmpeg moves packets by one unit; here every file starts where the one before ends
+by smear: joined | text: (no )?\[out#0/mp4 @ 0x\] video:.* | - | ffmpeg repeats the settings for the decoder in front of key pictures
+by smear: picture to png .*\.jpg | picture PNG: .* | dB 60 | two decoders of JPEG round differently
+by smear: (MP3|AAC|Opus|Vorbis|DTS|AC-3) to WAV .*volumedetect | text: \[Parsed_volumedetect_0 @ 0x\] histogram_\d+db: .* | - | samples on the edge between two steps, where two decoders round differently
+by smear: WAV to (WAV|FLAC) .*s10 | sound .* | mean 0.25 | floating point again: a value half way between two steps
+by smear: recorded | (tag (encoder|compatible_brands)|stream tag handler_name): .* | - | the list of brands and the names are those of the package mp4
+by smear: picture to (png|mjpeg) .*x11grab | text: +Duration: N/A, start: .* | - | the time at which the picture was taken
+by smear: picture to (png|mjpeg) .*x11grab | text: +Stream #0:0: Video: .* fps, .* | - | ffmpeg guesses the rate from the times of the first pictures, another one in each run
+by smear: copied | (duration|stream \d duration|duration): .* | near 0.0075 | a pause in front of the pictures, as in VP9 with Opus: ffmpeg counts it in the length of the track
+by smear: copied | avg_frame_rate: .* | near 0.06 | the same
+by smear: .* -ss \S+ .*-i \S+\.(mp3|m4a|opus|mp4|ogg|ac3|dts) .*-ac 2 | sound .* | later 0.75 | both the start after a jump and the rounding of the factor 0.71
+by smear: copied .*-i (x_\w+|cut|film)\.(mp4|mov) -ss .* | (stream \d )?duration.* | near 0.17 | a copy that begins at the key picture of an open group: the header of the track counts all samples (ISO/IEC 14496-12, 8.4.2), ffmpeg leaves out those that are shown before that picture
+by smear: | last time: .* | near 0.26 | in the last line of copies and jobs with sound ffmpeg tells when the last packet begins, this program when it ends; a packet of PCM has 4,096 bytes, which is 0.256 s at 8,000 samples in a second
+by smear: copied .*webm.*\bo\.(\w+\.)?webm | [pd]ts_time: stream 1: .* of all packets by .* | by 0.0071 | Opus in WebM begins before zero by what the decoder throws away; this program keeps that, as newer versions of ffmpeg do, and picture and sound stay together; ffmpeg 6.1 moves the sound to zero
+by smear: copied .*webm.*\bo\.(\w+\.)?webm | (start_time|duration): .* | near 0.0071 | the same
+by smear: copied .*webm.*\bo\.(\w+\.)?webm | stream tag DURATION: .* | - | the same, in the length that is written as a text
+by smear: copied .*webm.*\bo\.(\w+\.)?webm | stream tag VENDOR_ID: .* None not \[0\]\[0\]\[0\]\[0\] | - | an empty mark of the source that only older versions of ffmpeg copy
+by smear: copied .*dash\.m | duration: .* | near 0.0135 | the last packet of sound in a file in fragments is shorter than the others; ffmpeg 6.1 writes it nearly whole
+by smear: copied .*dash\.m | text: +(Duration: .*|Stream #\d:\d.* \d+ kb/s.*) | - | the mean bit rate and the length of a file in fragments, which ffmpeg 6.1 reckons with a longer last packet

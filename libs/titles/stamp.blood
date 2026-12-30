@@ -1,0 +1,353 @@
+/// A title drawn once, ready to be laid over pictures in YUV 4:2:0.
+///
+/// Every sample of the stamp has an opacity a (0 to 255) and its colour already multiplied by a, so that a picture sample
+/// p becomes (p * (255 - a) + colour) / 255. Letters lie over their outline, the outline over the box.
+namespace titles
+
+/// The colour matrix and range of the pictures.
+@derive(Copy, Eq)
+pub struct Space { red: f64, blue: f64, full: bool }
+
+pub const BT601: Space = Space { red: 0.299, blue: 0.114, full: false }
+pub const BT709: Space = Space { red: 0.2126, blue: 0.0722, full: false }
+
+priv fn one(x: f64) -> u32 { low(high(x + 0.5, 0.0), 255.0).to_u32() }
+
+/// The samples Y, U and V of a colour 0xRRGGBB (ITU-R BT.601 or BT.709, 8 bit).
+pub fn Space.samples(s: Space, c: u32) -> [u32; 3] {
+    let r = ((c >> 16) & 255).to_f64() / 255.0
+    let g = ((c >> 8) & 255).to_f64() / 255.0
+    let b = (c & 255).to_f64() / 255.0
+    let y = s.red * r + (1.0 - s.red - s.blue) * g + s.blue * b
+    let u = (b - y) / (2.0 * (1.0 - s.blue))
+    let v = (r - y) / (2.0 * (1.0 - s.red))
+    if s.full { [one(y * 255.0), one(u * 255.0 + 128.0), one(v * 255.0 + 128.0)] } else { [one(y * 219.0 + 16.0), one(u * 224.0 + 128.0), one(v * 224.0 + 128.0)] }
+}
+
+/// The same from 0 to 1.
+priv fn Space.shares(s: Space, c: u32) -> [f32; 3] {
+    let v = s.samples(c)
+    [v[0].to_f32() / 255.0, v[1].to_f32() / 255.0, v[2].to_f32() / 255.0]
+}
+
+/// One plane of a stamp: place and size in samples of that plane, opacity and colour, and for each row where it begins
+/// and ends to be seen.
+priv struct Sheet { x: u64, y: u64, w: u64, h: u64, a: Vec<u8>, c: Vec<u16>, rows: Vec<(u32, u32)> }
+
+pub struct Stamp { priv planes: Vec<Sheet> }
+
+/// Bytes that a stamp of this size takes, about.
+pub fn stamp_bytes(w: u64, h: u64) -> u64 { w * h * 5 }
+
+/// The layers of a title before they are put together: the letters, their outline, and the number of the colour.
+priv struct Sheets { x: i64, y: i64, w: u64, h: u64, fill: Vec<u8>, ring: Vec<u8>, ink: Vec<u8> }
+
+/// Adds a mask to a layer. Letters that touch add up. Outlines overlap, and there each covers a part of what the other left.
+priv fn lay(mut s: Sheets, m: Mask, ring: bool, ink: u8) {
+    let dx = (m.x - s.x).to_u64()
+    let dy = (m.y - s.y).to_u64()
+    for j in 0..m.h {
+        let row = (dy + j) * s.w + dx
+        for i in 0..m.w {
+            let v = m.px[j * m.w + i]
+            if v == 0 { continue }
+            if ring {
+                let left = 255 - s.ring[row + i].to_u32()
+                s.ring[row + i] = (255 - (left * (255 - v.to_u32()) + 127) / 255).to_u8()
+            } else {
+                let sum = s.fill[row + i].to_u32() + v.to_u32()
+                if !s.ink.is_empty() { if v >= s.fill[row + i] { s.ink[row + i] = ink } }
+                s.fill[row + i] = (if sum > 255 { 255u32 } else { sum }).to_u8()
+            }
+        }
+    }
+}
+
+/// Where the upper left corner of a block lies in a picture of `w` times `h` pixels.
+pub fn Block.corner(b: Block, look: Look, w: u64, h: u64) -> (i64, i64) {
+    if look.at is .Some(p) { return p }
+    let across = (b.place - 1) % 3
+    let up = (b.place - 1) / 3
+    let x = if across == 0 { look.side } else if across == 1 { (w.to_f64() - b.wide) / 2.0 } else { w.to_f64() - look.side - b.wide }
+    let y = if up == 0 { h.to_f64() - look.level - b.high } else if up == 1 { (h.to_f64() - b.high) / 2.0 } else { look.level }
+    (std.f64.floor(x + 0.5).to_i64(), std.f64.floor(y + 0.5).to_i64())
+}
+
+/// A closed shape: its part of a list of lines, how much it is widened, and the number of its colour.
+@derive(Copy)
+priv struct Shape { from: u64, to: u64, thick: f64, ink: u8 }
+
+priv fn clip(v: i64, most: u64) -> u64 { if v < 0 { 0 } else if v > most.to_i64() { most } else { v.to_u64() } }
+
+/// Draws a block whose upper left corner lies at `x`, `y`, as far as the picture of `w` times `h` pixels shows it.
+/// It fails if that takes more than `most` steps.
+pub fn Paper.stamp(mut p: Paper, b: Block, f: Fonts, look: Look, space: Space, x: i64, y: i64, w: u64, h: u64, most: u64) -> Stamp fails { Bad } {
+    p.renew(most)
+    let colours: Vec<u32> = [look.colour]
+    let lines: Vec<Line> = []
+    let shapes: Vec<Shape> = []
+    let across = (b.place - 1) % 3
+    for k in 0..b.rows.len() {
+        let r = b.rows[k]
+        let gap = b.wide - r.wide
+        let left = x.to_f64() + if across == 0 { 0.0 } else if across == 1 { std.f64.floor(gap / 2.0 + 0.5) } else { gap }
+        // The base of a line lies on a border between pixels, which keeps level edges sharp.
+        let base = std.f64.floor(y.to_f64() + b.step * k.to_f64() + b.base + 0.5)
+        for t in r.sets {
+            let ink = ink_of(mut colours, t.colour)
+            let font = font_of(f, t.font)
+            let unit = look.size / font.em.to_f64()
+            let from = lines.len()
+            flatten(font.outline(t.glyph.to_u64())?, Placing { scale: unit, lean: t.lean, x: left + t.x, y: base }, mut lines)?
+            shapes.push(Shape { from, to: lines.len(), thick: t.thick, ink })
+            for (flag, up, thick) in [(UNDER, font.under.to_f64(), font.thick.to_f64()), (STRUCK, font.em.to_f64() * 0.26, font.thick.to_f64())] {
+                if t.style & flag == 0 { continue }
+                let from2 = lines.len()
+                let (l, e) = (left + t.x - t.thick, left + t.x - t.thick + t.wide)
+                let top = std.f64.floor(base - (up + thick / 2.0) * unit + 0.5)
+                let low_ = top + high(std.f64.floor(thick * unit + 0.5), 1.0)
+                lines.push(Line { x0: l, y0: top, x1: e, y1: top })
+                lines.push(Line { x0: e, y0: top, x1: e, y1: low_ })
+                lines.push(Line { x0: e, y0: low_, x1: l, y1: low_ })
+                lines.push(Line { x0: l, y0: low_, x1: l, y1: top })
+                shapes.push(Shape { from: from2, to: lines.len(), thick: 0.0, ink })
+            }
+        }
+    }
+    let frame = (x.to_f64() - look.pad, y.to_f64() - look.pad, x.to_f64() + b.wide + look.pad, y.to_f64() + b.high + look.pad)
+    let boxed = look.boxed && !b.rows.is_empty()
+    // The part of the picture that has ink or box, from even to even pixels or to the border, so that every sample of
+    // colour in it has all its pixels.
+    let (l, t, r, e) = box_of(lines, look.outline + if b.is_thick() { look.size / 48.0 } else { 0.0 } + 1.0)
+    if boxed {
+        l = std.num.min(l, std.f64.floor(frame.0).to_i64())
+        t = std.num.min(t, std.f64.floor(frame.1).to_i64())
+        r = std.num.max(r, std.f64.ceil(frame.2).to_i64())
+        e = std.num.max(e, std.f64.ceil(frame.3).to_i64())
+    }
+    let (x0, y0, x1, y1) = (clip(l, w) & ~1u64, clip(t, h) & ~1u64, std.num.min(clip(r, w) + 1 & ~1u64, w), std.num.min(clip(e, h) + 1 & ~1u64, h))
+    if x1 <= x0 || y1 <= y0 { return Stamp { planes: [] } }
+    let n = (x1 - x0) * (y1 - y0)
+    let s = Sheets { x: x0.to_i64(), y: y0.to_i64(), w: x1 - x0, h: y1 - y0, fill: Vec.filled(n, 0), ring: Vec.filled(if look.outline > 0.0 { n } else { 0 }, 0), ink: Vec.filled(if colours.len() > 1 { n } else { 0 }, 0) }
+    for q in shapes { p.add(mut s, lines.view_of()[q.from..q.to], q.thick, look.outline, q.ink)? }
+    finish(s, look, space, colours, if boxed { .Some(frame) } else { .None })
+}
+
+/// The number of a colour in the list. After 255 kinds in one title the rest gets the first.
+priv fn ink_of(mut all: Vec<u32>, c: u32) -> u8 {
+    if c == PLAIN { return 0 }
+    for i in 0..all.len() { if all[i] == c { return i.to_u8() } }
+    if all.len() >= 255 { return 0 }
+    all.push(c)
+    (all.len() - 1).to_u8()
+}
+
+/// Draws one shape and its outline into the layers.
+priv fn Paper.add(mut p: Paper, mut s: Sheets, lines: [Line], thick: f64, outline: f64, ink: u8) fails { Bad } {
+    let (l, t, r, b) = box_of(lines, 0.0)
+    if r <= l || b <= t { return }
+    let wide = if outline > 0.0 { outline + thick } else { thick }
+    let more = std.f64.ceil(wide).to_i64() + if wide > 0.0 { 1i64 } else { 0i64 }
+    let x0 = std.num.max(l - more, s.x)
+    let y0 = std.num.max(t - more, s.y)
+    let x1 = std.num.min(r + more, s.x + s.w.to_i64())
+    let y1 = std.num.min(b + more, s.y + s.h.to_i64())
+    if x1 <= x0 || y1 <= y0 { return }
+    let m = p.fill(lines, x0, y0, (x1 - x0).to_u64(), (y1 - y0).to_u64())?
+    p.widen(lines, mut m, thick)?
+    lay(mut s, m, false, ink)
+    if outline > 0.0 {
+        p.widen(lines, mut m, wide)?
+        lay(mut s, m, true, ink)
+    }
+}
+
+/// One row of the layers put together: opacity from 0 to 1, and the colour times the opacity.
+priv struct Strip { a: Vec<f32>, y: Vec<f32>, u: Vec<f32>, v: Vec<f32> }
+
+priv fn new_strip(w: u64) -> Strip { Strip { a: Vec.filled(w, 0.0), y: Vec.filled(w, 0.0), u: Vec.filled(w, 0.0), v: Vec.filled(w, 0.0) } }
+
+/// Lays a colour with the coverage `m` (0 to 255) times `part` over one plane of a strip. Only the index is a whole number
+/// here, and it stays below the length.
+@overflow(wrap)
+priv fn over(mut below: [f32], m: [u8], part: f32, colour: f32) {
+    let n = below.len()
+    let x = m[0..n]
+    for i in 0..n {
+        let k = x[i].to_i32().to_f32() * part
+        below[i] = below[i] * (1.0 - k) + colour * k
+    }
+}
+
+/// Puts the layers together.
+priv fn finish(s: Sheets, look: Look, space: Space, colours: Vec<u32>, frame: Option<(f64, f64, f64, f64)>) -> Stamp {
+    let inks: Vec<[f32; 3]> = []
+    for c in colours { inks.push(space.shares(c)) }
+    let edge = space.shares(look.edge)
+    let back = space.shares(look.back)
+    let (cw, ch) = ((s.w + 1) / 2, (s.h + 1) / 2)
+    let y = new_sheet(s.x.to_u64(), s.y.to_u64(), s.w, s.h)
+    let u = new_sheet(s.x.to_u64() / 2, s.y.to_u64() / 2, cw, ch)
+    let v = new_sheet(s.x.to_u64() / 2, s.y.to_u64() / 2, cw, ch)
+    // The coverage of the box across, for all rows.
+    let across: Vec<u8> = Vec.filled(if frame is .Some(_) { s.w } else { 0 }, 0)
+    for i in 0..across.len() { across[i] = (cover(frame, s.x + i.to_i64(), false) * 255.0 + 0.5).to_u8() }
+    let part = look.opacity.to_f32() / 65025.0
+    let sums: [Vec<f32>; 3] = [Vec.filled(cw, 0.0), Vec.filled(cw, 0.0), Vec.filled(cw, 0.0)]
+    let strip = new_strip(s.w)
+    for j in 0..s.h {
+        let down = cover(frame, s.y + j.to_i64(), true)
+        let fill = s.fill.view_of()[j * s.w..(j + 1) * s.w]
+        // Without a box only the part between the first and the last ink is looked at.
+        let (from, to) = if down > 0.0 { (0u64, s.w) } else if s.ring.is_empty() { seen_part(fill) } else { seen_part(s.ring.view_of()[j * s.w..(j + 1) * s.w]) }
+        if from < to {
+            let (a, py, pu, pv) = (strip.a.items.slice_mut(from, to), strip.y.items.slice_mut(from, to), strip.u.items.slice_mut(from, to), strip.v.items.slice_mut(from, to))
+            for i in 0..to - from {
+                a[i] = 0.0
+                py[i] = 0.0
+                pu[i] = 0.0
+                pv[i] = 0.0
+            }
+            if down > 0.0 {
+                let m = across.view_of()[from..to]
+                let k = down.to_f32() * look.back_opacity.to_f32() / 65025.0
+                over(mut a, m, k, 1.0)
+                over(mut py, m, k, back[0])
+                over(mut pu, m, k, back[1])
+                over(mut pv, m, k, back[2])
+            }
+            if !s.ring.is_empty() {
+                let m = s.ring.view_of()[j * s.w + from..j * s.w + to]
+                over(mut a, m, part, 1.0)
+                over(mut py, m, part, edge[0])
+                over(mut pu, m, part, edge[1])
+                over(mut pv, m, part, edge[2])
+            }
+            let m = fill[from..to]
+            over(mut a, m, part, 1.0)
+            if s.ink.is_empty() {
+                over(mut py, m, part, inks[0][0])
+                over(mut pu, m, part, inks[0][1])
+                over(mut pv, m, part, inks[0][2])
+            } else {
+                for i in 0..to - from {
+                    let k = m[i].to_f32() * part
+                    let c = inks[s.ink[j * s.w + from + i].to_u64()]
+                    py[i] = py[i] * (1.0 - k) + c[0] * k
+                    pu[i] = pu[i] * (1.0 - k) + c[1] * k
+                    pv[i] = pv[i] * (1.0 - k) + c[2] * k
+                }
+            }
+            put_row(a, py, mut y.a.items.slice_mut(j * s.w + from, j * s.w + to), mut y.c.items.slice_mut(j * s.w + from, j * s.w + to))
+            // A sample of colour is the mean of its four pixels; at an odd border the last pixel counts twice.
+            let twice: f32 = if j + 1 == s.h && s.h % 2 == 1 { 0.5 } else { 0.25 }
+            halve(a, from, s.w, twice, mut sums[0])
+            halve(pu, from, s.w, twice, mut sums[1])
+            halve(pv, from, s.w, twice, mut sums[2])
+        }
+        if j % 2 == 1 || j + 1 == s.h {
+            let at = j / 2 * cw
+            put_row(sums[0], sums[1], mut u.a.items.slice_mut(at, at + cw), mut u.c.items.slice_mut(at, at + cw))
+            put_row(sums[0], sums[2], mut v.a.items.slice_mut(at, at + cw), mut v.c.items.slice_mut(at, at + cw))
+            for k in 0..3u64 { for i in 0..cw { sums[k][i] = 0.0 } }
+        }
+    }
+    measure(mut y)
+    measure(mut u)
+    measure(mut v)
+    let planes: Vec<Sheet> = []
+    planes.push(move y)
+    planes.push(move u)
+    planes.push(move v)
+    Stamp { planes: move planes }
+}
+
+/// Adds the samples of a row, which begins at pixel `from`, to those of half the width. The whole numbers are places in the
+/// row, at most 16,384.
+@overflow(wrap)
+priv fn halve(row: [f32], from: u64, w: u64, part: f32, mut sums: Vec<f32>) {
+    let to: [f32] = sums.slice_mut(0, sums.len())
+    for i in 0..row.len() {
+        let x = from + i
+        to[x / 2] += row[i] * (if x + 1 == w && w % 2 == 1 { 2.0 * part } else { part })
+    }
+}
+
+/// Writes opacity and colour as whole numbers. Both are at most 1 but for rounding, so nothing here comes near 32 bits. The
+/// colour never exceeds 255 times the opacity, which `blend` relies on.
+@overflow(wrap)
+priv fn put_row(a: [f32], c: [f32], mut out_a: [u8], mut out_c: [u16]) {
+    let n = out_a.len()
+    let x = a[0..n]
+    let y = c[0..n]
+    for i in 0..n {
+        let m = (x[i] * 255.0 + 0.5).to_i32()
+        let k = (y[i] * 65025.0 + 0.5).to_i32()
+        out_a[i] = m.to_u8()
+        out_c[i] = (if k > 255 * m { 255 * m } else { k }).to_u16()
+    }
+}
+
+/// How much of a pixel the box covers in one direction.
+priv fn cover(frame: Option<(f64, f64, f64, f64)>, i: i64, down: bool) -> f64 {
+    let .Some((l, t, r, b)) = frame else { return 0.0 }
+    let (from, to) = if down { (t, b) } else { (l, r) }
+    let p = i.to_f64()
+    high(low(to, p + 1.0) - high(from, p), 0.0)
+}
+
+priv fn new_sheet(x: u64, y: u64, w: u64, h: u64) -> Sheet { Sheet { x, y, w, h, a: Vec.filled(w * h, 0), c: Vec.filled(w * h, 0), rows: [] } }
+
+/// Where the bytes that are not 0 begin and end in a row; the end of the row and 0 if there are none.
+priv fn seen_part(row: [u8]) -> (u64, u64) {
+    let zero = std.simd.u8x32.splat(0)
+    let from: u64 = 0
+    while from + 32 <= row.len() && std.simd.boolx32.all(std.simd.u8x32.load_slice(row, from) == zero) { from += 32 }
+    while from < row.len() && row[from] == 0 { from += 1 }
+    if from == row.len() { return (from, 0) }
+    let to = row.len()
+    while to >= 32 && std.simd.boolx32.all(std.simd.u8x32.load_slice(row, to - 32) == zero) { to -= 32 }
+    while row[to - 1] == 0 { to -= 1 }
+    (from, to)
+}
+
+priv fn measure(mut s: Sheet) {
+    for j in 0..s.h {
+        let (from, to) = seen_part(s.a.view_of()[j * s.w..(j + 1) * s.w])
+        s.rows.push(if from >= to { (0u32, 0u32) } else { (from.to_u32(), to.to_u32()) })
+    }
+}
+
+/// Lays the stamp over a piece of a picture of `w` times `h` pixels, which is all of Y, then U and V with half the size,
+/// rounded up. The piece begins at byte `first` of the picture.
+pub fn Stamp.lay_over(s: Stamp, mut piece: [u8], first: u64, w: u64, h: u64) {
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    let end = first + piece.len()
+    for k in 0..s.planes.len() {
+        let p = s.planes[k]
+        let (start, stride) = if k == 0 { (0u64, w) } else { (w * h + (k - 1) * cw * ch, cw) }
+        for j in 0..p.h {
+            let (from, to) = p.rows[j]
+            let row = start + (p.y + j) * stride + p.x
+            // The part of the row that is to be seen and lies in the piece, in bytes of the picture.
+            let a = std.num.max(row + from.to_u64(), first)
+            let b = std.num.min(row + to.to_u64(), end)
+            if a >= b { continue }
+            let (x, y) = (j * p.w + a - row, j * p.w + b - row)
+            blend(mut piece[a - first..b - first], p.a.view_of()[x..y], p.c.view_of()[x..y])
+        }
+    }
+}
+
+/// p = (p * (255 - a) + c) / 255, rounded. As c is at most 255 * a, the sum with 128 is at most 65,153 and stays below
+/// 65,536 with its own upper byte added, so 16 bits are enough.
+@overflow(wrap)
+priv fn blend(mut p: [u8], a: [u8], c: [u16]) {
+    let n = p.len()
+    let x = a[0..n]
+    let y = c[0..n]
+    for i in 0..n {
+        let s = p[i].to_u16() * (255u16 - x[i].to_u16()) + y[i] + 128
+        p[i] = ((s + (s >> 8)) >> 8).to_u8()
+    }
+}

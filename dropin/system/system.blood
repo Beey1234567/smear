@@ -1,0 +1,400 @@
+namespace dropin.system
+
+pub shareable extern service Kernel {
+    /// Puts another program in the place of this one; it only returns when that failed. The environment is the one this process has, untouched.
+    fn execv(path: std.ffi.CStr, @ptr args: [u64]) -> i32 fails { std.os.Errno } = "execv"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn dup2(from: i32, to: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn seek(fd: i32, at: i64, how: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn umask(mask: u32) -> u32 = "umask"
+    @target(os = "macos") fn attrs(path: std.ffi.CStr, @ptr wanted: [u32], @ptr mut out: [u32], size: u64, options: u32) -> i32 fails { std.os.Errno } = "getattrlist"
+    @target(os = "macos") fn listxattr(path: std.ffi.CStr, @ptr mut out: [u8], size: u64, options: i32) -> i64 fails { std.os.Errno } = "listxattr"
+    @target(os = "linux") fn statx(folder: i32, path: std.ffi.CStr, flags: i32, want: u32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "statx"
+    fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn pread(fd: i32, mut to: [u8], at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn pwrite(fd: i32, from: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite"
+    fn close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn pipe(@ptr mut ends: [i32]) -> i32 fails { std.os.Errno } = "pipe"
+    fn fork() -> i32 fails { std.os.Errno } = "fork"
+    fn waitpid(pid: i32, @ptr mut status: [i32], flags: i32) -> i32 fails { std.os.Errno } = "waitpid"
+    fn kill(pid: i32, number: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn mask_signals(how: i32, @ptr set: [u64], @ptr mut old: [u64]) -> i32 = "sigprocmask"
+    fn sigwait(@ptr set: [u64], @ptr mut number: [i32]) -> i32 = "sigwait"
+    @c_symbol("smear_child")
+    fn child_handler() -> std.ffi.CFn<i32>;
+    fn catch_child(number: i32, action: std.ffi.CFn<i32>) -> u64 = "signal"
+    fn signal(number: i32, action: u64) -> u64 = "signal"
+    @target(os = "linux") fn prctl(what: i32, ...value: u64) -> i32 = "prctl"
+    fn exit_now(status: i32) = "_exit"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod"
+    fn setsid() -> i32 fails { std.os.Errno } = "setsid"
+    fn sleep_us(us: u32) -> i32 = "usleep"
+    @target(os = "linux") fn close_range(first: u32, last: u32, flags: u32) -> i32 fails { std.os.Errno } = "close_range"
+    fn geteuid() -> u32 = "geteuid"
+    fn getegid() -> u32 = "getegid"
+}
+
+/// Runs the program at `path` with these arguments, the first of which is its own name. Only a failure comes back.
+///
+/// The process stays the same one, so its number, its parent, its open files 0, 1 and 2, its place in the group of the terminal and the way it
+/// ends are what they would be if the other program had been started at once. The Blood runtime ignores no signals, and a handler does
+/// not outlive this call, so signals are as they were too.
+pub fn replace_by(path: [u8], args: Vec<std.bytes.Bytes>) -> std.os.Errno needs { Kernel } {
+    provide { std.mem.Arena } {
+        let r = try {
+            let name = std.ffi.CStr.from_bytes(path)?
+            let texts: Vec<std.ffi.CStr> = []
+            for a in args { texts.push(std.ffi.CStr.from_bytes(a.view_of())?) }
+            let list: Vec<u64> = [t.as_ptr() for t in texts]
+            list.push(0)
+            let _ = Kernel.execv(name, list)?
+        } catch {
+            std.os.Errno { code } => return std.os.Errno { code }
+            // Words of a command line and names in the path have no zero byte in them.
+            std.Malformed { .. } => return std.os.Errno { code: std.os.EINVAL }
+        }
+        std.os.Errno { code: 0 }
+    }
+}
+
+pub fn is_terminal(fd: i32) -> bool needs { Kernel } { Kernel.isatty(fd) == 1 }
+
+/// Which permissions new files do not get. The call can only be asked by setting it, so it is set back at once; no other thread runs then.
+pub fn mask() -> u32 needs { Kernel } {
+    let old = Kernel.umask(0o022)
+    let _ = Kernel.umask(old)
+    old
+}
+
+/// Whether the file at `path`, not followed when it is a link, has the owner and the group that a new file of this process gets. Places of the
+/// fields as in statx(2): `stx_uid` at byte 20 and `stx_gid` at byte 24.
+pub fn is_mine(path: str) -> bool needs { Kernel } {
+    let d = [0u8; 256]
+    provide { std.mem.Arena } {
+        try {
+            let name = std.ffi.CStr.from_str(path)?
+            if std.os.target() is .MacOs {
+                // Darwin sys/attr.h: five bitmaps. Request type, uid, gid,
+                // flags, ACL and the bitmap of attributes actually returned.
+                let ordinary: u32 = 0x8000_0000 | 0x8 | 0x8000 | 0x10000 | 0x40000
+                let wanted = [5u32, ordinary | 0x0040_0000, 0, 0, 0, 0]
+                let got = [0u32; 64]
+                let _ = Kernel.attrs(name, wanted, mut got, 256, 1)?
+                // Skip the byte count and returned bitmaps. Require VREG,
+                // no special flags and no extended security descriptor.
+                if got[0] < 40 || got[1] != ordinary || got[6] != 1 || got[9] != 0 { return false }
+                if got[7] != Kernel.geteuid() || got[8] != Kernel.getegid() { return false }
+                // Replacing a file would discard user annotations, resource
+                // forks or quarantine. Only accept automatic provenance.
+                let n = Kernel.listxattr(name, mut d, 256, 1)?
+                return n == 0 || (n == 21 && std.bytes.eq(d[..21], b"com.apple.provenance\x00"))
+            }
+            // AT_FDCWD, AT_SYMLINK_NOFOLLOW, STATX_BASIC_STATS.
+            if std.os.target() is .Linux { let _ = Kernel.statx(-100, name, 0x100, 0x7FF, mut d)? } else { return false }
+        } catch {
+            std.os.Errno { .. } => return false
+            std.Malformed { .. } => return false
+        }
+    }
+    std.bytes.load_u32_le(d, 20) == Kernel.geteuid() && std.bytes.load_u32_le(d, 24) == Kernel.getegid()
+}
+
+/// Gives a new file the rights that files usually get: those of the mask of this process.
+pub fn usual_rights(path: str) -> bool needs { Kernel } {
+    let mode = 0o666 & (0o777 ^ mask())
+    provide { std.mem.Arena } {
+        try {
+            let name = std.ffi.CStr.from_str(path)?
+            let _ = Kernel.chmod(name, mode)?
+            true
+        } catch {
+            std.os.Errno { .. } => false
+            std.Malformed { .. } => false
+        }
+    }
+}
+
+/// The place of standard input in its file, or nothing when it is a pipe.
+pub fn place_of_stdin() -> Option<i64> needs { Kernel } { try { .Some(Kernel.seek(0, 0, 1)?) } catch { std.os.Errno { .. } => .None } }
+
+/// Puts standard input back to a place in its file.
+pub fn rewind_stdin(at: i64) needs { Kernel } { let _ = Kernel.seek(0, at, 0) ?? 0 }
+
+/// Starts a shell with this script, which has the standard input of this process, and makes what it writes the new standard input.
+pub fn feed_stdin(script: str) needs { Kernel } {
+    provide { std.mem.Arena } {
+        try {
+            let texts = [std.ffi.CStr.from_str("/bin/sh")?, std.ffi.CStr.from_str("-c")?, std.ffi.CStr.from_str(script)?]
+            let list: Vec<u64> = [t.as_ptr() for t in texts]
+            list.push(0)
+            let ends = [0i32; 2]
+            let _ = Kernel.pipe(mut ends)?
+            // Between fork and execv the child only makes calls that are allowed there (signal-safety(7)); everything it needs is ready.
+            if Kernel.fork()? == 0 {
+                let _ = Kernel.dup2(ends[1], 1) ?? 0
+                let _ = Kernel.close(ends[0]) ?? 0
+                let _ = Kernel.close(ends[1]) ?? 0
+                let _ = Kernel.execv(texts[0], list) ?? 0
+                Kernel.exit_now(127)
+            }
+            let _ = Kernel.dup2(ends[0], 0)?
+            let _ = Kernel.close(ends[0])?
+            let _ = Kernel.close(ends[1])?
+        } catch {
+            std.os.Errno { .. } => ()
+            std.Malformed { .. } => ()
+        }
+    }
+}
+
+/// How a child ended.
+@derive(Copy, Eq)
+pub enum End {
+    /// It left with this status.
+    Status { code: i32 },
+    /// It was ended by a signal that nobody sent to this process: a fault, or the system was out of memory.
+    Broken,
+    /// This process was asked to stop by a signal.
+    Stopped { number: i32 },
+}
+
+/// Darwin can discard SIGCHLD with the default disposition even while it is blocked.
+/// Keep it pending for sigwait. Only sigwait acts on it.
+@c_fn("smear_child", signal_safe: true)
+fn child_ended(_number: i32) {}
+
+priv const INT: i32 = 2
+priv const HUP: i32 = 1
+priv const TERM: i32 = 15
+
+/// Splits this process in two. The child gets nothing back but `.None`; the parent waits for it and tells how it ended.
+///
+/// The parent passes the signals that ask to stop on to the child, so both end together, and it can clean up. It has only one thread, so waiting for signals is safe there. When it goes on, all
+/// signals are as they were: the program that it may become is started with the same ones.
+pub fn split() -> Option<End> needs { Kernel } {
+    // SIGCHLD, SIG_BLOCK, SIG_SETMASK from sys/signal.h. The set fits in the low 32 bits on both targets.
+    let (chld, block, restore): (i32, i32, i32) = if std.os.target() is .MacOs { (20, 1, 3) } else { (17, 0, 2) }
+    let watched: [u64; 16] = [0; 16]
+    for n in [INT, HUP, TERM, chld] { watched[0] |= 1u64 << (n - 1).to_u64() }
+    let (before, unused): ([u64; 16], [u64; 16]) = ([0; 16], [0; 16])
+    // A child whose end is ignored could not be waited for.
+    let _ = Kernel.mask_signals(block, watched, mut before)
+    let ignored = if std.os.target() is .MacOs { Kernel.catch_child(chld, Kernel.child_handler()) } else { Kernel.signal(chld, 0) }
+    let pid = Kernel.fork() catch { std.os.Errno { .. } => -1 }
+    if pid == 0 {
+        let _ = Kernel.signal(chld, ignored)
+        let _ = Kernel.mask_signals(restore, before, mut unused)
+        // PR_SET_PDEATHSIG: when the parent is killed, nothing goes on in the dark.
+        if std.os.target() is .Linux { let _ = Kernel.prctl(1, 9u64) }
+        return .None
+    }
+    let end: End = .Broken
+    let stopped: i32 = 0
+    while pid > 0 {
+        let status = [0i32; 1]
+        // WNOHANG is 1.
+        let done = Kernel.waitpid(pid, mut status, 1) catch { std.os.Errno { .. } => pid }
+        if done == pid {
+            let s = status[0]
+            end = if stopped != 0 { .Stopped { number: stopped } } else if s & 127 == 0 { .Status { code: s >> 8 & 255 } } else if s & 127 == INT || s & 127 == TERM || s & 127 == HUP { .Stopped { number: s & 127 } } else { .Broken }
+            break
+        }
+        let number = [0i32; 1]
+        let _ = Kernel.sigwait(watched, mut number)
+        if number[0] != chld {
+            stopped = number[0]
+            let _ = Kernel.kill(pid, stopped) ?? 0
+        }
+    }
+    let _ = Kernel.signal(chld, ignored)
+    let _ = Kernel.mask_signals(restore, before, mut unused)
+    .Some(end)
+}
+
+/// Holds back the signals that ask to stop, or lets them through again. Threads that begin later do the same, so this has to come first; then `std.sys.Signals` can tell of them.
+pub fn hold_signals(on: bool) needs { Kernel } {
+    let (set, old): ([u64; 16], [u64; 16]) = ([0; 16], [0; 16])
+    for n in [INT, TERM] { set[0] |= 1u64 << (n - 1).to_u64() }
+    // SIG_BLOCK is 0 and SIG_UNBLOCK 1.
+    let _ = Kernel.mask_signals(if on { 0 } else { 1 }, set, mut old)
+}
+
+/// Ends the child at once, without what a program does when it ends in good order: that is the parent's.
+pub fn leave(status: i32) needs { Kernel } { Kernel.exit_now(status) }
+
+/// A pipe from the child to its parent for one short text. The parent reads it when the child has ended, so it has to fit into the pipe.
+@derive(Copy)
+pub struct Note { priv from: i32, priv to: i32 }
+
+pub fn Note.new() -> Note needs { Kernel } {
+    let ends = [0i32; 2]
+    let _ = Kernel.pipe(mut ends) catch { std.os.Errno { .. } => return Note { from: -1, to: -1 } }
+    Note { from: ends[0], to: ends[1] }
+}
+
+pub fn Note.write(n: Note, text: str) needs { Kernel } {
+    let b: [u8] = text
+    let _ = Kernel.write(n.to, b[..std.num.min(b.len(), 2000)]) ?? 0
+}
+
+/// What the child wrote, all of it one behind the other. Also closes the pipe, so that the next program does not get it.
+pub fn Note.read(n: Note) -> str needs { Kernel } {
+    if n.from < 0 { return "" }
+    let _ = Kernel.close(n.to) ?? 0
+    let d = [0u8; 4096]
+    let got = Kernel.read(n.from, mut d) catch { std.os.Errno { .. } => 0 }
+    let _ = Kernel.close(n.from) ?? 0
+    std.text.from_utf8_lossy(d[..std.num.clamp(got, 0, 4096).to_u64()])
+}
+
+/// Writes all bytes to an open file and gives the number of the error that stopped it, or zero. A reader that has left is such an error too, and not the end of this process.
+pub fn write_all(fd: i32, d: [u8]) -> i32 needs { Kernel } {
+    // SIGPIPE is 13 and SIG_IGN 1. Only the child that does the job gets here, so nothing has to be put back.
+    let _ = Kernel.signal(13, 1)
+    let at: u64 = 0
+    while at < d.len() {
+        let n = Kernel.write(fd, d[at..]) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                // Somebody made it a file that never waits.
+                if code == std.os.EAGAIN {
+                    let _ = Kernel.sleep_us(1000)
+                    continue
+                }
+                return code
+            }
+        }
+        if n <= 0 { return std.os.EIO }
+        at += n.to_u64()
+    }
+    0
+}
+
+/// Adds to a number of eight bytes, the low one first, at a place in a small open file. Only one thread at a time may do that.
+pub fn count_up(fd: i32, at: i64, by: u64) needs { Kernel } {
+    let d = [0u8; 8]
+    let _ = Kernel.pread(fd, mut d, at) ?? 0
+    let n = std.bytes.load_u64_le(d, 0) + by
+    for i in 0..8u64 { d[i] = (n >> (8 * i) & 255).to_u8() }
+    let _ = Kernel.pwrite(fd, d, at) ?? 0
+}
+
+/// Runs a program with one word and nothing to write to. Gives its status, or 127.
+pub fn run_quietly(path: str, word: str) -> i32 needs { Kernel } {
+    provide { std.mem.Arena } {
+        try {
+            let texts = [std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_str(word)?]
+            let list: Vec<u64> = [t.as_ptr() for t in texts]
+            list.push(0)
+            let pid = Kernel.fork()?
+            if pid == 0 {
+                for fd in 0..3i32 { let _ = Kernel.close(fd) ?? 0 }
+                let _ = Kernel.execv(texts[0], list) ?? 0
+                Kernel.exit_now(127)
+            }
+            let status = [0i32; 1]
+            loop {
+                let done = Kernel.waitpid(pid, mut status, 0) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { return 127 } }
+                if done == pid { break }
+            }
+            if status[0] & 127 == 0 { status[0] >> 8 & 255 } else { 127 }
+        } catch {
+            std.os.Errno { .. } => 127
+            std.Malformed { .. } => 127
+        }
+    }
+}
+
+/// Runs another program, leaves out the first `skip` bytes that it writes to standard output and passes the rest on. Gives its status, 128 and the number of a signal that ended it, and how many
+/// of the bytes to be left out did not come.
+pub fn run_past(path: str, args: Vec<std.bytes.Bytes>, skip: u64) -> (u8, u64) needs { Kernel } {
+    provide { std.mem.Arena } {
+        try {
+            let name = std.ffi.CStr.from_str(path)?
+            let texts: Vec<std.ffi.CStr> = []
+            for a in args { texts.push(std.ffi.CStr.from_bytes(a.view_of())?) }
+            let list: Vec<u64> = [t.as_ptr() for t in texts]
+            list.push(0)
+            let ends = [0i32; 2]
+            let _ = Kernel.pipe(mut ends)?
+            let pid = Kernel.fork()?
+            if pid == 0 {
+                // As in [[split]]: when this process is killed, the other one is asked to stop.
+                if std.os.target() is .Linux { let _ = Kernel.prctl(1, 15u64) }
+                let _ = Kernel.dup2(ends[1], 1) ?? 0
+                let _ = Kernel.close(ends[0]) ?? 0
+                let _ = Kernel.close(ends[1]) ?? 0
+                let _ = Kernel.execv(name, list) ?? 0
+                Kernel.exit_now(127)
+            }
+            let _ = Kernel.close(ends[1]) ?? 0
+            let left = skip
+            let d: Vec<u8> = Vec.zeroed_u8(1 << 20)
+            loop {
+                let got = Kernel.read(ends[0], mut d) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 0 } }
+                if got <= 0 { break }
+                let n = got.to_u64()
+                let off = std.num.min(left, n)
+                left -= off
+                if off < n && write_all(1, d[off..n]) != 0 { break }
+            }
+            // Closed before the end, this end lets the other program see that nobody reads.
+            let _ = Kernel.close(ends[0]) ?? 0
+            let status = [0i32; 1]
+            loop {
+                let done = Kernel.waitpid(pid, mut status, 0) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { pid } }
+                if done == pid { break }
+            }
+            let s = status[0]
+            (if s & 127 == 0 { (s >> 8 & 255).to_u8() } else { (128 + (s & 127)).to_u8() }, left)
+        } catch {
+            std.os.Errno { .. } => (126, 0)
+            std.Malformed { .. } => (126, 0)
+        }
+    }
+}
+
+/// A small process that outlives this one for a moment when it is killed: see [[Broom.new]].
+@derive(Copy)
+pub struct Broom { priv to: i32 = -1, priv pid: i32 = -1 }
+
+/// Starts it. In the new process this gives `.None`, but only once every process that has the other end of a pipe is gone without a word, as after SIGKILL; then it should sweep and
+/// [[leave]]. Here it gives the broom, which [[Broom.dismiss]] sends away.
+///
+/// It has a session of its own, so that a signal for the whole group does not reach it, and none of the open files, so that nobody waits for it at the end of a pipe.
+pub fn Broom.new() -> Option<Broom> needs { Kernel } {
+    let ends = [0i32; 2]
+    let _ = Kernel.pipe(mut ends) catch { std.os.Errno { .. } => return .Some(Broom {}) }
+    let pid = Kernel.fork() catch { std.os.Errno { .. } => -1 }
+    if pid != 0 {
+        let _ = Kernel.close(ends[0]) ?? 0
+        return .Some(Broom { to: ends[1], pid })
+    }
+    let _ = Kernel.setsid() ?? 0
+    let _ = Kernel.dup2(ends[0], 0) ?? 0
+    if std.os.target() is .Linux {
+        let _ = Kernel.close_range(1, 0xFFFF_FFFF, 0) ?? 0
+    } else {
+        // The reader must not hold its own pipe open, nor the caller's stdout or stderr.
+        for fd in [ends[1], ends[0], 1, 2] { if fd > 0 { let _ = Kernel.close(fd) ?? 0 } }
+    }
+    let d = [0u8; 1]
+    loop {
+        let n = Kernel.read(0, mut d) catch { std.os.Errno { code } => if code == std.os.EINTR { continue } else { 1 } }
+        if n != 0 { leave(0) }
+        return .None
+    }
+}
+
+/// Sends the small process away. With `wait` until it is gone, so that a program which comes next in this process does not find a child; without that this process has to end at once.
+pub fn Broom.dismiss(b: Broom, wait: bool) needs { Kernel } {
+    if b.to < 0 { return }
+    // Somebody may have ended it: that must not end this process.
+    let before = Kernel.signal(13, 1)
+    let _ = Kernel.write(b.to, [1u8]) ?? 0
+    let _ = Kernel.signal(13, before)
+    let _ = Kernel.close(b.to) ?? 0
+    let status = [0i32; 1]
+    if wait && b.pid > 0 { let _ = Kernel.waitpid(b.pid, mut status, 0) ?? 0 }
+}

@@ -1,0 +1,259 @@
+/// Scans of progressive pictures (T.81, annex G). They bring coefficients in parts, so all coefficients of the picture are kept until the last
+/// scan. Then blocks are transformed like those of sequential pictures.
+namespace jpeg
+
+/// All coefficients of a picture, 64 for each block, column times 8 plus row. `from` is where each component begins.
+pub struct Store { all: Vec<i16>, from: [u64; 4] }
+
+/// Whether a picture may have so many scans. Real ones have about ten. A scan can go through a whole picture with a few bytes, so without
+/// a limit small files could ask for endless work.
+pub fn scans_allowed(h: Header, scans: u64) -> bool {
+    let blocks: u64 = 0
+    for p in h.parts { blocks += p.across * p.down }
+    scans <= 16 || (scans <= 400 && scans * blocks <= 67108864)
+}
+
+/// The most coefficients that are kept, two bytes each.
+pub const MOST_KEPT: u64 = 402653184
+
+pub fn Store.new(h: Header) -> Store fails { Bad } {
+    let from: [u64; 4] = [0; 4]
+    let n: u64 = 0
+    for i in 0..h.parts.len() {
+        from[i] = n
+        n += h.parts[i].across * h.parts[i].down * 64
+    }
+    if n > MOST_KEPT { fail Bad { why: "a progressive picture of ${h.w}x${h.h} is too large: at most $MOST_KEPT coefficients" } }
+    Store { all: Vec.filled(n, 0), from }
+}
+
+/// Where the coefficients of the zigzag order lie in a block, for places up to 63.
+priv const PLACE_8: [u8; 64] = placed_8()
+
+priv fn placed_8() -> [u8; 64] {
+    let t: [u8; 64] = [0; 64]
+    for k in 0..64u64 { t[k] = ZIGZAG[k] % 8 * 8 + ZIGZAG[k] / 8 }
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Bits.refill(mut b: Bits) {
+    b.buf = b.buf | (std.bytes.load_u64_be(b.window, b.p) >> b.have)
+    b.p += (63 - b.have) >> 3
+    b.have = b.have | 56
+}
+
+/// The next `n` bits, 0 to 16; there must be as many in `buf`.
+@inline(always)
+@overflow(wrap)
+priv fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let v = if n == 0 { 0 } else { b.buf >> (64 - n) }
+    b.buf = b.buf << n
+    b.have -= n
+    v
+}
+
+/// The entry for the next code, with its value; 0 if there is none.
+@inline(always)
+@overflow(wrap)
+priv fn Bits.symbol(mut b: Bits, t: Decoding) -> u32 {
+    let e = t.quick[b.buf >> (64 - LOOK)]
+    if e == 0 || e & 128 != 0 { e = t.slow(b.buf, e) }
+    b.buf = b.buf << (e & 63)
+    b.have -= (e & 63).to_u64()
+    e
+}
+
+/// Goes through one scan. Returns the place behind it.
+pub fn Store.scan(mut s: Store, d: [u8], h: Header, t: State, scan: Scan, mut b: Bits) -> u64 fails { Bad } {
+    // Refining a first coefficient takes no codes, everything else does.
+    for (_, dc, ac) in scan.parts {
+        if (scan.from == 0 && scan.high == 0 && !t.dc[dc].exists()) || (scan.from > 0 && !t.ac[ac].exists()) { fail Bad { why: "a Huffman table is missing" } }
+    }
+    let alone = scan.parts.len() == 1
+    let (across, down) = if alone { ((h.parts[scan.parts[0].0].w + 7) / 8, (h.parts[scan.parts[0].0].h + 7) / 8) } else { (h.units_across, h.units_down) }
+    let total = across * down
+    let last: [i32; 4] = [0; 4]
+    // Blocks still to come for which the end was announced.
+    let ended: u64 = 0
+    let left = t.restart
+    let marker: u8 = 0
+    b.start(d, scan.at)
+    let unit: u64 = 0
+    while unit < total {
+        if t.restart > 0 && left == 0 {
+            b.start(d, next_interval(d, b.skip(d), marker)?)
+            marker = (marker + 1) % 8
+            left = t.restart
+            last = [0; 4]
+            ended = 0
+        }
+        if ended > 0 && scan.high == 0 {
+            // Nothing to do for these blocks.
+            let n = std.num.min(ended, std.num.min(total - unit, if t.restart > 0 { left } else { total }))
+            ended -= n
+            unit += n
+            if t.restart > 0 { left -= n }
+            continue
+        }
+        if b.p + UNIT_BYTES > b.end {
+            if b.overrun() { fail Bad { why: "the coded data ends too early" } }
+            b.fill(d)
+        }
+        let good = true
+        for (k, dc, ac) in scan.parts {
+            let p = h.parts[k]
+            let (x, y) = if alone { (1u64, 1u64) } else { (p.x, p.y) }
+            for j in 0..y {
+                for i in 0..x {
+                    let at = s.from[k] + ((unit / across * y + j) * p.across + unit % across * x + i) * 64
+                    let c: [i16] = s.all.slice_mut(at, at + 64)
+                    good = good && if scan.from == 0 {
+                        if scan.high == 0 { first_new(mut b, t.dc[dc], mut last[k], scan.low, mut c) } else { first_more(mut b, scan.low, mut c) }
+                    } else if scan.high == 0 {
+                        others_new(mut b, t.ac[ac], scan, mut ended, mut c)
+                    } else {
+                        others_more(mut b, t.ac[ac], scan, mut ended, mut c)
+                    }
+                }
+            }
+        }
+        if !good { fail Bad { why: "the coded data is damaged" } }
+        unit += 1
+        if t.restart > 0 { left -= 1 }
+    }
+    if b.overrun() { fail Bad { why: "the coded data ends too early" } }
+    b.skip(d)
+}
+
+/// The place behind the restart marker with the number `nth`, which must be at `at`.
+pub fn next_interval(d: [u8], at: u64, nth: u8) -> u64 fails { Bad } {
+    let i = at
+    // Any number of 255s may stand before a marker.
+    while i + 1 < d.len() && d[i] == 255 && d[i + 1] == 255 { i += 1 }
+    if i + 1 >= d.len() || d[i] != 255 || d[i + 1] != 0xD0 + nth { fail Bad { why: "a restart marker is missing" } }
+    i + 2
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn first_new(mut b: Bits, t: Decoding, mut last: i32, low: u64, mut c: [i16]) -> bool {
+    b.refill()
+    let e = b.symbol(t)
+    last += e.to_i32() >> 16
+    c[0] = (last << low.to_i32()).to_i16()
+    e != 0
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn first_more(mut b: Bits, low: u64, mut c: [i16]) -> bool {
+    b.refill()
+    if b.take(1) == 1 { c[0] = c[0] | (1i16 << low.to_i16()) }
+    true
+}
+
+/// How many blocks end with an entry that says so: 2^run and more, by the bits behind it (G.1.2.2).
+@inline(always)
+@overflow(wrap)
+priv fn blocks_ended(mut b: Bits, e: u32) -> u64 {
+    let run = (e >> 16).to_u64()
+    b.refill()
+    (1u64 << run) + b.take(run)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn others_new(mut b: Bits, t: Decoding, scan: Scan, mut ended: u64, mut c: [i16]) -> bool {
+    let k = scan.from - 1
+    while k < scan.to {
+        b.refill()
+        let e = b.symbol(t)
+        if e == 0 { return false }
+        let step = (e >> 8 & 127).to_u64()
+        if step == BLOCK_END {
+            ended = blocks_ended(mut b, e) - 1
+            return true
+        }
+        k += step
+        // Sixteen zeros may lead over the end, a coefficient may not.
+        if k > scan.to { return e >> 16 == 0 }
+        c[PLACE_8[k & 63].to_u64()] = ((e.to_i32() >> 16) << scan.low.to_i32()).to_i16()
+    }
+    true
+}
+
+/// One bit more for coefficients that are not zero already, and new ones between them (G.1.2.3).
+@overflow(wrap)
+priv fn others_more(mut b: Bits, t: Decoding, scan: Scan, mut ended: u64, mut c: [i16]) -> bool {
+    let one = 1i16 << scan.low.to_i16()
+    let k = scan.from
+    if ended == 0 {
+        while k <= scan.to {
+            b.refill()
+            let e = b.symbol(t)
+            if e == 0 { return false }
+            let step = (e >> 8 & 127).to_u64()
+            if step == BLOCK_END {
+                ended = blocks_ended(mut b, e)
+                break
+            }
+            // A new coefficient is one or minus one. The zeros before it count; the others on the way get their bit.
+            let value = (e.to_i32() >> 16).to_i16()
+            if value > 1 || value < -1 { return false }
+            let zeros = step - 1
+            while k <= scan.to {
+                let at = PLACE_8[k & 63].to_u64()
+                k += 1
+                if c[at] != 0 {
+                    refine(mut b, one, mut c, at)
+                } else if zeros == 0 {
+                    if value != 0 { c[at] = value * one }
+                    break
+                } else {
+                    zeros -= 1
+                }
+            }
+        }
+    }
+    if ended > 0 {
+        // Most blocks at the end are empty so far, and then there is nothing to refine.
+        let any = std.simd.i16x16.load_slice(c, 0) | std.simd.i16x16.load_slice(c, 16) | std.simd.i16x16.load_slice(c, 32) | std.simd.i16x16.load_slice(c, 48)
+        if (any == std.simd.i16x16.splat(0)).bitmask() == 65535 { k = 64 }
+        while k <= scan.to {
+            let at = PLACE_8[k & 63].to_u64()
+            k += 1
+            if c[at] != 0 { refine(mut b, one, mut c, at) }
+        }
+        ended -= 1
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn refine(mut b: Bits, one: i16, mut c: [i16], at: u64) {
+    b.refill()
+    if b.take(1) == 1 && c[at] & one == 0 { c[at] = if c[at] > 0 { c[at] + one } else { c[at] - one } }
+}
+
+/// Paints the blocks of a component in the rows `from` to `to` of blocks. The first row begins at `at`.
+@overflow(wrap)
+pub fn Store.paint(s: Store, part: u64, p: Part, steps: [u16; 64], from: u64, to: u64, at: u64, stride: u64, mut out: [u8]) {
+    let own_steps = steps_of(steps)
+    let c: [i16; 256] = [0; 256]
+    let i = from * p.across
+    while i < to * p.across {
+        // A last block without a partner is painted twice.
+        let j = if i + 1 < to * p.across { i + 1 } else { i }
+        for (half, block) in [(0u64, i), (8u64, j)] {
+            let own = s.all.view_of()[s.from[part] + block * 64..s.from[part] + block * 64 + 64]
+            for u in 0..8u64 { std.simd.i16x8.load_slice(own, u * 8).store_slice(mut c, u * 16 + half) }
+        }
+        let one = at + (i / p.across - from) * 8 * stride + i % p.across * 8
+        let two = at + (j / p.across - from) * 8 * stride + j % p.across * 8
+        jpeg.inverse.pair(c, own_steps, own_steps, mut out, one, stride, two, stride)
+        i += 2
+    }
+}

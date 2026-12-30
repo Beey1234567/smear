@@ -1,0 +1,121 @@
+measure | speech | bbloud | /home/user/bbloud measure /home/user/media/hour/speech.wav
+measure | speech | ffmpeg ebur128 | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af ebur128=peak=true:framelog=quiet -f null -
+measure | speech | ffmpeg in two halves | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }
+measure | music | bbloud | /home/user/bbloud measure /home/user/media/hour/music.wav
+measure | music | ffmpeg ebur128 | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af ebur128=peak=true:framelog=quiet -f null -
+measure | music | ffmpeg in two halves | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }
+measure | peaks | bbloud | /home/user/bbloud measure /home/user/media/hour/peaks.wav
+measure | peaks | ffmpeg ebur128 | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af ebur128=peak=true:framelog=quiet -f null -
+measure | peaks | ffmpeg in two halves | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }
+measure | sparse | bbloud | /home/user/bbloud measure /home/user/media/hour/sparse.wav
+measure | sparse | ffmpeg ebur128 | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af ebur128=peak=true:framelog=quiet -f null -
+measure | sparse | ffmpeg in two halves | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }
+measure | film | bbloud | /home/user/bbloud measure /home/user/media/hour/film.wav
+measure | film | ffmpeg ebur128 | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af ebur128=peak=true:framelog=quiet -f null -
+measure | film | ffmpeg in two halves | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }
+10:28:28 measure round 0
+10:31:04 measure round 1
+10:33:31 measure round 2
+10:36:04 measure round 3
+10:38:42 measure round 4
+10:41:36 measure round 5
+10:44:07 measure round 6
+10:46:44 measure round 7
+10:50:17 measure round 8
+10:54:13 measure round 9
+10:56:56 measure round 10
+music limiter at 48 kHz volume=6.95dB,alimiter=limit=0.71614:level=0:latency=1 {'loudness': -16.0, 'true_peak': -1.5}
+music limiter at 192 kHz volume=6.60dB,aresample=192000,alimiter=limit=0.81283:level=0:latency=1,aresample=48000 {'loudness': -16.1, 'true_peak': -1.5}
+peaks limiter at 48 kHz volume=16.47dB,alimiter=limit=0.62373:level=0:latency=1 {'loudness': -16.0, 'true_peak': -1.5}
+peaks limiter at 192 kHz volume=13.48dB,aresample=192000,alimiter=limit=0.80353:level=0:latency=1,aresample=48000 {'loudness': -16.1, 'true_peak': -1.5}
+film limiter at 48 kHz volume=4.03dB,alimiter=limit=0.82224:level=0:latency=1 {'loudness': -16.0, 'true_peak': -1.5}
+film limiter at 192 kHz volume=4.03dB,aresample=192000,alimiter=limit=0.83176:level=0:latency=1,aresample=48000 {'loudness': -15.9, 'true_peak': -1.5}
+level | speech | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/hour/speech.wav -o /home/user/media/hour/tmp6h9y39kz/o.wav
+level | speech | ffmpeg gain | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/speech.wav -af volume=-1.20dB -c:a pcm_s16le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | music | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/hour/music.wav -o /home/user/media/hour/tmp6h9y39kz/o.wav
+level | music | ffmpeg limiter at 48 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/music.wav -af volume=6.95dB,alimiter=limit=0.71614:level=0:latency=1 -c:a pcm_s24le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | music | ffmpeg limiter at 192 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/music.wav -af volume=6.60dB,aresample=192000,alimiter=limit=0.81283:level=0:latency=1,aresample=48000 -c:a pcm_s24le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | peaks | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/hour/peaks.wav -o /home/user/media/hour/tmp6h9y39kz/o.wav
+level | peaks | ffmpeg limiter at 48 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/peaks.wav -af volume=16.47dB,alimiter=limit=0.62373:level=0:latency=1 -c:a pcm_s16le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | peaks | ffmpeg limiter at 192 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/peaks.wav -af volume=13.48dB,aresample=192000,alimiter=limit=0.80353:level=0:latency=1,aresample=48000 -c:a pcm_s16le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | sparse | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/hour/sparse.wav -o /home/user/media/hour/tmp6h9y39kz/o.wav
+level | sparse | ffmpeg gain | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/sparse.wav -af volume=-0.50dB -c:a pcm_f32le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | film | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/hour/film.wav -o /home/user/media/hour/tmp6h9y39kz/o.wav
+level | film | ffmpeg limiter at 48 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/film.wav -af volume=4.03dB,alimiter=limit=0.82224:level=0:latency=1 -c:a pcm_s24le /home/user/media/hour/tmp6h9y39kz/o.wav
+level | film | ffmpeg limiter at 192 kHz | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af ebur128=framelog=quiet -f null - 2>/home/user/media/hour/tmp6h9y39kz/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af aresample=192000,volumedetect -f null - 2>/home/user/media/hour/tmp6h9y39kz/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/hour/film.wav -af volume=4.03dB,aresample=192000,alimiter=limit=0.83176:level=0:latency=1,aresample=48000 -c:a pcm_s24le /home/user/media/hour/tmp6h9y39kz/o.wav
+11:16:46 level round 0
+11:20:38 level round 1
+11:24:49 level round 2
+11:28:45 level round 3
+11:32:31 level round 4
+11:36:04 level round 5
+11:39:34 level round 6
+11:42:48 level round 7
+11:46:12 level round 8
+11:49:32 level round 9
+11:52:51 level round 10
+one | speech | bbloud | taskset -c 0 /home/user/bbloud measure /home/user/media/hour/speech.wav
+one | speech | ffmpeg ebur128 | taskset -c 0 ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/speech.wav -af ebur128=peak=true:framelog=quiet -f null -
+one | music | bbloud | taskset -c 0 /home/user/bbloud measure /home/user/media/hour/music.wav
+one | music | ffmpeg ebur128 | taskset -c 0 ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/music.wav -af ebur128=peak=true:framelog=quiet -f null -
+one | peaks | bbloud | taskset -c 0 /home/user/bbloud measure /home/user/media/hour/peaks.wav
+one | peaks | ffmpeg ebur128 | taskset -c 0 ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/peaks.wav -af ebur128=peak=true:framelog=quiet -f null -
+one | sparse | bbloud | taskset -c 0 /home/user/bbloud measure /home/user/media/hour/sparse.wav
+one | sparse | ffmpeg ebur128 | taskset -c 0 ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/sparse.wav -af ebur128=peak=true:framelog=quiet -f null -
+one | film | bbloud | taskset -c 0 /home/user/bbloud measure /home/user/media/hour/film.wav
+one | film | ffmpeg ebur128 | taskset -c 0 ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/hour/film.wav -af ebur128=peak=true:framelog=quiet -f null -
+11:54:15 one round 0
+11:55:39 one round 1
+11:57:17 one round 2
+11:58:52 one round 3
+12:00:27 one round 4
+12:01:52 one round 5
+12:03:18 one round 6
+12:04:45 one round 7
+12:06:03 one round 8
+12:07:25 one round 9
+12:08:47 one round 10
+loudnorm | speech | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/min/speech.wav -o /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | speech | ffmpeg loudnorm | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:print_format=json -f null - 2>/dev/null; ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:measured_I=-14.75:measured_TP=-1.43:measured_LRA=6.10:measured_thresh=-26.19:offset=-0.10:linear=true,aresample=48000 -c:a pcm_s16le /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | music | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/min/music.wav -o /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | music | ffmpeg loudnorm | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:print_format=json -f null - 2>/dev/null; ffmpeg -v error -nostdin -y -i /home/user/media/min/music.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:measured_I=-20.91:measured_TP=-4.06:measured_LRA=3.60:measured_thresh=-30.91:offset=0.32:linear=true,aresample=48000 -c:a pcm_s24le /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | peaks | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/min/peaks.wav -o /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | peaks | ffmpeg loudnorm | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/peaks.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:print_format=json -f null - 2>/dev/null; ffmpeg -v error -nostdin -y -i /home/user/media/min/peaks.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:measured_I=-21.43:measured_TP=1.44:measured_LRA=16.00:measured_thresh=-33.17:offset=4.28:linear=true,aresample=48000 -c:a pcm_s16le /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | sparse | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/min/sparse.wav -o /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | sparse | ffmpeg loudnorm | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/sparse.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:print_format=json -f null - 2>/dev/null; ffmpeg -v error -nostdin -y -i /home/user/media/min/sparse.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:measured_I=-15.44:measured_TP=-3.85:measured_LRA=14.20:measured_thresh=-26.53:offset=-1.54:linear=true,aresample=48000 -c:a pcm_f32le /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | film | bbloud | /home/user/bbloud level --to -16 --peak -1.5 /home/user/media/min/film.wav -o /home/user/media/min/tmptqol_qyd/o.wav
+loudnorm | film | ffmpeg loudnorm | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/film.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:print_format=json -f null - 2>/dev/null; ffmpeg -v error -nostdin -y -i /home/user/media/min/film.wav -af loudnorm=I=-16:TP=-1.5:LRA=20:measured_I=-18.23:measured_TP=-1.38:measured_LRA=5.20:measured_thresh=-28.33:offset=1.12:linear=true,aresample=48000 -c:a pcm_s24le /home/user/media/min/tmptqol_qyd/o.wav
+12:10:08 loudnorm round 0
+12:10:59 loudnorm round 1
+12:11:49 loudnorm round 2
+12:12:37 loudnorm round 3
+12:13:26 loudnorm round 4
+12:14:16 loudnorm round 5
+12:15:07 loudnorm round 6
+12:15:56 loudnorm round 7
+12:16:48 loudnorm round 8
+12:17:38 loudnorm round 9
+12:18:29 loudnorm round 10
+aac | speech | bbloud | ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.m4a -f f32le - | /home/user/bbloud measure --rate 48000 --channels 2 --format f32 -; ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.m4a -af volume=-7dB -c:a aac -b:a 160k /home/user/media/min/tmptqol_qyd/o.m4a
+aac | speech | ffmpeg | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.m4a -af ebur128=framelog=quiet -f null - 2>/home/user/media/min/tmptqol_qyd/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.m4a -af aresample=192000,volumedetect -f null - 2>/home/user/media/min/tmptqol_qyd/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.m4a -af volume=-7dB -c:a aac -b:a 160k /home/user/media/min/tmptqol_qyd/o.m4a
+aac | speech | bbloud, measuring only | ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.m4a -f f32le - | /home/user/bbloud measure --rate 48000 --channels 2 --format f32 -
+aac | speech | ffmpeg, measuring only | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.m4a -af ebur128=framelog=quiet -f null - 2>/home/user/media/min/tmptqol_qyd/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.m4a -af aresample=192000,volumedetect -f null - 2>/home/user/media/min/tmptqol_qyd/p.txt & wait; }
+aac | speech | ffmpeg ebur128, measuring only | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/speech.m4a -af ebur128=peak=true:framelog=quiet -f null -
+aac | speech | decoding only | ffmpeg -v error -nostdin -y -i /home/user/media/min/speech.m4a -f f32le /dev/null
+aac | music | bbloud | ffmpeg -v error -nostdin -y -i /home/user/media/min/music.m4a -f f32le - | /home/user/bbloud measure --rate 48000 --channels 2 --format f32 -; ffmpeg -v error -nostdin -y -i /home/user/media/min/music.m4a -af volume=-7dB -c:a aac -b:a 160k /home/user/media/min/tmptqol_qyd/o.m4a
+aac | music | ffmpeg | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.m4a -af ebur128=framelog=quiet -f null - 2>/home/user/media/min/tmptqol_qyd/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.m4a -af aresample=192000,volumedetect -f null - 2>/home/user/media/min/tmptqol_qyd/p.txt & wait; }; ffmpeg -v error -nostdin -y -i /home/user/media/min/music.m4a -af volume=-7dB -c:a aac -b:a 160k /home/user/media/min/tmptqol_qyd/o.m4a
+aac | music | bbloud, measuring only | ffmpeg -v error -nostdin -y -i /home/user/media/min/music.m4a -f f32le - | /home/user/bbloud measure --rate 48000 --channels 2 --format f32 -
+aac | music | ffmpeg, measuring only | { ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.m4a -af ebur128=framelog=quiet -f null - 2>/home/user/media/min/tmptqol_qyd/i.txt & ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.m4a -af aresample=192000,volumedetect -f null - 2>/home/user/media/min/tmptqol_qyd/p.txt & wait; }
+aac | music | ffmpeg ebur128, measuring only | ffmpeg -hide_banner -nostats -nostdin -y -i /home/user/media/min/music.m4a -af ebur128=peak=true:framelog=quiet -f null -
+aac | music | decoding only | ffmpeg -v error -nostdin -y -i /home/user/media/min/music.m4a -f f32le /dev/null
+12:19:06 aac round 0
+12:19:31 aac round 1
+12:19:57 aac round 2
+12:20:31 aac round 3
+12:21:01 aac round 4
+12:21:32 aac round 5
+12:22:02 aac round 6
+12:22:33 aac round 7
+12:23:02 aac round 8
+12:23:35 aac round 9
+12:24:10 aac round 10

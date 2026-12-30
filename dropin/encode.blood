@@ -1,0 +1,442 @@
+/// Films into films: decoded, taken through filters and encoded, with the sound beside them.
+///
+/// Decode and paint in parallel while the video and audio encoders run.
+/// Only jobs whose complete stream selection can be handled here proceed.
+namespace dropin
+
+/// The encoders of ffmpeg that a command may ask for, with the one that stands for them here.
+priv struct Known { name: str, ink: Ink, quality: str, preset: str }
+
+priv fn known(name: str) -> Option<Known> {
+    match name {
+        "libx264" => .Some(Known { name: name.clone(), ink: .H264, quality: "23", preset: "medium" }),
+        "libx265" => .Some(Known { name: name.clone(), ink: .Hevc, quality: "28", preset: "medium" }),
+        "libvpx-vp9" => .Some(Known { name: name.clone(), ink: .Vp9, quality: "", preset: "" }),
+        "libsvtav1" => .Some(Known { name: name.clone(), ink: .Av1, quality: "", preset: "" }),
+        _ => .None,
+    }
+}
+
+/// The names that stand for the usual encoder of a kind.
+priv fn full_name(name: str) -> str { match name { "h264" => "libx264", "hevc" | "h265" => "libx265", "vp9" => "libvpx-vp9", _ => name.clone() } }
+
+/// What the command says about the encoder.
+priv struct Recipe {
+    known: Known
+    /// The options as they were written, for the rules.
+    crf: f64
+    preset: str
+    bitrate: Option<u64> = .None
+    gop: Option<u64> = .None
+    both_ways: bool = true
+    high: bool = true
+    /// The mark of HEVC in MP4.
+    mark: str = ""
+}
+
+priv fn decimal_of(s: str, what: str) -> f64 fails { Hand } {
+    let b: [u8] = s
+    if b.is_empty() || b.len() > 8 { fail hand("$what is '$s'") }
+    for x in b { if (x < '0' || x > '9') && x != '.' { fail hand("$what is '$s'") } }
+    std.num.parse_f64(s) catch { _ => fail hand("$what is '$s'") }
+}
+
+priv fn read_recipe(mut out: Part, format: str) -> Recipe fails { Hand } {
+    let usual = if format == "webm" { "libvpx-vp9" } else { "libx264" }
+    let name = full_name(out.take_for("c", "v") ?? usual)
+    let .Some(k) = known(name) else { fail hand("the encoder $name") }
+    if format == "webm" && k.ink != .Vp9 && k.ink != .Av1 { fail hand("$name in WebM") }
+    if k.ink == .Vp9 && (format != "webm" || out.has("profile") || out.has("preset")) { fail hand("VP9 requires WebM and its default profile and preset") }
+    let r = Recipe { known: k, crf: 0.0, preset: out.take("preset", "") ?? "" }
+    if r.preset == "" { r.preset = r.known.preset.clone() }
+    let bits = out.take_for("b", "v")
+    let crf = out.take_for("crf", "v")
+    if bits is .Some(b) {
+        let n = rate_of(b)?
+        // libvpx takes -crf as a quality only when the rate is zero.
+        if n > 0 {
+            if crf is .Some(_) { fail hand("-crf and -b:v together") }
+            r.bitrate = .Some(n)
+        }
+    } else if r.known.ink == .Vp9 { fail hand("libvpx-vp9 without -b:v 0") }
+    let text = crf ?? r.known.quality
+    if text == "" && r.bitrate is .None { fail hand("$name without -crf") }
+    if text != "" { r.crf = decimal_of(text, "-crf")? }
+    if out.take_for("g", "v") is .Some(g) { r.gop = .Some(whole_of(g, "-g")?) }
+    if r.gop == .Some(0) { fail hand("-g 0") }
+    if out.take_for("bf", "v") is .Some(b) { if b != "0" || r.known.ink != .H264 { fail hand("-bf $b") } else { r.both_ways = false } }
+    if out.take_for("profile", "v") is .Some(p) {
+        if (r.known.ink == .H264 && p == "high") || (r.known.ink != .H264 && p == "main") { () } else if r.known.ink == .H264 && p == "main" { r.high = false } else { fail hand("-profile:v $p") }
+    }
+    if out.has("level") { fail hand("an explicit encoder level") }
+    if out.take_for("tag", "v") is .Some(t) {
+        if r.known.ink != .Hevc || (t != "hvc1" && t != "hev1") { fail hand("-tag:v $t") }
+        r.mark = t
+    }
+    r
+}
+
+/// The setting of our encoder that stands for the one that was asked for, and the rule for it.
+priv fn Recipe.plan(r: Recipe, w: Wish, rate: Rate, pixels: u64) -> (f64, u64) fails { Hand } {
+    let name = "film to ${r.known.ink.name()}"
+    if r.bitrate is .Some(_) {
+        ask(w, "$name, bit rate")?
+        return (23.0, 1)
+    }
+    match r.known.ink {
+        .H264 => {
+            // The quick search spends more bits at the same quantizer.
+            let quick = r.preset == "medium" || r.preset == "fast"
+            let q = r.crf + (if quick { 1.7 } else { 0.0 }) + 2.4 * std.f64.log2(rate.n.to_f64() / rate.per.to_f64() / 25.0)
+            let sure = r.crf >= 20.0 && r.crf <= 35.0
+            if q < 12.0 || q > 51.0 { fail hand("-crf ${r.crf} at this rate") }
+            match r.preset {
+                "medium" => ask(w, if sure { "$name: medium" } else { "$name: medium, other qualities" })?
+                "slow" => ask(w, if sure { "$name: slow" } else { "$name: slow, other qualities" })?
+                "slower" | "veryslow" => ask(w, "$name: slower")?
+                "fast" => ask(w, if sure { "$name: fast" } else { "$name: faster presets" })?
+                "ultrafast" | "superfast" | "veryfast" | "faster" => ask(w, "$name: faster presets")?
+                _ => fail hand("-preset ${r.preset}"),
+            }
+            (q, if quick { 2 } else { 1 })
+        }
+        .Hevc => {
+            if r.crf < 8.0 || r.crf > 47.0 || r.crf != std.f64.round(r.crf) { fail hand("-crf ${r.crf} for HEVC") }
+            if r.preset != "medium" { fail hand("-preset ${r.preset} for HEVC") }
+            ask(w, if r.crf >= 24.0 && r.crf <= 32.0 { "$name: medium" } else { "$name: other qualities" })?
+            (hevc_quality(r.crf, rate, pixels), 1)
+        }
+        .Vp9 => vp9_quality(w, r.crf)?,
+        _ => fail hand("${r.known.name} is not taken over yet"),
+    }
+}
+
+/// At 720p30 the native HEVC scale runs four steps above x265 CRF.
+/// Higher frame rates and smaller pictures need a larger correction.
+/// Bound the correction outside the range covered by the comparisons.
+fn hevc_quality(crf: f64, rate: Rate, pixels: u64) -> f64 {
+    let fps = rate.n.to_f64() / rate.per.to_f64()
+    let step = 4.0 + 2.4 * std.f64.log2(fps / 30.0) + 1.5 * std.f64.log2(921600.0 / pixels.to_f64())
+    std.f64.min(51.0, crf + std.f64.clamp(step, 1.0, 8.0))
+}
+
+/// A level chosen from geometry alone can impose a 4:1 minimum compression
+/// ratio even on noisy, lightly compressed video. Use the input video rate
+/// as a hint for the level only. A smaller output needs proportionally less.
+fn h264_level_rate(bytes: u64, pixels: u64, out: u64, rate: Rate) -> u64 {
+    if pixels == 0 || rate.per == 0 { return 0 }
+    let scale = std.num.min(out, pixels).to_f64() / pixels.to_f64()
+    (bytes.to_f64() * scale * rate.n.to_f64() / rate.per.to_f64() / 125.0).ceil().to_u64()
+}
+
+/// The sound of the new film.
+priv enum Tune {
+    None
+    /// Copied from the first input, or made of it here; then it lies in a file of its own.
+    Copied(u64)
+    Own(Source, Change, Goal)
+}
+
+/// Decides how the sound is made. `number` is its stream in the input.
+priv fn read_tune(mut c: Command, w: Wish, format: str, m: mp4.Movie, number: u64, part: Span) -> Tune needs { std.sys.Fs, std.sys.Env } fails { Hand } {
+    let path = c.inputs[0].name.clone()
+    let whole = part.seek is .None && part.skip is .None && part.long is .None
+    let usual = if format == "webm" { "libopus" } else { "aac" }
+    let codec = c.outputs[0].take_for("c", "a") ?? usual
+    let words: Vec<str> = []
+    for (name, flag) in [("b", "-b:a"), ("ar", "-ar"), ("ac", "-ac"), ("filter", "-af"), ("q", "-q:a")] {
+        let v = if name == "ar" || name == "ac" { c.outputs[0].take(name, "") } else { c.outputs[0].take_for(name, "a") }
+        if v is .Some(x) {
+            words.push(flag.clone())
+            words.push(x)
+        }
+    }
+    let in_movie = container_of(path)? == .Movie
+    if format == "webm" {
+        if codec != "libopus" || !in_movie || !whole { fail hand("WebM requires a complete AAC track for Opus") }
+        let (source, goal) = webm_opus(path, words, w)?
+        return .Own(move source, Change {}, goal)
+    }
+    if codec == "copy" && !words.is_empty() { fail hand("sound that is copied and changed") }
+    if codec == "copy" && whole && in_movie && format != "webm" {
+        check_format([mp4.tag_text(m.tracks[number].format)], format)?
+        return .Copied(number)
+    }
+    if codec == "aac" && in_movie {
+        let (source, change, goal) = own_tune(path, words, w, part)?
+        return .Own(move source, change, goal)
+    }
+    fail hand("the sound also requires ffmpeg")
+}
+
+/// The same sound by our own decoder and encoder, for the settings at which those were measured to be as good.
+priv fn own_tune(path: str, words: Vec<str>, w: Wish, part: Span) -> (Source, Change, Goal) needs { std.sys.Fs, std.sys.Env } fails { Hand } {
+    let s = look_at_sound(path, false)?
+    let g = Goal { coding: .Aac, plain: true, rate: s.rate, channels: s.channels, bitrate: 128000 }
+    if s.coding == .Aac {
+        g.depth = 32
+        g.whole_end = whole_aac_packet()
+    }
+    let i: u64 = 0
+    while i + 1 < words.len() {
+        match words[i] { "-b:a" => g.bitrate = rate_of(words[i + 1])?, "-ar" => g.rate = whole_of(words[i + 1], "the sample rate")?, "-ac" => g.channels = whole_of(words[i + 1], "the channels")?, _ => fail hand("the sound is changed") }
+        i += 2
+    }
+    if s.channels > 2 || g.channels != s.channels || s.odd_places || g.rate != s.rate || s.jumps { fail hand("the sound is changed") }
+    judge(w, s, Change {}, g)?
+    s.check()?
+    let from = (part.seek ?? 0) + (part.skip ?? 0)
+    let change = Change { from: samples_of(from, s.rate) }
+    if part.long is .Some(us) { change.long = .Some(samples_of(us, s.rate)) }
+    (move s, change, g)
+}
+
+/// The unnamed video pads of a single overlay consume the film and one still image.
+/// Named graphs and extra maps can change which streams reach the output.
+fn film_overlay(mut c: Command) -> Option<Node> fails { Hand } {
+    let graph = c.whole.take("filter_complex", "")
+    if c.inputs.len() == 1 && graph is .None { return .None }
+    let .Some(text) = graph else { fail hand("several inputs without a filter graph") }
+    let out = c.outputs[0]
+    if c.inputs.len() != 2 || out.has("map") || out.has("filter") || out.has("vn") { fail hand("the filter graph needs other streams") }
+    let p = c.inputs[1]
+    if !p.given.is_empty() || ending_of(p.name) != "png" || net.is_address(p.name) || p.name.contains("%") { fail hand("the second input is not one local PNG") }
+    let nodes = read_nodes(text)?
+    if nodes.len() != 1 || nodes[0].name != "overlay" { fail hand("the graph is not one overlay") }
+    .Some(nodes[0].clone())
+}
+
+/// A film and optionally a still overlay into MP4, MOV or WebM.
+pub fn encode_job(mut c: Command, s: Setting, format: str, place: str, mut what: str, mut pulse: Pulse) -> Told needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    let overlay = film_overlay(mut c)?
+    let w = s.wish
+    let path = c.inputs[0].name.clone()
+    if net.is_address(path) { fail hand("a film on a server is encoded") }
+    let kind = container_of(path)?
+    if kind != .Movie && kind != .Matroska { fail hand("the input is neither MP4 nor Matroska") }
+    let r = read_recipe(mut c.outputs[0], format)?
+    if c.outputs[0].take("pix_fmt", "") is .Some(f) { if f != "yuv420p" { fail hand("-pix_fmt $f") } }
+    if c.outputs[0].take("movflags", "") is .Some(f) {
+        if f != "faststart" && f != "+faststart" { fail hand("-movflags $f") }
+        pulse.closing = "[$format @ 0x0] Starting second pass: moving the moov atom to the beginning of the file\n"
+    }
+    let nodes = if c.outputs[0].take_for("filter", "v") is .Some(v) { read_nodes(v)? } else { [] }
+    let size = c.outputs[0].take("s", "")
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    let width = std.tasks.Tasks.width()
+    let given = whole_of(c.outputs[0].take("threads", "") ?? "0", "the number of encoder threads")?
+    let threads = if given == 0 { width } else { std.num.min(given, width) }
+    let decoding = whole_of(c.inputs[0].take("threads", "") ?? "0", "the number of decoder threads")?
+    // The headers come first: most of what speaks against a job stands there.
+    let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(path, pulse.m.info, .None)?
+    let kinds: Vec<Kind> = if kind == .Movie { [kind_of(t) for t in movie.tracks] } else { kinds_of_matroska(path)? }
+    let picks = choose(mut c.outputs[0], [kinds.clone()])?
+    let sounds: Vec<Stream> = [x for x in picks if kinds[x.number] == .Audio]
+    if picks.len() != sounds.len() + 1 || picks[0].number != number || sounds.len() > 1 { fail hand("the output would get other streams than one picture and one sound") }
+    let film = Film.open(path, move movie, track, step, others)?
+    if film.sheet.rare() || film.looks.fields { fail hand("pictures with more than 8 bits, 4:2:2 or fields are encoded") }
+    if r.known.ink == .Vp9 {
+        let tags = tags_of_movie(film.movie)
+        if tags.odd != "" || !tags.list.is_empty() || film.looks.placed { fail hand("VP9 needs metadata or chroma positioning that cannot be preserved") }
+    }
+    let chain = Chain.new(film.sheet.w, film.sheet.h, film.sheet.pixel)
+    if nodes.len() == 1 && (nodes[0].name == "drawtext" || nodes[0].name == "subtitles") {
+        if part.skip is .Some(_) || size is .Some(_) { fail hand("text with a cut or a resize") }
+        chain.caption = .Some(Writing.parse(nodes[0])?)
+    } else { chain.add(nodes)? }
+    let logo: Option<Page> = .None
+    if overlay is .Some(node) {
+        let (still, pixels) = read_picture(c.inputs[1].name)?
+        let each: u64 = match still.grain { .Rgb => 3, .Rgba => 4, _ => fail hand("a PNG overlay without RGB colours") }
+        if pulse.m.info { logo = .Some(page_of_picture(c.inputs[1].name, still)?) }
+        let stamp = Stamp.of(still.w, still.h, pixels, each)?
+        chain.lay(node, move stamp)?
+    }
+    if size is .Some(z) {
+        let (a, b) = split_at(z, "x")
+        chain.resize(whole_of(a, "the width")?, whole_of(b, "the height")?, .Bicubic)?
+    }
+    if chain.w % 2 != 0 || chain.h % 2 != 0 || chain.w < 16 || chain.h < 16 || chain.w > 8192 || chain.h > 8192 { fail hand("a film of ${chain.w}x${chain.h}") }
+    if chain.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
+    let (d, u) = film.step ?? (1, 25)
+    let g = mp4.gcd(d, u)
+    let rate = if chain.rate is .Some((a, z)) { Rate { n: a, per: z } } else { Rate { n: u / g, per: d / g } }
+    let (quality, speed) = r.plan(w, rate, chain.w * chain.h)?
+    let wanted = Wanted { decoding, from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: chain.rate }
+    film.check_part(part, mut wanted, false)?
+    if wanted.twice || wanted.moved { fail hand("the part begins between two pictures") }
+    let tune = if sounds.is_empty() { Tune.None } else { read_tune(mut c, w, format, film.movie, sounds[0].number, part)? }
+    if c.leftover() is .Some(z) { fail hand("$z is not used for films here") }
+    let other = find_other(s)
+    // A command that names no encoder, or this one, needs an ffmpeg that has it: another ffmpeg has another usual one, or stops.
+    if w != .Ours && other is .Some(o) { if !has_encoder(o, r.known.name) { fail hand("the installed ffmpeg has no ${r.known.name}") } }
+    what = "film to ${r.known.ink.name()}"
+    let seen = film.looks
+    let plan = Plan {
+        level_kbps: h264_level_rate(film.frame_bytes, film.sheet.w * film.sheet.h, chain.w * chain.h, rate),
+        ink: r.known.ink, w: chain.w, h: chain.h, rate, quality, speed, bitrate: r.bitrate, gop: r.gop ?? 250, both_ways: r.both_ways, high: r.high,
+        codes: [seen.primaries.to_u8(), seen.transfer.to_u8(), seen.matrix.to_u8()], full: film.sheet.full, pixel: chain.pixel, threads,
+    }
+    pulse.encoding = .Some(rate)
+    if pulse.m.info {
+        let report = FilmReport {
+            format: format.clone(), codec: plan.ink.name(), writer: r.known.name.clone(), mark: r.mark.clone(), bitrate: plan.bitrate ?? 0,
+            w: plan.w, h: plan.h, pixel: plan.pixel, rate, sound: if tune is .Own(_, _, g) { .Some(g) } else { .None },
+        }
+        pulse.opening = report.speech(c, film, input.size, picks, ready, logo)?.text(pulse.m)
+    }
+    let sound_file = "$place.sound"
+    let shown = chain.pixel
+    let (cw, ch) = (chain.w, chain.h)
+    let tray = Tray.new(move chain)
+    let trays = Vec.new_linear<Tray>()
+    trays.push_linear(move tray)
+    let done = scope {
+        let encoder = fork { try plan.run(trays[0], "$place.film") }
+        let singer = fork { try { if tune is .Own(a, b, g) { let _ = make_sound(a, b, g, sound_file)? } } }
+        let n = try film.paint(input, wanted, trays, mut pulse)
+        std.sync.Channel.close(trays[0].canvases)
+        let roll = encoder.join_ok()
+        let sung = singer.join_ok()
+        (move n, move roll, move sung)
+    }
+    trays.drain_with { move t => t.close() }
+    let (n, roll, sung) = move done
+    // An encoder that fails first also closes the painters' queue.
+    // Report its specific error ahead of the secondary closed-queue error.
+    let film_roll = roll?
+    let count = n?
+    sung?
+    if film_roll.packets.len() != count { fail hand("the encoder gave ${film_roll.packets.len()} pictures of $count") }
+    let told = Told { format: format.clone(), frames: .Some(count), video: film_roll.bytes }
+    if r.known.ink == .Vp9 {
+        let languages = [film.movie.tracks[film.track].language, if sounds.is_empty() { 0x55C4 } else { film.movie.tracks[sounds[0].number].language }]
+        pack_vp9(plan, film_roll, languages, if tune is .None { "" } else { sound_file }, place, mut told)?
+    } else {
+        pack_movie(film, input, film_roll, r, rate, (cw, ch), shown, tune, sound_file, format, place, mut told)?
+    }
+    told
+}
+
+/// Units of time in a second as ffmpeg chooses them for MP4, and how many a picture takes.
+pub fn movie_ticks(rate: Rate) -> (u64, u64) {
+    let k: u64 = 1
+    while rate.n * k < 10000 { k *= 2 }
+    (rate.n * k, rate.per * k)
+}
+
+/// Writes the headers and all packets into the new file.
+priv fn pack_movie(film: Film, input: mp4.Input, roll: Roll, r: Recipe, rate: Rate, size: (u64, u64), pixel: [u64; 2], tune: Tune, sound_file: str, format: str, place: str, mut told: Told) needs { std.sys.Fs } fails { Hand } {
+    let (scale, d) = movie_ticks(rate)
+    let packets: Vec<mp4.Packet> = Vec.with_capacity(roll.packets.len())
+    let at: u64 = 0
+    let last: i64 = 0
+    for i in 0..roll.packets.len() {
+        let p = roll.packets[i]
+        packets.push(mp4.Packet { dts: (i * d).to_i64(), pts: ((p.shown + roll.delay) * d).to_i64(), duration: d, size: p.size, pos: at, key: p.key, entry: 1 })
+        at += p.size
+        last = std.num.max(last, p.shown.to_i64())
+    }
+    let old = film.movie.tracks[film.track]
+    let (w, h) = size
+    let across = std.num.max(pixel[0], 1)
+    let down = std.num.max(pixel[1], 1)
+    let boxes = roll.setup.clone()
+    let x = film.looks
+    if x.primaries != 2 || x.transfer != 2 || x.matrix != 2 { boxes.push_bytes(mp4.boxed("colr", [0x6Eu8, 0x63, 0x6C, 0x78, 0, x.primaries.to_u8(), 0, x.transfer.to_u8(), 0, x.matrix.to_u8(), if film.sheet.full { 0x80 } else { 0 }])) }
+    let mark = if r.mark != "" { r.mark } else if roll.mark == "hvc1" { "hev1" } else { roll.mark }
+    let entry = mp4.video_entry(mark, boxes, w, h, across, down)
+    let tracks: Vec<mp4.NewTrack> = [mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: std.num.clamp(w * across / down, 1, 65535), height: h, language: old.language, entries: [move entry] }]
+    try {
+        let inputs: Vec<mp4.Input> = []
+        let fd = std.sys.Fs.open("$place.film", .Read)?
+        let own = try mp4.Input.of("$place.film", fd)
+        std.sys.Fs.close_quiet(move fd)
+        inputs.push(own?)
+        let n = roll.packets.len()
+        let takes: Vec<mp4.Take> = [mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [mp4.Edit { length: mp4.scale(n * d, 1000, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }] }]
+        let end = mp4.scale(last.to_u64() * d, 1_000_000, scale)?
+        match tune {
+            .None => ()
+            .Copied(k) => {
+                let l = lane_of(film.movie, Stream { input: 0, number: k })?
+                let entries = entries_as_they_are(film.movie, k)?
+                let t = film.movie.tracks[k]
+                tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: t.timescale, language: t.language, entries: move entries })
+                let many = l.packets.len()
+                let (take, bytes, until) = take_of(move l, 1, 0, many, 0)?
+                take.origins = [mp4.Origin { input: 1, until: take.packets.len() }]
+                told.audio = bytes
+                end = std.num.max(end, std.num.max(until, 0).to_u64())
+                inputs.push(input.clone())
+                takes.push(move take)
+            }
+            .Own(_, _, _) => {
+                let (m, i) = open_as_written(sound_file)?
+                let list: Vec<mp4.Packet> = []
+                let walk = mp4.Samples.new(0)
+                while walk.next(m)? is .Some(p) {
+                    told.audio += p.size
+                    list.push(p)
+                }
+                if list.is_empty() { fail hand("the sound is empty") }
+                let t = m.tracks[0]
+                let edits: Vec<mp4.Edit> = []
+                for e in t.edits { edits.push(mp4.Edit { length: mp4.scale(e.length, 1000, m.timescale)?, start: e.start, rate: e.rate }) }
+                end = std.num.max(end, mp4.scale(std.num.max(list[list.len() - 1].dts, 0).to_u64(), 1_000_000, t.timescale)?)
+                let k = film_sound(film)
+                tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: t.timescale, language: if k is .Some(q) { film.movie.tracks[q].language } else { t.language }, entries: entries_as_they_are(m, 0)? })
+                let many = list.len()
+                takes.push(mp4.Take { track: 1, packets: move list, origins: [mp4.Origin { input: 1, until: many }], edits: move edits })
+                inputs.push(move i)
+            }
+        }
+        let new = mp4.Movie.made(tracks)
+        new.brand = mp4.tag(if format == "mov" { "qt  " } else { "isom" })
+        let tags = tags_of_movie(film.movie)
+        if tags.odd != "" || tags.cover { fail hand("the input has metadata that are not carried") }
+        let user = tags.for_movie()
+        new.user = mp4.Span { at: new.head.len(), len: user.len() }
+        new.head.push_bytes(user)
+        mp4.write_file(inputs, new, move takes, mp4.Look { timescale: 1000, titles: true, turns: true }, place)?
+        told.until = .Some(end)
+        told.size = size_of_new(place)?
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+        _ => ?
+    }
+}
+
+/// The sound track of a film, if it has one.
+priv fn film_sound(f: Film) -> Option<u64> {
+    for i in 0..f.movie.tracks.len() { if kind_of(f.movie.tracks[i]) == .Audio { return .Some(i) } }
+    .None
+}
+
+/// The sample entries of a track, whole.
+priv fn entries_as_they_are(m: mp4.Movie, track: u64) -> Vec<Vec<u8>> fails { mp4.Bad } {
+    let out: Vec<Vec<u8>> = []
+    for e in mp4.sample_entries(m, track)? { out.push(mp4.boxed(mp4.tag_text(e.kind), m.head.view_range(e.body.at, e.body.at + e.body.len))) }
+    out
+}
+
+priv fn kinds_of_matroska(path: str) -> Vec<Kind> needs { std.sys.Fs } fails { Hand } {
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let h = mkv.File.read_headers(fd) catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+    }
+    [if t.kind == 1 { Kind.Video } else if t.kind == 2 { Kind.Audio } else if t.kind == 17 { Kind.Text } else { Kind.Other } for t in h.tracks]
+}
+
+/// Whether the ffmpeg at `path` was built with an encoder. Its own words about how it was built stand in the program itself; asking it would take fifty times as long.
+fn has_encoder(path: str, name: str) -> bool needs { std.sys.Fs } {
+    let word = match name { "libwebp" => "--enable-libwebp", "libx264" => "--enable-libx264", "libx265" => "--enable-libx265", "libvpx-vp9" => "--enable-libvpx", _ => "--enable-libsvtav1" }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    let d = map.view_of()
+    let found = std.bytes.find(d, 0, d.len(), word) < d.len()
+    std.ReadMap.close(move map) ?? ()
+    found
+}

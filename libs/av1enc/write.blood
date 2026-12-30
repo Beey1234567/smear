@@ -1,0 +1,660 @@
+/// Writes a [[Plan]] as symbols: the counterpart of libs/av1/parse.blood, blocks.blood and levels.blood, for what this encoder uses.
+///
+/// Calculated without overflow checks: places in a picture have at most 12 bits, vectors 16, levels 15, and counts and contexts are smaller than the tables they are used for.
+/// Every access to memory is checked all the same.
+namespace av1enc
+
+pub struct Writer {
+    pub pen: Pen = Pen {}
+    // What the blocks above and on the left had, in units of 4 samples. Those on the left are counted within a superblock.
+    priv up_level: [Vec<u8>; 3] = [[], [], []]
+    priv left_level: [[u8; 16]; 3] = [[0; 16]; 3]
+    priv up_tx: Vec<u8> = []
+    priv left_tx: [u8; 16] = [0; 16]
+    // The neighbours of the block.
+    priv has_up: bool = false
+    priv has_left: bool = false
+    priv up: Block = Block {}
+    priv side: Block = Block {}
+    /// How often each reference is used by them.
+    priv uses: [u8; 8] = [0; 8]
+    /// The levels of a transform block with four zeros behind each column, each x kept as x + 256 * min(x, 3), so that one sum gives both contexts.
+    priv memory: [i16; 1408] = [0; 1408]
+    /// The next block and its levels.
+    priv next: u64 = 0
+    priv at: u64 = 0
+    /// CurrentQIndex.
+    priv q: u64 = 0
+    /// Whether this superblock still has to tell its quantizer and its strength of CDEF.
+    priv tell_q: bool = false
+    priv tell_cdef: bool = false
+    priv orders: Vec<Order> = []
+}
+
+pub fn Writer.new() -> Writer {
+    let w = Writer {}
+    for t in 0..13u64 { w.orders.push(Order.new(t)) }
+    w
+}
+
+/// Prepares for a picture. The probabilities are set by the caller.
+pub fn Writer.start(mut w: Writer, s: Shape, h: Head) {
+    w.pen.start()
+    for c in 0..3u64 { w.up_level[c] = Vec.filled(s.cols + 32, 0u8) }
+    w.up_tx = Vec.filled(s.cols + 32, 0u8)
+    w.next = 0
+    w.at = 0
+    w.q = h.q
+}
+
+/// Writes row `y` of the superblocks.
+@overflow(wrap)
+pub fn Writer.row(mut w: Writer, p: Plan, s: Shape, h: Head, y: u64) {
+    w.left_level = [[0; 16]; 3]
+    w.left_tx = [0; 16]
+    for x in 0..s.wide {
+        w.tell_q = h.delta_q
+        w.tell_cdef = true
+        w.partition(p, h, y * 16, x * 16, B64.to_u64())
+    }
+}
+
+/// decode_partition (5.11.4). How a square is divided follows from the size of its first block.
+@overflow(wrap)
+priv fn Writer.partition(mut w: Writer, p: Plan, h: Head, row: u64, col: u64, size: u64) {
+    if row >= p.rows || col >= p.cols { return }
+    let half = av1.WIDE4[size].to_u64() >> 1
+    let (down, across) = (row + half < p.rows, col + half < p.cols)
+    let first = p.blocks[w.next].size.to_u64()
+    let kind: u64 = if first == size { 0 } else if first == av1.PARTS[22 + size].to_u64() { 1 } else if first == av1.PARTS[44 + size].to_u64() { 2 } else { 3 }
+    let log = av1.WIDE4_LOG[size]
+    let ctx: u64 = 0
+    if row > 0 { if av1.WIDE4_LOG[p.at(row - 1, col).size.to_u64()] < log { ctx = 1 } }
+    if col > 0 { if av1.HIGH4_LOG[p.at(row, col - 1).size.to_u64()] < log { ctx += 2 } }
+    let places: [u64; 5] = [0, av1.P_PART_8, av1.P_PART_16, av1.P_PART_32, av1.P_PART_64]
+    let at = places[log.to_u64()] + ctx * if log == 1 { 8u64 } else { 16 }
+    let n: u64 = if log == 1 { 4 } else { 10 }
+    if down && across {
+        w.pen.symbol(at, n, kind)
+    } else if down || across {
+        let other: [u64; 6] = if across { [2, 3, 4, 6, 7, 9] } else { [1, 3, 4, 5, 6, 8] }
+        let sum: u64 = 0
+        for k in other { if k < n { sum += w.pen.cdf[at + k - 1].to_u64() - w.pen.cdf[at + k].to_u64() } }
+        w.pen.odds(sum, if kind == 3 { 1 } else { 0 })
+    }
+    match kind {
+        0 => w.block(p, h),
+        1 => {
+            w.block(p, h)
+            if down { w.block(p, h) }
+        }
+        2 => {
+            w.block(p, h)
+            if across { w.block(p, h) }
+        }
+        _ => {
+            let sub = size - 3
+            w.partition(p, h, row, col, sub)
+            w.partition(p, h, row, col + half, sub)
+            w.partition(p, h, row + half, col, sub)
+            w.partition(p, h, row + half, col + half, sub)
+        }
+    }
+}
+
+/// decode_block (5.11.5).
+@overflow(wrap)
+priv fn Writer.block(mut w: Writer, p: Plan, h: Head) {
+    let b = p.blocks[w.next]
+    w.next += 1
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    w.has_up = row > 0
+    w.has_left = col > 0
+    w.up = if w.has_up { p.at(row - 1, col) } else { Block {} }
+    w.side = if w.has_left { p.at(row, col - 1) } else { Block {} }
+    if h.key { w.key_info(p, h, b) } else { w.inter_info(p, h, b) }
+    w.tx_sizes(p, h, b)
+    if b.skip { w.no_levels(b) } else { w.residual(p, h, b) }
+}
+
+/// The skip flag, the strength of CDEF and the quantizer.
+@overflow(wrap)
+priv fn Writer.skip_and_more(mut w: Writer, p: Plan, h: Head, b: Block) {
+    if !b.skip_mode {
+        let ctx = (if w.up.skip { 1u64 } else { 0 }) + (if w.side.skip { 1 } else { 0 })
+        w.pen.two(av1.P_SKIP + ctx * 4, if b.skip { 1 } else { 0 })
+    }
+    let sb = (b.row >> 4).to_u64() * ((p.cols + 15) >> 4) + (b.col >> 4).to_u64()
+    if w.tell_cdef && !b.skip {
+        w.tell_cdef = false
+        w.pen.literal(std.num.max(p.cdef[sb], 0).to_u64(), h.cdef_bits)
+    }
+    if w.tell_q {
+        w.tell_q = false
+        if b.size == B64 && b.skip { return }
+        // delta_q_res is 4.
+        let x = (p.q[sb].to_i64() - w.q.to_i64()) >> 2
+        let size = abs(x).to_u64()
+        w.pen.symbol(av1.P_DELTA_Q, 4, std.num.min(size, 3))
+        if size > 2 {
+            // The number less 1 has n bits, the highest of which is known.
+            let n = floor_log(size - 1)
+            w.pen.literal(n - 1, 3)
+            w.pen.literal(size - 1 - (1 << n), n)
+        }
+        if size > 0 { w.pen.bool(if x < 0 { 1 } else { 0 }) }
+        w.q = p.q[sb].to_u64()
+    }
+}
+
+/// intra_frame_mode_info (5.11.7).
+@overflow(wrap)
+priv fn Writer.key_info(mut w: Writer, p: Plan, h: Head, b: Block) {
+    w.skip_and_more(p, h, b)
+    // Intra_Mode_Context
+    let like: [u8; 13] = [0, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    let ctx = like[w.up.mode.to_u64()].to_u64() * 5 + like[w.side.mode.to_u64()].to_u64()
+    w.pen.symbol(av1.P_KEY_Y_MODE + ctx * 16, 13, b.mode.to_u64())
+    w.intra_rest(b)
+}
+
+/// What follows the luma mode of an intra block: the same in all frames.
+@overflow(wrap)
+priv fn Writer.intra_rest(mut w: Writer, b: Block) {
+    let size = b.size.to_u64()
+    if b.mode >= VERTICAL && b.mode <= LEAN_67 { w.pen.symbol(av1.P_ANGLE + (b.mode.to_u64() - 1) * 8, 7, (b.angle + 3).to_u64()) }
+    if std.num.max(av1.WIDE4[size], av1.HIGH4[size]) <= 8 {
+        w.pen.symbol(av1.P_UV_MODE_CFL + b.mode.to_u64() * 16, 14, b.uv_mode.to_u64())
+    } else {
+        w.pen.symbol(av1.P_UV_MODE + b.mode.to_u64() * 16, 13, b.uv_mode.to_u64())
+    }
+    if b.uv_mode == FROM_LUMA {
+        let (u, v) = (sign_of(b.cfl_u), sign_of(b.cfl_v))
+        w.pen.symbol(av1.P_CFL_SIGN, 8, u * 3 + v - 1)
+        if u > 0 { w.pen.symbol(av1.P_CFL_ALPHA + ((u - 1) * 3 + v) * 24, 16, abs(b.cfl_u.to_i64()).to_u64() - 1) }
+        if v > 0 { w.pen.symbol(av1.P_CFL_ALPHA + ((v - 1) * 3 + u) * 24, 16, abs(b.cfl_v.to_i64()).to_u64() - 1) }
+    }
+    if b.uv_mode >= VERTICAL && b.uv_mode <= LEAN_67 { w.pen.symbol(av1.P_ANGLE + (b.uv_mode.to_u64() - 1) * 8, 7, (b.uv_angle + 3).to_u64()) }
+}
+
+priv fn sign_of(x: i8) -> u64 { if x == 0 { 0 } else if x < 0 { 1 } else { 2 } }
+
+/// inter_frame_mode_info (5.11.18).
+@overflow(wrap)
+priv fn Writer.inter_info(mut w: Writer, p: Plan, h: Head, b: Block) {
+    w.uses = [0; 8]
+    if w.up.ref0 > 0 { w.uses[w.up.ref0.to_u64()] += 1 }
+    if w.up.ref1 > 0 { w.uses[w.up.ref1.to_u64()] += 1 }
+    if w.side.ref0 > 0 { w.uses[w.side.ref0.to_u64()] += 1 }
+    if w.side.ref1 > 0 { w.uses[w.side.ref1.to_u64()] += 1 }
+    if h.skip_mode {
+        let ctx = (if w.up.skip_mode { 1u64 } else { 0 }) + (if w.side.skip_mode { 1 } else { 0 })
+        w.pen.two(av1.P_SKIP_MODE + ctx * 4, if b.skip_mode { 1 } else { 0 })
+    }
+    w.skip_and_more(p, h, b)
+    if b.skip_mode { return }
+    let (u, l) = (w.up.ref0 <= 0, w.side.ref0 <= 0)
+    let ctx: u64 = if w.has_up && w.has_left {
+        if u && l { 3 } else if u || l { 1 } else { 0 }
+    } else if (w.has_up && u) || (w.has_left && l) {
+        2
+    } else {
+        0
+    }
+    w.pen.two(av1.P_IS_INTER + ctx * 4, if b.inter { 1 } else { 0 })
+    if b.inter {
+        w.inter_block(h, b)
+    } else {
+        w.pen.symbol(av1.P_Y_MODE + av1.SIZE_GROUP[b.size.to_u64()].to_u64() * 16, 13, b.mode.to_u64())
+        w.intra_rest(b)
+    }
+}
+
+/// ref_count_ctx: whether the neighbours use fewer, as many or more of `a` than of `b`.
+@inline
+priv fn weigh(a: u8, b: u8) -> u64 { if a < b { 0 } else if a == b { 1 } else { 2 } }
+
+/// read_ref_frames (5.11.25). Pairs are always one of the first four references with one of the last three.
+@overflow(wrap)
+priv fn Writer.references(mut w: Writer, h: Head, b: Block) {
+    let n = w.uses
+    let pair = b.ref1 > 0
+    if h.pairs {
+        let ctx = w.pair_context()
+        w.pen.two(av1.P_PAIR_USE + ctx * 4, if pair { 1 } else { 0 })
+    }
+    let comp_ref = weigh(n[1] + n[2], n[3] + n[4])
+    let comp_ref_p1 = weigh(n[1], n[2])
+    let comp_ref_p2 = weigh(n[3], n[4])
+    let comp_bwdref = weigh(n[5] + n[6], n[7])
+    let comp_bwdref_p1 = weigh(n[5], n[6])
+    let single_ref_p1 = weigh(n[1] + n[2] + n[3] + n[4], n[5] + n[6] + n[7])
+    if pair {
+        let ctx = w.kind_context()
+        w.pen.two(av1.P_PAIR_KIND + ctx * 4, 1)
+        let r = b.ref0.to_u64()
+        w.pen.two(av1.P_PAIR_REF + comp_ref * 12, if r > 2 { 1 } else { 0 })
+        if r <= 2 { w.pen.two(av1.P_PAIR_REF + comp_ref_p1 * 12 + 4, r - 1) } else { w.pen.two(av1.P_PAIR_REF + comp_ref_p2 * 12 + 8, r - 3) }
+        let s = b.ref1.to_u64()
+        w.pen.two(av1.P_PAIR_BACK + comp_bwdref * 8, if s == 7 { 1 } else { 0 })
+        if s < 7 { w.pen.two(av1.P_PAIR_BACK + comp_bwdref_p1 * 8 + 4, s - 5) }
+        return
+    }
+    let r = b.ref0.to_u64()
+    w.pen.two(av1.P_ONE_REF + single_ref_p1 * 24, if r >= 5 { 1 } else { 0 })
+    if r >= 5 {
+        w.pen.two(av1.P_ONE_REF + comp_bwdref * 24 + 4, if r == 7 { 1 } else { 0 })
+        if r < 7 { w.pen.two(av1.P_ONE_REF + comp_bwdref_p1 * 24 + 20, r - 5) }
+        return
+    }
+    w.pen.two(av1.P_ONE_REF + comp_ref * 24 + 8, if r > 2 { 1 } else { 0 })
+    if r > 2 { w.pen.two(av1.P_ONE_REF + comp_ref_p2 * 24 + 16, r - 3) } else { w.pen.two(av1.P_ONE_REF + comp_ref_p1 * 24 + 12, r - 1) }
+}
+
+/// The context of comp_mode.
+priv fn Writer.pair_context(w: Writer) -> u64 {
+    let (u, l) = (w.up, w.side)
+    let (u_back, l_back) = (u.ref0 >= 5, l.ref0 >= 5)
+    if w.has_up && w.has_left {
+        if u.ref1 <= 0 && l.ref1 <= 0 { return if u_back != l_back { 1 } else { 0 } }
+        if u.ref1 <= 0 { return if u_back || u.ref0 <= 0 { 3 } else { 2 } }
+        if l.ref1 <= 0 { return if l_back || l.ref0 <= 0 { 3 } else { 2 } }
+        return 4
+    }
+    if w.has_up { return if u.ref1 > 0 { 3 } else if u_back { 1 } else { 0 } }
+    if w.has_left { return if l.ref1 > 0 { 3 } else if l_back { 1 } else { 0 } }
+    1
+}
+
+/// The context of comp_ref_type, where no pair has both references in the same direction.
+priv fn Writer.kind_context(w: Writer) -> u64 {
+    let (u, l) = (w.up, w.side)
+    let (u_pair, l_pair) = (w.has_up && u.ref0 > 0 && u.ref1 > 0, w.has_left && l.ref0 > 0 && l.ref1 > 0)
+    if w.has_up && u.ref0 > 0 && w.has_left && l.ref0 > 0 {
+        if !u_pair && !l_pair { return if (u.ref0 >= 5) == (l.ref0 >= 5) { 3 } else { 1 } }
+        if !u_pair || !l_pair { return 1 }
+        return 0
+    }
+    if w.has_up && w.has_left { return if u_pair || l_pair { 1 } else { 2 } }
+    if u_pair || l_pair { 0 } else { 2 }
+}
+
+/// inter_block_mode_info (5.11.23).
+@overflow(wrap)
+priv fn Writer.inter_block(mut w: Writer, h: Head, b: Block) {
+    w.references(h, b)
+    let pair = b.ref1 > 0
+    if pair {
+        let map: [u64; 15] = [0, 1, 1, 1, 1, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7]
+        let ctx = map[(b.ref_context >> 1).to_u64() * 5 + std.num.min(b.new_context, 4).to_u64()]
+        w.pen.symbol(av1.P_PAIR_MODE + ctx * 16, 8, (b.mode - NEAREST_NEAREST).to_u64())
+    } else {
+        w.pen.two(av1.P_NEW_MV + b.new_context.to_u64() * 4, if b.mode == NEW { 0 } else { 1 })
+        if b.mode != NEW {
+            // Motion of earlier pictures is not used, so that the context is always 0.
+            w.pen.two(av1.P_ZERO_MV, if b.mode == GLOBAL { 0 } else { 1 })
+            if b.mode != GLOBAL { w.pen.two(av1.P_REF_MV + b.ref_context.to_u64() * 4, if b.mode == NEAREST { 0 } else { 1 }) }
+        }
+    }
+    let near = b.mode == NEAR || b.mode == NEAR_NEAR || b.mode == NEAR_NEW || b.mode == NEW_NEAR
+    if b.mode == NEW || b.mode == NEW_NEW || near {
+        let from: u64 = if near { 1 } else { 0 }
+        for i in from..from + 2 {
+            if b.count.to_u64() <= i + 1 { continue }
+            let more = b.pick.to_u64() > i
+            w.pen.two(av1.P_DRL + b.drl[i].to_u64() * 4, if more { 1 } else { 0 })
+            if !more { break }
+        }
+    }
+    if b.mode == NEW || b.mode == NEW_NEW || b.mode == NEW_NEAREST || b.mode == NEW_NEAR { w.vector(h, b.mv0, b.from0) }
+    if b.mode == NEW_NEW || b.mode == NEAREST_NEW || b.mode == NEAR_NEW { w.vector(h, b.mv1, b.from1) }
+}
+
+/// read_mv (5.11.32).
+@overflow(wrap)
+priv fn Writer.vector(mut w: Writer, h: Head, m: Mv, from: Mv) {
+    let (y, x) = (m.y() - from.y(), m.x() - from.x())
+    w.pen.four(av1.P_MV_JOINT, (if y != 0 { 2u64 } else { 0 }) | (if x != 0 { 1 } else { 0 }))
+    if y != 0 { w.step(h, 0, y) }
+    if x != 0 { w.step(h, 1, x) }
+}
+
+/// read_mv_component; `k` is the component.
+@overflow(wrap)
+priv fn Writer.step(mut w: Writer, h: Head, k: u64, v: i32) {
+    w.pen.two(av1.P_MV_SIGN + k * 4, if v < 0 { 1 } else { 0 })
+    let z = (if v < 0 { 0 - v } else { v }).to_u64() - 1
+    let class: u64 = if z < 16 { 0 } else { floor_log(z) - 3 }
+    w.pen.symbol(av1.P_MV_CLASS + k * 16, 11, class)
+    let (part, fine) = ((z >> 1) & 3, z & 1)
+    if class == 0 {
+        let whole = z >> 3
+        w.pen.two(av1.P_MV_LOW + k * 4, whole)
+        w.pen.four(av1.P_MV_LOW_FR + (k * 2 + whole) * 8, part)
+        if h.fine_mv { w.pen.two(av1.P_MV_LOW_HP + k * 4, fine) }
+        return
+    }
+    let whole = (z - (8u64 << class)) >> 3
+    for i in 0..class { w.pen.two(av1.P_MV_BIT + (k * 10 + i) * 4, (whole >> i) & 1) }
+    w.pen.four(av1.P_MV_FR + k * 8, part)
+    if h.fine_mv { w.pen.two(av1.P_MV_HP + k * 4, fine) }
+}
+
+/// How wide the transform above is, or how high the one on the left (get_above_tx_width, get_left_tx_height), in units of 4 samples.
+@inline
+@overflow(wrap)
+priv fn Writer.wide_above(w: Writer, b: Block, row: u64, col: u64, p: Plan) -> u64 {
+    if row == b.row.to_u64() {
+        if !w.has_up { return 16 }
+        let q = p.at(row - 1, col)
+        if q.skip && q.inter { return av1.WIDE4[q.size.to_u64()].to_u64() }
+    }
+    WIDE_TX[w.up_tx[col].to_u64()].to_u64()
+}
+
+@inline
+@overflow(wrap)
+priv fn Writer.high_left(w: Writer, b: Block, row: u64, col: u64, p: Plan) -> u64 {
+    if col == b.col.to_u64() {
+        if !w.has_left { return 16 }
+        let q = p.at(row, col - 1)
+        if q.skip && q.inter { return av1.HIGH4[q.size.to_u64()].to_u64() }
+    }
+    HIGH_TX[w.left_tx[row & 15].to_u64()].to_u64()
+}
+
+/// The sides of transform sizes in units of 4 samples.
+pub const WIDE_TX: [u8; 19] = [1, 2, 4, 8, 16, 1, 2, 2, 4, 4, 8, 8, 16, 1, 4, 2, 8, 4, 16]
+pub const HIGH_TX: [u8; 19] = [1, 2, 4, 8, 16, 2, 1, 4, 2, 8, 4, 16, 8, 4, 1, 8, 2, 16, 4]
+
+/// The size of the transform blocks of chroma in a block of this size.
+@inline
+pub fn chroma_tx(size: u64) -> u64 { av1.MOST_TX[av1.CHROMA_SIZE[size].to_u64()].to_u64() }
+
+/// read_block_tx_size (5.11.16).
+@overflow(wrap)
+priv fn Writer.tx_sizes(mut w: Writer, p: Plan, h: Head, b: Block) {
+    let size = b.size.to_u64()
+    let most = av1.MOST_TX[size].to_u64()
+    let (wide, high) = (av1.WIDE4[size].to_u64(), av1.HIGH4[size].to_u64())
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    if h.tx_select {
+        if b.inter && !b.skip {
+            w.split(p, b, row, col, most, 0)
+            return
+        }
+        if !b.inter {
+            // tx_depth
+            let u = if !w.has_up { 0 } else if w.up.inter { av1.WIDE4[w.up.size.to_u64()].to_u64() } else { w.wide_above(b, row, col, p) }
+            let l = if !w.has_left { 0 } else if w.side.inter { av1.HIGH4[w.side.size.to_u64()].to_u64() } else { w.high_left(b, row, col, p) }
+            let ctx = (if u >= WIDE_TX[most].to_u64() { 1u64 } else { 0 }) + (if l >= HIGH_TX[most].to_u64() { 1 } else { 0 })
+            let d = b.depth.to_u64()
+            match av1.TX_DEPTH[size] {
+                4 => w.pen.symbol(av1.P_TX_64 + ctx * 4, 3, d),
+                3 => w.pen.symbol(av1.P_TX_32 + ctx * 4, 3, d),
+                2 => w.pen.symbol(av1.P_TX_16 + ctx * 4, 3, d),
+                _ => w.pen.symbol(av1.P_TX_8 + ctx * 4, 2, d),
+            }
+        }
+    }
+    std.slice.fill(mut w.up_tx.slice_mut(col, col + wide), b.tx)
+    for i in 0..high { w.left_tx[(row + i) & 15] = b.tx }
+}
+
+/// read_var_tx_size (5.11.17), where all parts of a block are divided equally often.
+@overflow(wrap)
+priv fn Writer.split(mut w: Writer, p: Plan, b: Block, row: u64, col: u64, t: u64, depth: u64) {
+    if row >= p.rows || col >= p.cols { return }
+    let (wide, high) = (WIDE_TX[t].to_u64(), HIGH_TX[t].to_u64())
+    if t != 0 && depth < 2 {
+        let size = b.size.to_u64()
+        let u: u64 = if w.wide_above(b, row, col, p) < wide { 1 } else { 0 }
+        let l: u64 = if w.high_left(b, row, col, p) < high { 1 } else { 0 }
+        let most = std.num.min(std.num.max(av1.WIDE4_LOG[size], av1.HIGH4_LOG[size]), 4).to_u64()
+        let ctx = (if av1.TX_LARGE[t].to_u64() != most { 3u64 } else { 0 }) + (4 - most) * 6 + u + l
+        let more = b.depth.to_u64() > depth
+        w.pen.two(av1.P_TX_SPLITS + ctx * 4, if more { 1 } else { 0 })
+        if more {
+            let sub = av1.TX_SPLIT[t].to_u64()
+            let y: u64 = 0
+            while y < high {
+                let x: u64 = 0
+                while x < wide {
+                    w.split(p, b, row + y, col + x, sub, depth + 1)
+                    x += WIDE_TX[sub].to_u64()
+                }
+                y += HIGH_TX[sub].to_u64()
+            }
+            return
+        }
+    }
+    for y in 0..high { w.left_tx[(row + y) & 15] = t.to_u8() }
+    std.slice.fill(mut w.up_tx.slice_mut(col, col + wide), t.to_u8())
+}
+
+/// reset_block_context.
+@overflow(wrap)
+priv fn Writer.no_levels(mut w: Writer, b: Block) {
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let (wide, high) = (av1.WIDE4[b.size.to_u64()].to_u64(), av1.HIGH4[b.size.to_u64()].to_u64())
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        std.slice.fill(mut w.up_level[c].slice_mut(col >> less, (col + wide) >> less), 0)
+        for i in 0..high >> less { w.left_level[c][((row >> less) + i) & (15 >> less)] = 0 }
+    }
+}
+
+/// residual (5.11.34).
+@overflow(wrap)
+priv fn Writer.residual(mut w: Writer, p: Plan, h: Head, b: Block) {
+    let size = b.size.to_u64()
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let (wide, high) = (av1.WIDE4[size].to_u64() >> less, av1.HIGH4[size].to_u64() >> less)
+        let t = if c == 0 { b.tx.to_u64() } else { chroma_tx(size) }
+        let y: u64 = 0
+        while y < high {
+            let x: u64 = 0
+            while x < wide {
+                w.transform(p, b, c, t, (b.row.to_u64() >> less) + y, (b.col.to_u64() >> less) + x)
+                x += WIDE_TX[t].to_u64()
+            }
+            y += HIGH_TX[t].to_u64()
+        }
+    }
+}
+
+/// What dcCategory adds to the sum of signs.
+priv const SIGN_OF: [i64; 4] = [0, -1, 1, 0]
+/// Where each kind of transform stands in Tx_Type_Intra_Inv_Set2.
+priv const PLACE_OF_KIND: [u8; 10] = [1, 3, 4, 2, 0, 0, 0, 0, 0, 0]
+
+/// transform_block (5.11.35): whether there are coefficients, the kind of transform, the coefficients. The place is one in the plane, in units of 4 samples.
+@overflow(wrap)
+priv fn Writer.transform(mut w: Writer, p: Plan, b: Block, c: u64, t: u64, row: u64, col: u64) {
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let (rows, cols) = (p.rows >> less, p.cols >> less)
+    if row >= rows || col >= cols { return }
+    let (wide, high) = (WIDE_TX[t].to_u64(), HIGH_TX[t].to_u64())
+    let (to_row, to_col) = (std.num.min(row + high, rows), std.num.min(col + wide, cols))
+    let first = row & (15 >> less)
+
+    // What the neighbours had: the largest sum of levels, and the signs of the first coefficients.
+    let (u, l, any_u, any_l) = (0u8, 0u8, 0u8, 0u8)
+    let signs: i64 = 0
+    for v in w.up_level[c].view_of()[col..to_col] {
+        any_u |= v
+        u = std.num.max(u, v & 63)
+        signs += SIGN_OF[(v >> 6).to_u64()]
+    }
+    for i in first..first + to_row - row {
+        let v = w.left_level[c][i & 15]
+        any_l |= v
+        l = std.num.max(l, v & 63)
+        signs += SIGN_OF[(v >> 6).to_u64()]
+    }
+    let dc_context: u64 = if signs < 0 { 1 } else if signs > 0 { 2 } else { 0 }
+    let size = b.size.to_u64()
+    let ctx: u64 = 0
+    if c == 0 {
+        let (low, top) = (std.num.min(u, l), std.num.max(u, l))
+        ctx = if av1.WIDE4[size].to_u64() == wide && av1.HIGH4[size].to_u64() == high {
+            0
+        } else if top == 0 {
+            1
+        } else if low == 0 {
+            if top > 3 { 3 } else { 2 }
+        } else if top <= 3 {
+            4
+        } else if low <= 3 {
+            5
+        } else {
+            6
+        }
+    } else {
+        // Chroma always has one transform for a block.
+        ctx = 7 + (if any_u != 0 { 1u64 } else { 0 }) + (if any_l != 0 { 1 } else { 0 })
+    }
+    let small = av1.TX_SMALL[t].to_u64()
+    let square = (small + av1.TX_LARGE[t].to_u64() + 1) >> 1
+    let eob = p.levels[w.at].to_u16().to_u64()
+    w.at += 1
+    w.pen.two(av1.P_ALL_ZERO + (square * 13 + ctx) * 4, if eob == 0 { 1 } else { 0 })
+    let after: u8 = 0
+    if eob > 0 {
+        if c == 0 && av1.TX_LARGE[t] <= 3 {
+            if b.inter {
+                w.pen.two(av1.P_TX_INTER3 + small * 4, if b.kind == IDENTITY { 0 } else { 1 })
+            } else if av1.TX_LARGE[t] < 3 {
+                w.pen.symbol(av1.P_TX_INTRA2 + (small * 13 + b.mode.to_u64()) * 8, 5, PLACE_OF_KIND[b.kind.to_u64()].to_u64())
+            }
+        }
+        let (cw, ch) = coded(t)
+        let from = w.at
+        w.at += cw * ch
+        after = w.coefficients(p.levels.view_of()[from..from + cw * ch], t, c, eob, dc_context).to_u8()
+    }
+    std.slice.fill(mut w.up_level[c].slice_mut(col, col + wide), after)
+    for i in first..first + high { w.left_level[c][i & 15] = after }
+}
+
+/// Writes the coefficients of a transform block that has some, up to number `eob`; `l` are its levels by columns (5.11.39). Returns cul_level + 64 * dcCategory for
+/// the contexts of later blocks.
+@inline(never)
+@overflow(wrap)
+priv fn Writer.coefficients(mut w: Writer, l: [i16], t: u64, plane: u64, eob: u64, dc_context: u64) -> u64 {
+    let (cw, ch) = coded(t)
+    let ctx = (av1.TX_SMALL[t].to_u64() + av1.TX_LARGE[t].to_u64() + 1) >> 1
+    let colour: u64 = if plane > 0 { 1 } else { 0 }
+    let line = ch + 4
+    // The levels go to the memory, from which the contexts are taken.
+    let cols = w.orders[t].cols[eob].to_u64()
+    for x in 0..cols {
+        let y: u64 = 0
+        while y < ch {
+            if ch == 4 {
+                for k in 0..4u64 { w.memory[x * line + k] = kept(l[x * ch + k]) }
+            } else {
+                let v = std.simd.i16x8.load_slice(l, x * ch + y)
+                let zero = std.simd.i16x8.splat(0)
+                let a = v.max(zero - v).min(std.simd.i16x8.splat(15))
+                (a + (a.min(std.simd.i16x8.splat(3)) << std.simd.i16x8.splat(8))).store_slice(mut w.memory, x * line + y)
+            }
+            y += 8
+        }
+    }
+    // Where the last coefficient is.
+    let size = floor_log(cw * ch) - 4
+    let point = if eob < 3 { eob } else { floor_log(eob - 1) + 2 }
+    match size {
+        0 => w.pen.symbol(av1.P_EOB_16 + colour * 16, 5, point - 1),
+        1 => w.pen.symbol(av1.P_EOB_32 + colour * 16, 6, point - 1),
+        2 => w.pen.symbol(av1.P_EOB_64 + colour * 16, 7, point - 1),
+        3 => w.pen.symbol(av1.P_EOB_128 + colour * 32, 8, point - 1),
+        4 => w.pen.symbol(av1.P_EOB_256 + colour * 32, 9, point - 1),
+        5 => w.pen.symbol(av1.P_EOB_512 + colour * 16, 10, point - 1),
+        _ => w.pen.symbol(av1.P_EOB_1024 + colour * 16, 11, point - 1),
+    }
+    if point >= 3 {
+        let bits = point - 2
+        let rest = eob - (1u64 << bits) - 1
+        w.pen.two(av1.P_EOB_EXTRA + (ctx * 18 + colour * 9 + point - 3) * 4, rest >> (bits - 1))
+        w.pen.literal(rest & ((1 << (bits - 1)) - 1), bits - 1)
+    }
+    let base = av1.P_BASE + (ctx * 2 + colour) * 42 * 8
+    let more = av1.P_MORE + (std.num.min(ctx, 3) * 2 + colour) * 21 * 8
+    // The last level is not 0 and has contexts of its own.
+    {
+        let c = eob - 1
+        let e = w.orders[t].steps[c].to_u64()
+        let all = cw * ch
+        let k: u64 = if c == 0 { 0 } else if c <= all / 8 { 1 } else if c <= all / 4 { 2 } else { 3 }
+        let x = w.memory[(e >> 10) & 2047].to_u64() & 255
+        w.pen.symbol(av1.P_LAST_BASE + ((ctx * 2 + colour) * 4 + k) * 4, 3, std.num.min(x, 3) - 1)
+        if x >= 3 { w.more_levels(more, 0, e, x) }
+    }
+    let c = eob - 1
+    while c > 0 {
+        c -= 1
+        let e = w.orders[t].steps[c].to_u64()
+        let i = (e >> 10) & 2047
+        let near = w.memory[i + 1].to_u64() + w.memory[i + line].to_u64() + w.memory[i + line + 1].to_u64()
+        let sum = near + w.memory[i + 2].to_u64() + w.memory[i + 2 * line].to_u64()
+        // The first coefficient has a context of its own.
+        let k = if c == 0 { 0 } else { std.num.min(((sum >> 8) + 1) >> 1, 4) + ((e >> 21) & 63) }
+        let x = w.memory[i].to_u64() & 255
+        w.pen.four(base + k * 8, std.num.min(x, 3))
+        if x >= 3 { w.more_levels(more, near, e, x) }
+    }
+    // Signs and large levels.
+    let (total, sign_of_dc) = (0u64, 0u64)
+    for c in 0..eob {
+        let v = l[w.orders[t].steps[c].to_u64() & 1023]
+        if v == 0 { continue }
+        let minus: u64 = if v < 0 { 1 } else { 0 }
+        if c == 0 {
+            w.pen.two(av1.P_DC_SIGN + (colour * 3 + dc_context) * 4, minus)
+            sign_of_dc = 2 - minus
+        } else {
+            w.pen.bool(minus)
+        }
+        let x = (if v < 0 { 0 - v.to_i32() } else { v.to_i32() }).to_u64()
+        if x > 14 { w.golomb(x - 14) }
+        total += x
+    }
+    for x in 0..cols {
+        let from = x * line
+        for y in from..from + ch { w.memory[y] = 0 }
+    }
+    std.num.min(total, 63) | (sign_of_dc << 6)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn kept(v: i16) -> i16 {
+    let a = std.num.min(if v < 0 { 0 - v } else { v }, 15)
+    a + (std.num.min(a, 3) << 8)
+}
+
+/// coeff_br, up to four times: what a level has above 3. `x` is at most 15, which stands for larger ones as well.
+@inline(always)
+@overflow(wrap)
+priv fn Writer.more_levels(mut w: Writer, more: u64, near: u64, e: u64, x: u64) {
+    let at = more + (std.num.min(((near & 255) + 1) >> 1, 6) + ((e >> 27) & 15)) * 8
+    let rest = x - 3
+    for _ in 0..4 {
+        let y = std.num.min(rest, 3)
+        w.pen.four(at, y)
+        if y < 3 { return }
+        rest -= 3
+    }
+}
+
+/// An Exp-Golomb number, from 1 on.
+@cold
+@overflow(wrap)
+priv fn Writer.golomb(mut w: Writer, x: u64) {
+    let n = floor_log(x)
+    w.pen.literal(0, n)
+    w.pen.literal(x, n + 1)
+}

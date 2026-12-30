@@ -1,0 +1,264 @@
+/// The fast functions against the formulas of the standard, with random numbers.
+namespace hevcenc
+
+priv fn noise(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+priv fn difference(mut seed: u64, most: i32) -> i16 { ((noise(mut seed) % (2 * most.to_u64() + 1)).to_i32() - most).to_i16() }
+
+test "the way there and back gives the block again" {
+    let seed: u64 = 1
+    for bits in [8u64, 10] {
+        for log in 2..6u64 {
+            for kind in 0..6u64 {
+                let n = 1u64 << log
+                let sines = log == 2 && kind % 2 == 0
+                let most = (1i32 << bits.to_i32()) - 1
+                let d: [i16; 1024] = [0; 1024]
+                for i in 0..n * n {
+                    d[i] = if kind == 0 { most.to_i16() } else if kind == 1 { 0 - most.to_i16() } else if kind == 2 { (i % n + i / n).to_i16() } else if kind == 3 { difference(mut seed, most) } else { difference(mut seed, 9) }
+                }
+                let c = d
+                to_coefficients(mut c, log, bits, sines)
+                // At QP 4 a level is about one step of samples.
+                let s = Steps.new(4, bits)
+                let l: [i16; 1024] = [0; 1024]
+                let some = to_levels(c, log, s, 256, mut l)
+                let any: u64 = 0
+                for i in 0..n * n { if l[i] != 0 { any |= 1u64 << (i / n / 4 * 8 + i % n / 4) } }
+                assert some == any
+                let back: [i16; 1024] = [0; 1024]
+                let e = from_levels(l, log, bits, s, mut back)
+                for i in 0..n * n { if l[i] != 0 { assert i / n < e.rows && i % n < e.columns } }
+                let plain: [i32; 1024] = [0; 1024]
+                plain_transform(back, log, sines, bits, mut plain)
+                let (temp, r): ([i16; 8192], [i16; 1024]) = ([0; 8192], [0; 1024])
+                if bits == 8 { to_differences<Eight>(mut back, log, sines, e, mut temp, mut r) } else { to_differences<Ten>(mut back, log, sines, e, mut temp, mut r) }
+                let worst: i32 = 0
+                for i in 0..n * n {
+                    assert r[i].to_i32() == plain[i]
+                    let off = r[i].to_i32() - d[i].to_i32()
+                    worst = std.num.max(worst, if off < 0 { 0 - off } else { off })
+                }
+                // A step is about one at 8 bits and four at 10.
+                assert worst <= (if bits == 8 { 8 } else { 32 })
+            }
+        }
+    }
+}
+
+test "differences without a transform follow the standard" {
+    for c in -32768..32768i32 {
+        let v = all(c.to_i16())
+        assert without_transform<Eight>(v).to_array()[c.to_u64() & 15].to_i32() == (c * 128 + 2048) >> 12
+        assert without_transform<Ten>(v).to_array()[c.to_u64() & 15].to_i32() == (c * 128 + 512) >> 10
+    }
+}
+
+priv fn bit(d: [u8], i: u64) -> u64 { if i / 8 < d.len() { ((d[i / 8] >> (7 - i % 8).to_u8()) & 1).to_u64() } else { 0 } }
+
+test "the tape and the coder give back what a decoder reads" {
+    // The decoder of 9.3.4.3 in plain words reads the bits again.
+    let seed: u64 = 7
+    for round in 0..40u64 {
+        let t = Tape {}
+        t.start(round % 3, 20 + round % 20)
+        let start = t.states
+        t.room(6000)
+        let kinds: Vec<(u64, u64, u64)> = []
+        for i in 0..1500u64 {
+            let r = noise(mut seed)
+            if r % 4 < 2 + round % 2 {
+                let k = (r >> 8) % CONTEXTS
+                let b = if (r >> 20) % (2 + round) == 0 { 1u64 } else { 0 }
+                t.bin(k, b)
+                kinds.push((0, k, b))
+            } else if r % 64 == 63 {
+                t.last(false)
+                kinds.push((2, 0, 0))
+            } else {
+                let n = 1 + (r >> 9) % 20
+                let x = noise(mut seed) & ((1u64 << n) - 1)
+                if round % 5 == 0 { x = (1u64 << n) - 1 }
+                t.evens(n, x)
+                kinds.push((1, n, x))
+            }
+            if i % 300 == 299 { t.next() }
+        }
+        t.last(true)
+        t.next()
+        let a = Arith {}
+        a.start()
+        let at: u64 = 0
+        while at < t.used { at = a.play(t, at) }
+        a.out.truncate(a.at)
+        let d = a.out.view_of()
+        let next: u64 = 9
+        let (range, offset): (u64, u64) = (510, 0)
+        for i in 0..9u64 { offset = offset * 2 + bit(d, i) }
+        let states = start
+        for (kind, k, x) in kinds {
+            if kind == 0 {
+                let s = states[k].to_u64()
+                let less = RANGE_LPS[s / 2 * 4 + ((range >> 6) & 3)].to_u64()
+                range -= less
+                let b = s & 1
+                if offset >= range {
+                    offset -= range
+                    range = less
+                    b = 1 - b
+                    states[k] = NEXT_STATE[s]
+                } else {
+                    states[k] = NEXT_STATE[128 + s]
+                }
+                while range < 256 {
+                    range *= 2
+                    offset = offset * 2 + bit(d, next)
+                    next += 1
+                }
+                assert b == x
+            } else if kind == 1 {
+                let v: u64 = 0
+                for _ in 0..k {
+                    offset = offset * 2 + bit(d, next)
+                    next += 1
+                    v *= 2
+                    if offset >= range {
+                        offset -= range
+                        v += 1
+                    }
+                }
+                assert v == x
+            } else {
+                range -= 2
+                assert offset < range
+                while range < 256 {
+                    range *= 2
+                    offset = offset * 2 + bit(d, next)
+                    next += 1
+                }
+            }
+        }
+        range -= 2
+        assert offset >= range
+        // The last bit that was read ends the payload (9.3.2.5), and only zeros up to a whole byte follow.
+        assert bit(d, next - 1) == 1
+        assert d.len() * 8 - next <= 7
+        for i in next..d.len() * 8 { assert bit(d, i) == 0 }
+    }
+}
+
+test "prices follow the table of ranges" {
+    assert PRICE[0] == 256 && PRICE[1] == 256
+    for s in 1..62u64 { assert PRICE[s * 2] <= PRICE[s * 2 - 2] && PRICE[s * 2 + 1] > PRICE[s * 2 - 1] }
+}
+
+priv fn random_block(mut seed: u64, most: u64, mut d: [u8], ten: bool) {
+    for i in 0..d.len() / 2 { if ten { std.bytes.store_u16_le_slice(mut d, 2 * i, (noise(mut seed) % (most + 1)).to_u16()) } else { std.bytes.store_u16_le_slice(mut d, 2 * i, noise(mut seed).to_u16()) } }
+}
+
+/// The Hadamard sum of an 8x8 block of differences as its definition says, divided by four and rounded.
+priv fn plain_satd(d: [i32; 64]) -> u32 {
+    let sum: u32 = 0
+    for u in 0..64u64 {
+        let c: i32 = 0
+        for i in 0..64u64 { c += if std.u64.popcount(u & i) & 1 == 1 { 0 - d[i] } else { d[i] } }
+        sum += (if c < 0 { 0 - c } else { c }).to_u32()
+    }
+    (sum / 2 + 1) / 2
+}
+
+priv fn check_measures<D: Depth>(mut seed: u64) {
+    let (a, b): ([u8; 8256], [u8; 8256]) = ([0; 8256], [0; 8256])
+    let most = (1u64 << D.bits().to_u64()) - 1
+    random_block(mut seed, most, mut a, D.bits() > 8)
+    random_block(mut seed, most, mut b, D.bits() > 8)
+    for log in 3..7u64 {
+        let n = 1u64 << log
+        let x0 = noise(mut seed) % (64 / n) * n
+        let at = noise(mut seed) % (64 / n) * n * 64 + x0
+        let (plain, squares, transformed): (u32, u64, u32) = (0, 0, 0)
+        for y in 0..n {
+            for x in 0..n {
+                let d = D.get(a, at + y * 64 + x) - D.get(b, at + y * 64 + x)
+                plain += (if d < 0 { 0 - d } else { d }).to_u32()
+                squares += (d * d).to_u64()
+            }
+        }
+        for by in 0..n / 8 {
+            for bx in 0..n / 8 {
+                let d: [i32; 64] = [0; 64]
+                for i in 0..64 { d[i] = D.get(a, at + (by * 8 + i / 8) * 64 + bx * 8 + i % 8) - D.get(b, at + (by * 8 + i / 8) * 64 + bx * 8 + i % 8) }
+                transformed += plain_satd(d)
+            }
+        }
+        assert sad<D>(a, at, b, at, 64, n) == plain
+        assert squared<D>(a, b, at, n, n) == squares
+        // Two blocks are rounded together.
+        let s = satd<D>(a, at, b, at, n)
+        let slack = (n * n / 64).to_u32()
+        assert s <= transformed + slack && transformed <= s + slack
+        let c = a
+        copy_block<D>(b, mut c, at, n, n)
+        for i in 0..64 * 64 {
+            let inside = i >= at && (i - at) / 64 < n && (i - at) % 64 < n
+            assert D.get(c, i) == (if inside { D.get(b, i) } else { D.get(a, i) })
+        }
+    }
+}
+
+test "differences of blocks are what their definitions say" { for i in 0..20u64 {
+    let seed = i * 77 + 5
+    check_measures<Eight>(mut seed)
+    check_measures<Ten>(mut seed)
+} }
+
+priv fn check_prediction<D: Depth>(mut seed: u64) {
+    let p: [i16; 176] = [0; 176]
+    for i in 0..176 { p[i] = (noise(mut seed) % (1u64 << D.bits().to_u64())).to_i16() }
+    for log in 2..6u64 {
+        let n = 1u64 << log
+        for mode in 0..35u64 {
+            for luma in [true, false] {
+                let fast: [i16; 1040] = [0; 1040]
+                fill_block<D>(p, log, mode, luma, mut fast)
+                let plain: [u8; 8256] = [0; 8256]
+                plain_intra<D>(p, log, mode, luma, D.bits().to_u64(), mut plain, 0, 64, 1)
+                for y in 0..n { for x in 0..n { assert fast[y * 32 + x].to_i32() == D.get(plain, y * 64 + x) } }
+            }
+        }
+    }
+}
+
+test "prediction from the same picture follows the formulas of the standard" {
+    let seed: u64 = 3
+    for _ in 0..4 {
+        check_prediction<Eight>(mut seed)
+        check_prediction<Ten>(mut seed)
+    }
+}
+
+test "groups of levels go to scan order and back" {
+    let seed: u64 = 9
+    for log in 2..6u64 {
+        for scan in 0..3u64 {
+            let d: [i16; 1024] = [0; 1024]
+            for i in 0..1u64 << (2 * log) { d[i] = noise(mut seed).to_i16() }
+            let back: [i16; 1024] = [0; 1024]
+            for gy in 0..1u64 << (log - 2) {
+                for gx in 0..1u64 << (log - 2) {
+                    let from = (gy * 4 << log) + gx * 4
+                    let v = in_order(d, from, log, scan)
+                    for k in 0..16 {
+                        let q = SCAN_4[scan * 16 + k].to_u64()
+                        assert v.to_array()[k] == d[from + ((q >> 2) << log) + (q & 3)]
+                    }
+                    put_group(mut back, from, log, scan, v)
+                }
+            }
+            for i in 0..1024 { assert back[i] == d[i] }
+        }
+    }
+}

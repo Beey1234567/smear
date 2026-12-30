@@ -1,0 +1,376 @@
+/// The work itself: threads that each take the next picture, decode it, make it small and save it.
+///
+/// A key frame needs nothing but its own packet. So every picture is made from beginning to end by one thread, with memory for one
+/// packet and one decoded picture, and the threads never wait for each other. With `exact` the pictures between key frames are needed;
+/// then the decoder of `libs/h264/` spreads them over the threads, and others make the found ones small.
+namespace thumbs
+
+/// Where the pictures go.
+pub enum Goal {
+    /// A file for each.
+    Files { name: frames.Name },
+    /// One file with all pictures side by side.
+    Sheet { path: str, cols: u64, rows: u64 },
+    /// The decoded picture as it is, planar 4:2:0 in the size of the film: for checks.
+    Raw { name: frames.Name },
+}
+
+@derive(Copy)
+pub struct Options {
+    pub width: u64 = 320
+    pub exact: bool = false
+    /// Whether black pictures and those of one colour may be taken.
+    pub plain: bool = false
+    pub threads: u64 = 1
+    /// The quality of JPEG files, from 1 to 100; without it the files are PNG.
+    pub jpeg: Option<u64> = .None
+}
+
+/// What became of one time asked for.
+@derive(Copy)
+pub struct Told {
+    /// When the picture is shown, in units of the track's time scale.
+    pub time: i64
+    /// How many key frames were passed over because they are plain or damaged.
+    pub passed: u64
+}
+
+/// How many neighbours are tried when a key frame is plain or damaged.
+priv const TRIES: u64 = 4
+/// The most bytes of a contact sheet.
+priv const MOST_SHEET: u64 = 268_435_456
+/// How much memory all threads together may use for the pictures they make.
+priv const MEMORY: u64 = 1_073_741_824
+
+/// Threads for a film: all that were asked for, unless their pictures would take too much memory, as with `--width 0` and many processors.
+pub fn threads_for(o: Options, m: mp4.Movie, track: u64) -> u64 {
+    let (w, h) = (m.tracks[track].width, m.tracks[track].height)
+    // Both have 16 bits. A pixel takes at most fourteen bytes: three sums, the colours and what the PNG writer holds.
+    let width = if o.width == 0 || o.width > w { w } else { o.width }
+    let each = width * (width * h / std.num.max(w, 1) + 1) * 14 + 4_194_304
+    std.num.clamp(MEMORY / each, 1, std.num.max(o.threads, 1))
+}
+
+/// What all threads read.
+pub struct Task {
+    track: u64
+    set: Setting
+    goal: Goal
+    o: Options
+}
+
+/// One picture and the places in the list of times that get it.
+pub struct Item { key: u64, places: Vec<u64> }
+
+/// What one thread keeps from picture to picture.
+pub struct Bench {
+    still: h264.Still
+    packet: std.bytes.Bytes
+    raw: std.bytes.Bytes
+    /// The writers for pictures of `w` times `h`; the one that is not needed stays at a single pixel.
+    maker: frames.Maker
+    painter: jpeg.Maker
+    w: u64 = 1
+    h: u64 = 1
+}
+
+pub fn Bench.new() -> Bench {
+    Bench { still: h264.Still.new(), packet: std.bytes.Bytes.new(), raw: std.bytes.Bytes.new(), maker: maker_for(1, 1), painter: painter_for(1, 1, 85) }
+}
+
+priv fn maker_for(w: u64, h: u64) -> frames.Maker { frames.Maker.new(frames.Shape { w, h, format: .Rgb }, .Fast) }
+
+priv fn painter_for(w: u64, h: u64, quality: u64) -> jpeg.Maker {
+    jpeg.Maker.new(jpeg.Options { shape: jpeg.Shape { w, h, format: .Rgb24 }, quality })
+}
+
+pub fn Bench.close(move b: Bench) {
+    let Bench { still, .. } = move b
+    still.close()
+}
+
+/// The file for a picture in RGB. All sizes here are allowed: they are at least 1 and at most 16384, a sheet is checked before.
+pub fn Bench.file(mut b: Bench, s: Small, quality: Option<u64>) -> Vec<u8> {
+    b.ready(s.w, s.h, quality)
+    if quality is .Some(_) { b.painter.make(s.rgb).to_vec() } else { b.maker.make(s.rgb).to_vec() }
+}
+
+pub fn Bench.ready(mut b: Bench, w: u64, h: u64, quality: Option<u64>) {
+    if b.w == w && b.h == h { return }
+    b.w = w
+    b.h = h
+    if quality is .Some(q) { b.painter = painter_for(w, h, q) } else { b.maker = maker_for(w, h) }
+}
+
+/// A finished picture: the bytes of its file, or the pixels for a sheet, and whether it is plain.
+pub struct Made { file: Vec<u8> = [], small: Option<Small> = .None, plain: bool = false }
+
+/// A picture on its way from the decoder to its file. The rows come band by band.
+pub struct Work {
+    /// The sums for the small picture, or the three components as they are when it is not to become smaller.
+    planes: [Plane; 3]
+    whole: [std.bytes.Bytes; 3]
+    /// What the PNG writer needs to take the components as they are.
+    direct: Option<frames.Matrix> = .None
+    raw: bool = false
+    w: u64
+    h: u64
+    matrix: u64
+    full: bool
+}
+
+/// Prepares for the picture `f`, whose rows need not be there yet.
+pub fn Work.new(t: Task, f: h264.Frame) -> Work {
+    let look = joined(f.look, t.set.look)
+    let full = look.full ?? false
+    let matrix = look.matrix ?? 2
+    let (w, h) = small_size(f.width, f.height, look, t.set.turn.swap, t.o.width)
+    let raw = t.goal is .Raw { .. }
+    let turn = t.set.turn
+    let straight = !turn.swap && !turn.flip_x && !turn.flip_y
+    let direct: Option<frames.Matrix> = if t.goal is .Files { .. } && w == f.width && h == f.height && straight && t.o.plain && t.o.jpeg is .None {
+        frames.Matrix.named(space_of(matrix), if full { "pc" } else { "tv" })
+    } else { .None }
+    // Without a picture to make smaller the planes stay tiny.
+    let (a, b): (u64, u64) = if raw || direct is .Some(_) { (1, 1) } else { (w, h) }
+    Work {
+        planes: [Plane.new(f.width, f.height, a, b), Plane.new(f.width / 2, f.height / 2, a, b), Plane.new(f.width / 2, f.height / 2, a, b)],
+        whole: [std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new()], direct, raw, w, h, matrix, full,
+    }
+}
+
+/// Takes band `k` of the picture.
+pub fn Work.take(mut x: Work, f: h264.Frame, k: u64, mut buf: std.bytes.Bytes) {
+    let bands = f.bands()
+    for c in 0..3 {
+        if x.raw || x.direct is .Some(_) {
+            f.write_piece(c * bands + k, mut x.whole[c])
+        } else {
+            buf.clear()
+            f.write_piece(c * bands + k, mut buf)
+            x.planes[c].take(buf)
+        }
+    }
+}
+
+/// Makes the picture for the goal when all rows are there.
+pub fn Bench.finish(mut b: Bench, t: Task, x: Work) -> Made {
+    if x.raw || x.direct is .Some(_) {
+        let all: Vec<u8> = []
+        for c in 0..3 { all.push_bytes(x.whole[c].view_of()) }
+        let .Some(k) = x.direct else { return Made { file: move all } }
+        b.ready(x.w, x.h, .None)
+        return Made { file: b.maker.make_planar(all, k).to_vec() }
+    }
+    let plain = !t.o.plain && is_plain(x.planes[0].out, x.planes[1].out, x.planes[2].out, x.full)
+    let rgb = Colours.of(x.matrix, x.full).mix(x.planes[0].out, x.planes[1].out, x.planes[2].out)
+    let small = turned(move rgb, x.w, x.h, t.set.turn)
+    if t.goal is .Sheet { .. } { return Made { small: .Some(move small), plain } }
+    Made { file: b.file(small, t.o.jpeg), plain }
+}
+
+/// Makes the picture from a decoded frame.
+pub fn Bench.make(mut b: Bench, t: Task, f: h264.Frame) -> Made {
+    let x = Work.new(t, f)
+    for k in 0..f.bands() { x.take(f, k, mut b.raw) }
+    b.finish(t, x)
+}
+
+/// Decodes key frame `k` and makes its picture.
+pub fn Bench.key(mut b: Bench, t: Task, m: mp4.Movie, fd: std.os.Fd, k: Key) -> Made needs { std.sys.Fs } fails { Bad } {
+    read_packet(fd, k, mut b.packet)?
+    let f = b.still.open(m, t.track, k.packet(), b.packet) catch { h264.Bad { why } => fail Bad { why } }
+    let x = Work.new(t, f)
+    let r: Result<(), h264.Bad> = try {
+        while b.still.more(b.packet)? is .Some(band) {
+            x.take(f, band, mut b.raw)
+            b.still.done_with(f, band)
+        }
+    }
+    b.still.give_back(move f)
+    if r is .Err(h264.Bad { why }) { fail Bad { why: why.clone() } }
+    b.finish(t, x)
+}
+
+/// The key frames that may stand in for number `k`, itself first, then the nearer neighbours.
+pub fn stand_ins(keys: [Key], k: u64, reach: i64) -> Vec<u64> {
+    let out: Vec<u64> = [k]
+    let t = keys[k].time
+    let (lo, hi) = (k, k + 1)
+    while out.len() <= TRIES {
+        let left: Option<i64> = if lo > 0 && t - keys[lo - 1].time <= reach { .Some(t - keys[lo - 1].time) } else { .None }
+        let right: Option<i64> = if hi < keys.len() && keys[hi].time - t <= reach { .Some(keys[hi].time - t) } else { .None }
+        // Of two equally near ones the later: films often begin in black.
+        if right is .Some(b) && b <= (left ?? b) {
+            out.push(hi)
+            hi += 1
+        } else if left is .Some(_) {
+            lo -= 1
+            out.push(lo)
+        } else {
+            break
+        }
+    }
+    out
+}
+
+/// What the threads bring together.
+pub struct Tray {
+    told: Vec<Option<Told>>
+    cells: Vec<Option<Small>>
+    /// The first time in the list whose picture failed, and why.
+    trouble: Option<(u64, str)> = .None
+    /// Times without a key frame near them that can be used, and why.
+    left: Vec<(u64, str)> = []
+}
+
+pub fn Tray.fault(mut t: Tray, place: u64, why: str) {
+    let first = if t.trouble is .Some((p, _)) { place < p } else { true }
+    if first { t.trouble = .Some((place, why.clone())) }
+}
+
+/// Saves a finished picture for all its places.
+priv fn deliver(t: Task, tray: std.sync.Mutex<Tray>, places: Vec<u64>, told: Told, move made: Made) needs { std.sys.Fs } {
+    let Made { file, small, .. } = move made
+    let r: Result<(), str> = try {
+        match t.goal {
+            .Sheet { cols, rows, .. } => {
+                if small is .Some(s) {
+                    if s.rgb.len() > MOST_SHEET / (cols * rows) { fail Bad { why: "the sheet is too large: at most ${MOST_SHEET / 3} pixels" } }
+                }
+            }
+            .Files { name } | .Raw { name } => { for i in places { save(name.at(i + 1), file)? } }
+        }
+        .Ok(())
+    } catch { Bad { why } => .Err(why) }
+    tray.with { mut x =>
+        if r is .Err(why) { x.fault(places[0], why) }
+        for i in places { x.told[i] = .Some(told) }
+        if small is .Some(s) { if r is .Ok(_) { for i in places { x.cells[i] = .Some(Small { w: s.w, h: s.h, rgb: s.rgb.clone() }) } } }
+    }
+}
+
+/// Writes a file under another name first, so that no half of a file is ever found under its own.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot write $path: ${kind.message()}" } }
+}
+
+/// Makes the pictures for all `times`; the film is open as `fd`. The answer has one entry for each time.
+pub fn make(move film: Film, fd: std.os.Fd, times: Vec<i64>, goal: Goal, o: Options) -> Vec<Told> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let tray = std.sync.Mutex.new(Tray { told: Vec.filled(times.len(), .None), cells: Vec.filled(times.len(), .None) })
+    let task = Task { track: film.track, set: setting_of(film.movie, film.track), goal: goal.clone(), o }
+    task.o.threads = threads_for(o, film.movie, film.track)
+    let left: Vec<u64> = [i for i in 0..times.len()]
+    let why: Option<str> = .None
+    if !o.exact && !film.keys.is_empty() {
+        run_keys(film, fd, times, task, tray)
+        let bad = tray.with { mut x => std.mem.take(mut x.left) }
+        bad.sort_by { a, b => a.0.cmp(b.0) }
+        left = [x.0 for x in bad]
+        if bad.len() > 0 { why = .Some(bad[0].1.clone()) }
+    }
+    let r: Result<(), Bad> = if left.is_empty() { .Ok(()) } else { try run_exact(move film, fd, times, left, task, tray) }
+    let Tray { told, cells, trouble, .. } = tray.into_inner()
+    if r is .Err(Bad { why: last }) {
+        if why is .Some(w) {
+            if w.ends_with(last) { fail Bad { why: "picture ${left[0] + 1}: $w" } }
+            fail Bad { why: "picture ${left[0] + 1}: $w; and from an earlier one: $last" }
+        }
+        fail Bad { why: last.clone() }
+    }
+    if trouble is .Some((i, why)) { fail Bad { why: "picture ${i + 1}: $why" } }
+    if goal is .Sheet { path, cols, rows } { save(path, sheet(cells, cols, rows, o.jpeg)?)? }
+    let out: Vec<Told> = []
+    for i in 0..told.len() {
+        let .Some(x) = told[i] else { fail Bad { why: "picture ${i + 1} was lost" } }
+        out.push(x)
+    }
+    out
+}
+
+priv fn run_keys(film: Film, fd: std.os.Fd, times: Vec<i64>, task: Task, tray: std.sync.Mutex<Tray>) needs { std.sys.Fs, std.tasks.Tasks } {
+    // Several times can have the same key frame, which is decoded once.
+    let near: Vec<u64> = [nearest(film.keys, t) for t in times]
+    let order: Vec<u64> = [i for i in 0..times.len()]
+    order.sort_by { a, b => near[a].cmp(near[b]).then(a.cmp(b)) }
+    let items: Vec<Item> = []
+    for i in order {
+        let last = items.len()
+        if last > 0 && items[last - 1].key == near[i] { items[last - 1].places.push(i) } else { items.push(Item { key: near[i], places: [i] }) }
+    }
+    // The largest packets take longest. Begun first, they leave the small ones to even out when the threads end. Very small ones come
+    // before them all: they are done at once, but may be black, and then a neighbour has to be decoded as well.
+    let largest: u64 = 0
+    for x in items { largest = std.num.max(largest, film.keys[x.key].size) }
+    items.sort_by { a, b => rank(film.keys[b.key].size, largest).cmp(rank(film.keys[a.key].size, largest)).then(a.key.cmp(b.key)) }
+    let far = reach(times, film.scale)
+    let next = std.sync.Atomic.new(0u64)
+    let _ = std.tasks.run_workers(std.num.min(task.o.threads, items.len())) { _ =>
+        let b = Bench.new()
+        loop {
+            let n = next.fetch_add(1, .Relaxed)
+            if n >= items.len() { break }
+            run_item(mut b, film, fd, items[n], far, task, tray)
+        }
+        b.close()
+    }
+}
+
+/// The place of a packet in the order of work: higher comes first.
+priv fn rank(size: u64, largest: u64) -> u64 { if size < largest / 8 { std.u64.MAX - size } else { size } }
+
+/// Makes one picture from its key frame or, if that is plain or damaged, from a neighbour. Plain is better than none.
+priv fn run_item(mut b: Bench, film: Film, fd: std.os.Fd, item: Item, far: i64, task: Task, tray: std.sync.Mutex<Tray>) needs { std.sys.Fs } {
+    let spare: Option<(Made, Told)> = .None
+    let why: Option<str> = .None
+    let tried = stand_ins(film.keys, item.key, far)
+    for i in 0..tried.len() {
+        let k = film.keys[tried[i]]
+        match try b.key(task, film.movie, fd, k) {
+            .Ok(m) => {
+                let told = Told { time: k.time, passed: i }
+                if !m.plain {
+                    deliver(task, tray, item.places, told, move m)
+                    return
+                }
+                if spare is .None { spare = .Some((move m, told)) }
+            }
+            .Err(Bad { why: w }) => { if why is .None { why = .Some("the key frame at ${seconds(k.time, film.scale)} s cannot be used: $w") } }
+        }
+    }
+    if move spare is .Some((m, told)) {
+        deliver(task, tray, item.places, told, move m)
+        return
+    }
+    let said = why ?? "there is no picture"
+    tray.with { mut x => for i in item.places { x.left.push((i, said.clone())) } }
+}
+
+/// Puts the pictures on one sheet, row by row. All are as large as the first; others are cut or have a black border.
+priv fn sheet(cells: Vec<Option<Small>>, cols: u64, rows: u64, quality: Option<u64>) -> Vec<u8> fails { Bad } {
+    let (w, h): (u64, u64) = (0, 0)
+    for c in cells {
+        if c is .Some(s) {
+            w = s.w
+            h = s.h
+            break
+        }
+    }
+    if w == 0 { fail Bad { why: "there is no picture for the sheet" } }
+    let line = w * cols * 3
+    let all: Vec<u8> = Vec.filled(line * h * rows, 0)
+    for i in 0..cells.len() {
+        let .Some(s) = cells[i] else { continue }
+        let (x, y) = (i % cols * w * 3, i / cols * h)
+        let n = std.num.min(s.w, w) * 3
+        for r in 0..std.num.min(s.h, h) {
+            let to = (y + r) * line + x
+            let _ = std.slice.copy_from(mut all.slice_mut(to, to + n), s.rgb.view_of()[r * s.w * 3..r * s.w * 3 + n])
+        }
+    }
+    if quality is .Some(_) && (w * cols > 65535 || h * rows > 65535) { fail Bad { why: "a JPEG picture has at most 65535 pixels on each side" } }
+    let b = Bench.new()
+    let file = b.file(Small { w: w * cols, h: h * rows, rgb: move all }, quality)
+    b.close()
+    file
+}

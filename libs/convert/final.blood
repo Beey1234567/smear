@@ -1,0 +1,89 @@
+/// The way of `--final`: the encoder for files that are kept.
+namespace convert
+
+/// The same wishes for that encoder.
+priv fn aim_of(o: h264enc.Options) -> h264enc.Aim {
+    h264enc.Aim { width: o.width, height: o.height, rate: o.rate, per: o.per, quality: o.quality, bitrate: o.bitrate, count: o.count, gop: o.gop, threads: o.threads }
+}
+
+/// Looks at all pictures of the input once and says how hard they are to encode at the new size. Nothing is written to `path`.
+priv fn survey(d: [u8], x: Input, j: Job, path: str) -> Vec<h264enc.Load> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let (o, shape) = setup(x, j)?
+    check_shrink((x.picture.width, x.picture.height), (j.width, j.height))?
+    let units = h264.Units.of(x.movie.clone(), false) catch { h264.Bad { why } => fail Bad { why } }
+    let out = Film.new(x, shape)
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { e => fail told(e) }
+    let r = try carry_final(d, x, aim_of(o), shape, j.exact, move units, [], false, mut out, fd)
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+/// Starts the threads, takes all pictures through, and ends the threads. Without `codes` they are only looked at, and the result says how hard they are.
+priv fn carry_final(d: [u8], x: Input, move aim: h264enc.Aim, shape: h264enc.Shape, exact: bool, move units: h264.Units, loads: Vec<h264enc.Load>, codes: bool, mut out: Film, fd: std.os.Fd) -> Vec<h264enc.Load> needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let threads = aim.threads
+    let many = if threads == 1 { 1 } else { decoders(threads) }
+    let bench = Bench.new((shape.width, shape.height), x.picture.look.siting)
+    let reader = h264.Crew.new()
+    let writer = h264enc.Studio.new()
+    let v = h264.Video.new(move units, h264.Options { threads: many, smoothing: if exact { .Everywhere } else { .Referred } })
+    let e = h264enc.Film.new(move aim, shape)
+    if !codes { e.survey() }
+    if !loads.is_empty() { e.learn(loads.clone()) }
+    // The encoder can read files, but here it never does.
+    let nothing: Option<std.os.Fd> = .None
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 {
+            for _ in 0..many { tasks.push_linear(fork { reader.work(d) }) }
+            for _ in 0..threads { tasks.push_linear(fork { writer.work_with(nothing) { id, y, a, b, n => bench.give(reader, id, y, mut a, mut b, n) } }) }
+        }
+        let r = try pass_final(d, x, bench, reader, writer, mut v, mut e, codes, mut out, fd)
+        reader.stop()
+        writer.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    let found = e.result()
+    e.finish(writer)
+    writer.close()
+    bench.close(reader)
+    v.close(reader)
+    reader.close()
+    r?
+    found
+}
+
+/// Takes the pictures from the decoder to the encoder, and finished ones to the file.
+priv fn pass_final(d: [u8], x: Input, bench: Bench, reader: h264.Crew, writer: h264enc.Studio, mut v: h264.Video, mut e: h264enc.Film, codes: bool, mut out: Film, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    let count: u64 = 0
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(f) { std.sys.Fs.close_quiet(move f) }
+    loop {
+        let next = v.next(reader, d) catch { h264.Bad { why } => fail Bad { why } }
+        let .Some(f) = move next else { break }
+        let known = try bench.know(f.width, f.height)
+        if move known is .Err(b) {
+            reader.give_back(move f)
+            fail move b
+        }
+        out.times.push(f.time ?? 0)
+        let old = bench.places[count % PLACES].with { mut p => std.mem.replace(mut p, .Some(move f)) }
+        if move old is .Some(g) { reader.give_back(move g) }
+        e.push_with(writer, nothing, h264enc.Still { asked: true }) { id, y, a, b, n => bench.give(reader, id, y, mut a, mut b, n) } catch { h264enc.Bad { why } => fail Bad { why } }
+        count += 1
+        take_final(writer, mut e, nothing, false, codes, x, d, mut out, fd)?
+    }
+    take_final(writer, mut e, nothing, true, codes, x, d, mut out, fd)?
+    if count == 0 { fail bad("the video has no pictures") }
+}
+
+/// Writes what the encoder has finished.
+priv fn take_final(writer: h264enc.Studio, mut e: h264enc.Film, nothing: Option<std.os.Fd>, all: bool, codes: bool, x: Input, d: [u8], mut out: Film, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    while e.pull(writer, nothing, all) is .Some(p) {
+        let slot = e.slot(0)
+        let r: Result<(), Bad> = if p.trouble is .Some(why) { .Err(Bad { why: why.clone() }) } else if codes { try out.add(p.unit, slot.key, slot.id, x, d, fd) } else { .Ok(()) }
+        writer.give_back(move p)
+        r?
+    }
+}

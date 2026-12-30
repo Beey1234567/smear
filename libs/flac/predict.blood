@@ -1,0 +1,334 @@
+/// Linear prediction for the encoder: correlation, the best predictor for it, and what is left of the sound after it.
+namespace flac
+
+pub const MAX_ORDER: u64 = 32
+/// Orders the encoder uses: more than 12 are not allowed in the streamable subset up to 48 kHz (RFC 9639, section 7).
+pub const MOST_ORDER: u64 = 12
+
+/// A window that is flat in the middle `1 - taper` and falls to zero at both ends like a cosine (Tukey).
+pub fn tukey(n: u64, taper: f64, mut w: Vec<f64>) {
+    w.clear()
+    let edge = taper * 0.5 * (n.to_f64() + 1.0)
+    for i in 0..n {
+        let near = if i < n - 1 - i { i } else { n - 1 - i }
+        let d = near.to_f64() + 1.0
+        w.push(if d < edge { 0.5 - 0.5 * (3.14159265358979323846 * d / edge).cos() } else { 1.0 })
+    }
+}
+
+/// Multiplies the sound with a window. All three have the same length. Only the place in the lists is a whole number here.
+@overflow(wrap)
+pub fn weigh(x: [i32], w: [f64], mut out: [f64]) requires w.len() == x.len() && out.len() == x.len() {
+    let n = x.len()
+    for i in 0..n { out[i] = x[i].to_f64() * w[i] }
+}
+
+/// The correlation of `d` with itself at distance 0 to `top`, which is 8 or 12. Behind `d[0..n]` come at least 16 zeros.
+///
+/// The sums are the same on every processor with fused multiply-add: the order of the additions is fixed here.
+@inline(always)
+@overflow(wrap)
+priv fn correlate_to(d: [f64], n: u64, top: u64, mut r: [f64; 33]) {
+    let zero = std.simd.f64x4.splat(0.0)
+    let s: [simd<f64, 4>; 13] = [zero; 13]
+    let steps = (n + 3) / 4
+    let d = d[0..steps * 4 + 12]
+    for k in 0..steps {
+        let i = k * 4
+        let v = std.simd.f64x4.load_slice(d, i)
+        s[0] = v.fma(v, s[0])
+        s[1] = v.fma(std.simd.f64x4.load_slice(d, i + 1), s[1])
+        s[2] = v.fma(std.simd.f64x4.load_slice(d, i + 2), s[2])
+        s[3] = v.fma(std.simd.f64x4.load_slice(d, i + 3), s[3])
+        s[4] = v.fma(std.simd.f64x4.load_slice(d, i + 4), s[4])
+        s[5] = v.fma(std.simd.f64x4.load_slice(d, i + 5), s[5])
+        s[6] = v.fma(std.simd.f64x4.load_slice(d, i + 6), s[6])
+        s[7] = v.fma(std.simd.f64x4.load_slice(d, i + 7), s[7])
+        s[8] = v.fma(std.simd.f64x4.load_slice(d, i + 8), s[8])
+        if top == 12 {
+            s[9] = v.fma(std.simd.f64x4.load_slice(d, i + 9), s[9])
+            s[10] = v.fma(std.simd.f64x4.load_slice(d, i + 10), s[10])
+            s[11] = v.fma(std.simd.f64x4.load_slice(d, i + 11), s[11])
+            s[12] = v.fma(std.simd.f64x4.load_slice(d, i + 12), s[12])
+        }
+    }
+    for l in 0..top + 1 { r[l] = s[l].reduce_add() }
+}
+
+pub fn correlate(d: [f64], n: u64, order: u64, mut r: [f64; 33]) {
+    if order <= 8 { correlate_to(d, n, 8, mut r) } else { correlate_to(d, n, 12, mut r) }
+}
+
+/// Predictors of every order up to the one that was asked for, and how much energy each leaves.
+pub struct Fits { c: Vec<f64>, err: [f64; 33], top: u64 }
+
+pub fn Fits.new() -> Fits { Fits { c: Vec.filled(33 * 32, 0.0), err: [0.0; 33], top: 0 } }
+
+/// Levinson and Durbin's method. Stops at the order where nothing more is left to predict.
+pub fn Fits.solve(mut f: Fits, r: [f64; 33], order: u64) {
+    f.top = 0
+    f.err[0] = r[0]
+    if !(r[0] > 0.0) { return }
+    let a: [f64; 32] = [0.0; 32]
+    let e = r[0]
+    for m in 0..order {
+        let k = r[m + 1]
+        for j in 0..m { k -= a[j] * r[m - j] }
+        k = k / e
+        let b = a
+        for j in 0..m { a[j] = b[j] - k * b[m - 1 - j] }
+        a[m] = k
+        e = e * (1.0 - k * k)
+        // Not a number, or no energy left: rounding has eaten up what there was.
+        if !(e > 0.0) { return }
+        f.top = m + 1
+        f.err[m + 1] = e
+        for j in 0..m + 1 { f.c[(m + 1) * 32 + j] = a[j] }
+    }
+}
+
+/// Bits per sample that a residual with this energy per sample takes in a Rice code, by experience.
+pub fn bits_of(energy: f64) -> f64 {
+    if !(energy > 0.0) { return 0.0 }
+    let b = 0.5 * (energy * 0.48).log2() + 1.0
+    if b > 1.0 { b } else { 1.0 }
+}
+
+/// The order that promises the fewest bits for `n` samples when each order costs `price` bits, and those bits.
+pub fn Fits.best(f: Fits, n: u64, price: f64) -> (u64, f64) {
+    let order: u64 = 0
+    let least: f64 = 1.0e300
+    for m in 1..f.top + 1 {
+        let b = bits_of(f.err[m] / n.to_f64()) * (n - m).to_f64() + price * m.to_f64()
+        if b < least {
+            least = b
+            order = m
+        }
+    }
+    (order, least)
+}
+
+/// A predictor in whole numbers: the sum of `c[j]` times the sample `j + 1` places back, shifted right by `shift`.
+@derive(Copy)
+pub struct Predictor { order: u64, shift: u64, bits: u64, c: [i32; 32] }
+
+/// Rounds a predictor to `bits` bits for each coefficient; the error of each is carried to the next one. None when it does not fit.
+pub fn Fits.rounded(f: Fits, order: u64, bits: u64) -> Option<Predictor> {
+    let c = f.c.view_of()[order * 32..order * 32 + order]
+    let most: f64 = 0.0
+    for x in c { if x.abs() > most { most = x.abs() } }
+    if !(most > 0.0) || most > 1.0e9 { return .None }
+    // The largest one takes bits - 1 places and the sign.
+    let shift: u64 = 0
+    let limit = (1u64 << (bits - 1)).to_f64() - 1.0
+    while shift < 15 && most * (1u64 << (shift + 1)).to_f64() <= limit { shift += 1 }
+    if most * (1u64 << shift).to_f64() > limit { return .None }
+    let p = Predictor { order, shift, bits, c: [0; 32] }
+    let scale = (1u64 << shift).to_f64()
+    let carry: f64 = 0.0
+    for j in 0..order {
+        let want = c[j] * scale + carry
+        let q = want.round()
+        if q > limit { q = limit }
+        if q < 0.0 - limit - 1.0 { q = 0.0 - limit - 1.0 }
+        carry = want - q
+        p.c[j] = q.to_i32()
+    }
+    .Some(p)
+}
+
+/// The largest sum the predictor can make of samples from -1 to 1. Coefficients have at most 15 bits, so it is below 2^20.
+priv fn Predictor.reach(p: Predictor) -> u64 {
+    let sum: u64 = 0
+    for j in 0..p.order { sum += (if p.c[j] < 0 { 0 - p.c[j] } else { p.c[j] }).to_u64() }
+    sum
+}
+
+/// Whether all sums of the predictor stay within 32 bits for samples of `depth` bits, which are at most 2^(depth - 1).
+pub fn Predictor.is_small(p: Predictor, depth: u64) -> bool { (p.reach() << (depth - 1)) < 0x7FFF_FFFF }
+
+/// Whether the decoder can add up in 32 bits when it cuts each sample into its `shift` low bits and the rest. The low bits have a
+/// sum that must fit. The rest counts 2^shift times, so its sum goes into the prediction as it is, and of that only the lower
+/// 32 bits matter, since every sample has no more.
+pub fn Predictor.is_cut(p: Predictor) -> bool { (p.reach() << p.shift) < 0x7FFF_FFFF }
+
+/// Where the encoder cuts samples of `depth` bits so that both sums have less than 30 bits, or none. It must know what is left of
+/// a sample exactly, so here the upper sum may not wrap.
+pub fn Predictor.place(p: Predictor, depth: u64) -> Option<u64> {
+    let t = p.shift
+    while depth > t + 1 && (p.reach() << (depth - 1 - t)) >= 0x1FFF_FFFF { t += 1 }
+    if (p.reach() << t) < 0x1FFF_FFFF && depth <= 28 { .Some(t) } else { .None }
+}
+
+/// Folds signed numbers so that small ones of either sign become small: 0, -1, 1, -2 become 0, 1, 2, 3.
+@inline(always)
+@overflow(wrap)
+priv fn fold(v: simd<i32, 8>) -> simd<i32, 8> { (v << std.simd.i32x8.splat(1)) ^ (v >> std.simd.i32x8.splat(31)) }
+
+/// `split` is for sums that need more than 32 bits, see [[Predictor.place]]: the lowest `t` bits of the samples have one sum, the
+/// others another. False when the upper sum is so large that the prediction does not fit into 31 bits.
+@inline(always)
+@overflow(wrap)
+priv fn leave_of(x: [i32], p: Predictor, order: u64, split: bool, t: u64, mut out: [i32]) -> bool {
+    let n = x.len()
+    assert out.len() == n && order <= 12
+    let c: [simd<i32, 8>; 12] = [std.simd.i32x8.splat(0); 12]
+    for j in 0..order { c[j] = std.simd.i32x8.splat(p.c[j]) }
+    let sh = std.simd.i32x8.splat(p.shift.to_i32())
+    let cut = std.simd.i32x8.splat(t.to_i32())
+    let up = std.simd.i32x8.splat((t - p.shift).to_i32())
+    let mask = std.simd.i32x8.splat((1i32 << t.to_i32()) - 1)
+    let sign = std.simd.i32x8.splat(31)
+    let over = std.simd.i32x8.splat(0)
+    let i = order
+    while i + 8 <= n {
+        let (s, h) = (std.simd.i32x8.splat(0), std.simd.i32x8.splat(0))
+        for j in 0..order {
+            let v = std.simd.i32x8.load_slice(x, i - 1 - j)
+            if split {
+                s = s + c[j] * (v & mask)
+                h = h + c[j] * (v >> cut)
+            } else {
+                s = s + c[j] * v
+            }
+        }
+        let guess = s >> sh
+        if split {
+            over = over | (h ^ (h >> sign))
+            guess = guess + (h << up)
+        }
+        fold(std.simd.i32x8.load_slice(x, i) - guess).store_slice(mut out, i)
+        i += 8
+    }
+    if split {
+        // The prediction is below 2^29 for each of its two parts, and the sample below 2^28.
+        let most = 0x1FFF_FFFFi32 >> (t - p.shift).to_i32()
+        for v in over.to_array() { if v > most { return false } }
+    }
+    while i < n {
+        let s: i64 = 0
+        for j in 0..order { s += p.c[j].to_i64() * x[i - 1 - j].to_i64() }
+        let e = x[i].to_i64() - (s >> p.shift.to_i64())
+        if (e ^ (e >> 63)) >= 0x7FFF_FFFF { return false }
+        out[i] = ((e << 1) ^ (e >> 63)).to_i32()
+        i += 1
+    }
+    true
+}
+
+@inline(always)
+priv fn by_order(x: [i32], p: Predictor, split: bool, t: u64, mut out: [i32]) -> bool {
+    match p.order {
+        1 => leave_of(x, p, 1, split, t, mut out)
+        2 => leave_of(x, p, 2, split, t, mut out)
+        3 => leave_of(x, p, 3, split, t, mut out)
+        4 => leave_of(x, p, 4, split, t, mut out)
+        5 => leave_of(x, p, 5, split, t, mut out)
+        6 => leave_of(x, p, 6, split, t, mut out)
+        7 => leave_of(x, p, 7, split, t, mut out)
+        8 => leave_of(x, p, 8, split, t, mut out)
+        9 => leave_of(x, p, 9, split, t, mut out)
+        10 => leave_of(x, p, 10, split, t, mut out)
+        11 => leave_of(x, p, 11, split, t, mut out)
+        _ => leave_of(x, p, 12, split, t, mut out)
+    }
+}
+
+/// What the predictor leaves of `x` with samples of `depth` bits, folded, from sample `order` on; the order is at most 12.
+/// False when a number is left that does not fit into 31 bits and the sign, which FLAC does not allow (RFC 9639, 9.2.7.3).
+pub fn leave(x: [i32], p: Predictor, depth: u64, mut out: [i32]) -> bool {
+    if p.is_small(depth) { return by_order(x, p, false, p.shift, mut out) }
+    if p.place(depth) is .Some(t) && by_order(x, p, true, t, mut out) { return true }
+    leave_large(x, p, mut out)
+}
+
+/// The same with sums in 64 bits, for any depth up to 32 and any order: 32 products of 32 and 15 bits need 52 bits.
+@overflow(wrap)
+priv fn leave_large(x: [i32], p: Predictor, mut out: [i32]) -> bool requires out.len() == x.len() {
+    let n = x.len()
+    let sh = p.shift.to_i64()
+    let over: i64 = 0
+    for i in p.order..n {
+        let past = x[i - p.order..i]
+        let s: i64 = 0
+        for j in 0..past.len() { s += p.c[past.len() - 1 - j].to_i64() * past[j].to_i64() }
+        let e = x[i].to_i64() - (s >> sh)
+        over = over | (e ^ (e >> 63))
+        out[i] = ((e << 1) ^ (e >> 63)).to_i32()
+    }
+    over < 0x7FFF_FFFF
+}
+
+/// The sums of what the five fixed predictors leave of `x`, without signs, from sample 4 on (RFC 9639, table 20).
+/// 65535 numbers of 36 bits need 52.
+@overflow(wrap)
+priv fn fixed_sums(x: [i32]) -> [u64; 5] {
+    let s: [u64; 5] = [0; 5]
+    let n = x.len()
+    // Five neighbours with 32 bits each: the differences have at most 36.
+    for i in 4..n {
+        let (a, b, c, d, e) = (x[i].to_i64(), x[i - 1].to_i64(), x[i - 2].to_i64(), x[i - 3].to_i64(), x[i - 4].to_i64())
+        let e1 = a - b
+        let e2 = e1 - (b - c)
+        let e3 = a - 3 * b + 3 * c - d
+        let e4 = a - 4 * b + 6 * c - 4 * d + e
+        s[0] += (a ^ (a >> 63)).to_u64()
+        s[1] += (e1 ^ (e1 >> 63)).to_u64()
+        s[2] += (e2 ^ (e2 >> 63)).to_u64()
+        s[3] += (e3 ^ (e3 >> 63)).to_u64()
+        s[4] += (e4 ^ (e4 >> 63)).to_u64()
+    }
+    s
+}
+
+/// About the same, for samples of up to 27 bits: then the differences fit into 32. From 18 bits on the lowest bits of the
+/// differences are left out, so that sums over up to 4096 samples do too: 512 numbers for each lane, each below 2^21.
+@overflow(wrap)
+priv fn quick_sums(x: [i32], depth: u64) -> [u64; 5] {
+    let less = if depth > 17 { depth - 17 } else { 0 }
+    let sh = std.simd.i32x8.splat(less.to_i32())
+    let sign = std.simd.i32x8.splat(31)
+    let s: [simd<i32, 8>; 5] = [std.simd.i32x8.splat(0); 5]
+    let i: u64 = 4
+    while i + 8 <= x.len() {
+        let (a, b, c) = (std.simd.i32x8.load_slice(x, i), std.simd.i32x8.load_slice(x, i - 1), std.simd.i32x8.load_slice(x, i - 2))
+        let (d, e) = (std.simd.i32x8.load_slice(x, i - 3), std.simd.i32x8.load_slice(x, i - 4))
+        // Differences, their differences, and so on.
+        let (p, q, r, t) = (a - b, b - c, c - d, d - e)
+        let (pp, qq, rr) = (p - q, q - r, r - t)
+        let (ppp, qqq) = (pp - qq, qq - rr)
+        let all = [a, p, pp, ppp, ppp - qqq]
+        for k in 0u64..5 { s[k] = s[k] + ((all[k] ^ (all[k] >> sign)) >> sh) }
+        i += 8
+    }
+    let out: [u64; 5] = [0; 5]
+    for k in 0u64..5 { for v in s[k].to_array() { out[k] += v.to_u64() << less } }
+    out
+}
+
+/// The sums for the choice of a fixed predictor. A few samples may be missing in them.
+pub fn sums_for(x: [i32], depth: u64) -> [u64; 5] { if depth <= 27 && x.len() >= 64 && x.len() <= 4096 { quick_sums(x, depth) } else { fixed_sums(x) } }
+
+/// The fixed predictors as coefficients.
+const FIXED: [[i32; 4]; 5] = [[0, 0, 0, 0], [1, 0, 0, 0], [2, 0 - 1, 0, 0], [3, 0 - 3, 1, 0], [4, 0 - 6, 4, 0 - 1]]
+
+/// What the fixed predictor of this order leaves, folded, from sample `order` on, with sums of at most 37 bits. False as in
+/// [[leave_large]].
+@overflow(wrap)
+pub fn leave_fixed(x: [i32], order: u64, mut out: [i32]) -> bool requires out.len() == x.len() {
+    let n = x.len()
+    let c = FIXED[order]
+    let (c0, c1, c2, c3) = (c[0].to_i64(), c[1].to_i64(), c[2].to_i64(), c[3].to_i64())
+    let over: i64 = 0
+    for i in order..n {
+        let s: i64 = 0
+        if order > 0 { s += c0 * x[i - 1].to_i64() }
+        if order > 1 { s += c1 * x[i - 2].to_i64() }
+        if order > 2 { s += c2 * x[i - 3].to_i64() }
+        if order > 3 { s += c3 * x[i - 4].to_i64() }
+        let e = x[i].to_i64() - s
+        over = over | (e ^ (e >> 63))
+        out[i] = ((e << 1) ^ (e >> 63)).to_i32()
+    }
+    over < 0x7FFF_FFFF
+}

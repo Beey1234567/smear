@@ -1,0 +1,239 @@
+/// Looking ahead: where the blocks of 32x32 samples of a picture come from, and how much later pictures depend on each picture. All of it on pictures of the source. The search begins
+/// in small ones, a quarter as wide and high, and ends in the full ones.
+///
+/// **What is reused is worth more.** If a block is predicted well from another picture, an error there is an error here too. So going back from the last picture
+/// that is known to the first, each block hands the part of its worth that is predicted on to the places it comes from. A picture that many others are
+/// built on gets a smaller step in the end. The idea is from Garrett-Glaser, "A novel macroblock-tree algorithm for high-performance optimization of
+/// dependent video coding in H.264/AVC" (2009).
+namespace vp9enc
+
+/// What was found out about a picture and those it refers to.
+pub struct Look {
+    /// For each reference the vectors of all blocks, in eighths of a sample of the full picture.
+    v: [Vec<u32>; 3] = [[], [], []]
+    /// What each block costs when it is predicted from itself, and from others.
+    inside: Vec<u32> = []
+    cost: Vec<u32> = []
+    /// Which references that is, as bits.
+    which: Vec<u8> = []
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn small_at(at: u64, line: u64, x: i32, y: i32) -> u64 { (at.to_i64() + y.to_i64() * line.to_i64() + x.to_i64()).to_u64() }
+
+/// Looks for each block of `now` in `from`. Returns the vectors and puts the differences into `costs`.
+@inline(never)
+@overflow(wrap)
+pub fn small_search(size: Size, now: Picture, from: Picture, mut costs: Vec<u32>) -> Vec<u32> {
+    let (wide, high) = (size.wide * 2, size.high * 2)
+    let out: Vec<u32> = Vec.filled(wide * high, 0)
+    if costs.len() != wide * high { costs = Vec.filled(wide * high, 0) }
+    let line = now.small_line
+    for y in 0..high {
+        for x in 0..wide {
+            let at = (y * 8 + SMALL_PAD) * line + x * 8 + SMALL_PAD
+            // Limits in samples of the small picture.
+            let (left, right) = (0 - (x * 8).to_i32() - 16, ((wide - x) * 8).to_i32() + 8)
+            let (up, low) = (0 - (y * 8).to_i32() - 16, ((high - y) * 8).to_i32() + 8)
+            let (bx, by): (i32, i32) = (0, 0)
+            let best = sad(now.small, at, line, from.small, at, line, 8, 8)
+            let k = y * wide + x
+            if best > 32 {
+                let near = [
+                    if x > 0 { out[k - 1] } else { 0 }, if y > 0 { out[k - wide] } else { 0 }, if y > 0 && x + 1 < wide { out[k - wide + 1] } else { 0 },
+                ]
+                for v in near {
+                    let (sx, sy) = (keep_in(across(v) >> 5, left, right), keep_in(down(v) >> 5, up, low))
+                    if sx == bx && sy == by { continue }
+                    let c = sad(now.small, at, line, from.small, small_at(at, line, sx, sy), line, 8, 8)
+                    if c < best {
+                        best = c
+                        bx = sx
+                        by = sy
+                    }
+                }
+                // Wide steps only where nothing fits yet.
+                let step: i32 = if best > 64 * 6 { 8 } else { 1 }
+                while step > 0 {
+                    let rounds: u64 = 0
+                    while rounds < 12 {
+                        let (ox, oy) = (bx, by)
+                        for i in 0..8 {
+                            let sx = keep_in(ox + [1i32, -1, 0, 0, 1, 1, -1, -1][i] * step, left, right)
+                            let sy = keep_in(oy + [0i32, 0, 1, -1, 1, -1, 1, -1][i] * step, up, low)
+                            let c = sad(now.small, at, line, from.small, small_at(at, line, sx, sy), line, 8, 8)
+                            if c < best {
+                                best = c
+                                bx = sx
+                                by = sy
+                            }
+                        }
+                        if bx == ox && by == oy { break }
+                        rounds += 1
+                    }
+                    step >>= 1
+                }
+            }
+            let start = vector(std.num.clamp(bx * 32, 0 - FARTHEST, FARTHEST), std.num.clamp(by * 32, 0 - FARTHEST, FARTHEST))
+            let f = full_search(size, now, from, x, y, [start, 0, if x > 0 { out[k - 1] } else { 0 }, if y > 0 { out[k - wide] } else { 0 }])
+            costs[k] = f.cost
+            out[k] = f.v
+        }
+    }
+    move out
+}
+
+/// Finds the best of some vectors for block `x`, `y` in whole samples of the full picture, and the best place around it. Text and other fine things are not to be recognized in small pictures.
+@inline(never)
+@overflow(wrap)
+priv fn full_search(size: Size, now: Picture, from: Picture, x: u64, y: u64, starts: [u32; 4]) -> Found {
+    let line = now.stride
+    let at = now.place[0] + y * 32 * line + x * 32
+    let (left, right) = (std.num.max(0 - (x * 256).to_i32() - 256, 0 - FARTHEST), std.num.min((size.cols * 64).to_i32() - (x * 256).to_i32(), FARTHEST))
+    let (up, low) = (std.num.max(0 - (y * 256).to_i32() - 256, 0 - FARTHEST), std.num.min((size.rows * 64).to_i32() - (y * 256).to_i32(), FARTHEST))
+    let best = Found { v: 0, cost: 0xFFFF_FFFF }
+    for i in 0..4 {
+        let again = false
+        for k in 0..i { if starts[k] == starts[i] { again = true } }
+        if again { continue }
+        let (sx, sy) = (keep_in(across(starts[i]) & -8, left, right), keep_in(down(starts[i]) & -8, up, low))
+        let c = some_rows(now.samples, from.samples, at, small_at(at, line, sx >> 3, sy >> 3), line)
+        if c < best.cost { best = Found { v: vector(sx, sy), cost: c } }
+    }
+    let step: i32 = 16
+    while step >= 8 && best.cost > 256 {
+        for _ in 0..3 {
+            let (ox, oy) = (across(best.v), down(best.v))
+            for k in 0..4 {
+                let (sx, sy) = (keep_in(ox + [step, 0 - step, 0, 0][k], left, right), keep_in(oy + [0i32, 0, step, 0 - step][k], up, low))
+                let c = some_rows(now.samples, from.samples, at, small_at(at, line, sx >> 3, sy >> 3), line)
+                if c < best.cost { best = Found { v: vector(sx, sy), cost: c } }
+            }
+            if vector(ox, oy) == best.v { break }
+        }
+        step >>= 1
+    }
+    best
+}
+
+/// The sum of absolute differences of 32x32 samples from every fourth row, four times.
+@inline(never)
+@overflow(wrap)
+priv fn some_rows(a: [u8], b: [u8], i: u64, k: u64, line: u64) -> u32 {
+    let sum: u32 = 0
+    let (p, q) = (a[i..i + 28 * line + 32], b[k..k + 28 * line + 32])
+    for z in 0..8 { sum += h264enc.apart(std.simd.u8x32.load(p, 4 * z * line), std.simd.u8x32.load(q, 4 * z * line)) }
+    sum * 4
+}
+
+/// What each block costs when it is predicted from its own surroundings: for each 8x8 samples in it the least of the row above, the column on the left, and the mean of both.
+@inline(never)
+@overflow(wrap)
+pub fn small_inside(size: Size, now: Picture) -> Vec<u32> {
+    let (wide, high) = (size.wide * 2, size.high * 2)
+    let out: Vec<u32> = Vec.filled(wide * high, 0)
+    let line = now.stride
+    for y in 0..high * 4 {
+        for x in 0..wide * 4 {
+            let at = now.place[0] + y * 8 * line + x * 8
+            let above = std.simd.u8x16.load(now.samples, at - line)
+            let sum: u32 = 8
+            for i in 0..8 { sum += now.samples[at - line + i].to_u32() + now.samples[at + i * line - 1].to_u32() }
+            let mean = std.simd.u8x16.splat((sum >> 4).to_u8())
+            let (a, b, c): (u32, u32, u32) = (0, 0, 0)
+            for i in 0..8 {
+                let row = std.simd.u8x16.load(now.samples, at + i * line)
+                a += apart_8(row, above)
+                b += apart_8(row, std.simd.u8x16.splat(now.samples[at + i * line - 1]))
+                c += apart_8(row, mean)
+            }
+            out[(y >> 2) * wide + (x >> 2)] += std.num.min(a, std.num.min(b, c))
+        }
+    }
+    move out
+}
+
+/// The same for the mean of two places in two pictures.
+@inline(never)
+@overflow(wrap)
+priv fn some_rows_both(now: [u8], at: u64, a: [u8], i: u64, b: [u8], k: u64, line: u64) -> u32 {
+    let sum: u32 = 0
+    let (o, p, q) = (now[at..at + 28 * line + 32], a[i..i + 28 * line + 32], b[k..k + 28 * line + 32])
+    for z in 0..8 {
+        let y = 4 * z * line
+        sum += h264enc.apart(std.simd.u8x32.load(o, y), mean_32(std.simd.u8x32.load(p, y), std.simd.u8x32.load(q, y)))
+    }
+    sum * 4
+}
+
+/// Notes in `l` what the blocks cost with the first two references, `a` before and `b` after the picture, alone or together; `c0` and `c1` are the costs of each alone.
+@overflow(wrap)
+pub fn Look.weigh(mut l: Look, size: Size, now: Picture, a: Picture, b: Picture, c0: [u32], c1: [u32], same: bool) {
+    let (wide, high) = (size.wide * 2, size.high * 2)
+    l.cost = Vec.filled(wide * high, 0)
+    l.which = Vec.zeroed_u8(wide * high)
+    for y in 0..high {
+        for x in 0..wide {
+            let k = y * wide + x
+            let (c, w): (u32, u8) = if same || c0[k] <= c1[k] { (c0[k], 1) } else { (c1[k], 2) }
+            if !same && c > 256 {
+                let line = now.stride
+                let at = now.place[0] + y * 32 * line + x * 32
+                let (v0, v1) = (l.v[0][k], l.v[1][k])
+                let both = some_rows_both(now.samples, at, a.samples, small_at(at, line, across(v0) >> 3, down(v0) >> 3), b.samples, small_at(at, line, across(v1) >> 3, down(v1) >> 3), line)
+                if both < c {
+                    c = both
+                    w = 3
+                }
+            }
+            l.cost[k] = c
+            l.which[k] = w
+        }
+    }
+}
+
+/// Hands on what the blocks of a picture are worth to those they are predicted from. `worth` is what the blocks got from later pictures; `one` and `two` are the same for both references.
+@overflow(wrap)
+pub fn Look.hand_on(l: Look, size: Size, worth: [f32], mut one: Vec<f32>, mut two: Vec<f32>) {
+    let (wide, high) = (size.wide * 2, size.high * 2)
+    for y in 0..high {
+        for x in 0..wide {
+            let k = y * wide + x
+            let inside = l.inside[k].to_f32() + 1.0
+            let cost = l.cost[k].to_f32()
+            if cost >= inside { continue }
+            let amount = (inside + worth[k]) * (inside - cost) / inside
+            let w = l.which[k]
+            if w == 3 { amount = amount * 0.5 }
+            if w & 1 != 0 { spread(mut one, wide, high, x, y, l.v[0][k], amount) }
+            if w & 2 != 0 { spread(mut two, wide, high, x, y, l.v[1][k], amount) }
+        }
+    }
+}
+
+/// Shares an amount among the up to four blocks that the place lies in.
+@inline
+@overflow(wrap)
+priv fn spread(mut to: Vec<f32>, wide: u64, high: u64, x: u64, y: u64, v: u32, amount: f32) {
+    if to.is_empty() { return }
+    let (px, py) = (x.to_i32() * 8 + (across(v) >> 5), y.to_i32() * 8 + (down(v) >> 5))
+    let (bx, by) = (px >> 3, py >> 3)
+    let (fx, fy) = ((px & 7).to_f32() / 8.0, (py & 7).to_f32() / 8.0)
+    for i in 0..2 {
+        for j in 0..2 {
+            let (cx, cy) = (bx + j.to_i32(), by + i.to_i32())
+            if cx < 0 || cy < 0 || cx >= wide.to_i32() || cy >= high.to_i32() { continue }
+            let part = (if j == 0 { 1.0 - fx } else { fx }) * (if i == 0 { 1.0 - fy } else { fy })
+            if part > 0.0 { to[cy.to_u64() * wide + cx.to_u64()] += amount * part }
+        }
+    }
+}
+
+/// What all blocks cost together, each at most what it costs by itself.
+@overflow(wrap)
+pub fn Look.total(l: Look) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..l.cost.len() { sum += std.num.min(l.cost[i], l.inside[i]).to_f64() }
+    sum
+}

@@ -1,0 +1,238 @@
+/// Reads a command line of ffmpeg.
+namespace dropin
+
+/// Why ffmpeg does the job, in one sentence. Every function that finds something it is not sure about fails with this, and then the whole
+/// command goes to ffmpeg as it was given.
+@derive(Show)
+pub struct Hand { pub why: str }
+
+pub fn hand(why: str) -> Hand { Hand { why: why.clone() } }
+
+/// One option as it was given, with the name that jobs use.
+pub struct Given {
+    pub name: str
+    /// `v`, `a`, `v:0` and so on, or nothing.
+    pub streams: str
+    pub value: str
+    /// As it stands in the command.
+    pub written: str
+    pub used: bool = false
+}
+
+/// An input or an output with the options that stand in front of it.
+pub struct Part {
+    pub name: str
+    pub given: Vec<Given>
+    /// The name was given with file: in front, and is shown like that.
+    pub filed: bool = false
+}
+
+pub struct Command {
+    pub inputs: Vec<Part> = []
+    pub outputs: Vec<Part> = []
+    /// Options for the whole command.
+    pub whole: Part = Part { name: "", given: [] }
+    /// The input came through a pipe and is kept in a file.
+    pub piped: bool = false
+    /// What the command calls it then, and whether it really is a pipe and not a file behind standard input.
+    pub called: str = ""
+    pub flows: bool = false
+}
+
+/// ffmpeg strips one file: prefix, without URL decoding. Only a plain local name
+/// is safe here. For example, file:- must never turn into standard input or output.
+priv fn file_name(name: str) -> str fails { Hand } {
+    if !name.starts_with("file:") { return name.clone() }
+    let path = name[5..].clone()
+    if !is_plain(path) || path.starts_with("//") { fail hand("$name is not a plain local file") }
+    move path
+}
+
+/// Reads the words behind the name of the program.
+pub fn Command.read(args: Vec<str>) -> Command fails { Hand } {
+    let c = Command {}
+    let open: Vec<Given> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") || a == "-" {
+            // A name on its own is an output, and the options in front of it are for it.
+            c.outputs.push(Part { name: file_name(a)?, given: std.mem.take(mut open), filed: a.starts_with("file:") })
+            continue
+        }
+        if a == "-i" {
+            if i == args.len() { fail hand("-i has no name behind it") }
+            c.inputs.push(Part { name: file_name(args[i])?, given: std.mem.take(mut open), filed: args[i].starts_with("file:") })
+            i += 1
+            continue
+        }
+        let rest = a[1..].clone()
+        let (name, streams) = split_name(rest)
+        let .Some((w, off)) = word_for(name) else { fail hand("the option $a is not known here") }
+        if streams != "" && !w.streams { fail hand("the option $a is not known here") }
+        let g = Given { name: if w.means == "" { w.name.clone() } else { w.means.clone() }, streams: if w.kind == "" { move streams } else { w.kind.clone() }, value: if off { "0" } else { "1" }, written: a.clone() }
+        if w.shape == .Value {
+            if i == args.len() { fail hand("the option $a has no value behind it") }
+            g.value = args[i].clone()
+            i += 1
+        }
+        let list = if w.everywhere { c.whole.given.view_of() } else { open.view_of() }
+        // What ffmpeg makes of an option that is given twice depends on the option.
+        if !w.many { for x in list { if x.name == g.name && x.streams == g.streams && !(w.shape == .Switch && x.value == g.value) { fail hand("the option $a is given twice") } } }
+        if w.everywhere { c.whole.given.push(move g) } else { open.push(move g) }
+    }
+    if !open.is_empty() { fail hand("the option ${open[0].written} stands behind the last file") }
+    if c.inputs.is_empty() { fail hand("there is no input") }
+    if c.outputs.is_empty() { fail hand("there is no output") }
+    c
+}
+
+/// `b:a` is the option b for the streams a.
+priv fn split_name(s: str) -> (str, str) { split_at(s, ":") }
+
+/// What stands in front of the first `mark` and what behind it; everything is in front when there is none.
+pub fn split_at(s: str, mark: str) -> (str, str) {
+    let at = s.find(mark) catch { std.NotFound {} => return (s.clone(), "") }
+    let before = s[..at].clone()
+    let behind = s[at + mark.len()..].clone()
+    (move before, move behind)
+}
+
+/// The value of an option, if it was given. The caller has to do what it says: from here on it counts as used.
+pub fn Part.take(mut p: Part, name: str, streams: str) -> Option<str> {
+    for g in mut p.given {
+        if g.name == name && g.streams == streams {
+            g.used = true
+            return .Some(g.value.clone())
+        }
+    }
+    .None
+}
+
+/// The same for an option that may be written for all streams, for a kind, or for the first one of a kind. The last one that fits counts, as in ffmpeg.
+pub fn Part.take_for(mut p: Part, name: str, kind: str) -> Option<str> {
+    let first = "$kind:0"
+    let found: Option<str> = .None
+    for g in mut p.given {
+        if g.name == name && (g.streams == "" || g.streams == kind || g.streams == first) {
+            g.used = true
+            found = .Some(g.value.clone())
+        }
+    }
+    found
+}
+
+/// Whether streams of this kind, if the output gets any, are copied and not encoded. Uses no option.
+pub fn Part.copies(p: Part, kind: str) -> bool {
+    let codec = ""
+    for g in p.given {
+        if g.name == "c" && (g.streams == "" || g.streams == kind || g.streams == "$kind:0") { codec = g.value.clone() }
+        if g.name == "${kind}n" && g.value == "1" { return true }
+    }
+    codec == "copy"
+}
+
+/// Whether an option was given for a kind of stream alone, and not only for all.
+pub fn Part.gives(p: Part, name: str, kind: str) -> bool {
+    for g in p.given { if g.name == name && (g.streams == kind || g.streams == "$kind:0") { return true } }
+    false
+}
+
+/// The value of an option without using it, or nothing.
+pub fn Part.asks(p: Part, name: str) -> str {
+    for g in p.given { if g.name == name { return g.value.clone() } }
+    ""
+}
+
+/// All values of an option that may be repeated.
+pub fn Part.take_all(mut p: Part, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in mut p.given {
+        if g.name == name {
+            g.used = true
+            out.push(g.value.clone())
+        }
+    }
+    out
+}
+
+/// Whether a switch is on.
+pub fn Part.is_on(mut p: Part, name: str) -> bool { (p.take(name, "") ?? "0") == "1" }
+
+/// Whether an option was given in any form, without using it.
+pub fn Part.has(p: Part, name: str) -> bool {
+    for g in p.given { if g.name == name { return true } }
+    false
+}
+
+/// An option that no job has used. The main program asks this before the result of a job counts, so none is ignored in silence.
+pub fn Command.leftover(c: Command) -> Option<str> {
+    for g in c.whole.given { if !g.used { return .Some(g.written.clone()) } }
+    for list in [c.inputs.view_of(), c.outputs.view_of()] { for p in list { for g in p.given { if !g.used { return .Some(g.written.clone()) } } } }
+    .None
+}
+
+/// Times as the manual describes them under "Time duration": `[-][HH:]MM:SS[.m...]` or `[-]S+[.m...][s|ms|us]`, in millionths of a second. Negative ones and
+/// anything unusual are left to ffmpeg.
+pub fn micros_of(s: str) -> u64 fails { Hand } {
+    let wrong = hand("the time '$s' is not of a kind that is known here")
+    let colons: u64 = 0
+    let bytes: [u8] = s
+    for c in bytes { if c == ':' { colons += 1 } }
+    if s.len() == 0 || s.len() > 30 || colons > 2 { fail wrong }
+    let text = s.clone()
+    let unit: u64 = 1_000_000
+    if colons == 0 {
+        if s.ends_with("ms") {
+            unit = 1000
+            text = s[..s.len() - 2].clone()
+        } else if s.ends_with("us") {
+            unit = 1
+            text = s[..s.len() - 2].clone()
+        } else if s.ends_with("s") { text = s[..s.len() - 1].clone() }
+    }
+    let (whole, part) = split_at(text, ".")
+    let sum: u64 = 0
+    let n: u64 = 0
+    for p in whole.split(":") {
+        if p.len() == 0 || p.len() > 9 { fail wrong }
+        let x = std.num.parse_u64(p) catch { _ => fail wrong }
+        // Minutes and seconds behind a colon are below 60 and have at most two digits.
+        if n > 0 && (x > 59 || p.len() > 2) { fail wrong }
+        sum = sum * 60 + x
+        n += 1
+    }
+    if sum > 1_000_000_000 { fail wrong }
+    let rest: u64 = 0
+    // Digits behind the sixth are cut off.
+    let digits = 0u64
+    let tail: [u8] = part
+    for c in tail {
+        if c < '0' || c > '9' { fail wrong }
+        if digits < 6 {
+            rest = rest * 10 + (c - '0').to_u64()
+            digits += 1
+        }
+    }
+    while digits < 6 {
+        rest *= 10
+        digits += 1
+    }
+    sum * unit + rest * unit / 1_000_000
+}
+
+/// A whole number of at most nine digits.
+pub fn whole_of(s: str, what: str) -> u64 fails { Hand } {
+    if s.len() == 0 || s.len() > 9 { fail hand("$what is '$s'") }
+    let bytes: [u8] = s
+    for c in bytes { if c < '0' || c > '9' { fail hand("$what is '$s'") } }
+    std.num.parse_u64(s) catch { _ => fail hand("$what is '$s'") }
+}
+
+/// A bit rate such as 192k, 192K, 1.5M or 128000. A k stands for 1000.
+pub fn rate_of(s: str) -> u64 fails { Hand } {
+    let last = if s.len() > 0 { s.byte(s.len() - 1) } else { 0u8 }
+    let by: u64 = if last == 'k' || last == 'K' { 1000 } else if last == 'M' { 1_000_000 } else { 1 }
+    whole_of(if by == 1 { s } else { s[..s.len() - 1] }, "the bit rate")? * by
+}

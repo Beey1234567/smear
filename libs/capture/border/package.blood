@@ -1,0 +1,10 @@
+/// The only calls of C in the recorder: shared memory and ioctl from the C library, and the client library of PulseAudio.
+Package {
+    name: "capture.border"
+    deps: [Dep { name: "capture", caps: [.Fs, .Stdio, .Env, .Scheduler] }]
+    caps: [.Fs, .Stdio, .Env, .Scheduler, .Clock]
+    ffi: Ffi {
+        symbols: ["shmget", "shmat", "shmdt", "shmctl", "memcpy", "strnlen", "mmap", "munmap", "ioctl", "pa_*", "bbcapture_source"]
+        linux: Link { libs: ["pulse"] }
+    }
+}

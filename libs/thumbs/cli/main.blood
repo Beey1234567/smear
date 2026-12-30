@@ -1,0 +1,188 @@
+/// The bbthumbs command.
+namespace thumbs.cli
+
+priv const USAGE: str = """
+    bbthumbs IN.mp4 [options] -o DIR/%03d.png
+
+    Saves small pictures of an H.264 film, taken from its key frames, and prints a line of JSON for each with its real time.
+
+      -o NAME          the files; %03d stands for the number, from 1 on. With --sheet the name of the one file.
+                       NAME.png gives PNG files, NAME.jpg JPEG files.
+                       With NAME.yuv the decoded pictures are saved as they are, as planar 4:2:0 in the size of the film.
+      --count N        N pictures at the middles of N equal parts of the film (default 20, or as many as fit on the sheet)
+      --every T        a picture every T seconds, from the start of the film
+      --at T,T,...     pictures at these times in seconds
+      --width N        width of a picture in pixels (default 320); 0 for that of the film. They are never made larger.
+      --quality N      quality of JPEG files from 1 to 100 (default 85)
+      --sheet CxR      one picture with C columns and R rows
+      --exact          the picture that is on the screen at the very time, not the nearest key frame; takes longer
+      --plain          also take pictures that are black or of one colour; without it a neighbour is taken if it is better
+      --threads N      threads; default and maximum: the number of processors
+    """
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) } }
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused or damaged, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    let asked = read_flags(args, std.tasks.Tasks.width()) catch {
+        thumbs.Bad { why } => {
+            std.sys.Stdio.eprintln("bbthumbs: $why; bbthumbs --help tells more")
+            return 2
+        }
+    }
+    try {
+        command(asked)?
+        0
+    } catch {
+        thumbs.Bad { why } => {
+            std.sys.Stdio.eprintln("bbthumbs: $why")
+            1
+        }
+        std.sys.IoError { kind: .BrokenPipe, .. } => 1,
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("bbthumbs: $path: ${kind.message()}")
+            1
+        }
+    }
+}
+
+priv struct Asked { input: str = "", wish: Option<thumbs.Wish> = .None, sheet: Option<(u64, u64)> = .None, name: str = "", quality: Option<u64> = .None, o: thumbs.Options }
+
+priv fn number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { thumbs.Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail thumbs.Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail thumbs.Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+/// Seconds with up to six digits behind the point, as millionths.
+pub fn micros(flag: str, v: str) -> u64 fails { thumbs.Bad } {
+    let p = v.split(".")
+    let good = p.len() <= 2 && !p[0].is_empty() && (p.len() == 1 || (!p[1].is_empty() && p[1].len() <= 6))
+    for x in p { for i in 0..x.len() { if x.byte(i) < 48 || x.byte(i) > 57 { good = false } } }
+    if !good { fail thumbs.Bad { why: "$flag needs seconds such as 90 or 12.5, not '$v'" } }
+    let whole = number(flag, p[0], 0, 100_000_000)?
+    let rest: u64 = 0
+    if p.len() == 2 {
+        rest = number(flag, p[1], 0, 999_999)?
+        for _ in p[1].len()..6 { rest *= 10 }
+    }
+    whole * thumbs.SECOND + rest
+}
+
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { thumbs.Bad } {
+    let q = Asked { o: thumbs.Options { threads: std.num.max(width, 1) } }
+    let i: u64 = 0
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--exact" {
+            q.o.exact = true
+            continue
+        }
+        if f == "--plain" {
+            q.o.plain = true
+            continue
+        }
+        if !f.starts_with("-") {
+            if !q.input.is_empty() { fail thumbs.Bad { why: "there can be one film only, not both '${q.input}' and '$f'" } }
+            if f.is_empty() { fail thumbs.Bad { why: "the name of the film is empty" } }
+            q.input = move f
+            continue
+        }
+        if i >= a.len() { fail thumbs.Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--count" || f == "--every" || f == "--at" {
+            if q.wish is .Some(_) { fail thumbs.Bad { why: "only one of --count, --every and --at is possible" } }
+        }
+        if f == "--count" {
+            q.wish = .Some(.Count { n: number(f, v, 1, thumbs.MOST_PICTURES)? })
+        } else if f == "--every" {
+            let step = micros(f, v)?
+            if step == 0 { fail thumbs.Bad { why: "--every must be above 0" } }
+            q.wish = .Some(.Every { step })
+        } else if f == "--at" {
+            let p = v.split(",")
+            if p.len() > thumbs.MOST_PICTURES { fail thumbs.Bad { why: "these are more than ${thumbs.MOST_PICTURES} pictures" } }
+            let times: Vec<u64> = []
+            for x in p { times.push(micros(f, x)?) }
+            q.wish = .Some(.At { times: move times })
+        } else if f == "--width" {
+            q.o.width = number(f, v, 0, 16384)?
+        } else if f == "--quality" {
+            q.quality = .Some(number(f, v, 1, 100)?)
+        } else if f == "--sheet" {
+            let p = v.split("x")
+            if p.len() != 2 { fail thumbs.Bad { why: "--sheet must look like 5x4" } }
+            q.sheet = .Some((number(f, p[0], 1, 1000)?, number(f, p[1], 1, 1000)?))
+        } else if f == "--threads" {
+            // More than there are processors would only take memory.
+            q.o.threads = std.num.min(number(f, v, 1, 4096)?, q.o.threads)
+        } else if f == "-o" {
+            q.name = move v
+        } else {
+            fail thumbs.Bad { why: "unknown option $f" }
+        }
+    }
+    if q.input.is_empty() { fail thumbs.Bad { why: "the film is missing" } }
+    if q.name.is_empty() { fail thumbs.Bad { why: "-o is missing" } }
+    let jpeg = q.name.ends_with(".jpg") || q.name.ends_with(".jpeg")
+    if jpeg { q.o.jpeg = .Some(q.quality ?? 85) } else if q.quality is .Some(_) { fail thumbs.Bad { why: "--quality is for .jpg files" } }
+    move q
+}
+
+priv fn goal_of(q: Asked) -> thumbs.Goal fails { thumbs.Bad } {
+    let raw = q.name.ends_with(".yuv")
+    if !raw && q.o.jpeg is .None && !q.name.ends_with(".png") { fail thumbs.Bad { why: "the name after -o must end with .png, .jpg or .yuv" } }
+    if q.sheet is .Some((cols, rows)) {
+        if raw { fail thumbs.Bad { why: "a sheet is a .png or .jpg file" } }
+        return .Sheet { path: q.name.clone(), cols, rows }
+    }
+    let name = frames.Name.parse(q.name) catch { frames.Bad { why } => fail thumbs.Bad { why } }
+    if raw { .Raw { name: move name } } else { .Files { name: move name } }
+}
+
+/// Checks the folder before any work is done.
+priv fn check_folder(path: str) needs { std.sys.Fs } fails { thumbs.Bad } {
+    let folder = std.path.parent(path) catch { _ => return }
+    if folder.is_empty() { return }
+    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(folder)) catch { std.sys.IoError { kind, .. } => fail thumbs.Bad { why: "cannot write to the folder $folder: ${kind.message()}" } }
+    if there.kind != .Dir { fail thumbs.Bad { why: "$folder is not a folder" } }
+}
+
+priv fn command(q: Asked) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { thumbs.Bad, std.sys.IoError } {
+    let goal = goal_of(q)?
+    let first = match goal { .Files { name } | .Raw { name } => name.at(1), .Sheet { path, .. } => path.clone() }
+    check_folder(first)?
+    let fd = std.sys.Fs.open(q.input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let film = thumbs.Film.open(fd)?
+    let room: u64 = if q.sheet is .Some((c, r)) { c * r } else { thumbs.MOST_PICTURES }
+    let wish: thumbs.Wish = if q.wish is .Some(w) { w.clone() } else { .Count { n: if q.sheet is .Some(_) { room } else { 20 } } }
+    let times = film.times(wish)?
+    if times.len() > room { fail thumbs.Bad { why: "${times.len()} pictures do not fit on a sheet for $room" } }
+    let scale = film.scale
+    let told = thumbs.make(move film, fd, times, goal, q.o)?
+    let out = std.bytes.Bytes.new()
+    for i in 0..told.len() { put_line(mut out, goal, i, times[i], told[i], scale) }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// One line of JSON for picture `i`.
+priv fn put_line(mut out: std.bytes.Bytes, goal: thumbs.Goal, i: u64, asked: i64, t: thumbs.Told, scale: u64) {
+    out.push_str("{\"file\":")
+    match goal {
+        .Files { name } | .Raw { name } => std.json.push_str(mut out, name.at(i + 1))
+        .Sheet { path, cols, .. } => {
+            std.json.push_str(mut out, path)
+            out.push_str(",\"column\":${i % cols},\"row\":${i / cols}")
+        }
+    }
+    out.push_str(",\"asked\":${thumbs.seconds(asked, scale)},\"time\":${thumbs.seconds(t.time, scale)}")
+    if t.passed > 0 { out.push_str(",\"passed_over\":${t.passed}") }
+    out.push_str("}\n")
+}

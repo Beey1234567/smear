@@ -1,0 +1,95 @@
+/// Where results go: first to a name of their own beside the output, and to the right name when everything is done.
+namespace dropin
+
+/// A new file that has not got its name yet.
+pub struct Place {
+    /// The name it will have.
+    pub name: str
+    /// Where it is made.
+    pub temp: str
+    /// A folder that goes away with it.
+    pub folder: str = ""
+    /// Another folder that goes away with the job, for what is brought from servers.
+    pub room: str = ""
+}
+
+/// The part of a path up to the last slash, that one included, and the rest.
+pub fn split_path(p: str) -> (str, str) {
+    let b: [u8] = p
+    let at = b.len()
+    while at > 0 && b[at - 1] != '/' { at -= 1 }
+    (p[..at].clone(), p[at..].clone())
+}
+
+/// The letters behind the last dot of the name, in small letters.
+pub fn ending_of(p: str) -> str {
+    let (_, name) = split_path(p)
+    let b: [u8] = name
+    let at = b.len()
+    while at > 0 && b[at - 1] != '.' { at -= 1 }
+    if at == 0 { return "" }
+    let out = ""
+    for x in b[at..] { if x < 128 { out.push_byte(if x >= 'A' && x <= 'Z' { x + 32 } else { x }) } else { return "" } }
+    out
+}
+
+/// Whether ffmpeg would take the name for something else than a file, such as `https:` or `concat:`.
+pub fn is_plain(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b[0] == '-' { return false }
+    for x in b {
+        if x == ':' { return false }
+        if x == '/' || x == '.' { break }
+    }
+    // A comma or an option behind the name belongs to protocols only, which need the colon.
+    true
+}
+
+/// Checks that a new file may take the place of `name`, and gives it a name to work under. A link, a device, a file with other rights or another
+/// owner, or a folder that cannot be written: all that is ffmpeg's, which writes into what is there.
+pub fn Place.of(name: str, over: Option<bool>) -> Place needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    if !is_plain(name) { fail hand("the output $name is not a plain file") }
+    let (folder, leaf) = split_path(name)
+    if leaf == "" || leaf == "." || leaf == ".." || leaf.len() > 200 { fail hand("the output $name is not a plain file") }
+    let there = try std.sys.Fs.stat(name)
+    if there is .Ok(s) {
+        // Without -y ffmpeg asks, and with -n it stops.
+        if over != .Some(true) { fail hand("the output $name exists already") }
+        if s.kind != .File || s.nlink != 1 || s.mode.to_u32() & 0o7777 != 0o666 & (0o777 ^ dropin.system.mask()) { fail hand("the output $name is a link or has rights of its own") }
+        if !dropin.system.is_mine(name) { fail hand("the output $name has a different owner, group or special attributes") }
+    }
+    let where = if folder == "" { "." } else { folder.clone() }
+    let s = std.sys.Fs.stat(where) catch { _ => fail hand("the folder of $name cannot be read") }
+    if s.kind != .Dir { if !(std.sys.Fs.exists("$where/.") ?? false) { fail hand("the folder of $name is not there") } }
+    Place { name: name.clone(), temp: "$folder.$leaf.smear-${std.os.current_pid()}" }
+}
+
+/// Refuses an output that is one of the files that are read, under whatever name. ffmpeg stops then, or reads what it writes; here the input would be replaced.
+pub fn check_apart(input: str, output: str) needs { std.sys.Fs } fails { Hand } {
+    let a = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(input)) catch { _ => return }
+    let b = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(output)) catch { _ => return }
+    if a.inode == b.inode && a.inode_hi == b.inode_hi && a.dev == b.dev { fail hand("$output is read and written") }
+}
+
+/// Gives the finished file its name.
+pub fn Place.keep(p: Place) needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    if !dropin.system.usual_rights(p.temp) { fail hand("${p.name} cannot be written") }
+    std.sys.Fs.rename(p.temp, p.name) catch { _ => fail hand("${p.name} cannot be written") }
+}
+
+/// Reserve the job's own directory next to the destination. All temporary
+/// streams and side files stay on the same filesystem as the final rename.
+/// Batch members reuse this directory and need no reservation of their own.
+pub fn Place.reserve(mut p: Place) needs { std.sys.Fs } fails { Hand } {
+    let dir = "${p.temp}-${std.perf.now_ns()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { _ => fail hand("no room for the temporary output") }
+    p.temp = "$dir/out"
+    p.folder = move dir
+}
+
+/// Only the parent removes the reserved directories, even on an interrupted
+/// write. A name beside the output with a similar prefix belongs to someone else.
+pub fn Place.sweep(p: Place) needs { std.sys.Fs } {
+    if p.folder != "" { std.sys.Fs.remove_tree(p.folder) ?? () }
+    if p.room != "" { std.sys.Fs.remove_tree(p.room) ?? () }
+}

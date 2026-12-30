@@ -1,0 +1,62 @@
+/// The transforms against the formula in T.81, A.3.3.
+namespace jpeg
+
+/// Some bytes that depend on `seed` only.
+pub fn noise(n: u64, seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        v.push((s >> 56).to_u8())
+    }
+    v
+}
+
+priv fn cosine(k: u64) -> f64 {
+    // cos(k pi / 16)
+    (k.to_f64() * 3.14159265358979323846 / 16.0).cos()
+}
+
+/// One coefficient as the standard defines it.
+pub fn defined(px: [u8], at: u64, stride: u64, v: u64, u: u64) -> f64 {
+    let sum = 0.0
+    for y in 0..8u64 {
+        for x in 0..8u64 {
+            sum += (px[at + y * stride + x].to_f64() - 128.0) * cosine((2 * x + 1) * u % 32) * cosine((2 * y + 1) * v % 32)
+        }
+    }
+    let half: f64 = 0.70710678118654752440
+    let a: f64 = if u == 0 { half } else { 1.0 }
+    let b: f64 = if v == 0 { half } else { 1.0 }
+    sum / 4.0 * a * b
+}
+
+/// Whether `got` is what the quotient `want` becomes: the next number towards zero, or the nearest, within the errors of the arithmetic.
+priv fn check_quotient(got: i16, want: f64) -> bool {
+    let off = got.to_f64() - want
+    if want < 0.0 { off = -off }
+    off < 0.58 && off > -0.72
+}
+
+test "quantized coefficients are neighbours of the exact quotients, on the side of zero" {
+    let steps: [u8; 64] = [0; 64]
+    for i in 0..64u64 { steps[i] = (i * 4 % 255 + 1).to_u8() }
+    let d = Divider.new(steps)
+    let b = Batch.new()
+    for kind in 0..8u64 {
+        let px = noise(16 * 8, kind + 70)
+        b.fill(Pairs { slot: 3, apart: 2, next: 0, at: 0, count: 1 }, px, 16, d)
+        for block in 0..2u64 {
+            let slot = 3 + 2 * block
+            for k in 0..64u64 {
+                let v = (ZIGZAG[k] / 8).to_u64()
+                let u = (ZIGZAG[k] % 8).to_u64()
+                let want = defined(px, block * 8, 16, v, u) / steps[v * 8 + u].to_f64()
+                let got = if b.wide[slot] { b.full[slot * 64 + k] } else if k == 0 { b.first[slot] } else { b.z[slot * 64 + k].to_i8().to_i16() }
+                assert check_quotient(got, want)
+                assert b.wide[slot] || (b.mask[slot] >> k & 1 == 1) == (k > 0 && got != 0)
+                assert k > 0 || b.z[slot * 64] == 0
+            }
+        }
+    }
+}

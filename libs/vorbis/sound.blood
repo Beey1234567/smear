@@ -1,0 +1,126 @@
+/// Samples as bytes.
+namespace vorbis
+
+/// Which channel of the stream comes at each place of a WAV file. Vorbis has the centre between left and right and the low
+/// frequencies last (section 4.3.9); WAV files go by the numbers of the loudspeakers. A row for each number of channels.
+const ORDER: [u8; 64] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    0, 1, 0, 0, 0, 0, 0, 0,
+    0, 2, 1, 0, 0, 0, 0, 0,
+    0, 1, 2, 3, 0, 0, 0, 0,
+    0, 2, 1, 3, 4, 0, 0, 0,
+    0, 2, 1, 5, 3, 4, 0, 0,
+    0, 2, 1, 6, 5, 3, 4, 0,
+    0, 2, 1, 7, 5, 6, 3, 4,
+]
+
+/// The channel of the stream for place `i` of a WAV file.
+pub fn channel_at(channels: u64, i: u64) -> u64 { ORDER[8 * (channels - 1) + i].to_u64() }
+
+/// The nearest whole number, held within the range.
+@inline(always)
+priv fn whole(x: f32, full: f64) -> i32 {
+    let v = x.to_f64() * full
+    // What is not a number is silence.
+    if !(v.abs() <= std.f64.MAX) { return 0 }
+    std.f64.round_ties_even(std.f64.min(std.f64.max(v, -full), full - 1.0)).to_i32()
+}
+
+/// Appends samples `from` to `to` of all channels.
+pub fn push_samples(kind: resample.Kind, x: [f32], channels: u64, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let size = kind.bytes()
+    let frame = channels * size
+    let n = to - from
+    let at = out.len()
+    out.resize(at + n * frame, 0)
+    let o = out.slice_mut(at, at + n * frame)
+    if kind == .S16 && channels == 2 {
+        two_s16(x[from..to], x[LINES + from..LINES + to], mut o)
+        return
+    }
+    for c in 0..channels {
+        let ch = channel_at(channels, c) * LINES
+        let y = x[ch + from..ch + to]
+        if kind == .S16 {
+            one_s16(y, channels, mut o[2 * c..])
+            continue
+        }
+        for i in 0..n {
+            let p = i * frame + c * size
+            match kind {
+                .S16 => {}
+                .S24 => {
+                    let v = whole(y[i], 8388608.0).to_u32()
+                    std.bytes.store_u16_le_slice(mut o, p, v.to_u16())
+                    o[p + 2] = (v >> 16).to_u8()
+                }
+                .S32 => std.bytes.store_u32_le_slice(mut o, p, whole(y[i], 2147483648.0).to_u32())
+                .F32 => std.bytes.store_u32_le_slice(mut o, p, std.f32.to_bits(y[i]))
+            }
+        }
+    }
+}
+
+/// Two channels as 16-bit numbers in turn, eight samples at a time. The way of rounding is that of the package `mp3`.
+@inline(never)
+@overflow(wrap)
+priv fn two_s16(l: [f32], r: [f32], mut out: [u8]) {
+    // Adding this number leaves the whole part in the lowest bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let full = std.simd.f32x8.splat(32768.0)
+    let hi = std.simd.f32x8.splat(32767.0)
+    let lo = std.simd.f32x8.splat(-32768.0)
+    let tmp: [u8; 64] = [0; 64]
+    let i: u64 = 0
+    while i + 8 <= l.len() {
+        std.simd.f32x8.store(std.simd.f32x8.load_slice(l, i).mul(full).min(hi).max(lo).add(magic), mut tmp, 0)
+        std.simd.f32x8.store(std.simd.f32x8.load_slice(r, i).mul(full).min(hi).max(lo).add(magic), mut tmp, 32)
+        let x = std.simd.u32x8.load(tmp, 0) & std.simd.u32x8.splat(65535)
+        let y = std.simd.u32x8.load(tmp, 32) << std.simd.u32x8.splat(16)
+        std.simd.u32x8.store(x | y, mut out, 4 * i)
+        i += 8
+    }
+    while i < l.len() {
+        std.bytes.store_u16_le_slice(mut out, 4 * i, whole(l[i], 32768.0).to_u16())
+        std.bytes.store_u16_le_slice(mut out, 4 * i + 2, whole(r[i], 32768.0).to_u16())
+        i += 1
+    }
+}
+
+/// One of several channels as 16-bit numbers, `step` numbers apart.
+@inline(never)
+@overflow(wrap)
+priv fn one_s16(x: [f32], step: u64, mut out: [u8]) {
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let full = std.simd.f32x8.splat(32768.0)
+    let hi = std.simd.f32x8.splat(32767.0)
+    let lo = std.simd.f32x8.splat(-32768.0)
+    let tmp: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        std.simd.f32x8.store(std.simd.f32x8.load_slice(x, i).mul(full).min(hi).max(lo).add(magic), mut tmp, 0)
+        for k in 0..8u64 { std.bytes.store_u16_le_slice(mut out, 2 * step * (i + k), std.bytes.load_u16_le(tmp, 4 * k)) }
+        i += 8
+    }
+    while i < x.len() {
+        std.bytes.store_u16_le_slice(mut out, 2 * step * i, whole(x[i], 32768.0).to_u16())
+        i += 1
+    }
+}
+
+test "both ways of rounding agree" {
+    let x: Vec<f32> = []
+    let y: f32 = -1.1
+    while y < 1.1 {
+        x.push(y)
+        y += 0.0137
+    }
+    for v in [0.0f32, 0.5, 1.5, 2.5, -0.5, -1.5, 32766.5, 32767.5, -32768.5, 40000.0] { x.push(v / 32768.0) }
+    while x.len() % 8 != 0 { x.push(0.25) }
+    let out: Vec<u8> = Vec.filled(x.len() * 6, 7)
+    one_s16(x, 3, mut out.slice_mut(0, x.len() * 6))
+    for i in 0..x.len() {
+        assert std.bytes.load_u16_le(out, 6 * i) == whole(x[i], 32768.0).to_u16()
+        assert out[6 * i + 2] == 7
+    }
+}

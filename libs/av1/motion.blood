@@ -1,0 +1,595 @@
+/// Predicting motion vectors: 7.9 and 7.10.
+///
+/// Calculated without overflow checks: vectors have 16 bits, factors and distances at most 14, weights stay below 2^12 because only a few
+/// neighbours are looked at, and places in a picture have at most 24 bits. Every access to memory is checked all the same.
+namespace av1
+
+/// The motion vectors a block can start from.
+pub struct Candidates {
+    priv a: [Mv; 10] = [Mv {}; 10]
+    /// The second vectors, for pairs.
+    priv b: [Mv; 10] = [Mv {}; 10]
+    priv weight: [u32; 10] = [0; 10]
+    priv count: u64 = 0
+    /// The motion of the whole picture at this block.
+    priv global: [Mv; 2] = [Mv {}; 2]
+    /// Whether a neighbour that matched had a vector of its own, and whether any matched since this was last cleared.
+    priv fresh: bool = false
+    priv found: bool = false
+    priv new_context: u64 = 0
+    priv ref_context: u64 = 0
+    priv zero_context: u64 = 0
+    /// For local warps: four numbers for each sample.
+    priv samples: [[i32; 4]; 8] = [[0; 4]; 8]
+    priv sample_count: u64 = 0
+}
+
+/// Motion of earlier frames, projected to this one: for each 8 x 8 luma samples a vector and the distance that it covers, or 0.
+pub struct Field {
+    priv motion: Vec<Mv> = []
+    priv far: Vec<i8> = []
+}
+
+/// lower_mv_precision for one number.
+@inline
+@overflow(wrap)
+priv fn lower(x: i16, h: Header) -> i16 {
+    if h.fine_mv { return x }
+    let v = x.to_i32()
+    if h.whole_mv {
+        let a = ((abs_32(v) + 3) >> 3) << 3
+        return (if v > 0 { a } else { 0 - a }).to_i16()
+    }
+    if v & 1 == 0 { return x }
+    (if v > 0 { v - 1 } else { v + 1 }).to_i16()
+}
+
+@inline
+pub fn Mv.lowered(m: Mv, h: Header) -> Mv { if h.fine_mv { m } else { mv(lower(m.y(), h).to_i64(), lower(m.x(), h).to_i64()) } }
+
+@inline
+@overflow(wrap)
+priv fn Mv.turned(m: Mv) -> Mv { mv(0 - m.y().to_i64(), 0 - m.x().to_i64()) }
+
+/// Round2Signed.
+@inline
+@overflow(wrap)
+pub fn round_signed(x: i64, n: i64) -> i64 {
+    if n == 0 { return x }
+    let half = 1i64 << (n - 1)
+    if x >= 0 { (x + half) >> n } else { 0 - ((0 - x + half) >> n) }
+}
+
+/// A vector that covers `far` frames, made to cover `to` (7.9.3). Both are at most 31.
+@inline
+@overflow(wrap)
+priv fn project(m: Mv, to: i64, far: i64) -> Mv {
+    let by = to * DIVIDE_MV[(far & 31).to_u64()].to_i64()
+    mv(std.num.clamp(round_signed(m.y().to_i64() * by, 14), -16383, 16383), std.num.clamp(round_signed(m.x().to_i64() * by, 14), -16383, 16383))
+}
+
+/// Makes `v` have `n` elements `x`.
+pub fn reset<T: std.Copy>(mut v: Vec<T>, n: u64, x: T) {
+    if v.len() == n { std.slice.fill(mut v.slice_mut(0, n), x) } else { v = Vec.filled(n, x.clone()) }
+}
+
+pub fn Field.clear(mut f: Field, h: Header) {
+    let n = (h.cols >> 1) * (h.rows >> 1)
+    reset(mut f.motion, n, Mv {})
+    reset(mut f.far, n, 0)
+}
+
+/// The projection process (7.9.2) for reference `r`, whose first pass left `old`. `way` is 1 for a reference that comes later and -1 for
+/// others. The caller has checked that the sizes are the same.
+@overflow(wrap)
+pub fn Field.add(mut f: Field, old: Kept, s: Sequence, h: Header, r: u64, way: i64) {
+    let (w, n) = (h.cols >> 1, h.rows >> 1)
+    let ahead = s.apart(h.orders[r], h.order)
+    if abs(ahead) > 31 || old.rows.len() != n + 1 { return }
+    // What a vector is multiplied with, for each distance it can cover; at most 31 * 2^14, so that products with 12 bits fit into 32.
+    let by: [i32; 32] = [0; 32]
+    for k in 1..32u64 { by[k] = (ahead * way).to_i32() * DIVIDE_MV[k].to_i32() }
+    let back: i32 = if way < 0 { -1 } else { 1 }
+    let (out, out_far) = (f.motion.slice_mut(0, w * n), f.far.slice_mut(0, w * n))
+    for y in 0..n {
+        for i in old.rows[y].to_u64()..old.rows[y + 1].to_u64() {
+            let r = old.runs[i]
+            let factor = by[(r.far & 31).to_u64()]
+            // How far it goes, in units of 8 samples, rounded towards 0: down only within the same 64 rows.
+            let gy = y.to_i32() + back * eighths(r.motion.y().to_i32() * factor)
+            if (gy ^ y.to_i32()) & ~7 != 0 || gy >= n.to_i32() { continue }
+            let dx = back * eighths(r.motion.x().to_i32() * factor)
+            let line = gy.to_u64() * w
+            let (first, last) = (r.x.to_i32(), r.x.to_i32() + r.n.to_i32())
+            if dx >= -8 && dx <= 8 {
+                // Never further than the places of 64 samples beside its own.
+                for gx in std.num.max(first + dx, 0)..std.num.min(last + dx, w.to_i32()) {
+                    out[line + gx.to_u64()] = r.motion
+                    out_far[line + gx.to_u64()] = r.far
+                }
+                continue
+            }
+            for x in first..last {
+                let gx = x + dx
+                let left = x & ~7
+                if gx < std.num.max(left - 8, 0) || gx >= std.num.min(left + 16, w.to_i32()) { continue }
+                out[line + gx.to_u64()] = r.motion
+                out_far[line + gx.to_u64()] = r.far
+            }
+        }
+    }
+}
+
+/// A projected number in 1/8 samples, before its last 14 bits are dropped, as whole steps of 8 samples.
+@inline(always)
+@overflow(wrap)
+priv fn eighths(x: i32) -> i32 {
+    // Round2Signed, the clamp and the shift of the specification.
+    if x >= 0 { std.num.min((x + 8192) >> 14, 16383) >> 6 } else { 0 - (std.num.min((8192 - x) >> 14, 16383) >> 6) }
+}
+
+/// Whether a place lies in the tile (is_inside).
+@inline
+pub fn Parser.inside(p: Parser, row: i64, col: i64) -> bool {
+    col >= p.left.to_i64() && col < p.right.to_i64() && row >= p.top.to_i64() && row < p.bottom.to_i64()
+}
+
+/// setup_global_mv (7.10.2.1) for reference `r`.
+@overflow(wrap)
+priv fn global_vector(h: Header, r: i8, b: Block) -> Mv {
+    if r <= 0 { return Mv {} }
+    let g = h.gm[r.to_u64()]
+    let kind = h.gm_kind[r.to_u64()]
+    if kind == 0 { return Mv {} }
+    let (y, x) = (0i64, 0i64)
+    if kind == 1 {
+        y = (g[0] >> 13).to_i64()
+        x = (g[1] >> 13).to_i64()
+    } else {
+        let cx = b.col.to_i64() * 4 + WIDE4[b.size.to_u64()].to_i64() * 2 - 1
+        let cy = b.row.to_i64() * 4 + HIGH4[b.size.to_u64()].to_i64() * 2 - 1
+        let xc = (g[2].to_i64() - 65536) * cx + g[3].to_i64() * cy + g[0].to_i64()
+        let yc = g[4].to_i64() * cx + (g[5].to_i64() - 65536) * cy + g[1].to_i64()
+        if h.fine_mv {
+            y = round_signed(yc, 13)
+            x = round_signed(xc, 13)
+        } else {
+            y = round_signed(yc, 14) * 2
+            x = round_signed(xc, 14) * 2
+        }
+    }
+    // Vectors that can be used are below 2^14.
+    let m = mv(std.num.clamp(y, -32760, 32760), std.num.clamp(x, -32760, 32760))
+    m.lowered(h)
+}
+
+/// Adds a candidate, or its weight when it is there already. Returns its place, or 8 when there is no room.
+@inline
+@overflow(wrap)
+priv fn Candidates.put(mut c: Candidates, a: Mv, b: Mv, weight: u32) -> u64 {
+    let n = c.count
+    for i in 0..n {
+        if c.a[i] == a && c.b[i] == b {
+            c.weight[i] += weight
+            return i
+        }
+    }
+    if n < 8 {
+        c.a[n] = a
+        c.b[n] = b
+        c.weight[n] = weight
+        c.count = n + 1
+    }
+    n
+}
+
+/// Whether a mode has a vector of its own (has_newmv).
+@inline
+priv fn is_new(mode: u8) -> bool { mode == NEW || mode == NEW_NEW || (mode >= NEAREST_NEW && mode <= NEW_NEAR) }
+
+/// The add reference motion vector process (7.10.2.7) for the block `q` beside block `b`.
+@inline
+@overflow(wrap)
+priv fn Candidates.look(mut c: Candidates, h: Header, b: Block, q: Block, weight: u32) {
+    if !q.inter { return }
+    if b.ref1 > 0 {
+        if q.ref0 != b.ref0 || q.ref1 != b.ref1 { return }
+        let (x, y) = (q.mv0, q.mv1)
+        if q.mode == GLOBAL_GLOBAL {
+            if h.gm_kind[b.ref0.to_u64()] > 1 { x = c.global[0] }
+            if h.gm_kind[b.ref1.to_u64()] > 1 { y = c.global[1] }
+        }
+        c.found = true
+        if is_new(q.mode) { c.fresh = true }
+        let _ = c.put(x.lowered(h), y.lowered(h), weight)
+        return
+    }
+    for list in 0..2u64 {
+        if (if list == 0 { q.ref0 } else { q.ref1 }) != b.ref0 { continue }
+        let x = if list == 0 { q.mv0 } else { q.mv1 }
+        if (q.mode == GLOBAL || q.mode == GLOBAL_GLOBAL) && h.gm_kind[b.ref0.to_u64()] > 1 {
+            if WIDE4[q.size.to_u64()] >= 2 && HIGH4[q.size.to_u64()] >= 2 { x = c.global[0] }
+        }
+        c.found = true
+        if is_new(q.mode) { c.fresh = true }
+        let _ = c.put(x.lowered(h), Mv {}, weight)
+    }
+}
+
+/// The scan row process (7.10.2.2).
+@overflow(wrap)
+pub fn Parser.scan_row(mut p: Parser, h: Header, o: Plan, b: Block, up: i64) {
+    let wide = WIDE4[b.size.to_u64()].to_u64()
+    let end = std.num.min(std.num.min(wide, h.cols - b.col.to_u64()), 16)
+    let (dr, dc) = (0 - up, 0i64)
+    if up > 1 {
+        dr += (b.row & 1).to_i64()
+        dc = 1 - (b.col & 1).to_i64()
+    }
+    let row = b.row.to_i64() + dr
+    let i: u64 = 0
+    while i < end {
+        let col = b.col.to_i64() + dc + i.to_i64()
+        if !p.inside(row, col) { break }
+        let q: view Block = o.blocks[o.grid[row.to_u64() * h.cols + col.to_u64()].to_u64()]
+        let n = std.num.min(wide, WIDE4[q.size.to_u64()].to_u64())
+        if dr < -1 { n = std.num.max(2, n) }
+        if wide >= 16 { n = std.num.max(4, n) }
+        p.near.look(h, b, q, (n * 2).to_u32())
+        i += n
+    }
+}
+
+/// The scan col process (7.10.2.3).
+@overflow(wrap)
+pub fn Parser.scan_col(mut p: Parser, h: Header, o: Plan, b: Block, away: i64) {
+    let high = HIGH4[b.size.to_u64()].to_u64()
+    let end = std.num.min(std.num.min(high, h.rows - b.row.to_u64()), 16)
+    let (dr, dc) = (0i64, 0 - away)
+    if away > 1 {
+        dr = 1 - (b.row & 1).to_i64()
+        dc += (b.col & 1).to_i64()
+    }
+    let col = b.col.to_i64() + dc
+    let i: u64 = 0
+    while i < end {
+        let row = b.row.to_i64() + dr + i.to_i64()
+        if !p.inside(row, col) { break }
+        let q: view Block = o.blocks[o.grid[row.to_u64() * h.cols + col.to_u64()].to_u64()]
+        let n = std.num.min(high, HIGH4[q.size.to_u64()].to_u64())
+        if dc < -1 { n = std.num.max(2, n) }
+        if high >= 16 { n = std.num.max(4, n) }
+        p.near.look(h, b, q, (n * 2).to_u32())
+        i += n
+    }
+}
+
+/// The scan point process (7.10.2.4).
+@overflow(wrap)
+pub fn Parser.scan_point(mut p: Parser, h: Header, o: Plan, b: Block, dr: i64, dc: i64) {
+    let (row, col) = (b.row.to_i64() + dr, b.col.to_i64() + dc)
+    if !p.inside(row, col) { return }
+    let i = o.grid[row.to_u64() * h.cols + col.to_u64()]
+    if i != NOWHERE { p.near.look(h, b, o.blocks[i.to_u64()], 4) }
+}
+
+/// The temporal sample process (7.10.2.6). `before` is the place in the field that was looked at before, and which candidate it gave: the same motion
+/// again only gets more weight.
+@inline
+@overflow(wrap)
+priv fn Parser.look_back(mut p: Parser, h: Header, b: Block, dr: i64, dc: i64, mut before: Seen) {
+    let row = (b.row.to_i64() + dr) | 1
+    let col = (b.col.to_i64() + dc) | 1
+    if !p.inside(row, col) { return }
+    let at = (row >> 1).to_u64() * (h.cols >> 1) + (col >> 1).to_u64()
+    let here = dr | dc == 0
+    if here { p.near.zero_context = 1 }
+    let far = p.field.far[at]
+    if far == 0 { return }
+    let m = p.field.motion[at]
+    if far == before.far && m == before.motion {
+        if before.place < 8 { p.near.weight[before.place] += 2 }
+        return
+    }
+    let x = project(m, p.ahead[b.ref0.to_u64()], far.to_i64()).lowered(h)
+    let y = if b.ref1 > 0 { project(m, p.ahead[b.ref1.to_u64()], far.to_i64()).lowered(h) } else { Mv {} }
+    if here {
+        let away = apart_far(x, p.near.global[0]) || (b.ref1 > 0 && apart_far(y, p.near.global[1]))
+        p.near.zero_context = if away { 1 } else { 0 }
+    }
+    before = Seen { motion: m, far, place: p.near.put(x, y, 2) }
+}
+
+@derive(Copy)
+priv struct Seen { motion: Mv = Mv {}, far: i8 = 0, place: u64 = 8 }
+
+@inline
+@overflow(wrap)
+priv fn apart_far(a: Mv, b: Mv) -> bool {
+    abs_32(a.y().to_i32() - b.y().to_i32()) >= 16 || abs_32(a.x().to_i32() - b.x().to_i32()) >= 16
+}
+
+/// The temporal scan process (7.10.2.5).
+@overflow(wrap)
+pub fn Parser.scan_back(mut p: Parser, h: Header, b: Block) {
+    let wide = WIDE4[b.size.to_u64()].to_i64()
+    let high = HIGH4[b.size.to_u64()].to_i64()
+    let before = Seen {}
+    let dr: i64 = 0
+    while dr < std.num.min(high, 16) {
+        let dc: i64 = 0
+        while dc < std.num.min(wide, 16) {
+            p.look_back(h, b, dr, dc, mut before)
+            dc += if wide >= 16 { 4 } else { 2 }
+        }
+        dr += if high >= 16 { 4 } else { 2 }
+    }
+    if high < 2 || high >= 16 || wide < 2 || wide >= 16 { return }
+    let more: [[i64; 2]; 3] = [[high, -2], [high, wide], [high - 2, wide]]
+    for m in more {
+        let row = (b.row & 15).to_i64() + m[0]
+        let col = (b.col & 15).to_i64() + m[1]
+        if row >= 0 && row < 16 && col >= 0 && col < 16 { p.look_back(h, b, m[0], m[1], mut before) }
+    }
+}
+
+/// The sorting process (7.10.2.11).
+@overflow(wrap)
+priv fn Candidates.sort(mut c: Candidates, from: u64, to: u64) {
+    let end = to
+    while end > from {
+        let last = from
+        for i in from + 1..end {
+            if c.weight[i - 1] >= c.weight[i] { continue }
+            let (a, b, w) = (c.a[i], c.b[i], c.weight[i])
+            c.a[i] = c.a[i - 1]
+            c.b[i] = c.b[i - 1]
+            c.weight[i] = c.weight[i - 1]
+            c.a[i - 1] = a
+            c.b[i - 1] = b
+            c.weight[i - 1] = w
+            last = i
+        }
+        end = last
+    }
+}
+
+/// The extra search process (7.10.2.12), when fewer than two candidates were found.
+@overflow(wrap)
+pub fn Parser.search_more(mut p: Parser, h: Header, o: Plan, b: Block) {
+    let pair = b.ref1 > 0
+    // For pairs: up to two vectors of the same reference, and up to two of others, for each list.
+    let same: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let other: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    let (same_n, other_n) = ([0u64; 2], [0u64; 2])
+    let wide = std.num.min(std.num.min(16, WIDE4[b.size.to_u64()].to_u64()), h.cols - b.col.to_u64())
+    let high = std.num.min(std.num.min(16, HIGH4[b.size.to_u64()].to_u64()), h.rows - b.row.to_u64())
+    let n = std.num.min(wide, high)
+    for pass in 0..2u64 {
+        let i: u64 = 0
+        while i < n && p.near.count < 2 {
+            let row = if pass == 0 { b.row.to_i64() - 1 } else { b.row.to_i64() + i.to_i64() }
+            let col = if pass == 0 { b.col.to_i64() + i.to_i64() } else { b.col.to_i64() - 1 }
+            if !p.inside(row, col) { break }
+            let q: view Block = o.blocks[o.grid[row.to_u64() * h.cols + col.to_u64()].to_u64()]
+            for list in 0..2u64 {
+                let r = if list == 0 { q.ref0 } else { q.ref1 }
+                if r <= 0 { continue }
+                let m = if list == 0 { q.mv0 } else { q.mv1 }
+                if pair {
+                    for k in 0..2u64 {
+                        let mine = if k == 0 { b.ref0 } else { b.ref1 }
+                        if r == mine && same_n[k] < 2 {
+                            same[k][same_n[k]] = m
+                            same_n[k] += 1
+                        } else if other_n[k] < 2 {
+                            other[k][other_n[k]] = if h.later[r.to_u64()] != h.later[mine.to_u64()] { m.turned() } else { m }
+                            other_n[k] += 1
+                        }
+                    }
+                } else {
+                    // Another vector than those that are there, without a weight for one that is.
+                    let x = if h.later[r.to_u64()] != h.later[b.ref0.to_u64()] { m.turned() } else { m }
+                    let known = false
+                    for j in 0..p.near.count { if p.near.a[j] == x { known = true } }
+                    if !known { let _ = p.near.put(x, Mv {}, 2) }
+                }
+            }
+            i += if pass == 0 { WIDE4[q.size.to_u64()].to_u64() } else { HIGH4[q.size.to_u64()].to_u64() }
+        }
+    }
+    if !pair {
+        for i in p.near.count..2 { p.near.a[i] = p.near.global[0] }
+        return
+    }
+    let both: [[Mv; 2]; 2] = [[Mv {}; 2]; 2]
+    for k in 0..2u64 {
+        let c: u64 = 0
+        for i in 0..same_n[k] {
+            both[c][k] = same[k][i]
+            c += 1
+        }
+        for i in 0..other_n[k] {
+            if c == 2 { break }
+            both[c][k] = other[k][i]
+            c += 1
+        }
+        while c < 2 {
+            both[c][k] = p.near.global[k]
+            c += 1
+        }
+    }
+    if p.near.count == 1 {
+        let first: u64 = if both[0][0] == p.near.a[0] && both[0][1] == p.near.b[0] { 1 } else { 0 }
+        p.near.a[1] = both[first][0]
+        p.near.b[1] = both[first][1]
+        p.near.weight[1] = 2
+    } else {
+        for i in 0..2u64 {
+            p.near.a[i] = both[i][0]
+            p.near.b[i] = both[i][1]
+            p.near.weight[i] = 2
+        }
+    }
+    p.near.count = 2
+}
+
+/// clamp_mv_row and clamp_mv_col.
+@inline
+@overflow(wrap)
+priv fn within(x: i16, at: u32, size: i64, all: u64) -> i64 {
+    let low = 0 - at.to_i64() * 32 - 128 - size * 32
+    let high = (all.to_i64() - size - at.to_i64()) * 32 + 128 + size * 32
+    std.num.min(std.num.max(x.to_i64(), low), high)
+}
+
+/// The find MV stack process (7.10.2) for block `b`, whose references are known.
+@overflow(wrap)
+pub fn Parser.find_vectors(mut p: Parser, h: Header, o: Plan, b: Block) {
+    let wide = WIDE4[b.size.to_u64()].to_i64()
+    let high = HIGH4[b.size.to_u64()].to_i64()
+    p.near.count = 0
+    p.near.fresh = false
+    p.near.found = false
+    p.near.zero_context = 0
+    p.near.global[0] = global_vector(h, b.ref0, b)
+    p.near.global[1] = if b.ref1 > 0 { global_vector(h, b.ref1, b) } else { Mv {} }
+    p.scan_row(h, o, b, 1)
+    let above = p.near.found
+    p.near.found = false
+    p.scan_col(h, o, b, 1)
+    let left = p.near.found
+    p.near.found = false
+    if std.num.max(wide, high) <= 16 { p.scan_point(h, o, b, -1, wide) }
+    above = above || p.near.found
+    let close = (if above { 1u64 } else { 0 }) + (if left { 1 } else { 0 })
+    let nearest = p.near.count
+    let fresh: u64 = if p.near.fresh { 1 } else { 0 }
+    for i in 0..nearest { p.near.weight[i] += 640 }
+    if h.ref_mvs { p.scan_back(h, b) }
+    p.near.found = false
+    p.scan_point(h, o, b, -1, -1)
+    p.scan_row(h, o, b, 3)
+    above = above || p.near.found
+    p.near.found = false
+    p.scan_col(h, o, b, 3)
+    left = left || p.near.found
+    p.near.found = false
+    if high > 1 { p.scan_row(h, o, b, 5) }
+    above = above || p.near.found
+    p.near.found = false
+    if wide > 1 { p.scan_col(h, o, b, 5) }
+    left = left || p.near.found
+    let total = (if above { 1u64 } else { 0 }) + (if left { 1 } else { 0 })
+    p.near.sort(0, nearest)
+    p.near.sort(nearest, p.near.count)
+    if p.near.count < 2 { p.search_more(h, o, b) }
+    for i in 0..p.near.count {
+        p.near.a[i] = mv(within(p.near.a[i].y(), b.row, high, h.rows), within(p.near.a[i].x(), b.col, wide, h.cols))
+        if b.ref1 > 0 { p.near.b[i] = mv(within(p.near.b[i].y(), b.row, high, h.rows), within(p.near.b[i].x(), b.col, wide, h.cols)) }
+    }
+    if close == 0 {
+        p.near.new_context = std.num.min(total, 1)
+        p.near.ref_context = total
+    } else if close == 1 {
+        p.near.new_context = 3 - fresh
+        p.near.ref_context = 2 + total
+    } else {
+        p.near.new_context = 5 - fresh
+        p.near.ref_context = 5
+    }
+}
+
+/// The context of drl_mode for candidate `i` (DrlCtxStack).
+@inline
+pub fn Candidates.context(c: Candidates, i: u64) -> u64 {
+    if i + 1 >= c.count { return 0 }
+    if c.weight[i] < 640 { return 2 }
+    if c.weight[i + 1] < 640 { 1 } else { 0 }
+}
+
+/// has_overlappable_candidates (7.10.3).
+pub fn Parser.has_overlap(p: Parser, h: Header, o: Plan, b: Block) -> bool {
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    if p.has_up {
+        let x = col
+        while x < std.num.min(h.cols, col + WIDE4[b.size.to_u64()].to_u64()) {
+            if o.blocks[o.grid[(row - 1) * h.cols + (x | 1)].to_u64()].ref0 > 0 { return true }
+            x += 2
+        }
+    }
+    if p.has_left {
+        let y = row
+        while y < std.num.min(h.rows, row + HIGH4[b.size.to_u64()].to_u64()) {
+            if o.blocks[o.grid[(y | 1) * h.cols + col - 1].to_u64()].ref0 > 0 { return true }
+            y += 2
+        }
+    }
+    false
+}
+
+/// The add sample process (7.10.4.2). `seen` counts all samples that were found.
+@overflow(wrap)
+pub fn Parser.add_sample(mut p: Parser, h: Header, o: Plan, b: Block, dr: i64, dc: i64, mut seen: u64) {
+    if seen >= 8 { return }
+    let (row, col) = (b.row.to_i64() + dr, b.col.to_i64() + dc)
+    if !p.inside(row, col) { return }
+    let i = o.grid[row.to_u64() * h.cols + col.to_u64()]
+    if i == NOWHERE { return }
+    let q: view Block = o.blocks[i.to_u64()]
+    if q.ref0 != b.ref0 || q.ref1 != -1 { return }
+    let wide = WIDE4[q.size.to_u64()].to_i32()
+    let high = HIGH4[q.size.to_u64()].to_i32()
+    let y = (q.row.to_i32() * 4 + high * 2 - 1) * 8
+    let x = (q.col.to_i32() * 4 + wide * 2 - 1) * 8
+    let most = std.num.clamp(std.num.max(WIDE4[b.size.to_u64()], HIGH4[b.size.to_u64()]).to_i32() * 4, 16, 112)
+    let far = abs_32(q.mv0.y().to_i32() - b.mv0.y().to_i32()) + abs_32(q.mv0.x().to_i32() - b.mv0.x().to_i32())
+    seen += 1
+    if far > most && seen > 1 { return }
+    if p.near.sample_count < 8 { p.near.samples[p.near.sample_count] = [y, x, y + q.mv0.y().to_i32(), x + q.mv0.x().to_i32()] }
+    if far <= most { p.near.sample_count += 1 }
+}
+
+/// The find warp samples process (7.10.4).
+@overflow(wrap)
+pub fn Parser.find_samples(mut p: Parser, h: Header, o: Plan, b: Block) {
+    p.near.sample_count = 0
+    let seen: u64 = 0
+    let wide = WIDE4[b.size.to_u64()].to_u64()
+    let high = HIGH4[b.size.to_u64()].to_u64()
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let (corner_left, corner_right) = (true, true)
+    if p.has_up {
+        let n = WIDE4[o.blocks[o.grid[(row - 1) * h.cols + col].to_u64()].size.to_u64()].to_u64()
+        if wide <= n {
+            let before = col & (n - 1)
+            if before > 0 { corner_left = false }
+            if n - before > wide { corner_right = false }
+            p.add_sample(h, o, b, -1, 0, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(wide, h.cols - col) {
+                let k = WIDE4[o.blocks[o.grid[(row - 1) * h.cols + col + i].to_u64()].size.to_u64()].to_u64()
+                p.add_sample(h, o, b, -1, i.to_i64(), mut seen)
+                i += std.num.min(wide, k)
+            }
+        }
+    }
+    if p.has_left {
+        let n = HIGH4[o.blocks[o.grid[row * h.cols + col - 1].to_u64()].size.to_u64()].to_u64()
+        if high <= n {
+            if row & (n - 1) > 0 { corner_left = false }
+            p.add_sample(h, o, b, 0, -1, mut seen)
+        } else {
+            let i: u64 = 0
+            while i < std.num.min(high, h.rows - row) {
+                let k = HIGH4[o.blocks[o.grid[(row + i) * h.cols + col - 1].to_u64()].size.to_u64()].to_u64()
+                p.add_sample(h, o, b, i.to_i64(), -1, mut seen)
+                i += std.num.min(high, k)
+            }
+        }
+    }
+    if corner_left { p.add_sample(h, o, b, -1, -1, mut seen) }
+    if corner_right && std.num.max(wide, high) <= 16 { p.add_sample(h, o, b, -1, wide.to_i64(), mut seen) }
+    if p.near.sample_count == 0 && seen > 0 { p.near.sample_count = 1 }
+}

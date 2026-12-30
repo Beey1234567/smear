@@ -1,0 +1,310 @@
+/// Finished packets into a file: IVF, WebM or MP4, by the ending of its name.
+namespace vp9enc
+
+pub enum Kind { Ivf, Webm, Mp4 }
+
+pub struct Output {
+    kind: Kind
+    film: Film
+    /// None is the standard output.
+    fd: Option<std.os.Fd> = .None
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How many bytes are in the file.
+    written: u64 = 0
+    count: u64 = 0
+    // For WebM.
+    marks: mkv.WebmMarks = mkv.WebmMarks {}
+    cluster: mkv.Cluster = mkv.Cluster {}
+    cues: Vec<(u64, u64)> = []
+    sound: Option<Sound> = .None
+    /// The next packet of sound.
+    heard: u64 = 0
+    sound_bytes: u64 = 0
+    /// When the last block ends, in milliseconds.
+    end: u64 = 0
+    // For MP4.
+    pour: mp4.Pour = mp4.Pour.new()
+    packets: Vec<mp4.Packet> = []
+}
+
+/// What went wrong with a file, in words. Nothing is said when the other end of a pipe is gone.
+pub fn said(e: std.sys.IoError) -> Bad { Bad { why: if e.kind is .BrokenPipe { "" } else if e.path == "" { "${e.kind}" } else { "${e.path}: ${e.kind}" } } }
+
+/// Data is written in pieces of about this size.
+priv const PORTION: u64 = 1 << 20
+
+/// Opens `path`; - is the standard output and gets WebM. `sound` is an Ogg Opus file that goes along, or nothing.
+pub fn Output.open(path: str, f: Film, sound: str) -> Output needs { std.sys.Fs } fails { Bad } {
+    let kind: Kind = if path.ends_with(".ivf") { .Ivf } else if path.ends_with(".mp4") { .Mp4 } else if path == "-" || path.ends_with(".webm") || path.ends_with(".mkv") { .Webm } else { fail Bad { why: "the output must end with .webm, .mkv, .mp4 or .ivf" } }
+    if sound != "" && !(kind is .Webm) { fail Bad { why: "sound can only go into a WebM file" } }
+    if sound != "" && sound == path { fail Bad { why: "the sound and the output are the same file" } }
+    let along: Option<Sound> = if sound == "" { .None } else { .Some(read_sound(sound)?) }
+    match try open_file(path) {
+        .Ok(fd) => {
+            let known = fd is .Some(_)
+            let o = Output { kind, film: f, fd: move fd, sound: move along }
+            match o.kind {
+                .Ivf => o.bytes.push_bytes(ivf_head(f, 0)),
+                .Webm => o.bytes = webm_head(f, o.sound, known, mut o.marks),
+                .Mp4 => ()
+            }
+            move o
+        }
+        .Err(Bad { why }) => {
+            if move along is .Some(s) { s.close() }
+            fail Bad { why: why.clone() }
+        }
+    }
+}
+
+priv fn open_file(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Bad } {
+    if path == "-" { return .None }
+    .Some(std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { e => fail said(e) })
+}
+
+pub fn ivf_head(f: Film, count: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"DKIF\x00\x00\x20\x00VP90")
+    b.push_u16_le(f.size.width.to_u16())
+    b.push_u16_le(f.size.height.to_u16())
+    b.push_u32_le(f.rate.to_u32())
+    b.push_u32_le(f.per.to_u32())
+    b.push_u64_le(count)
+    move b
+}
+
+/// Appends a packet.
+pub fn Output.add(mut o: Output, p: Packet) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    match o.kind {
+        .Ivf => {
+            o.bytes.push_u32_le(p.data.len().to_u32())
+            o.bytes.push_u64_le(p.number)
+            o.bytes.push_bytes(p.data)
+        }
+        .Webm => o.add_block(p)?
+        .Mp4 => o.add_sample(p)?
+    }
+    o.count += 1
+    if o.bytes.len() >= PORTION { o.flush()? }
+}
+
+priv fn Output.add_block(mut o: Output, p: Packet) needs { std.sys.Fs } fails { Bad } {
+    let time = o.film.time(p.number)
+    o.add_sound(time)?
+    if o.cluster.is_full(time, p.key) {
+        o.cluster.pour(mut o.bytes)
+        if p.key { o.cues.push((time, o.written + o.bytes.len() - o.marks.start)) }
+        o.cluster.begin(time)
+    }
+    o.cluster.add(1, time, p.key, p.data, 0)
+    o.end = o.film.time(p.number + 1)
+}
+
+/// Appends the sound that begins before this time.
+priv fn Output.add_sound(mut o: Output, until: u64) needs { std.sys.Fs } fails { Bad } {
+    let .Some(s) = o.sound else { return }
+    let data = std.bytes.Bytes.new()
+    while o.heard < s.packets.len() {
+        let p = s.packets[o.heard]
+        let time = p.time * 1000 / 48_000
+        if time >= until { break }
+        // The header has the delay, so sound that begins at the start of its cluster is right.
+        if !o.cluster.open || time >= o.cluster.time + mkv.CLUSTER_TIME * 3 {
+            o.cluster.pour(mut o.bytes)
+            o.cluster.begin(time)
+        }
+        data.clear()
+        for x in s.pieces.view_of()[p.piece..p.piece + p.count] {
+            let n = std.sys.Fs.read_at(s.fd, x.at, x.len.to_u64(), mut data) catch { e => fail said(e) }
+            if n != x.len.to_u64() { fail Bad { why: "the file with the sound became shorter while it was read" } }
+        }
+        o.cluster.add(2, time, true, data, p.cut * 1_000_000_000 / 48_000)
+        o.sound_bytes += data.len()
+        o.heard += 1
+        o.end = std.num.max(o.end, (p.time + p.samples - p.cut) * 1000 / 48_000)
+    }
+}
+
+/// Append all remaining Opus packets, including a possible last packet whose timestamp
+/// equals the video end but whose first samples are audible because of the pre-skip.
+/// By default close() keeps the standalone encoder's policy of ending with the video.
+/// Returns the end in milliseconds and the size of the audio packets in bytes.
+pub fn Output.complete_sound(mut o: Output) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    loop {
+        let until = if o.sound is .Some(s) && o.heard < s.packets.len() { s.packets[o.heard].time / 48 + 1000 } else { break }
+        o.add_sound(until)?
+        if o.bytes.len() >= PORTION { o.flush()? }
+    }
+    (o.end, o.sound_bytes)
+}
+
+/// Units of time in a second, and how many a picture takes.
+priv fn ticks(f: Film) -> (u64, u64) {
+    let k: u64 = 1
+    while f.rate * k < 10000 && f.per * k < 1_000_000_000 { k *= 2 }
+    (f.rate * k, f.per * k)
+}
+
+priv fn Output.add_sample(mut o: Output, p: Packet) needs { std.sys.Fs } fails { Bad } {
+    let (_, duration) = ticks(o.film)
+    let time = (o.packets.len() * duration).to_i64()
+    o.packets.push(mp4.Packet { dts: time, pts: time, duration, size: p.data.len(), pos: o.pour.place(), key: p.key, entry: 1 })
+    o.pour.piece.push_bytes(p.data)
+    let ready = o.pour.piece.len()
+    let piece = std.bytes.Bytes.new()
+    if o.pour.next(mut piece, 65536 + 64 * o.packets.len(), ready) is .Some(at) { if o.fd is .Some(fd) { put_at(fd, at, piece)? } }
+}
+
+priv fn put_at(fd: std.os.Fd, at: u64, d: [u8]) needs { std.sys.Fs } fails { Bad } {
+    mp4.write_whole(fd, at, d) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+}
+
+priv fn Output.flush(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    if o.fd is .Some(fd) { std.sys.Fs.write_all(fd, o.bytes) catch { e => fail said(e) } } else { std.sys.Stdio.write_out(o.bytes) catch { e => fail said(e) } }
+    o.written += o.bytes.len()
+    o.bytes.clear()
+}
+
+/// Ends the file, so that all pictures that were added can be played.
+pub fn Output.close(move o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let r = try o.finish()
+    let Output { fd, sound, .. } = move o
+    if move sound is .Some(s) { s.close() }
+    if move fd is .Some(f) { std.sys.Fs.close(move f) catch { e => fail said(e) } }
+    r?
+}
+
+priv fn Output.finish(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    match o.kind {
+        .Ivf => {
+            o.flush()?
+            if o.fd is .Some(fd) { put_at(fd, 0, ivf_head(o.film, o.count))? }
+        }
+        .Webm => o.finish_webm()?
+        .Mp4 => o.finish_mp4()?
+    }
+}
+
+priv fn Output.finish_webm(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    // Sound that is longer than the pictures ends with them.
+    o.add_sound(o.film.time(o.count))?
+    o.cluster.pour(mut o.bytes)
+    let cues = o.written + o.bytes.len() - o.marks.start
+    if o.fd is .Some(_) { o.bytes.push_bytes(mkv.webm_cues(o.cues)) }
+    o.flush()?
+    let .Some(fd) = o.fd else { return }
+    let b = std.bytes.Bytes.new()
+    mkv.put_long_size(mut b, .Some(o.written - o.marks.start))
+    put_at(fd, o.marks.size, b)?
+    put_at(fd, o.marks.seek, mkv.webm_seek(o.marks, cues))?
+    b.clear()
+    b.push_u64_be(o.end.to_f64().to_bits())
+    put_at(fd, o.marks.length, b)?
+}
+
+priv fn Output.finish_mp4(mut o: Output) needs { std.sys.Fs } fails { Bad } {
+    let .Some(fd) = o.fd else { return }
+    let f = o.film
+    let (scale, duration) = ticks(f)
+    let shown = if f.across > 0 && f.down > 0 { std.num.max(f.size.width * f.across / f.down, 1) } else { f.size.width }
+    let bytes: u64 = 0
+    for p in o.packets { bytes += p.size }
+    let seconds = o.count.to_f64() * f.per.to_f64() / f.rate.to_f64()
+    let entry = mp4.video_entry("vp09", settings_box(f, bytes.to_f64() * 8.0 / std.f64.max(seconds, 0.001)), f.size.width, f.size.height, f.across, f.down)
+    let track = mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: shown, height: f.size.height, entries: [move entry] }
+    let length = o.packets.len() * duration
+    let take = mp4.Take { track: 0, packets: std.mem.take(mut o.packets), edits: [mp4.Edit { length, start: 0, rate: 0x10000 }] }
+    o.pour.finish(fd, mp4.Movie.made([move track]), [move take], mp4.Look { timescale: scale }) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+}
+
+/// The highest limits of each level: samples in a second and in a picture, and thousands of bits in a second (webmproject.org, "VP9 Levels and Decoder Testing").
+priv const LEVELS: [(u64, u64, u64, u64); 14] = [
+    (10, 829440, 36864, 200), (11, 2764800, 73728, 800), (20, 4608000, 122880, 1800), (21, 9216000, 245760, 3600), (30, 20736000, 552960, 7200), (31, 36864000, 983040, 12000),
+    (40, 83558400, 2228224, 18000), (41, 160432128, 2228224, 30000), (50, 311951360, 8912896, 60000), (51, 588251136, 8912896, 120000), (52, 1176502272, 8912896, 180000),
+    (60, 1176502272, 35651584, 180000), (61, 2353004544, 35651584, 240000), (62, 4706009088, 35651584, 480000),
+]
+
+/// The vpcC box ("VP Codec ISO Media File Format Binding").
+priv fn settings_box(f: Film, bits: f64) -> Vec<u8> {
+    let area = f.size.width * f.size.height
+    let each_second = area.to_f64() * f.rate.to_f64() / f.per.to_f64()
+    let level: u64 = 62
+    for (n, second, picture, rate) in LEVELS {
+        if each_second <= second.to_f64() && area <= picture && bits <= rate.to_f64() * 1000.0 {
+            level = n
+            break
+        }
+    }
+    let (matrix, primaries, transfer) = f.colours.numbers()
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(0x100_0000)
+    b.push_byte(0)
+    b.push_byte(level.to_u8())
+    // 8 bits, 4:2:0 with chroma at the place of the first sample of luma.
+    b.push_byte(0x82 | (if f.colours.full_range { 1 } else { 0 }))
+    b.push_byte(primaries.to_u8())
+    b.push_byte(transfer.to_u8())
+    b.push_byte(matrix.to_u8())
+    b.push_u16_be(0)
+    mp4.boxed("vpcC", b)
+}
+
+/// Finds the packets of the stream in an Ogg Opus file.
+pub fn read_sound(path: str) -> Sound needs { std.sys.Fs } fails { Bad } {
+    let fd = std.sys.Fs.open(path, .Read) catch { e => fail said(e) }
+    match try list_sound(path, fd) {
+        .Ok((head, channels, skip, packets, pieces)) => Sound { fd: move fd, head: head.clone(), channels, skip, packets: packets.clone(), pieces: pieces.clone() }
+        .Err(Bad { why }) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail Bad { why: why.clone() }
+        }
+    }
+}
+
+pub fn Sound.close(move s: Sound) needs { std.sys.Fs } {
+    let Sound { fd, .. } = move s
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// The header, the channels, the samples to leave out, the packets and their pieces.
+priv fn list_sound(path: str, fd: std.os.Fd) -> (Vec<u8>, u64, u64, Vec<SoundPacket>, Vec<opus.Piece>) needs { std.sys.Fs } fails { Bad } {
+    let s = opus.read_ogg(fd) catch {
+        opus.Bad { why } => fail Bad { why: "$path: $why" },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+    if s.links.len() != 1 { fail Bad { why: "$path has ${s.links.len()} streams one after the other; one is supported" } }
+    let l = s.links[0]
+    let h = std.bytes.Bytes.new()
+    h.push_str("OpusHead")
+    h.push_byte(1)
+    h.push_byte(l.setup.channels.to_u8())
+    h.push_u16_le(std.num.min(l.setup.skip, 65535).to_u16())
+    h.push_u32_le(l.setup.rate.to_u32())
+    h.push_u16_le(l.setup.gain.to_u16())
+    h.push_byte(0)
+    let packets: Vec<SoundPacket> = []
+    let time: u64 = 0
+    let i = l.first
+    while i < l.end {
+        let p = s.pieces[i]
+        // Packets that are missing have no place in the file; what follows keeps its time.
+        let n: u64 = 1
+        while p.at != 0 && i + n < l.end && s.pieces[i + n - 1].more { n += 1 }
+        if p.at != 0 { packets.push(SoundPacket { piece: i, count: n, time, samples: p.samples.to_u64() }) }
+        time += p.samples.to_u64()
+        i += n
+    }
+    // The end of the last packet may not be meant to be heard.
+    let end = l.skip + l.heard
+    if packets.len() > 0 && time > end {
+        let k = packets.len() - 1
+        packets[k].cut = std.num.min(time - end, packets[k].samples)
+    }
+    (h.into_vec(), l.setup.channels, l.skip, move packets, s.pieces.clone())
+}

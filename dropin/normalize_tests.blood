@@ -1,0 +1,18 @@
+namespace dropin
+
+test "loudnorm accepts the one-pass targets and defaults" {
+    let n = norm_settings("")?
+    assert n.target == -24.0 && n.range == 7.0 && n.peak == -2.0
+    let p = norm_settings("I=-16:TP=-1.5:LRA=11")?
+    assert p.target == -16.0 && p.range == 11.0 && p.peak == -1.5
+    let q = norm_settings("linear=false:lra=3.5:tp=-1:i=-19")?
+    assert q.target == -19.0 && q.range == 3.5 && q.peak == -1.0
+}
+
+test "loudnorm leaves invalid targets and unsupported options to ffmpeg" {
+    for value in ["i=-70.1", "I=1", "LRA=0", "lra=51", "TP=0.1", "tp=-10", "i=NaN", "tp=", "I=-16,volume=2",
+                  "measured_I=-25", "offset=-1", "dual_mono=true", "print_format=json", "linear=maybe"] {
+        let r = try norm_settings(value)
+        assert r is .Err(_)
+    }
+}

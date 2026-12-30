@@ -1,0 +1,258 @@
+/// The fast versions against the formulas of the specification written out one sample at a time.
+namespace vp9
+
+/// Random numbers, the same in every run (xorshift).
+@derive(Copy)
+priv struct Luck { x: u64 }
+
+@overflow(wrap)
+pub fn Luck.next(mut l: Luck) -> u64 {
+    l.x ^= l.x << 13
+    l.x ^= l.x >> 7
+    l.x ^= l.x << 17
+    l.x * 0x2545_F491_4F6C_DD1D
+}
+
+@overflow(wrap)
+priv fn below(mut l: Luck, n: u64) -> u64 { (l.next() >> 20) % n }
+
+/// Bytes that are extremes in every third set.
+priv fn some_bytes(mut l: Luck, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let kind = below(mut l, 3)
+    for _ in 0..n { out.push(if kind == 0 { if below(mut l, 2) == 0 { 0 } else { 255 } } else if kind == 1 { (100 + below(mut l, 12)).to_u8() } else { l.next().to_u8() }) }
+    out
+}
+
+test "transforms of all sizes and kinds" {
+    let l = Luck { x: 88_172_645_463_325_252 }
+    let w = Waves.new()
+    for round in 0..1500 {
+        let n = 2 + round % 4
+        let size = 1u64 << n
+        let kind = if n == 5 { 0 } else { below(mut l, 4) }
+        // Coefficients in the upper left corner only, as in real blocks, or everywhere, or just one.
+        let corner = std.num.min([1u64, 2, 4, 8, 16, 32][below(mut l, 6)], size)
+        let many = if corner == 1 { 1 } else { 1 + below(mut l, corner * corner) }
+        let most = 1 + 30_000 / (many * 2 + 1)
+        let v: Vec<i32> = Vec.filled(1024, 0)
+        for _ in 0..many { v[below(mut l, corner) * size + below(mut l, corner)] = below(mut l, 2 * most).to_i32() - most.to_i32() }
+        let list: Vec<u32> = []
+        for i in 0..size * size { if v[i] != 0 { list.push((i.to_i32() | (v[i] << 10)).to_u32()) } }
+        if list.is_empty() { continue }
+        let image = some_bytes(mut l, 40 * 40)
+        let old = image.clone()
+        w.add(list, n, kind, mut image, 83, 40)
+        plain_transform(mut v, n, kind)
+        for y in 0..40 {
+            for x in 0..40 {
+                let (i, j) = (y.to_i64() - 2, x.to_i64() - 3)
+                let inside = i >= 0 && j >= 0 && i < size.to_i64() && j < size.to_i64()
+                let want = old[y * 40 + x].to_i32()
+                if inside { want = limit(want + v[(i * size.to_i64() + j).to_u64()], 255) }
+                assert image[y * 40 + x].to_i32() == want
+            }
+        }
+        for x in w.a { assert x == 0 }
+    }
+}
+
+test "prediction inside the picture in all modes and sizes" {
+    let l = Luck { x: 362_436_069 }
+    for round in 0..1600 {
+        let mode = round % 10
+        let n = 4u64 << (round / 10 % 4)
+        let r = Rim { has_above: below(mut l, 4) > 0, has_left: below(mut l, 4) > 0 }
+        let b = some_bytes(mut l, 128)
+        let line = Line.new()
+        line.line[32] = b[0]
+        r.above[0] = b[0].to_i32()
+        for i in 0..2 * n {
+            line.line[ABOVE + i] = b[1 + i]
+            r.above[1 + i] = b[1 + i].to_i32()
+        }
+        for i in 0..n {
+            line.left[i] = b[90 + i]
+            line.line[31 - i] = b[90 + i]
+            r.left[i] = b[90 + i].to_i32()
+        }
+        let image: Vec<u8> = Vec.filled(40 * 40, 77)
+        paint_square(mode, line, n, r.has_above, r.has_left, mut image, 83, 40)
+        let want: [i32; 1024] = [0; 1024]
+        plain_intra(mode, r, n, 8, mut want)
+        for y in 0..40 {
+            for x in 0..40 {
+                let inside = y >= 2 && y < 2 + n && x >= 3 && x < 3 + n
+                assert image[y * 40 + x].to_i32() == (if inside { want[(y - 2) * n + x - 3] } else { 77 })
+            }
+        }
+    }
+}
+
+/// A block's settings in [[Worker.marks]]: any size, transform and level.
+priv fn some_marks(mut l: Luck) -> u32 {
+    let level = [0u64, 1, 9, 20, 40, 63][below(mut l, 6)]
+    (below(mut l, 13) | (below(mut l, 4) << 4) | (below(mut l, 4) << 6) | (level << 8)).to_u32()
+}
+
+test "the filter across edges, at all edges of a picture" {
+    for depth in [8u64, 10, 12] { check_edges(depth) }
+}
+
+priv fn check_edges(depth: u64) {
+    let l = Luck { x: 521_288_629 }
+    let changed: u64 = 0
+    for round in 0..60 {
+        let h = Header { width: 70 + below(mut l, 60), height: 64, level: 10, sharpness: below(mut l, 8) }
+        h.cols = (h.width + 7) / 8
+        h.rows = 8 + below(mut l, 9)
+        h.wide = 2 + (h.cols - 1) / 16
+        h.high = (h.rows + 7) / 8
+        let shape = Shape { width: h.width, height: h.rows * 8, depth, stride: h.wide * 64, high: h.high }
+        let w = Worker.new()
+        w.begin(h, shape)
+        // The first row of superblocks, or the second, which may be cut off below.
+        w.row = below(mut l, h.high)
+        let calm = round % 2 == 0
+        let count = shape.stride * BAND_ROWS
+        w.band.samples = Vec.zeroed_u8(count * shape.unit() + 128)
+        let scale = 1u64 << (depth - 8)
+        let range = 256 * scale
+        // Include bright, nearly flat blocks where sums of sixteen 12-bit samples exceed 32767.
+        let v = if round % 4 == 0 { range - 1 } else { 100 * scale }
+        for i in 0..count {
+            v = if calm { std.num.clamp(v + below(mut l, 2 * scale + 1), scale, range - 1 + scale) - scale } else { below(mut l, range) }
+            put(mut w.band.samples, i, depth > 8, v.to_i32())
+        }
+        for i in 0..w.marks.len() { w.marks[i] = some_marks(mut l) }
+        let start = w.band.samples.clone()
+        w.filter_fast()
+        let fast = w.band.samples.clone()
+        w.band.samples = start.clone()
+        w.filter_row()
+        // Outside the picture the fast filter may leave other samples, which nobody reads.
+        for c in 0..3 {
+            let sub: u64 = if c == 0 { 0 } else { 1 }
+            let (from, stride) = plane_at(shape.stride, c)
+            let rows = std.num.min(h.rows - w.row * 8, 8) * 8 >> sub
+            for y in 0..rows + 8 {
+                for x in 0..(h.cols * 8) >> sub {
+                    let at = from + y * stride + x
+                    let got = sample(fast, at, depth > 8)
+                    assert got == sample(w.band.samples, at, depth > 8)
+                    if got != sample(start, at, depth > 8) { changed += 1 }
+                }
+            }
+        }
+        w.close()
+    }
+    assert changed > 10_000
+}
+
+/// A finished picture of random samples.
+priv fn some_picture(mut l: Luck, shape: Shape) -> std.sync.Shared<Store> {
+    let s = Store.new(shape)
+    for k in 0..shape.high {
+        let count = shape.stride * BAND_ROWS
+        let pixels = some_bytes(mut l, count + 128)
+        if shape.depth > 8 {
+            let src = move pixels
+            pixels = Vec.zeroed_u8(count * 2 + 128)
+            let scale = 1u64 << (shape.depth - 8)
+            for i in 0..count { put(mut pixels, i, true, (src[i].to_u64() * scale + below(mut l, scale)).to_i32()) }
+        }
+        let b = std.sync.Shared.new(Band { samples: move pixels })
+        s.publish(k, b)
+        b.release()
+    }
+    std.sync.Shared.new(move s)
+}
+
+test "prediction from other pictures, inside and far outside" {
+    for depth in [8u64, 10, 12] { check_moves(depth) }
+}
+
+priv fn check_moves(depth: u64) {
+    let l = Luck { x: 88_675_123 }
+    let shelf = Shelf.new()
+    for _ in 0..12 {
+        let h = Header { width: 130 + below(mut l, 60), height: 130 + below(mut l, 120) }
+        h.cols = (h.width + 7) / 8
+        h.rows = (h.height + 7) / 8
+        h.wide = (h.cols + 7) / 8
+        h.high = (h.rows + 7) / 8
+        let shape = Shape { width: h.width, height: h.height, depth, stride: h.wide * 64, high: h.high }
+        let refs = Refs {}
+        for _ in 0..2 { refs.stores.push(some_picture(mut l, shape)) }
+        let w = Worker.new()
+        w.begin(h, shape)
+        w.band.samples = Vec.zeroed_u8(shape.stride * BAND_ROWS * shape.unit() + 128)
+        for _ in 0..160 {
+            let size = below(mut l, 13)
+            let (bw, bn) = (WIDE_8[size].to_u64(), HIGH_8[size].to_u64())
+            let b = Block { col: below(mut l, (h.cols + bw - 1) / bw) * bw, row: below(mut l, (h.rows + bn - 1) / bn) * bn, size, inter: true, skip: true, tx: 0, first: 0 }
+            w.row = b.row / 8
+            let v: [u32; 8] = [0; 8]
+            let far = [16u64, 300, 3000][below(mut l, 3)]
+            for i in 0..8 {
+                v[i] = vector(below(mut l, 2 * far).to_i32() - far.to_i32(), below(mut l, 2 * far).to_i32() - far.to_i32())
+                // Whole samples are a case of their own.
+                if below(mut l, 3) == 0 { v[i] = v[i] & 0xFFFF_FFF0 }
+                if below(mut l, 3) == 0 { v[i] = v[i] & 0xFFF0_FFFF }
+            }
+            let both = below(mut l, 2)
+            let taps = below(mut l, 4)
+            w.predict(b, refs, (1 | (both * 2 << 2) | (taps << 4)).to_u32(), v)
+            assert !w.fault
+            for c in 0..3 {
+                let sub: u64 = if c == 0 { 0 } else { 1 }
+                let (from, stride) = plane_at(shape.stride, c)
+                let small = size < BLOCK_8X8
+                for part in 0..(if small && c == 0 { 4u64 } else { 1 }) {
+                    let (n, m) = if small && c == 0 { (4u64, 4u64) } else { ((bw * 8) >> sub, (bn * 8) >> sub) }
+                    let (x, y) = (((b.col * 8) >> sub) + part % 2 * 4, ((b.row * 8) >> sub) + part / 2 * 4)
+                    for k in 0..both + 1 { assert w.predict_part(b, refs, k, k, c, x, y, n, m, if small && c > 0 { mean_of(v, k * 4) } else if small { v[k * 4 + part] } else { v[k * 4] }, taps) }
+                    for i in 0..m {
+                        for j in 0..n {
+                            let want = if both == 1 { (w.one[i * 64 + j] + w.two[i * 64 + j] + 1) >> 1 } else { w.one[i * 64 + j] }
+                            assert sample(w.band.samples, from + (LIFT + y + i - ((w.row * 64) >> sub)) * stride + x + j, depth > 8).to_u16() == want
+                        }
+                    }
+                }
+            }
+        }
+        w.let_go(shelf)
+        w.close()
+        let Refs { stores } = move refs
+        stores.drain_with { move s => shelf.drop_store(move s) }
+    }
+    let Shelf { bands } = move shelf
+    let _ = std.sync.Mutex.into_inner(move bands)
+}
+
+test "DC blocks at high bit depth retain both rounding steps and clip at the sample limits" {
+    let l = Luck { x: 1_303_847 }
+    for depth in [10u64, 12] {
+        let top = (1i32 << depth.to_i32()) - 1
+        for n in 2..6 {
+            let size = 1u64 << n
+            for dc in [-200_001i32, -32_769, -193, -32, -1, 1, 31, 123, 18_345, 65_537, 200_001] {
+                let v: Vec<i32> = Vec.filled(1024, 0)
+                v[0] = dc
+                plain_transform(mut v, n, 0)
+                let image = Vec.zeroed_u8(2 * 40 * 40)
+                for i in 0..40 * 40 { put(mut image, i, true, below(mut l, 1u64 << depth).to_i32()) }
+                let want = image.clone()
+                for y in 0..size {
+                    for x in 0..size {
+                        let at = 83 + y * 40 + x
+                        let value = sample(image, at, true) + v[y * size + x]
+                        put(mut want, at, true, limit(value, top))
+                    }
+                }
+                add_deep_dc(mut image, 83, 40, n, depth, dc)
+                assert std.bytes.eq(image, want)
+            }
+        }
+    }
+}

@@ -1,0 +1,71 @@
+/// Expand progressive, limited-range planar 8-bit 4:2:0 to the 10-bit 4:2:2 layout of the encoder.
+namespace prores
+
+@overflow(wrap)
+fn expand420(src: [u8], s: Style, mut dst: Vec<u8>) fails { Bad } {
+    s.check(1, 1)?
+    let (w, h) = (s.width, s.height)
+    let area = w * h
+    if w % 2 != 0 || h % 2 != 0 || w < 16 || h < 16 || s.profile == .Full || src.len() != area * 3 / 2 {
+        fail Bad { why: "invalid 4:2:0 frame for ProRes 422" }
+    }
+    if dst.len() != area * 4 { dst = Vec.zeroed_u8(area * 4) }
+    let i: u64 = 0
+    while i + 16 <= area {
+        let a = std.simd.u8x16.load(src, i).to_array()
+        let v: [u8; 32] = [0; 32]
+        for k in 0..16 {
+            v[2 * k] = a[k] << 2
+            v[2 * k + 1] = a[k] >> 6
+        }
+        std.simd.u8x32.from_array(v).store(mut dst, 2 * i)
+        i += 16
+    }
+    while i < area {
+        std.bytes.store_u16_le_slice(mut dst, 2 * i, src[i].to_u16() << 2)
+        i += 1
+    }
+    // Chroma rows are centred between two luma rows. The two phases of cubic interpolation
+    // are mirror images at offsets +/- 1/4. Weights sum to 4096, and dividing by 1024 also
+    // converts to 10 bits. At the top, the unavailable first tap is dropped and renormalised.
+    let stride = w / 2
+    for p in 0..2u64 {
+        let src_at = area + p * area / 4
+        for y in 0..h {
+            let r = y / 2
+            let last = h / 2 - 1
+            let a = src_at + r * stride
+            let b = src_at + (if y % 2 == 0 { r.saturating_sub(1) } else { std.num.min(r + 1, last) }) * stride
+            let c = src_at + (if y % 2 == 0 { std.num.min(r + 1, last) } else { r.saturating_sub(1) }) * stride
+            let d = src_at + (if y % 2 == 0 { r.saturating_sub(2) } else { std.num.min(r + 2, last) }) * stride
+            let weights: [i32; 4] = if y == 0 || y == 2 { [3473, 959, -336, 0] } else { [3572, 985, -346, -115] }
+            let at = 2 * area + p * area + y * w
+            let x: u64 = 0
+            while x + 16 <= stride {
+                let v: [u8; 32] = [0; 32]
+                let aa = std.simd.u8x16.load(src, a + x).to_array()
+                let bb = std.simd.u8x16.load(src, b + x).to_array()
+                let cc = std.simd.u8x16.load(src, c + x).to_array()
+                let dd = std.simd.u8x16.load(src, d + x).to_array()
+                for k in 0..16 {
+                    let value = chroma_value(aa[k], bb[k], cc[k], dd[k], weights)
+                    v[2 * k] = value.to_u8()
+                    v[2 * k + 1] = (value >> 8).to_u8()
+                }
+                std.simd.u8x32.from_array(v).store(mut dst, at + 2 * x)
+                x += 16
+            }
+            while x < stride {
+                std.bytes.store_u16_le_slice(mut dst, at + 2 * x, chroma_value(src[a + x], src[b + x], src[c + x], src[d + x], weights))
+                x += 1
+            }
+        }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn chroma_value(a: u8, b: u8, c: u8, d: u8, weights: [i32; 4]) -> u16 {
+    let sum = a.to_i32() * weights[0] + b.to_i32() * weights[1] + c.to_i32() * weights[2] + d.to_i32() * weights[3]
+    std.num.clamp((sum + 512) >> 10, 0, 1023).to_u16()
+}

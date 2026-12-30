@@ -1,0 +1,218 @@
+/// ProRes in MOV files.
+namespace prores
+
+/// What went wrong with a file, in words. Nothing is said when the other end of a pipe is gone.
+pub fn said(e: std.sys.IoError) -> Bad { Bad { why: if e.kind is .BrokenPipe { "" } else { "${e.path}: ${e.kind}" } } }
+
+/// The names of the kinds of ProRes in a MOV file.
+priv const KINDS: [str; 6] = ["apco", "apcs", "apcn", "apch", "ap4h", "ap4x"]
+
+/// A MOV file that is being written.
+pub struct Output {
+    /// Packed ISO 639-2 codes for the picture and optional sound tracks.
+    pub languages: [u64; 2] = [0x55C4; 2]
+    priv fd: std.os.Fd
+    priv pour: mp4.Pour = mp4.Pour.new()
+    priv packets: Vec<mp4.Packet> = []
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv audio: Vec<mp4.Packet> = []
+    priv samples: u64 = 0
+    priv rate: u64 = 0
+    priv channels: u64 = 0
+    priv scale: u64
+    priv ticks: u64
+}
+
+/// Opens `path` for frames that come `rate` / `per` times in a second.
+pub fn Output.open(path: str, rate: u64, per: u64) -> Output needs { std.sys.Fs } fails { Bad } {
+    // Fine enough for sound to be added later.
+    let k: u64 = 1
+    while rate * k < 10000 { k *= 2 }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc) catch { e => fail said(e) }
+    Output { fd: move fd, scale: rate * k, ticks: per * k }
+}
+
+/// Appends a frame.
+pub fn Output.add(mut o: Output, frame: [u8]) needs { std.sys.Fs } fails { Bad } {
+    let time = (o.packets.len() * o.ticks).to_i64()
+    o.packets.push(mp4.Packet { dts: time, pts: time, duration: o.ticks, size: frame.len(), pos: o.pour.place(), key: true, entry: 1 })
+    o.pour.piece.push_bytes(frame)
+    o.flush()?
+}
+
+/// Interleave little-endian signed 16-bit audio with the pictures.
+pub fn Output.add_pcm(mut o: Output, data: [u8], rate: u64, channels: u64) needs { std.sys.Fs } fails { Bad } {
+    if channels < 1 || channels > 2 || rate == 0 || rate > 65535 || data.len() % (channels * 2) != 0 || data.len() > 1048576 {
+        fail Bad { why: "invalid PCM format or packet size" }
+    }
+    if data.len() == 0 { return }
+    if o.samples != 0 && (o.rate != rate || o.channels != channels) { fail Bad { why: "the sound format changes" } }
+    o.rate = rate
+    o.channels = channels
+    let n = data.len() / (2 * channels)
+    let time = o.samples.to_i64()
+    o.audio.push(mp4.Packet { dts: time, pts: time, duration: n, size: data.len(), pos: o.pour.place(), key: true, entry: 1 })
+    o.samples += n
+    o.pour.piece.push_bytes(data)
+    o.flush()?
+}
+
+priv fn Output.flush(mut o: Output) needs { std.sys.Fs } fails { Bad } {
+    let ready = o.pour.piece.len()
+    if o.pour.next(mut o.bytes, 65536 + 64 * o.packets.len(), ready) is .Some(at) {
+        mp4.write_whole(o.fd, at, o.bytes) catch {
+            mp4.Bad { why } => fail Bad { why: why.clone() },
+            std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+        }
+    }
+}
+
+/// Ends the file. With `good` false it is left as it is.
+pub fn Output.close(move o: Output, s: Style, good: bool) needs { std.sys.Fs } fails { Bad } {
+    let r: Result<(), Bad> = if good { try o.finish(s) } else { .Ok(()) }
+    let Output { fd, .. } = move o
+    std.sys.Fs.close(move fd) catch { e => fail said(e) }
+    r?
+}
+
+priv fn Output.finish(mut o: Output, s: Style) needs { std.sys.Fs } fails { Bad } {
+    let track = mp4.NewTrack { handler: mp4.VIDEO, timescale: o.scale, language: o.languages[0], width: s.width, height: s.height, entries: [entry(s)] }
+    let length = o.packets.len() * o.ticks
+    let take = mp4.Take { track: 0, packets: std.mem.take(mut o.packets), edits: [mp4.Edit { length, start: 0, rate: 0x10000 }] }
+    let tracks: Vec<mp4.NewTrack> = [move track]
+    let takes: Vec<mp4.Take> = [move take]
+    if o.samples > 0 {
+        let sound = std.bytes.Bytes.new()
+        sound.push_u64_be(1)
+        sound.push_u64_be(0)
+        sound.push_u16_be(o.channels.to_u16())
+        sound.push_u16_be(16)
+        sound.push_u32_be(0)
+        sound.push_u32_be((o.rate << 16).to_u32())
+        // Core Audio channel layout tags for mono and stereo.
+        let chan = std.bytes.Bytes.new()
+        chan.push_u32_be(0)
+        chan.push_u32_be(if o.channels == 1 { 0x00640001 } else { 0x00650002 })
+        chan.push_u64_be(0)
+        sound.push_bytes(mp4.boxed("chan", chan))
+        tracks.push(mp4.NewTrack { handler: mp4.AUDIO, timescale: o.rate, language: o.languages[1], entries: [mp4.boxed("sowt", sound)] })
+        let duration = mp4.scale(o.samples, o.scale, o.rate) catch { mp4.Bad { why } => fail Bad { why } }
+        takes.push(mp4.Take { track: 1, packets: std.mem.take(mut o.audio), pcm_bytes: 2 * o.channels, edits: [mp4.Edit { length: duration, start: 0, rate: 0x10000 }] })
+    }
+    let m = mp4.Movie.made(tracks)
+    m.brand = mp4.QUICKTIME
+    o.pour.finish(o.fd, m, move takes, mp4.Look { timescale: o.scale }) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+}
+
+/// The sample entry: the image description of the QuickTime File Format, with the extensions fiel (one field, so progressive), colr of the type nclc and pasp.
+priv fn entry(s: Style) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x01")
+    // Version, revision and vendor; both qualities.
+    out.push_u32_be(0)
+    out.push_bytes(b"bbmp")
+    out.push_u32_be(0)
+    out.push_u32_be(0x200)
+    out.push_u16_be(s.width.to_u16())
+    out.push_u16_be(s.height.to_u16())
+    // 72 dots per inch both ways, one frame in a sample.
+    out.push_u32_be(0x48_0000)
+    out.push_u32_be(0x48_0000)
+    out.push_u32_be(0)
+    out.push_u16_be(1)
+    // The name in 32 bytes, the first of which is its length.
+    let name = s.profile.title()
+    out.push_byte(name.len().to_u8())
+    out.push_str(name)
+    for _ in name.len()..31 { out.push_byte(0) }
+    out.push_u16_be(24)
+    out.push_u16_be(0xFFFF)
+    out.push_bytes(mp4.boxed("fiel", [1, 0]))
+    let colour = std.bytes.Bytes.new()
+    colour.push_str("nclc")
+    for x in [s.primaries, s.transfer, s.matrix] { colour.push_u16_be(x.to_u16()) }
+    out.push_bytes(mp4.boxed("colr", colour))
+    out.push_bytes(mp4.boxed("pasp", [0, 0, 0, 1, 0, 0, 0, 1]))
+    mp4.boxed(s.profile.tag(), out)
+}
+
+/// The ProRes track of a MOV file.
+pub struct Film {
+    pub movie: mp4.Movie
+    pub track: u64
+    /// How many frames it has.
+    pub count: u64
+    priv samples: mp4.Samples
+}
+
+/// The most bytes that a compressed frame may have. ProRes 4444 XQ at the largest size stays below.
+priv const MOST_FRAME: u64 = 1 << 30
+
+/// Reads the headers of a file and finds the first ProRes track.
+pub fn Film.open(fd: std.os.Fd) -> Film needs { std.sys.Fs } fails { Bad } {
+    let m = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why: why.clone() },
+        std.sys.IoError { kind, path } => fail said(std.sys.IoError { kind, path }),
+    }
+    let other = ""
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].handler != mp4.VIDEO { continue }
+        for k in KINDS {
+            if m.tracks[i].format == mp4.tag(k) {
+                let count = mp4.count(m, i)
+                return Film { movie: move m, track: i, count, samples: mp4.Samples.new(i) }
+            }
+        }
+        other = m.tracks[i].codec.clone()
+    }
+    fail Bad { why: if other == "" { "the file has no video" } else { "the video is $other, not ProRes" } }
+}
+
+/// The place and size of the next frame.
+pub fn Film.next(mut f: Film) -> Option<(u64, u64)> fails { Bad } {
+    let r = f.samples.next(f.movie) catch { mp4.Bad { why } => fail Bad { why: why.clone() } }
+    let .Some(p) = r else { return .None }
+    if p.size > MOST_FRAME || p.pos > f.movie.size || p.size > f.movie.size - p.pos { fail Bad { why: "a frame has an impossible size" } }
+    .Some((p.pos, p.size))
+}
+
+/// How the raw frames of the film look, from the header of its first frame.
+pub fn Film.layout(f: Film, fd: std.os.Fd, bits: u64, clear: bool) -> Layout needs { std.sys.Fs } fails { Bad } {
+    let s = mp4.Samples.new(f.track)
+    let r = s.next(f.movie) catch { mp4.Bad { why } => fail Bad { why: why.clone() } }
+    let .Some(p) = r else { fail Bad { why: "the file has no complete frame" } }
+    let d = std.bytes.Bytes.new()
+    if p.size > MOST_FRAME { fail Bad { why: "a frame has an impossible size" } }
+    let _ = std.sys.Fs.read_at(fd, p.pos, p.size, mut d) catch { e => fail said(e) }
+    let h = Frame.read(d)?
+    let _ = h.layout(d)?
+    h.shape(bits, clear)
+}
+
+/// Frames that the headers name and the file does not have.
+pub fn Film.missing(f: Film) -> u64 { f.movie.tracks[f.track].missing }
+
+/// Frames in a second, judged by the number of frames and the length of the track.
+pub fn Film.rate(f: Film) -> str {
+    let t = f.movie.tracks[f.track]
+    let all = f.count.saturating_add(t.missing)
+    if all == 0 || t.duration == 0 { return "0/1" }
+    let (a, b) = (all.saturating_mul(t.timescale), t.duration)
+    let k = std.num.max(mp4.gcd(a, b), 1)
+    "${a / k}/${b / k}"
+}
+
+pub fn Output.frames(o: Output) -> u64 { o.packets.len() }
+
+/// The frame_rate_code of table 4.
+pub fn rate_code(rate: u64, per: u64) -> u64 {
+    let whole = [24u64, 25, 30, 50, 60, 100, 120]
+    let codes = [2u64, 3, 5, 6, 8, 9, 11]
+    for i in 0..7 { if rate == whole[i] * per { return codes[i] } }
+    let slow = [(24u64, 1u64), (30, 4), (60, 7), (120, 10)]
+    for x in slow { if rate * 1001 == x.0 * 1000 * per { return x.1 } }
+    0
+}

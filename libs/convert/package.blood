@@ -1,0 +1,12 @@
+/// Makes a video smaller in one step: decodes H.264, resizes, encodes H.264, keeps the sound, writes MP4.
+Package {
+    name: "convert"
+    entry: "convert.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    deps: [
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "aac", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "h264enc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+}

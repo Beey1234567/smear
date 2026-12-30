@@ -1,0 +1,89 @@
+/// One stretch out of an MP4 file on a server.
+namespace net
+
+/// Parts of a file that are closer together than this are loaded in one go: the bytes between them cost less time
+/// than another question.
+priv const GAP: u64 = 32_768
+
+/// Each connection gets at least this much. A new one begins slowly (RFC 5681), while the one that brought the headers is
+/// up to speed; for a small stretch more connections cost time and win none.
+priv const PER_CONNECTION: u64 = 25_165_824
+
+/// How many connections pay for these parts, at most `most`.
+pub fn connections(parts: Vec<(u64, u64)>, most: u64) -> u64 {
+    let total: u64 = 0
+    for p in parts { total = total.saturating_add(p.1) }
+    std.num.clamp(total / PER_CONNECTION, 1, std.num.max(most, 1))
+}
+
+/// Where the packets of the takes lie, in rising order, with small gaps closed.
+pub fn parts_of(takes: Vec<mp4.Take>) -> Vec<(u64, u64)> {
+    let all: Vec<(u64, u64)> = []
+    for t in takes {
+        for p in t.packets {
+            // Packets that follow each other are joined at once, so that the list stays short.
+            if all.len() > 0 {
+                let (at, len) = all[all.len() - 1]
+                if at + len == p.pos {
+                    all[all.len() - 1] = (at, len + p.size)
+                    continue
+                }
+            }
+            if p.size > 0 { all.push((p.pos, p.size)) }
+        }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<(u64, u64)> = []
+    for x in all {
+        if out.len() > 0 {
+            let (at, len) = out[out.len() - 1]
+            if x.0 <= at + len + GAP {
+                out[out.len() - 1] = (at, std.num.max(at + len, x.0 + x.1) - at)
+                continue
+            }
+        }
+        out.push(x)
+    }
+    out
+}
+
+/// Cuts from `from` to `to`, as [[mp4.parse_time]] gives them, and returns what there is to say about it.
+/// At most `most` connections load the parts at the same time; the new file does not depend on their number.
+pub fn cut_film(name: str, from: u64, to: u64, out: str, most: u64) -> Vec<str> needs { std.sys.Fs, Web, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(name, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let input = mp4.Input.of(name, fd)?
+    let movie = mp4.Movie.read(fd)?
+    let notes: Vec<str> = []
+    if mp4.what_is_missing(movie) is .Some(w) { notes.push("warning: $w") }
+    mp4.follow_gapless(mut movie)?
+    let c = mp4.cut(movie, from, to)?
+    let look = mp4.Look { timescale: c.timescale }
+    let takes = std.mem.take(mut c.takes)
+    let parts = parts_of(takes)
+    let helpers = connections(parts, most)
+    Web.expect(name, parts, helpers)
+    let bad: Option<str> = .None
+    let io: Option<std.sys.IoError> = .None
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..helpers { hands.push_linear(fork { Web.help() }) }
+        try { mp4.write_file([move input], movie, move takes, look, out)? } catch {
+            mp4.Bad { why } => bad = .Some(why)
+            std.sys.IoError { kind, path } => io = .Some(std.sys.IoError { kind, path })
+        }
+        Web.rest()
+        hands.drain_with { move h => h.join_ok() }
+    }
+    if bad is .Some(why) { fail mp4.Bad { why: why.clone() } }
+    if io is .Some(e) { fail e.clone() }
+    notes.push("cut from ${seconds(c.from)} to ${seconds(c.to)} s")
+    for t in c.left_out { notes.push("track $t is not in the new file") }
+    notes
+}
+
+/// Milliseconds as seconds.
+pub fn seconds(x: u64) -> str {
+    let digits = "${1000 + x % 1000}"
+    "${x / 1000}.${digits[1..4]}"
+}

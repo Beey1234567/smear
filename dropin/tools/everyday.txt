@@ -1,0 +1,62 @@
+# Sixty everyday commands, written down before any job of dropin/ was built (29 December 2026) and not changed since.
+# One line each: kind | command line behind the word ffmpeg. The names of the inputs stand for the files that everyday.py makes.
+copy | -y -i film.mp4 -c copy out.mp4
+copy | -y -i film.mov -c copy out.mp4
+copy | -y -i film.mkv -c copy out.mp4
+copy | -y -i film.mkv -codec copy -movflags +faststart out.mp4
+copy | -y -i film.mp4 -c copy out.mkv
+copy | -y -i film.ts -c copy out.mp4
+copy | -y -i film.mp4 -c copy -movflags +faststart out.mp4
+cut | -y -ss 00:00:10 -i film.mp4 -t 00:00:10 -c copy out.mp4
+cut | -y -i film.mp4 -ss 5 -to 15 -c copy out.mp4
+cut | -y -ss 10 -i film.mp4 -c copy out.mp4
+join | -y -f concat -safe 0 -i list.txt -c copy out.mp4
+join | -y -i film.mp4 -i sound.m4a -map 0:v -map 1:a -c copy out.mp4
+tracks | -y -i film.mp4 -an -c:v copy out.mp4
+tracks | -y -i film.mp4 -vn -c:a copy out.m4a
+tracks | -y -i film.mp4 -vn -acodec copy out.aac
+sound | -y -i film.mp4 out.mp3
+sound | -y -i film.mp4 -vn -b:a 192k out.mp3
+sound | -y -i film.mp4 -q:a 0 -map a out.mp3
+sound | -y -i film.mp4 -vn -acodec pcm_s16le -ar 44100 -ac 2 out.wav
+sound | -y -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le out.wav
+sound | -nostdin -threads 0 -i song.mp3 -f s16le -ac 1 -acodec pcm_s16le -ar 16000 -
+sound | -y -i song.mp3 out.wav
+sound | -y -i song.wav out.mp3
+sound | -y -i song.wav -codec:a libmp3lame -b:a 320k out.mp3
+sound | -y -i song.wav out.flac
+sound | -y -i song.flac out.wav
+sound | -y -i song.flac -b:a 320k out.mp3
+sound | -y -i song.wav -c:a aac -b:a 128k out.m4a
+sound | -y -i song.m4a out.mp3
+sound | -y -i song.wav -c:a libopus -b:a 96k out.opus
+sound | -y -i voice.opus out.wav
+sound edit | -y -i song.wav -af volume=0.5 out.wav
+sound edit | -y -i song.mp3 -af loudnorm=I=-16:TP=-1.5:LRA=11 out.wav
+sound edit | -hide_banner -i song.mp3 -af volumedetect -f null -
+pictures | -y -ss 00:00:05 -i film.mp4 -frames:v 1 out.jpg
+pictures | -y -ss 5 -i film.mp4 -frames:v 1 -q:v 2 out.jpg
+pictures | -y -ss 5 -i film.mp4 -vframes 1 out.png
+pictures | -y -i film.mp4 -vf fps=1 out%04d.png
+pictures | -y -i film.mp4 -vf fps=1 -q:v 2 out%04d.jpg
+pictures | -y -i short.mp4 out%05d.png
+pictures | -y -i photo.png out.jpg
+pictures | -y -i photo.jpg -vf scale=800:-1 out.jpg
+pictures | -y -i photo.png out.webp
+pictures | -y -i photo.webp out.png
+gif | -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos out.gif
+gif | -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse out.gif
+hls | -y -i film.mp4 -c copy -f hls -hls_time 6 -hls_playlist_type vod out.m3u8
+hls | -y -i film.m3u8 -c copy out.mp4
+film | -y -i film.mov out.mp4
+film | -y -i film.mp4 -c:v libx264 -crf 23 -preset fast -c:a aac -b:a 128k out.mp4
+film | -y -i film.mp4 -vf scale=1280:720 out.mp4
+film | -y -i film.mp4 -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy out.mp4
+film | -y -i film.mp4 -c:v libx265 -crf 28 -c:a copy out.mp4
+film | -y -i short.mp4 -c:v libvpx-vp9 -crf 30 -b:v 0 out.webm
+film | -y -i film.mp4 -vf crop=640:480:100:50 -c:a copy out.mp4
+film | -y -i film.mp4 -i logo.png -filter_complex overlay=10:10 -c:a copy out.mp4
+film | -y -i film.mp4 -vf drawtext=text=Hello:x=10:y=10:fontsize=24:fontcolor=white -c:a copy out.mp4
+film | -y -i film.mp4 -vf subtitles=words.srt -c:a copy out.mp4
+film | -y -framerate 30 -i img%04d.png -c:v libx264 -pix_fmt yuv420p out.mp4
+film | -y -i short.mp4 -c:v prores_ks -profile:v 3 -c:a pcm_s16le out.mov

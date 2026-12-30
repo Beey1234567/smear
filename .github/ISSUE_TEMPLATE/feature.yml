@@ -1,0 +1,21 @@
+name: Feature or command request
+description: Suggest a workflow, format or option to support.
+body:
+  - type: textarea
+    id: workflow
+    attributes:
+      label: What are you trying to do?
+      description: Include your input and output formats, typical size and platform.
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example FFmpeg command
+      description: Omit private URLs and credentials.
+      render: shell
+  - type: textarea
+    id: result
+    attributes:
+      label: What would a good result look like?
+      description: Mention any requirements for compatibility, quality, speed or file size.

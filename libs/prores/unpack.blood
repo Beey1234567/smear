@@ -1,0 +1,202 @@
+/// Reading the coefficients of one plane of a slice (RDD 36, sections 5.3.2 and 7.1.1).
+namespace prores
+
+/// Room for the coefficients of a plane: 2048 at most, and more behind them, so that the runs of a damaged slice end inside of it.
+/// A power of two. Coefficient n in scan order of block b is at n * blocks + b, which is also their order in the file.
+pub const PLANE: u64 = 4096
+
+/// The 64 bits from bit number `at` on, of which the first 57 are valid. Behind the end of `d` come zeros.
+@inline(always)
+@overflow(wrap)
+priv fn window(d: [u8], at: u64) -> u64 {
+    let i = at >> 3
+    if d.len() >= 8 && i <= d.len() - 8 { return std.bytes.load_u64_be(d, i) << (at & 7) }
+    window_at_end(d, at)
+}
+
+@cold
+@overflow(wrap)
+priv fn window_at_end(d: [u8], at: u64) -> u64 {
+    let w: u64 = 0
+    for k in 0..8 {
+        let i = (at >> 3) + k
+        w = (w << 8) | (if i < d.len() { d[i].to_u64() } else { 0 })
+    }
+    w << (at & 7)
+}
+
+/// The same, but zeros from bit number `end` on. `at` is not behind it.
+@inline(always)
+@overflow(wrap)
+priv fn window_until(d: [u8], at: u64, end: u64) -> u64 {
+    let w = window(d, at)
+    let left = end - at
+    if left == 0 { return 0 }
+    if left < 64 { w >> (64 - left) << (64 - left) } else { w }
+}
+
+/// Where the reader of a plane is.
+@derive(Copy)
+priv struct Place {
+    /// The next bit, and the one behind the last.
+    at: u64
+    end: u64
+    /// The codes that come next, as the start of a part of [[Reading.pairs]].
+    state: u64
+    /// The place of the next coefficient.
+    pos: u64
+}
+
+@derive(Copy, Eq)
+priv enum Step { More, End, Bad }
+
+/// Reads one run and one level without tables, or finds that the plane is complete. Nothing is written behind `total`.
+@inline(never)
+@overflow(wrap)
+priv fn Place.step(mut p: Place, d: [u8], total: u64, mut out: [i16; 4096]) -> Step {
+    // The plane ends when at most 31 bits are left and all are zero (5.3.2).
+    let w = window_until(d, p.at, p.end)
+    if w == 0 { return if p.end - p.at < 32 { .End } else { .Bad } }
+    let book = p.state >> PEEK
+    let (run, a) = RUN_CODES[book / 6 % 6].read(w)
+    if a > p.end - p.at { return .Bad }
+    p.at += a
+    let w = window_until(d, p.at, p.end)
+    let (symbol, b) = LEVEL_CODES[book % 6].read(w)
+    // The code has at most 32 bits, so that the bit behind it is there.
+    if b + 1 > p.end - p.at || symbol >= 32767 || run >= total - p.pos { return .Bad }
+    let minus = (w >> (63 - b)) & 1 == 1
+    p.at += b + 1
+    p.pos += run
+    let size = symbol.to_i16() + 1
+    out[p.pos % PLANE] = if minus { 0 - size } else { size }
+    p.pos += 1
+    p.state = (run_book(run) * 6 + level_book(symbol)) << PEEK
+    .More
+}
+
+/// Begins the plane in the bytes `from..to` of `d`, which has `blocks` blocks, at most 32: clears `out` and reads the DC coefficients. False
+/// when the data is damaged.
+///
+/// Without overflow checks, here and below: `at` stays below 8 * the size of a file plus 64, places below [[PLANE]], and every index is masked.
+@overflow(wrap)
+priv fn Place.begin(mut p: Place, d: [u8], from: u64, to: u64, blocks: u64, mut out: [i16; 4096]) -> bool {
+    let zero = std.simd.i16x16.splat(0)
+    let k: u64 = 0
+    while k < blocks * 64 {
+        zero.store_slice(mut out, k)
+        k += 16
+    }
+    if to > d.len() || from > to || blocks == 0 || blocks > 32 { return false }
+    p = Place { at: from * 8, end: to * 8, state: FIRST_STATE << PEEK, pos: blocks }
+
+    // The first, then differences.
+    let (s, n) = FIRST_DC.read(window(d, p.at))
+    let fault = n & 64
+    p.at += n
+    let dc = signed(s)
+    out[0] = dc.to_i16()
+    let last: i64 = 3
+    for b in 1..blocks {
+        let (s, n) = DC_CODES[std.num.min(if last < 0 { 0 - last } else { last }, 3).to_u64() & 3].read(window(d, p.at))
+        fault |= n & 64
+        p.at += n
+        let x = signed(s)
+        // A code gives less than 2^32, and 31 of them do not leave 64 bits.
+        last = if last < 0 { 0 - x } else { x }
+        dc += last
+        out[b & (PLANE - 1)] = dc.to_i16()
+        if dc > 32767 || dc < -32768 { fault = 1 }
+    }
+    fault == 0 && p.at <= p.end
+}
+
+/// Takes the pair with the entry `e` of the table: moves on by its bits and keeps the level.
+@inline(always)
+@overflow(wrap)
+priv fn Place.take(mut p: Place, e: u32, mut w: u64, mut out: [i16; 4096]) {
+    let n = (e & 31).to_u64()
+    w <<= n
+    p.at += n
+    p.pos += ((e >> 17) & 127).to_u64()
+    out[(p.pos - 1) & (PLANE - 1)] = (e.to_i32() >> 24).to_i16()
+    p.state = e.to_u64() & (63 << PEEK)
+}
+
+/// Reads two planes side by side while both have at least 64 bits, because the processor can work on one while it waits for the other. False when
+/// one is damaged.
+@overflow(wrap)
+priv fn Reading.both(t: Reading, d: [u8], mut p: Place, total: u64, mut out: [i16; 4096], mut q: Place, more: u64, mut other: [i16; 4096]) -> bool {
+    let pairs = t.pairs.view_of()
+    if pairs.len() != PAIRS { return false }
+    while p.at + 64 <= p.end && q.at + 64 <= q.end {
+        let v = std.bytes.load_u64_be(d, p.at >> 3) << (p.at & 7)
+        let w = std.bytes.load_u64_be(d, q.at >> 3) << (q.at & 7)
+        // Four times at most 11 bits, of 57. An entry of 0 moves nothing, so that the place stays right when a code is too long.
+        let (e, f) = (0u32, 0u32)
+        for _ in 0..4 {
+            e = pairs[p.state | (v >> (64 - PEEK))]
+            f = pairs[q.state | (w >> (64 - PEEK))]
+            if e == 0 || f == 0 { break }
+            p.take(e, mut v, mut out)
+            q.take(f, mut w, mut other)
+        }
+        // At most 4 * 127 behind the end, which is still inside of `out`.
+        if p.pos > total || q.pos > more { return false }
+        if e == 0 { if p.step(d, total, mut out) != .More { return false } }
+        if f == 0 { if q.step(d, more, mut other) != .More { return false } }
+    }
+    true
+}
+
+/// Reads the rest of a plane. False when it is damaged.
+@overflow(wrap)
+priv fn Reading.rest(t: Reading, d: [u8], mut p: Place, total: u64, mut out: [i16; 4096]) -> bool {
+    let pairs = t.pairs.view_of()
+    if pairs.len() != PAIRS { return false }
+    while p.at + 64 <= p.end {
+        let w = std.bytes.load_u64_be(d, p.at >> 3) << (p.at & 7)
+        let e: u32 = 0
+        for _ in 0..4 {
+            e = pairs[p.state | (w >> (64 - PEEK))]
+            if e == 0 { break }
+            p.take(e, mut w, mut out)
+        }
+        if p.pos > total { return false }
+        if e == 0 { if p.step(d, total, mut out) != .More { return false } }
+    }
+    loop {
+        let s = p.step(d, total, mut out)
+        if s != .More { return s == .End }
+    }
+}
+
+/// Reads the plane in the bytes `from..to` of `d`. Returns one more than the highest place that is not zero, or 0 when the data is damaged.
+pub fn Reading.plane(t: Reading, d: [u8], from: u64, to: u64, blocks: u64, mut out: [i16; 4096]) -> u64 {
+    let p = Place { at: 0, end: 0, state: 0, pos: 0 }
+    if p.begin(d, from, to, blocks, mut out) { if t.rest(d, mut p, blocks * 64, mut out) { return p.pos } }
+    clear(mut out)
+}
+
+/// Reads the three planes of a slice, which begin at `from` and have the given sizes. Returns for each what [[Reading.plane]] does; when one is
+/// damaged, all are 0.
+pub fn Reading.planes(t: Reading, d: [u8], from: u64, sizes: [u64; 4], blocks: [u64; 3], mut y: [i16; 4096], mut cb: [i16; 4096], mut cr: [i16; 4096]) -> [u64; 3] {
+    let none = Place { at: 0, end: 0, state: 0, pos: 0 }
+    let (p, q, r) = (none, none, none)
+    let (a, b) = (from + sizes[0], from + sizes[0] + sizes[1])
+    let good = p.begin(d, from, a, blocks[0], mut y) && q.begin(d, a, b, blocks[1], mut cb) && r.begin(d, b, b + sizes[2], blocks[2], mut cr)
+    let (n, m) = (blocks[0] * 64, blocks[1] * 64)
+    // Luma has about as much data as both others together.
+    good = good && t.both(d, mut p, n, mut y, mut q, m, mut cb) && t.both(d, mut p, n, mut y, mut r, m, mut cr)
+    good = good && t.rest(d, mut p, n, mut y) && t.rest(d, mut q, m, mut cb) && t.rest(d, mut r, m, mut cr)
+    if good { return [p.pos, q.pos, r.pos] }
+    let _ = clear(mut y) + clear(mut cb) + clear(mut cr)
+    [0; 3]
+}
+
+/// Forgets what a damaged plane has left, also behind its end.
+@cold
+priv fn clear(mut out: [i16; 4096]) -> u64 {
+    for x in mut out { x = 0 }
+    0
+}

@@ -1,0 +1,1066 @@
+/// Whole streams, written here bit by bit: pictures of plain samples (I_PCM) and pictures that repeat them.
+namespace h264
+
+/// Writes the bits of units.
+priv struct Pen { out: Vec<u8> = [], held: u64 = 0, count: u64 = 0 }
+
+priv fn Pen.bits(mut p: Pen, n: u64, x: u64) {
+    for i in 0..n {
+        p.held = p.held * 2 + ((x >> (n - 1 - i)) & 1)
+        p.count += 1
+        if p.count == 8 {
+            p.out.push(p.held.to_u8())
+            p.held = 0
+            p.count = 0
+        }
+    }
+}
+
+priv fn Pen.ue(mut p: Pen, x: u64) {
+    let n = 64 - std.u64.leading_zeros(x + 1)
+    p.bits(n - 1, 0)
+    p.bits(n, x + 1)
+}
+
+priv fn Pen.se(mut p: Pen, x: i64) { p.ue(if x > 0 { x.to_u64() * 2 - 1 } else { (0 - x).to_u64() * 2 }) }
+
+/// Fills the byte with zeros.
+priv fn Pen.align(mut p: Pen) { while p.count != 0 { p.bits(1, 0) } }
+
+/// Closes the unit and puts it behind `out` with a start code and emulation prevention bytes.
+priv fn Pen.close(mut p: Pen, mut out: Vec<u8>) {
+    p.bits(1, 1)
+    p.align()
+    for b in [0u8, 0, 1] { out.push(b) }
+    let zeros: u64 = 0
+    for b in p.out {
+        if zeros >= 2 && b <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    p.out.clear()
+}
+
+/// What a sequence parameter set says that the tests change.
+priv struct Form {
+    wide: u64 = 2
+    high: u64 = 2
+    profile: u64 = 77
+    level: u64 = 10
+    chroma: u64 = 1
+    depth: u64 = 8
+    frames_only: bool = true
+    mixed: bool = false
+    ref_frames: u64 = 2
+    gaps: bool = false
+    crop: [u64; 4] = [0, 0, 0, 0]
+    groups: u64 = 0
+    weighted_p: bool = false
+    weighted_b: u64 = 0
+    /// Intra macroblocks beside others are predicted without them, and 8x8 blocks are allowed.
+    strict: bool = false
+}
+
+/// Both parameter sets. The filter is switched off in the slices, so that samples stay as they are.
+priv fn sets(f: Form, mut out: Vec<u8>) {
+    let p = Pen {}
+    p.bits(8, 0x67)
+    p.bits(8, f.profile)
+    p.bits(8, 0)
+    p.bits(8, f.level)
+    p.ue(0)
+    if f.profile >= 100 {
+        p.ue(f.chroma)
+        if f.chroma == 3 { p.bits(1, 0) }
+        p.ue(f.depth - 8)
+        p.ue(f.depth - 8)
+        p.bits(2, 0)
+    }
+    // Four bits for frame_num and six for the order.
+    p.ue(0)
+    p.ue(0)
+    p.ue(2)
+    p.ue(f.ref_frames)
+    p.bits(1, if f.gaps { 1 } else { 0 })
+    p.ue(f.wide - 1)
+    p.ue(f.high - 1)
+    p.bits(1, if f.frames_only { 1 } else { 0 })
+    if !f.frames_only { p.bits(1, if f.mixed { 1 } else { 0 }) }
+    p.bits(1, 1)
+    let cropped = f.crop[0] + f.crop[1] + f.crop[2] + f.crop[3] > 0
+    p.bits(1, if cropped { 1 } else { 0 })
+    if cropped { for x in f.crop { p.ue(x) } }
+    p.bits(1, 0)
+    p.close(mut out)
+    p.bits(8, 0x68)
+    p.ue(0)
+    p.ue(0)
+    p.bits(2, 0)
+    p.ue(f.groups)
+    if f.groups > 0 {
+        p.ue(0)
+        for _ in 0..f.groups + 1 { p.ue(0) }
+    }
+    p.ue(0)
+    p.ue(0)
+    p.bits(1, if f.weighted_p { 1 } else { 0 })
+    p.bits(2, f.weighted_b)
+    p.se(0)
+    p.se(0)
+    p.se(0)
+    p.bits(3, if f.strict { 6 } else { 4 })
+    if f.strict {
+        p.bits(2, 2)
+        p.se(0)
+    }
+    p.close(mut out)
+}
+
+/// The header of a slice up to the reference lists. `kind` is slice_type, `unit` the first byte, `instant` the number that tells
+/// two instant pictures apart.
+priv fn slice_start(mut p: Pen, unit: u64, first: u64, kind: u64, num: u64, order: u64, fields: Option<bool>, instant: u64 = 0) {
+    p.bits(8, unit)
+    p.ue(first)
+    p.ue(kind)
+    p.ue(0)
+    p.bits(4, num)
+    if fields is .Some(x) { p.bits(1, if x { 1 } else { 0 }) }
+    if unit & 31 == 5 { p.ue(instant) }
+    p.bits(6, order)
+}
+
+/// The rest of the header.
+priv fn slice_rest(mut p: Pen, unit: u64) {
+    if unit & 0x60 != 0 { p.bits(if unit & 31 == 5 { 2 } else { 1 }, 0) }
+    p.se(0)
+    p.ue(1)
+}
+
+/// The sample at x, y of component `c` in picture `n` of the tests.
+@overflow(wrap)
+priv fn sample(n: u64, c: u64, x: u64, y: u64) -> u8 { ((n * 37 + c * 91 + x * 5 + y * 11) ^ (x * y)).to_u8() }
+
+/// Macroblocks `from` up to `to` of plain samples in an I slice.
+priv fn plain_blocks(mut p: Pen, f: Form, n: u64, from: u64, to: u64) {
+    for mb in from..to {
+        p.ue(25)
+        p.align()
+        let (mx, my) = (mb % f.wide, mb / f.wide)
+        for y in 0..16 { for x in 0..16 { p.out.push(sample(n, 0, mx * 16 + x, my * 16 + y)) } }
+        for c in 1..3 { for y in 0..8 { for x in 0..8 { p.out.push(sample(n, c, mx * 8 + x, my * 8 + y)) } } }
+    }
+}
+
+/// Picture `n` as an I picture.
+priv fn plain_picture(f: Form, unit: u64, n: u64, num: u64, order: u64, mut out: Vec<u8>) {
+    let p = Pen {}
+    slice_start(mut p, unit, 0, 7, num, order, if f.frames_only { .None } else { .Some(false) }, n % 8)
+    slice_rest(mut p, unit)
+    plain_blocks(mut p, f, n, 0, f.wide * f.high)
+    p.close(mut out)
+}
+
+/// A P picture that repeats the one before.
+priv fn repeated(f: Form, unit: u64, num: u64, order: u64, mut out: Vec<u8>) {
+    let p = Pen {}
+    slice_start(mut p, unit, 0, 5, num, order, .None)
+    p.bits(1, 0)
+    p.bits(1, 0)
+    slice_rest(mut p, unit)
+    p.ue(f.wide * f.high)
+    p.close(mut out)
+}
+
+/// Whether [[Frame.copy_rows]] gives the samples of the picture `d`, also when some rows are asked for that lie outside.
+priv fn same_rows(f: Frame, d: [u8]) -> bool {
+    let (w, h) = (f.width, f.height)
+    let stride = w + 3
+    let out: Vec<u8> = Vec.filled(stride * (h + 9), 0)
+    f.copy_rows(false, -4, h.to_i64() + 5, mut out, stride)
+    for r in 0..h + 9 {
+        let y = std.num.clamp(r.to_i64() - 4, 0, h.to_i64() - 1).to_u64()
+        for x in 0..w { if out[r * stride + x] != d[y * w + x] { return false } }
+    }
+    f.copy_rows(true, -4, (h / 2).to_i64() + 5, mut out, stride)
+    for r in 0..h / 2 + 9 {
+        let y = std.num.clamp(r.to_i64() - 4, 0, (h / 2).to_i64() - 1).to_u64()
+        for x in 0..w { if out[r * stride + x] != d[w * h + (x % 2) * (w / 2) * (h / 2) + y * (w / 2) + x / 2] { return false } }
+    }
+    // A single pass over the bands must give exactly the same planes, also
+    // for an inner crop whose chroma starts and ends off SIMD boundaries.
+    if w >= 8 && h >= 8 && w % 2 == 0 && h % 2 == 0 {
+        let rect: Vec<u8> = []
+        if !f.planar_rect(0, 0, w, h, mut rect) || !std.bytes.eq(rect, d) { return false }
+        let (rw, rh) = (w - 6, h - 4)
+        if !f.planar_rect(4, 2, rw, rh, mut rect) || rect.len() != rw * rh * 3 / 2 { return false }
+        for plane in 0..3u64 {
+            let by: u64 = if plane == 0 { 1 } else { 2 }
+            let old = if plane == 0 { 0 } else { w * h + (plane - 1) * (w * h / 4) }
+            let new = if plane == 0 { 0 } else { rw * rh + (plane - 1) * (rw * rh / 4) }
+            for row in 0..rh / by {
+                let a = old + (2 / by + row) * (w / by) + 4 / by
+                let b = new + row * (rw / by)
+                if !std.bytes.eq(d[a..a + rw / by], rect[b..b + rw / by]) { return false }
+            }
+        }
+        if f.planar_rect(1, 0, rw, rh, mut rect) || f.planar_rect(2, 0, w, h, mut rect) { return false }
+    }
+    // The same rows once more, where they lie.
+    let good = true
+    let seen: i64 = 0
+    let shown = f.see_rows(true, -4, (h / 2).to_i64() + 5) { i, row =>
+        if i != seen - 4 || row.len() != w + 2 * MARGIN { good = false } else {
+            for x in 0..w { if row[MARGIN + x] != out[seen.to_u64() * stride + x] { good = false } }
+            for x in 0..MARGIN { if row[x] != row[MARGIN + x % 2] || row[MARGIN + w + x] != row[MARGIN + w - 2 + x % 2] { good = false } }
+        }
+        seen += 1
+    }
+    good && seen == (if shown { (h / 2).to_i64() + 9 } else { 0 })
+}
+
+/// What the decoder makes of a stream.
+priv struct Shown { pictures: Vec<Vec<u8>> = [], width: u64 = 0, height: u64 = 0, why: str = "", depth: u64 = 0, tall: bool = false, lines: Vec<Lines> = [] }
+
+priv fn show(d: [u8], threads: u64, all_forms: bool) -> Shown needs { std.tasks.Tasks } {
+    let out = Shown {}
+    let opened = try Units.plain(d)
+    match move opened {
+        .Ok(units) => {
+            let crew = Crew.new()
+            let v = Video.new(move units, Options { threads, all_forms })
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(d) }) } }
+                loop {
+                    match try v.next(crew, d) {
+                        .Ok(.Some(f)) => {
+                            let b = std.bytes.Bytes.new()
+                            f.write(mut b)
+                            if !(if all_forms { same_long_rows(f, b) } else { same_rows(f, b) }) { out.why = "rows and pieces differ" }
+                            out.width = f.width
+                            out.height = f.height
+                            out.depth = f.depth
+                            out.tall = f.tall
+                            out.lines.push(f.lines)
+                            out.pictures.push(b.view_of().to_vec())
+                            crew.give_back(move f)
+                        }
+                        .Ok(.None) => break
+                        .Err(Bad { why }) => {
+                            out.why = why.clone()
+                            break
+                        }
+                    }
+                }
+                crew.stop()
+                tasks.drain_with { move t => t.join_ok() }
+            }
+            v.close(crew)
+            crew.close()
+        }
+        .Err(Bad { why }) => { out.why = why.clone() }
+    }
+    out
+}
+
+/// [[same_rows]] for pictures of all forms, with a row more above and below.
+priv fn same_long_rows(f: Frame, d: [u8]) -> bool {
+    let step: u64 = if f.depth > 8 || f.chroma_depth > 8 { 2 } else { 1 }
+    let (line, high) = (f.width * step, f.height)
+    let tints = if f.tall { high } else { high / 2 }
+    let luma: Vec<u8> = Vec.zeroed_u8((high + 2) * line)
+    let both: Vec<u8> = Vec.zeroed_u8((tints + 2) * line)
+    f.copy_rows(false, -1, high.to_i64() + 1, mut luma, line)
+    f.copy_rows(true, -1, tints.to_i64() + 1, mut both, line)
+    let good = luma.view_of()[line..(high + 1) * line].eq(d[0..high * line]) && luma.view_of()[0..line].eq(d[0..line])
+        && luma.view_of()[(high + 1) * line..].eq(d[(high - 1) * line..high * line])
+    for y in 0..tints {
+        for x in 0..f.width {
+            for i in 0..step {
+                let from = high * line + (x % 2 * tints * f.width / 2 + y * f.width / 2 + x / 2) * step + i
+                if both[(y + 1) * line + x * step + i] != d[from] { good = false }
+            }
+        }
+    }
+    good
+}
+
+/// Picture `n` as it has to come out.
+priv fn wanted(f: Form, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (left, right, top, bottom) = (f.crop[0], f.crop[1], f.crop[2], f.crop[3])
+    for y in 2 * top..f.high * 16 - 2 * bottom { for x in 2 * left..f.wide * 16 - 2 * right { out.push(sample(n, 0, x, y)) } }
+    for c in 1..3 { for y in top..f.high * 8 - bottom { for x in left..f.wide * 8 - right { out.push(sample(n, c, x, y)) } } }
+    out
+}
+
+/// Decodes with one thread and with three, which has to give the same.
+priv fn both_ways(d: [u8], all_forms: bool = false) -> Shown needs { std.tasks.Tasks } {
+    let one = show(d, 1, all_forms)
+    let three = show(d, 3, all_forms)
+    assert one.why == three.why
+    assert one.pictures == three.pictures
+    one
+}
+
+test "plain samples come out as they went in" {
+    provide { std.tasks.PoolTasks } {
+        for f in [Form {}, Form { wide: 1, high: 1 }, Form { wide: 5, high: 9 }, Form { wide: 3, high: 2, crop: [1, 2, 3, 0] }] {
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            for n in 0..3 { plain_picture(f, 0x65, n, 0, 0, mut d) }
+            let got = both_ways(d)
+            assert got.why == ""
+            assert got.pictures.len() == 3
+            assert got.width == f.wide * 16 - 2 * (f.crop[0] + f.crop[1])
+            assert got.height == f.high * 16 - 2 * (f.crop[2] + f.crop[3])
+            for n in 0..3 { assert got.pictures[n] == wanted(f, n) }
+        }
+    }
+}
+
+test "a narrow picture whose lower macroblocks are predicted from the ones above" {
+    // Plain samples on top; below them Intra_16x16 without levels, predicted straight down. In a picture one macroblock wide, the row above and the first row of a macroblock lie side by side in memory.
+    provide { std.tasks.PoolTasks } {
+        for (wide, high) in [(1u64, 2u64), (1, 3), (1, 30), (2, 3), (3, 3)] {
+            let f = Form { wide, high }
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            let p = Pen {}
+            slice_start(mut p, 0x65, 0, 7, 0, 0, .None)
+            slice_rest(mut p, 0x65)
+            plain_blocks(mut p, f, 5, 0, wide)
+            for mb in wide..wide * high {
+                // I_16x16 with vertical prediction and nothing else (mb_type 1), intra_chroma_pred_mode 2, no change of QP, an empty DC block. Below plain
+                // macroblocks, which count as sixteen levels in each block, the empty block has the code of six bits for nC from 8.
+                p.ue(1)
+                p.ue(2)
+                p.se(0)
+                let above: u64 = if mb < 2 * wide { 16 } else { 0 }
+                let left = mb % wide > 0
+                let near = if left { (above + 1) / 2 } else { above }
+                if near >= 8 { p.bits(6, 3) } else { p.bits(1, 1) }
+            }
+            p.close(mut d)
+            let got = both_ways(d)
+            assert got.why == ""
+            assert got.pictures.len() == 1
+            // Every row repeats the last one of the plain macroblocks.
+            let wrong: u64 = 0
+            let (w, h) = (wide * 16, high * 16)
+            for y in 0..h { for x in 0..w { if got.pictures[0][y * w + x] != sample(5, 0, x, std.num.min(y, 15)) { wrong += 1 } } }
+            for c in 1..3 {
+                for y in 0..h / 2 {
+                    for x in 0..w / 2 { if got.pictures[0][w * h + (c - 1) * w * h / 4 + y * w / 2 + x] != sample(5, c, x, std.num.min(y, 7)) { wrong += 1 } }
+                }
+            }
+            assert wrong == 0
+        }
+    }
+}
+
+test "pictures are shown in their order and repeat what they refer to" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 2, high: 7 }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        plain_picture(f, 0x65, 0, 0, 0, mut d)
+        // Decoded second, shown last.
+        plain_picture(f, 0x41, 1, 1, 8, mut d)
+        // Nothing refers to these two.
+        repeated(f, 0x01, 2, 2, mut d)
+        repeated(f, 0x01, 2, 6, mut d)
+        let got = both_ways(d)
+        assert got.why == ""
+        assert got.pictures.len() == 4
+        assert got.pictures[0] == wanted(f, 0)
+        for i in 1..4 { assert got.pictures[i] == wanted(f, 1) }
+    }
+}
+
+test "a long chain of pictures needs only a few places" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 3, high: 4 }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        for n in 0..70 {
+            if n % 32 == 0 { plain_picture(f, 0x65, n, 0, 0, mut d) } else { repeated(f, 0x41, n % 32 % 16, n % 32 * 2, mut d) }
+        }
+        let got = both_ways(d)
+        assert got.why == ""
+        assert got.pictures.len() == 70
+        for n in 0..70 { assert got.pictures[n] == wanted(f, n / 32 * 32) }
+    }
+}
+
+test "forms that are not supported are refused by name" {
+    provide { std.tasks.PoolTasks } {
+        let forms = [
+            (Form { profile: 110, depth: 10 }, "10 bits"), (Form { profile: 122, chroma: 2 }, "4:2:2"), (Form { profile: 244, chroma: 3 }, "4:4:4"),
+            (Form { frames_only: false, high: 1, mixed: true }, "interlaced"), (Form { groups: 1 }, "flexible macroblock order"),
+            (Form { level: 60 }, "level 6.0"), (Form { wide: 543, high: 543, level: 52 }, "larger than level 5.2"),
+        ]
+        for (f, word) in forms {
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            plain_picture(Form {}, 0x65, 0, 0, 0, mut d)
+            let got = both_ways(d)
+            assert got.pictures.is_empty()
+            assert got.why.contains(word)
+        }
+    }
+}
+
+test "a field anywhere in the file is refused before anything comes out" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { frames_only: false, high: 1 }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        plain_picture(Form { frames_only: false }, 0x65, 0, 0, 0, mut d)
+        let frames = both_ways(d)
+        assert frames.why == ""
+        assert frames.pictures.len() == 1
+        let p = Pen {}
+        slice_start(mut p, 0x41, 0, 7, 1, 2, .Some(true))
+        p.close(mut d)
+        let got = both_ways(d)
+        assert got.pictures.is_empty()
+        assert got.why.contains("fields")
+    }
+}
+
+/// Picture 4 in slices of two macroblocks that begin at the numbers in `from`.
+priv fn in_slices(from: [u64], unit: u64, kind: u64) -> Vec<u8> {
+    let f = Form {}
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    for k in from {
+        let p = Pen {}
+        slice_start(mut p, unit, k, kind, 0, 0, .None)
+        slice_rest(mut p, unit)
+        plain_blocks(mut p, f, 4, k, k + 2)
+        p.close(mut d)
+    }
+    d
+}
+
+test "slices: in order, in arbitrary order, missing, partitioned, switching" {
+    provide { std.tasks.PoolTasks } {
+        let good = both_ways(in_slices([0, 2], 0x65, 7))
+        assert good.why == ""
+        assert good.pictures[0] == wanted(Form {}, 4)
+        assert both_ways(in_slices([2, 0], 0x65, 7)).why.contains("arbitrary order")
+        assert both_ways(in_slices([0], 0x65, 7)).why.contains("missing")
+        assert both_ways(in_slices([0], 0x42, 7)).why.contains("data partitioning")
+        assert both_ways(in_slices([0, 2], 0x65, 4)).why.contains("switching slices")
+    }
+}
+
+test "damage is told and later pictures do not come out" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 3, high: 3 }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        plain_picture(f, 0x65, 0, 0, 0, mut d)
+        let whole = d.len()
+        plain_picture(f, 0x65, 1, 0, 0, mut d)
+        let cut = d.view_of()[0..whole + 900].to_vec()
+        let got = both_ways(cut)
+        assert got.pictures.len() == 1
+        assert got.why.contains("picture 1 is damaged")
+        // frame_num jumps, and the stream does not say that it may.
+        let gap = d.view_of()[0..whole].to_vec()
+        repeated(f, 0x41, 5, 2, mut gap)
+        let missing = both_ways(gap)
+        assert missing.why.contains("pictures before it are missing")
+    }
+}
+
+test "a stream that starts in the middle waits for a picture that stands alone" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form {}
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        repeated(f, 0x41, 3, 6, mut d)
+        plain_picture(f, 0x65, 2, 0, 0, mut d)
+        let got = both_ways(d)
+        assert got.why == ""
+        assert got.pictures.len() == 1
+        assert got.pictures[0] == wanted(f, 2)
+    }
+}
+
+test "headers with impossible numbers" {
+    // Too long an Exp-Golomb number, one above the limit, and the end of the data.
+    let long: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1]
+    let r = Reader { at: 0, end: 64 }
+    assert (try r.ue(long, 100)) is .Err(_)
+    let nine: [u8; 2] = [0x15, 0x80]
+    let s = Reader { at: 0, end: 16 }
+    assert (try s.ue(nine, 8)) is .Err(_)
+    let t = Reader { at: 0, end: 16 }
+    assert t.ue(nine, 9)? == 9
+    let e = Reader { at: 0, end: 3 }
+    assert (try e.bits(nine, 4)) is .Err(_)
+}
+
+test "what a stream tells about showing it" {
+    // The set of [[sets]] ends with a zero for "no usability information", then the closing bit.
+    let p = Pen {}
+    p.bits(8, 0x67)
+    p.bits(8, 77)
+    p.bits(8, 0)
+    p.bits(8, 10)
+    for x in [0u64, 0, 0, 2, 2] { p.ue(x) }
+    p.bits(1, 0)
+    p.ue(1)
+    p.ue(1)
+    p.bits(3, 6)
+    p.bits(1, 1)
+    // The shape of a pixel, 4:3 as a number; no overscan; range and colours; chroma place 1; nothing else.
+    p.bits(1, 1)
+    p.bits(8, 14)
+    p.bits(1, 0)
+    p.bits(1, 1)
+    p.bits(3, 5)
+    p.bits(1, 1)
+    p.bits(1, 1)
+    for x in [9u64, 16, 9] { p.bits(8, x) }
+    p.bits(1, 1)
+    p.ue(1)
+    p.ue(1)
+    p.bits(5, 0)
+    let out: Vec<u8> = []
+    p.close(mut out)
+    let u = Sequence.of_unit(out.view_of()[3..])?.look
+    assert u.shaped && u.across == 4 && u.down == 3
+    assert u.full == .Some(true)
+    assert u.primaries == 9 && u.transfer == 16 && u.matrix == .Some(9)
+    assert u.chroma_place == .Some(1)
+}
+
+test "emulation prevention bytes" {
+    let out = std.bytes.Bytes.new()
+    let cases: [([u8; 9], [u8; 9], u64); 3] = [
+        ([1, 0, 0, 3, 1, 0, 0, 3, 0], [1, 0, 0, 1, 0, 0, 0, 0, 0], 7),
+        ([0, 0, 3, 0, 0, 3, 0, 0, 3], [0, 0, 0, 0, 0, 0, 0, 0, 0], 6),
+        ([3, 0, 3, 0, 0, 2, 3, 3, 0], [3, 0, 3, 0, 0, 2, 3, 3, 0], 9),
+    ]
+    for (raw, plain, n) in cases {
+        unescape(raw, 9, mut out)
+        assert out.len() == n
+        for i in 0..n { assert out.byte(i) == plain[i] }
+    }
+}
+
+test "a stream that begins at an open group passes over its first B pictures" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { ref_frames: 3 }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        // An I picture that is no instant one, shown at 8.
+        plain_picture(f, 0x61, 1, 0, 8, mut d)
+        // A B picture shown before it, to which others may refer. What it needs came before the stream begins.
+        let p = Pen {}
+        slice_start(mut p, 0x61, 0, 6, 1, 4, .None)
+        p.bits(4, 0b1000)
+        slice_rest(mut p, 0x61)
+        p.ue(f.wide * f.high)
+        p.close(mut d)
+        // A P picture that repeats the first one: the B picture is the first in its list, so it asks for the picture two numbers back.
+        slice_start(mut p, 0x61, 0, 5, 2, 12, .None)
+        p.bits(2, 0b01)
+        for x in [0u64, 1, 3] { p.ue(x) }
+        slice_rest(mut p, 0x61)
+        p.ue(f.wide * f.high)
+        p.close(mut d)
+        let got = both_ways(d)
+        assert got.why == ""
+        assert got.pictures == [wanted(f, 1), wanted(f, 1)]
+        // Without that request it would refer to the picture that is not there.
+        let e: Vec<u8> = []
+        sets(f, mut e)
+        plain_picture(f, 0x61, 1, 0, 8, mut e)
+        slice_start(mut p, 0x61, 0, 6, 1, 4, .None)
+        p.bits(4, 0b1000)
+        slice_rest(mut p, 0x61)
+        p.ue(f.wide * f.high)
+        p.close(mut e)
+        repeated(f, 0x61, 2, 12, mut e)
+        assert both_ways(e).why.contains("damaged")
+    }
+}
+
+test "stationary P skips honor explicit luma and chroma offsets" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { weighted_p: true }
+        for flags in 0..4 {
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            plain_picture(f, 0x65, 0, 0, 0, mut d)
+            let p = Pen {}
+            slice_start(mut p, 0x41, 0, 5, 1, 2, .None)
+            p.bits(2, 0)
+            // One reference, with luma denominator 4 and chroma denominator 2.
+            p.ue(2)
+            p.ue(1)
+            p.bits(1, flags & 1)
+            if flags & 1 != 0 {
+                p.se(4)
+                p.se(7)
+            }
+            p.bits(1, flags >> 1)
+            if flags & 2 != 0 {
+                p.se(2)
+                p.se(-3)
+                p.se(2)
+                p.se(4)
+            }
+            slice_rest(mut p, 0x41)
+            p.ue(f.wide * f.high)
+            p.close(mut d)
+            let got = both_ways(d)
+            assert got.why == "" && got.pictures.len() == 2
+            let a = wanted(f, 0)
+            let y = f.wide * f.high * 256
+            let luma: i32 = if flags & 1 != 0 { 7 } else { 0 }
+            let cb: i32 = if flags & 2 != 0 { -3 } else { 0 }
+            let cr: i32 = if flags & 2 != 0 { 4 } else { 0 }
+            assert got.pictures[0] == a && got.pictures[1].len() == a.len()
+            for i in 0..a.len() {
+                let offset = if i < y { luma } else if i < y + y / 4 { cb } else { cr }
+                assert got.pictures[1][i].to_i32() == std.num.clamp(a[i].to_i32() + offset, 0, 255)
+            }
+        }
+    }
+}
+
+test "stationary B skips use both references across bands and crops" {
+    provide { std.tasks.PoolTasks } {
+        // Order 2 is either halfway or a quarter of the way between the references.
+        let cases: [(Form, u64); 4] = [
+            (Form { wide: 1, high: 1 }, 4),
+            (Form { wide: 5, high: 7, crop: [1, 2, 3, 1] }, 4),
+            (Form { weighted_b: 2 }, 4),
+            (Form { weighted_b: 2 }, 8),
+        ]
+        for (f, end) in cases {
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            plain_picture(f, 0x65, 0, 0, 0, mut d)
+            plain_picture(f, 0x41, 1, 1, end, mut d)
+            // A non-reference B slice, spatial direct, default index counts and lists.
+            let p = Pen {}
+            slice_start(mut p, 0x01, 0, 6, 2, 2, .None)
+            p.bits(4, 8)
+            slice_rest(mut p, 0x01)
+            p.ue(f.wide * f.high)
+            p.close(mut d)
+            let got = both_ways(d)
+            assert got.why == ""
+            assert got.pictures.len() == 3
+            let a = wanted(f, 0)
+            let b = wanted(f, 1)
+            assert got.pictures[0] == a
+            assert got.pictures[2] == b
+            assert got.pictures[1].len() == a.len()
+            for i in 0..a.len() {
+                let expected = ((end - 2) * a[i].to_u64() + 2 * b[i].to_u64() + end / 2) / end
+                assert got.pictures[1][i].to_u64() == expected
+            }
+        }
+    }
+}
+
+// --- Fields, pairs, 4:2:2 and 10 bits ---
+
+/// The sample of picture `n` with as many bits as `f` says.
+@overflow(wrap)
+priv fn long_sample(f: Form, n: u64, c: u64, x: u64, y: u64) -> u64 {
+    let v = sample(n, c, x, y).to_u64()
+    if f.depth == 8 { v } else { (v << (f.depth - 8)) | ((x + y) & ((1u64 << (f.depth - 8)) - 1)) }
+}
+
+/// A macroblock of plain samples whose rows are those of the frame from `y` on, `step` apart, counted in luma samples.
+priv fn plain_lines(mut p: Pen, f: Form, n: u64, x: u64, y: u64, step: u64, kind: u64 = 25) {
+    p.ue(kind)
+    p.align()
+    for r in 0..16 { for i in 0..16 { p.bits(f.depth, long_sample(f, n, 0, x + i, y + r * step)) } }
+    // The upper left row of a field of chroma is the one of the same parity.
+    let (rows, from) = if f.chroma == 2 { (16u64, y) } else { (8u64, if step == 2 { y / 32 * 16 + y % 2 } else { y / 2 }) }
+    for c in 1..3 { for r in 0..rows { for i in 0..8 { p.bits(f.depth, long_sample(f, n, c, x / 2 + i, from + r * step)) } } }
+}
+
+/// The frame that has these samples, as it has to come out. `field` leaves only one of its fields, the other one is grey.
+priv fn long_wanted(f: Form, n: u64, field: Option<u64> = .None) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let (wide, high) = (f.wide * 16, f.high * 32)
+    for c in 0..3 {
+        for y in 0..(if c == 0 || f.chroma == 2 { high } else { high / 2 }) {
+            for x in 0..(if c == 0 { wide } else { wide / 2 }) {
+                let there = if field is .Some(k) { y % 2 == k } else { true }
+                let v = if there { long_sample(f, n, c, x, y) } else { 1u64 << (f.depth - 1) }
+                out.push(v.to_u8())
+                if f.depth > 8 { out.push((v >> 8).to_u8()) }
+            }
+        }
+    }
+    out
+}
+
+/// One field of picture `n`; `part` is 0 for the top one.
+priv fn plain_field(f: Form, unit: u64, n: u64, part: u64, num: u64, order: u64, mut out: Vec<u8>) {
+    let p = Pen {}
+    field_start(mut p, unit, 7, num, order, part)
+    slice_rest(mut p, unit)
+    for mb in 0..f.wide * f.high { plain_lines(mut p, f, n, mb % f.wide * 16, mb / f.wide * 32 + part, 2) }
+    p.close(mut out)
+}
+
+priv fn field_start(mut p: Pen, unit: u64, kind: u64, num: u64, order: u64, part: u64) {
+    p.bits(8, unit)
+    p.ue(0)
+    p.ue(kind)
+    p.ue(0)
+    p.bits(4, num)
+    p.bits(2, 2 + part)
+    if unit & 31 == 5 { p.ue(num) }
+    p.bits(6, order)
+}
+
+/// Picture `n` as a frame of pairs, of which those with an odd sum of row and column, or the others, belong to fields.
+priv fn plain_pairs(f: Form, n: u64, odd: u64, mut out: Vec<u8>) {
+    let p = Pen {}
+    slice_start(mut p, 0x65, 0, 7, 0, 0, .Some(false), n % 8)
+    slice_rest(mut p, 0x65)
+    for pair in 0..f.wide * f.high {
+        let (x, y) = (pair % f.wide, pair / f.wide)
+        let field = (x + y) % 2 == odd
+        p.bits(1, if field { 1 } else { 0 })
+        for low in 0..2 { if field { plain_lines(mut p, f, n, x * 16, y * 32 + low, 2) } else { plain_lines(mut p, f, n, x * 16, y * 32 + low * 16, 1) } }
+    }
+    p.close(mut out)
+}
+
+/// The forms of the tests below; `high` counts pairs of macroblocks.
+priv const DEEP: Form = Form { profile: 122, frames_only: false, high: 1, depth: 10 }
+
+test "plain samples of fields and pairs come out as they went in" {
+    provide { std.tasks.PoolTasks } {
+        for (chroma, depth) in [(1u64, 8u64), (1, 10), (2, 8), (2, 10), (1, 9)] {
+            for (wide, high) in [(1u64, 1u64), (1, 3), (3, 2)] {
+                let f = Form { wide, high, chroma, depth, ..DEEP }
+                let d: Vec<u8> = []
+                sets(f, mut d)
+                // The top field first, and in the next frame the bottom one.
+                plain_field(f, 0x65, 0, 0, 0, 0, mut d)
+                plain_field(f, 0x41, 0, 1, 0, 1, mut d)
+                plain_field(f, 0x41, 1, 1, 1, 2, mut d)
+                plain_field(f, 0x41, 1, 0, 1, 3, mut d)
+                let got = both_ways(d, true)
+                assert got.why == ""
+                assert got.pictures.len() == 2
+                for n in 0..2 { assert got.pictures[n] == long_wanted(f, n) }
+                assert got.depth == depth && got.tall == (chroma == 2)
+                assert got.lines[0] == .TopFirst && got.lines[1] == .BottomFirst
+                let g = Form { mixed: true, ..f }
+                d.clear()
+                sets(g, mut d)
+                for n in 0..2 { plain_pairs(g, n, n, mut d) }
+                got = both_ways(d, true)
+                assert got.why == ""
+                assert got.pictures.len() == 2
+                for n in 0..2 { assert got.pictures[n] == long_wanted(g, n) }
+            }
+        }
+    }
+}
+
+test "frames with 4:2:2 and 10 bits come out as they went in" {
+    provide { std.tasks.PoolTasks } {
+        for (chroma, depth) in [(1u64, 10u64), (2, 8), (2, 10)] {
+            // An odd number of rows of macroblocks, which only frames can have, so the last one is not compared.
+            let f = Form { wide: 3, high: 5, chroma, depth, ..DEEP }
+            f.frames_only = true
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            for n in 0..2 {
+                let p = Pen {}
+                slice_start(mut p, 0x65, 0, 7, 0, 0, .None, n)
+                slice_rest(mut p, 0x65)
+                for mb in 0..15 { plain_lines(mut p, f, n, mb % 3 * 16, mb / 3 * 16, 1) }
+                p.close(mut d)
+            }
+            let got = both_ways(d, true)
+            assert got.why == "" && got.pictures.len() == 2
+            assert got.width == 48 && got.height == 80 && got.lines[0] == .Whole
+            let row = if depth > 8 { 96u64 } else { 48 }
+            for n in 0..2 { assert got.pictures[n].view_of()[0..row * 80] == long_wanted(Form { high: 3, ..f }, n).view_of()[0..row * 80] }
+            assert both_ways(d).why.contains(if chroma == 2 { "4:2:2" } else { "10 bits" })
+        }
+    }
+}
+
+test "a field can refer to the other one of its frame, and one can be missing" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 2, high: 2, ref_frames: 1, frames_only: false }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        plain_field(f, 0x65, 3, 0, 0, 0, mut d)
+        // A bottom field of skipped macroblocks.
+        let p = Pen {}
+        field_start(mut p, 0x41, 5, 0, 1, 1)
+        p.bits(2, 0)
+        slice_rest(mut p, 0x41)
+        p.ue(4)
+        p.close(mut d)
+        // A top field without a bottom one, and an instant one behind it.
+        plain_field(f, 0x41, 4, 0, 1, 4, mut d)
+        plain_field(f, 0x65, 5, 0, 0, 0, mut d)
+        plain_field(f, 0x41, 5, 1, 0, 1, mut d)
+        let got = both_ways(d, true)
+        assert got.why == ""
+        assert got.pictures.len() == 3
+        let (w, h) = (32u64, 64u64)
+        let wrong: u64 = 0
+        for y in 0..h { for x in 0..w { if got.pictures[0][y * w + x] != sample(3, 0, x, y / 2 * 2) { wrong += 1 } } }
+        // Chroma of the bottom field lies a quarter of a sample lower than that of the top one (8.4.1.4).
+        for c in 1..3 {
+            for y in 0..h / 2 {
+                for x in 0..w / 2 {
+                    let above = sample(3, c, x, y / 2 * 2).to_u64()
+                    let below = sample(3, c, x, std.num.min(y / 2 * 2 + 2, h / 2 - 2)).to_u64()
+                    let v = if y % 2 == 0 { above } else { (6 * above + 2 * below + 4) / 8 }
+                    if got.pictures[0][w * h + (c - 1) * w * h / 4 + y * w / 2 + x].to_u64() != v { wrong += 1 }
+                }
+            }
+        }
+        assert wrong == 0
+        assert got.pictures[1] == long_wanted(f, 4, .Some(0))
+        assert got.pictures[2] == long_wanted(f, 5)
+    }
+}
+
+test "pairs of skipped macroblocks repeat the picture before, as frames and as fields" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 3, high: 2, mixed: true, ref_frames: 1, frames_only: false }
+        let d: Vec<u8> = []
+        sets(f, mut d)
+        plain_pairs(f, 2, 0, mut d)
+        for n in 1..4 {
+            let p = Pen {}
+            slice_start(mut p, 0x41, 0, 5, n, 2 * n, .Some(false))
+            p.bits(2, 0)
+            slice_rest(mut p, 0x41)
+            p.ue(12)
+            p.close(mut d)
+        }
+        let got = both_ways(d, true)
+        assert got.why == ""
+        assert got.pictures.len() == 4
+        for n in 0..4 { assert got.pictures[n] == long_wanted(f, 2) }
+        // The slice ends inside a pair.
+        let p = Pen {}
+        slice_start(mut p, 0x41, 0, 5, 4, 8, .Some(false))
+        p.bits(2, 0)
+        slice_rest(mut p, 0x41)
+        p.ue(3)
+        p.close(mut d)
+        assert both_ways(d, true).why.contains("inside a pair")
+    }
+}
+
+test "another depth, 4:2:2 or fields in the middle of a sequence are told" {
+    provide { std.tasks.PoolTasks } {
+        let f = Form { wide: 2, high: 2, ..DEEP }
+        for other in [Form { depth: 9, ..f }, Form { depth: 8, ..f }, Form { chroma: 2, ..f }] {
+            let d: Vec<u8> = []
+            sets(f, mut d)
+            plain_field(f, 0x65, 0, 0, 0, 0, mut d)
+            plain_field(f, 0x41, 0, 1, 0, 1, mut d)
+            // The same size, but the picture before has other samples.
+            sets(other, mut d)
+            let p = Pen {}
+            field_start(mut p, 0x41, 5, 1, 2, 0)
+            p.bits(2, 0)
+            slice_rest(mut p, 0x41)
+            p.ue(4)
+            p.close(mut d)
+            let got = both_ways(d, true)
+            // The first one still waits in the buffer, and what waits is not shown when the headers are at fault.
+            assert got.pictures.is_empty()
+            assert got.why.contains("form of the video changes")
+        }
+    }
+}
+
+/// A frame of two pairs with constrained_intra behind an ordinary one. The pair on the left belongs to fields if `far`, and only its
+/// macroblock `plain` is an intra one, of plain samples; the other repeats the picture before. The pair on the right is divided the
+/// other way. Its first macroblock is an Intra_16x16 one with this mode, or without one it has 8x8 blocks, of which the third is vertical and
+/// the others have mean values. The second one is an Intra_16x16 one with mean values.
+priv fn beside_two(far: bool, plain: u64, mode: Option<u64>, named: bool) -> Vec<u8> {
+    let f = Form { high: 1, profile: 100, mixed: true, ref_frames: 1, frames_only: false, strict: true }
+    let d: Vec<u8> = []
+    sets(f, mut d)
+    let p = Pen {}
+    if named {
+        for b in [6u8, 5, 20] { p.bits(8, b.to_u64()) }
+        for b in MADE_BY { p.bits(8, b.to_u64()) }
+        p.close(mut d)
+    }
+    plain_pairs(f, 2, 0, mut d)
+    slice_start(mut p, 0x41, 0, 5, 1, 2, .Some(false))
+    p.bits(2, 0)
+    slice_rest(mut p, 0x41)
+    p.ue(plain)
+    p.bits(1, if far { 1 } else { 0 })
+    plain_lines(mut p, f, 4, 0, if far { plain } else { plain * 16 }, if far { 2 } else { 1 }, 30)
+    // The run of skipped macroblocks also says that the next one is not skipped.
+    p.ue(1 - plain)
+    p.bits(1, if far { 0 } else { 1 })
+    if mode is .Some(m) {
+        whole_block(mut p, m, m % 2, plain == 0)
+    } else {
+        p.ue(5)
+        p.bits(1, 1)
+        p.bits(2, 3)
+        p.bits(4, 0)
+        p.bits(4, 1)
+        p.ue(0)
+        p.ue(3)
+    }
+    p.ue(0)
+    whole_block(mut p, 2, 0, plain == 0)
+    p.close(mut d)
+    d
+}
+
+/// An Intra_16x16 macroblock of a P slice without coefficients. `full` says that the one on the left has as many as there can be.
+priv fn whole_block(mut p: Pen, mode: u64, chroma: u64, full: bool) {
+    p.ue(6 + mode)
+    p.ue(chroma)
+    p.se(0)
+    if full { p.bits(6, 3) } else { p.bits(1, 1) }
+}
+
+/// The column on the left as it comes out: row `y` of component `c`.
+@overflow(wrap)
+priv fn beside(far: bool, plain: u64, c: u64, y: u64) -> u64 {
+    let size: u64 = if c == 0 { 16 } else { 8 }
+    let low = if far { y % 2 } else { y / size }
+    sample(if low == plain { 4 } else { 2 }, c, size - 1, y).to_u64()
+}
+
+/// A sample of the pair on the right.
+@overflow(wrap)
+priv fn right_of(g: Vec<u8>, c: u64, x: u64, y: u64) -> u64 { (if c == 0 { g[y * 32 + 16 + x] } else { g[1024 + (c - 1) * 256 + y * 16 + 8 + x] }).to_u64() }
+
+/// Intra prediction beside a pair of which one macroblock is an intra one and the other is not (8.3.1.2, 8.3.2.2, 8.3.3, 8.3.4).
+test "constrained intra beside a pair of both kinds" {
+    provide { std.tasks.PoolTasks } {
+        // Frame beside fields, the second one intra: rows of the left column are missing, but not the corner of the lower blocks, which
+        // the smoothing of 8x8 blocks uses. The third block is vertical, all others have mean values.
+        for named in [false, true] {
+            let d = beside_two(true, 1, .None, named)
+            let got = both_ways(d, true)
+            assert got.why == "" && got.pictures.len() == 2
+            let edge = if named { 128 } else { (beside(true, 1, 0, 7) + 3 * 128 + 2) / 4 }
+            assert edge != 128 || named
+            for y in 0..16 { for x in 0..16 { assert right_of(got.pictures[1], 0, x, y) == if x == 0 && y >= 8 { edge } else { 128 } } }
+            for y in 0..8 { for x in 0..8 { assert right_of(got.pictures[1], 1, x, y) == 128 } }
+            assert right_of(got.pictures[1], 0, 5, 20) == (edge + 15 * 128 + 8) / 16
+        }
+
+        // The first one intra. By the standard nothing on the left can be used; x264 uses all.
+        for named in [false, true] {
+            let got = both_ways(beside_two(true, 0, .Some(2), named), true)
+            assert got.why == "" && got.pictures.len() == 2
+            let sum: u64 = 0
+            for y in 0..16 { sum += beside(true, 0, 0, y) }
+            assert right_of(got.pictures[1], 0, 3, 3) == if named { (sum + 8) / 16 } else { 128 }
+            // Horizontal prediction is forbidden then, but there are such streams.
+            got = both_ways(beside_two(true, 0, .Some(1), named), true)
+            assert got.why == "" && got.pictures.len() == 2
+            for y in 0..16 { assert right_of(got.pictures[1], 0, 9, y) == beside(true, 0, 0, y) }
+            for y in 0..8 { assert right_of(got.pictures[1], 2, 4, y) == beside(true, 0, 2, y) }
+        }
+
+        // Fields beside a frame, the upper one intra: the mean values of chroma have the upper half of the column, luma has nothing.
+        for named in [false, true] {
+            let got = both_ways(beside_two(false, 0, .Some(2), named), true)
+            assert got.why == "" && got.pictures.len() == 2
+            for part in 0..2 {
+                let sum: u64 = 0
+                for i in 0..4 { sum += beside(false, 0, 1, part * 8 + 2 * i) }
+                let v = if named || part == 0 { (sum + 2) / 4 } else { 128 }
+                for i in 0..4 { assert right_of(got.pictures[1], 1, i, part * 8 + 2 * i) == v }
+            }
+            if !named { assert right_of(got.pictures[1], 0, 3, 4) == 128 }
+        }
+    }
+}
+
+test "the name of x264 is found, and nothing is read behind the end" {
+    let d: Vec<u8> = [6, 1, 2, 9, 9, 5, 20]
+    for b in MADE_BY { d.push(b) }
+    d.push(0x80)
+    assert names_x264(d)
+    for n in 0..27 { assert !names_x264(d.view_of()[0..n]) }
+    // A length that does not fit, and lengths that go on for ever.
+    d[2] = 200
+    assert !names_x264(d)
+    assert !names_x264(Vec.filled(4096, 255u8))
+}
+
+test "coalescing follows display order and still checks disposable slice data" {
+    let f = Form {}
+    for (broken, duplicate) in [(false, false), (true, false), (false, true)] {
+        let entry = mp4.video_entry("avc3", mp4.boxed("avcC", [1u8, 77, 0, 10, 255, 224, 0]), 32, 32, 1, 1)
+        let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: 10, entries: [move entry] }])
+        let data = std.bytes.Bytes.new()
+        // The second packet is a reference shown before the last. The fourth falls
+        // in its output place; its skip run must still fit the picture.
+        let times: [i64; 5] = [0, 8, 2, if duplicate { 8 } else { 6 }, 9]
+        for i in 0..5 {
+            let d: Vec<u8> = []
+            if i == 0 {
+                sets(f, mut d)
+                plain_picture(f, 0x65, 0, 0, 0, mut d)
+            } else if i == 1 { plain_picture(f, 0x41, 1, 1, 8, mut d) }
+            else { repeated(if broken && i == 3 { Form { wide: 3 } } else { f }, 0x01, 2, [2u64, 6, 10][i - 2], mut d) }
+            // Replace the Pen's start codes by lengths.
+            let pos = data.len()
+            let at: u64 = 3
+            while at < d.len() {
+                let end = at
+                while end < d.len() && !(end + 2 < d.len() && d[end] == 0 && d[end + 1] == 0 && d[end + 2] == 1) { end += 1 }
+                data.push_u32_be((end - at).to_u32())
+                data.push_bytes(d.view_of()[at..end])
+                at = end + 3
+            }
+            m.runs.push(mp4.Run { track: 0, pos, dts: times[i], fields: 0, count: 1, at: 0, first_flags: 0, preset: mp4.Preset { size: data.len() - pos, duration: 2 } })
+        }
+        m.size = data.len()
+        let units = Units.of_parts(move m, 0, [mp4.Part { first: 0, last: 5, from: 0, to: 10, shift: 0 }])
+        let crew = Crew.new()
+        let v = Video.new(move units, Options {})
+        v.coalesce(crew, data) { t => t.to_u64() / 5 }
+        let seen: Vec<i64> = []
+        let error = ""
+        loop {
+            match try v.next(crew, data) {
+                .Ok(.Some(p)) => { seen.push(p.time ?? -1); crew.give_back(move p) }
+                .Ok(.None) => break
+                .Err(Bad { why }) => { error = why.clone(); break }
+            }
+        }
+        v.close(crew)
+        crew.close()
+        if broken { assert error.contains("picture 3 is damaged") }
+        else if duplicate { assert error == "" && seen == [0, 2, 8, 8, 9] }
+        else { assert error == "" && seen == [0, 2, 8, 9] }
+    }
+}

@@ -1,0 +1,287 @@
+/// From pictures and sound that arrive to the file, while more is recorded. One thread does this; the encoder has threads of its own. Whoever
+/// records never waits for it: pictures wait in a queue of limited size, and when that is full, the recorder leaves a picture out and
+/// counts it.
+namespace capture
+
+/// What the recording threads send.
+pub enum Event {
+    /// Planar 4:2:0 for a frame. Frames come in order.
+    Picture { frame: u64, samples: Vec<u8> }
+    /// Samples with the channels by turns, and the time in ns after the last one.
+    Sound { x: Vec<f32>, end: u64 }
+    /// No sound came for a while; it is now this time.
+    Quiet(u64)
+    /// The recording is over and has so many frames, or so many samples if there are no pictures.
+    End { frames: u64, samples: u64 }
+}
+
+pub struct Options {
+    /// The pictures, if there are any.
+    pub film: Option<h264enc.Options> = .None
+    pub hd: bool = true
+    pub full: bool = false
+    pub tone: Option<Tones> = .None
+    /// The time in ns of the first frame and the first sample.
+    pub start: u64 = 0
+}
+
+@derive(Copy)
+pub struct Tones { pub rate: u64, pub channels: u64, pub bitrate: u64 }
+
+/// What the threads share.
+pub struct Studio {
+    pub crew: h264enc.Crew
+    pub events: std.sync.Channel<Event>
+    /// Pictures that wait or are being encoded, and how many there may be.
+    pub waiting: std.sync.Atomic<u64>
+    pub room: u64
+    /// Set when the recording has to end, by a signal or because something went wrong.
+    pub stop: std.sync.Atomic<bool>
+}
+
+/// All pictures that wait may take so much memory together. At 1080p these are about 60, a second.
+priv const WAITING: u64 = 192 * 1024 * 1024
+
+/// `size` is that of a picture in planar 4:2:0, and `threads` how many encode.
+pub fn Studio.new(size: u64, threads: u64) -> Studio {
+    let room = std.num.max(WAITING / std.num.max(size, 1), threads + 4)
+    Studio {
+        crew: h264enc.Crew.new(), events: std.sync.Channel.unbounded(), waiting: std.sync.Atomic.new(0u64), room: std.num.min(room, 240),
+        stop: std.sync.Atomic.new(false),
+    }
+}
+
+/// Room for a picture, or nothing if too many are waiting already.
+pub fn Studio.room_for(s: Studio, size: u64) -> Option<Vec<u8>> {
+    if s.waiting.load(.Acquire) >= s.room { return .None }
+    let _ = s.waiting.fetch_add(1, .AcqRel)
+    .Some(s.crew.spare_picture(size))
+}
+
+/// Says that a picture for which there was room will not come.
+pub fn Studio.skip(s: Studio) { let _ = s.waiting.fetch_sub(1, .AcqRel) }
+
+/// Hands an event to the thread that writes.
+pub fn Studio.send(s: Studio, move e: Event) {
+    // The queue has no limit of its own and is closed only after everybody is done.
+    let _ = s.events.send(move e)
+}
+
+pub fn Studio.close(move s: Studio) {
+    let Studio { crew, events, .. } = move s
+    events.close_drain { move _e => {} }
+    crew.close()
+}
+
+/// What became of a recording.
+pub struct Report {
+    pub pictures: u64 = 0
+    pub frames: u64 = 0
+    /// Pictures that came for a time that already had one, or an earlier one. They are left out.
+    pub doubled: u64 = 0
+    /// Samples of sound, those of them that are silence put into holes, and those left out.
+    pub samples: u64 = 0
+    pub filled: u64 = 0
+    pub dropped: u64 = 0
+    /// How far the clock of the sound was off at most, in ms.
+    pub drift: f64 = 0.0
+    pub bytes: u64 = 0
+    /// Why it ended early, or empty. The file can be played all the same if there is one.
+    pub why: str = ""
+}
+
+priv struct Scribe {
+    reel: Reel
+    /// All three are always there, and stay idle when there are no pictures or no sound.
+    encoder: h264enc.Encoder
+    /// Frames of the pictures that the encoder has, in order.
+    frames: Vec<u64>
+    given: u64
+    /// The frame of the last picture that was handed to the encoder, if there was one, and the time of the first frame that is still free, in ns
+    /// from the start.
+    last: Option<u64>
+    shown: u64
+    /// Up to where the sound was written without pictures, and whether there are pictures at all.
+    alone: u64
+    films: bool
+    rate: u64
+    per: u64
+    start: u64
+    sounds: bool
+    strand: Strand
+    voice: Voice
+    lists: Vec<Vec<f32>>
+    report: Report
+}
+
+/// Encodes and writes until [[Event.End]] comes. Fails only if not even the start of the file can be written.
+pub fn record(o: Options, s: Studio, fd: std.os.Fd) -> Report needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let still = h264enc.Options { width: 16, height: 16, rate: 1 }
+    let f = if o.film is .Some(x) { x.clone() } else { move still }
+    let threads = f.threads
+    let (rate, per) = (f.rate, f.per)
+    let shape = try { f.shape()? } catch { h264enc.Bad { why } => fail Bad { why: why.clone() } }
+    shape.colour = if o.hd { .Bt709 } else { .Bt601 }
+    shape.full_range = o.full
+    shape.steady = false
+    let film: Option<Film> = if o.film is .Some(_) {
+        .Some(Film { rate: f.rate, per: f.per, width: f.width, height: f.height, entry: mp4.video_entry("avc1", h264enc.setup_box(shape), f.width, f.height, 0, 0) })
+    } else { .None }
+    let t = o.tone ?? Tones { rate: 48000, channels: 1, bitrate: 64000 }
+    let voice = Voice.new(t.rate, t.channels, t.bitrate)
+    let tone: Option<Tone> = if o.tone is .Some(_) { .Some(Tone { rate: t.rate, channels: t.channels, setup: voice.setup() }) } else { .None }
+    let lists: Vec<Vec<f32>> = []
+    for _ in 0..t.channels { lists.push([]) }
+    let opened = try Reel.open(fd, film, tone)
+    let reel = match move opened {
+        .Ok(r) => move r
+        .Err(Bad { why }) => {
+            s.stop.store(true, .Release)
+            fail Bad { why: why.clone() }
+        }
+    }
+    let w = Scribe {
+        reel: move reel, encoder: h264enc.Encoder.new(move f, shape), frames: [], given: 0, last: .None, shown: 0, alone: 0, films: o.film is .Some(_), rate, per, start: o.start, sounds: o.tone is .Some(_), strand: Strand.new(t.rate, t.channels, o.start),
+        voice: move voice, lists: move lists, report: Report {},
+    }
+    let none: Option<std.os.Fd> = .None
+    defer if move none is .Some(x) { std.sys.Fs.close_quiet(move x) }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { s.crew.work(b"", none) }) } }
+        loop {
+            let e = match s.events.recv_timeout(100_000_000) {
+                .Ok(e) => move e
+                .Err(_) => {
+                    // What the encoder has finished meanwhile must not wait for the next picture.
+                    w.keep(try w.store(s, fd, false), s)
+                    continue
+                }
+            }
+            let over = e is .End { .. }
+            if w.report.why == "" { w.keep(try w.take(s, fd, move e), s) } else if move e is .Picture { .. } { let _ = s.waiting.fetch_sub(1, .AcqRel) }
+            if over { break }
+        }
+        s.crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    let Scribe { reel, encoder, report, strand, .. } = move w
+    encoder.finish(s.crew)
+    if o.tone is .Some(_) {
+        report.samples = strand.made
+        report.filled = strand.filled
+        report.dropped = strand.dropped
+        report.drift = std.f64.max(strand.most, -strand.least) * 1000.0 / strand.rate.to_f64()
+    }
+    report.bytes = reel.size()
+    report
+}
+
+/// Remembers the first thing that went wrong and tells the others to stop.
+priv fn Scribe.keep(mut w: Scribe, r: Result<(), Bad>, s: Studio) {
+    if r is .Err(Bad { why }) {
+        w.report.why = why.clone()
+        s.stop.store(true, .Release)
+    }
+}
+
+priv fn Scribe.take(mut w: Scribe, s: Studio, fd: std.os.Fd, move e: Event) needs { std.sys.Fs } fails { Bad } {
+    match move e {
+        .Picture { frame, samples } => {
+            if w.last is .Some(x) {
+                if frame <= x {
+                    // It must go before it is encoded, because the next picture is built on the one before it.
+                    w.report.doubled += 1
+                    s.skip()
+                    return
+                }
+                // A pause longer than the file can tell is bridged with the picture that ends it.
+                let most = w.reel.pause()
+                let at = x
+                while frame - at > most {
+                    at += most
+                    let _ = s.waiting.fetch_add(1, .AcqRel)
+                    w.encode(s, at, samples.clone())?
+                    w.store(s, fd, false)?
+                }
+            }
+            w.encode(s, frame, move samples)?
+            w.store(s, fd, false)?
+        }
+        .Sound { x, end } => {
+            if !w.sounds { return }
+            w.fill(s, fd, end)?
+            w.strand.feed(x, end, mut w.lists)
+            w.speak(fd, false)?
+            w.catch_breath(s, fd)?
+        }
+        .Quiet(now) => {
+            // This is longer than any device should take to send what it has.
+            if !w.sounds { return }
+            w.fill(s, fd, now)?
+            w.strand.idle(now, 400_000_000, mut w.lists)
+            w.speak(fd, false)?
+            w.catch_breath(s, fd)?
+        }
+        .End { frames, samples } => {
+            w.store(s, fd, true)?
+            if w.sounds {
+                w.fill(s, fd, w.start + samples / w.strand.rate * 1_000_000_000)?
+                w.strand.end(samples, mut w.lists)
+                w.speak(fd, true)?
+            }
+            w.report.frames = frames
+            w.reel.close(fd, frames, samples)?
+        }
+    }
+}
+
+priv fn Scribe.encode(mut w: Scribe, s: Studio, frame: u64, move samples: Vec<u8>) needs { std.sys.Fs } fails { Bad } {
+    w.frames.push(frame)
+    w.last = .Some(frame)
+    w.shown = Pace { rate: w.rate, per: w.per, start: 0 }.time_of(frame + 1)
+    w.report.pictures += 1
+    let none: Option<std.os.Fd> = .None
+    let r = try w.encoder.push(s.crew, b"", none, .Own(move samples))
+    if move none is .Some(x) { std.sys.Fs.close_quiet(move x) }
+    if r is .Err(h264enc.Bad { why }) { fail Bad { why: why.clone() } }
+}
+
+/// Writes the pictures that are finished, or waits for all of them.
+priv fn Scribe.store(mut w: Scribe, s: Studio, fd: std.os.Fd, all: bool) needs { std.sys.Fs } fails { Bad } {
+    while w.encoder.pull(s.crew, all) is .Some(d) {
+        let r: Result<(), Bad> = if d.trouble is .Some(why) { .Err(Bad { why: why.clone() }) } else { try w.reel.picture(fd, d.unit, d.key, w.frames[w.given]) }
+        w.given += 1
+        s.crew.give_back(move d)
+        let _ = s.waiting.fetch_sub(1, .AcqRel)
+        if w.given == 1024 {
+            w.frames.copy_within(0, 1024, w.frames.len() - 1024)
+            w.frames.truncate(w.frames.len() - 1024)
+            w.given = 0
+        }
+        r?
+    }
+}
+
+/// Closes long holes in the sound before `time`.
+priv fn Scribe.fill(mut w: Scribe, s: Studio, fd: std.os.Fd, time: u64) needs { std.sys.Fs } fails { Bad } {
+    while w.strand.catch_up(time, 10 * w.strand.rate, mut w.lists) {
+        w.speak(fd, false)?
+        w.catch_breath(s, fd)?
+    }
+}
+
+/// If the sound is two seconds ahead of the last picture that came, no more can be expected soon, and it is written without them. While pictures come this never
+/// happens, because one is taken at least every second.
+priv fn Scribe.catch_breath(mut w: Scribe, s: Studio, fd: std.os.Fd) needs { std.sys.Fs } fails { Bad } {
+    if !w.films || w.reel.heard() < std.num.max(w.shown, w.alone) + 2_000_000_000 { return }
+    w.store(s, fd, true)?
+    w.reel.alone(fd)?
+    w.alone = w.reel.heard()
+}
+
+/// Encodes and writes the sound that is there.
+priv fn Scribe.speak(mut w: Scribe, fd: std.os.Fd, last: bool) needs { std.sys.Fs } fails { Bad } {
+    w.voice.add(mut w.lists)
+    while w.voice.make(last) is .Some(made) { w.reel.sound(fd, made)? }
+}

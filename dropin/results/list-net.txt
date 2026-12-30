@@ -1,0 +1,301 @@
+ours   -y -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> done by smear: copied
+         last time 1.52 s not 1.49
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/a.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4 -> done by smear: copied
+         last time 1.50 s not 1.48
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/b.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i http://127.0.0.1:8123/a.mov -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+         stream 0 tag vendor_id: FFMP not [0][0][0][0]
+         stream 1 tag language: None not und
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/a.mov -c copy o.mp4 -> done by smear: copied
+         last time 1.52 s not 1.49
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+         stream 0 tag vendor_id: FFMP not [0][0][0][0]
+         stream 1 tag language: None not und
+ours   -y -i http://127.0.0.1:8123/a.mov -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+ours   -y -i http://127.0.0.1:8123/full.mp4 -c copy o.mp4 -> done by smear: copied
+         last time 3.92 s not 3.88
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/full.mp4 -c copy o.mp4 -> done by smear: copied
+         last time 1.52 s not 1.48
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i http://127.0.0.1:8123/full.mp4 -vn -c:a copy o.m4a -> ffmpeg does it (/usr/bin/ffmpeg): no stream is left for the output
+ours   -y -i http://127.0.0.1:8123/x_8.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/x_8.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i http://127.0.0.1:8123/x_8.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/nob.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ffmpeg -y -i http://127.0.0.1:8123/m2.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the input has a track of the kind mp4v
+ffmpeg -y -ss 2 -t 1.5 -i http://127.0.0.1:8123/m2.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the input has a track of the kind mp4v
+ffmpeg -y -i http://127.0.0.1:8123/m2.mp4 -vn -c:a copy o.m4a -> ffmpeg does it (/usr/bin/ffmpeg): no stream is left for the output
+ours   -y -i http://127.0.0.1:8123/a.mp4 -vn o.wav -> done by smear: AAC to WAV
+         last time 8.00 s not 7.97
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.015, later 0.015, level 2043
+ffmpeg -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.mp4 -vn -c:a flac o.flac -> ffmpeg does it (/usr/bin/ffmpeg): AAC is decoded to 16 bits here
+ours   -y -i http://127.0.0.1:8123/b.mp4 -vn o.wav -> done by smear: AAC to WAV
+         last time 9.00 s not 8.98
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.015, later 0.015, level 1786
+ffmpeg -y -ss 1 -t 2 -i http://127.0.0.1:8123/b.mp4 -vn -c:a flac o.flac -> ffmpeg does it (/usr/bin/ffmpeg): AAC is decoded to 16 bits here
+ours   -y -i http://127.0.0.1:8123/a.m4a -vn o.wav -> done by smear: AAC to WAV
+         last time 6.01 s not 5.99
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.012, later 0.012, level 1337
+ffmpeg -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.m4a -vn -c:a flac o.flac -> ffmpeg does it (/usr/bin/ffmpeg): AAC is decoded to 16 bits here
+ours   -y -i http://127.0.0.1:8123/a.mp3 -vn o.wav -> done by smear: MP3 to WAV
+         last time 6.00 s not 5.98
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.032, later 0.031, level 1277
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.mp3 -vn -c:a flac o.flac -> done by smear: MP3 to FLAC
+         [out#0/flac @ 0x] video:0kB audio:202kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/flac @ 0x] video:0kB audio:199kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 3307.98, mean 174.089, later 0.003, level 1290
+ours   -y -i http://127.0.0.1:8123/vbr.mp3 -vn o.wav -> done by smear: MP3 to WAV
+         last time 6.00 s not 5.98
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.034, later 0.035, level 1355
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/vbr.mp3 -vn -c:a flac o.flac -> done by smear: MP3 to FLAC
+         [out#0/flac @ 0x] video:0kB audio:208kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/flac @ 0x] video:0kB audio:203kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 3698.41, mean 215.734, later 0.003, level 1365
+ours   -y -i http://127.0.0.1:8123/a.flac -vn o.wav -> done by smear: FLAC to WAV
+         last time 6.00 s not 5.95
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.flac -vn -c:a flac o.flac -> done by smear: FLAC to FLAC
+         tag encoder: None not Lavf60.16.100
+ours   -y -i http://127.0.0.1:8123/a.ogg -vn o.wav -> done by smear: Vorbis to WAV
+         last time 6.00 s not 5.99
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.011, later 0.011, level 1336
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.ogg -vn -c:a flac o.flac -> done by smear: Vorbis to FLAC
+         [out#0/flac @ 0x] video:0kB audio:206kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/flac @ 0x] video:0kB audio:205kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 0.00, mean 0.003, later 0.003, level 1360
+ours   -y -i http://127.0.0.1:8123/s16.wav -vn o.wav -> done by smear: WAV to WAV
+         last time 6.00 s not 5.99
+         tag encoder: None not Lavf60.16.100
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/s16.wav -vn -c:a flac o.flac -> done by smear: WAV to FLAC
+         tag encoder: None not Lavf60.16.100
+ours   -y -i http://127.0.0.1:8123/a.opus -vn o.wav -> done by smear: Opus to WAV
+         last time 6.00 s not 5.99
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 13.00, mean 0.085, later 0.086, level 1301
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.opus -vn -c:a flac o.flac -> done by smear: Opus to FLAC
+         [out#0/flac @ 0x] video:0kB audio:227kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/flac @ 0x] video:0kB audio:226kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1691.62, mean 61.029, later 2.583, level 1312
+ours   -y -i http://127.0.0.1:8123/a.ac3 -vn o.wav -> done by smear: AC-3 to WAV
+         last time 8.00 s not 7.96
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 2.00, mean 0.322, later 0.320, level 2042
+ours   -y -ss 1 -t 2 -i http://127.0.0.1:8123/a.ac3 -vn -c:a flac o.flac -> done by smear: AC-3 to FLAC
+         [out#0/flac @ 0x] video:0kB audio:152kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/flac @ 0x] video:0kB audio:157kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.02, mean 0.134, later 0.134, level 2045
+ours   -y -ss 3 -i http://127.0.0.1:8123/a.mp4 -frames:v 1 o.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:22kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:27kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         pixel shape None not (1, 1)
+ours   -y -ss 3 -i http://127.0.0.1:8123/a.mp4 -frames:v 1 -q:v 2 o.jpg -> done by smear: film to mjpeg
+         no [swscaler @ 0x] deprecated pixel format used, make sure you did set range correctly
+         worst picture 50.6 dB apart, at most 14 steps
+ffmpeg -y -ss 1 -t 3 -i http://127.0.0.1:8123/b.mp4 -vf fps=2 o%d.png -> ffmpeg does it (/usr/bin/ffmpeg): the part begins between two pictures
+ours   -y -i http://127.0.0.1:8123/b.mp4 -vf fps=1 -frames:v 3 o%d.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:212kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:267kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         o1.png: pixel shape None not (1, 1) [3 files]
+ours   -y -ss 1 -i http://127.0.0.1:8123/x_10.mp4 -frames:v 3 o%d.png -> done by smear: film to png
+         [out#0/image2 @ 0x] video:707kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/image2 @ 0x] video:906kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         o1.png: pixel shape None not (1, 1) [3 files]
+         o1.png: worst picture 50.0 dB apart, at most 4 steps [3 files]
+ours   -y -ss 1 -t 1 -i http://127.0.0.1:8123/a.mp4 -vf fps=5,scale=160:-1 o.gif -> done by smear: film to gif
+         [out#0/gif @ 0x] video:17kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [out#0/gif @ 0x] video:15kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         worst picture 22.2 dB apart
+ours   -y -i http://127.0.0.1:8123/a.mp4 -c copy -movflags +faststart o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/a.mp4 -an -c:v copy o.mp4 -> done by smear: copied
+         last time 7.92 s not 7.88
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/a.mp4 -map 0:a -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i http://127.0.0.1:8123/a.mp4 -c copy -t 2 o.mov -> done by smear: copied
+         last time 2.12 s not 1.98
+         stream 0 tag language: und not None
+         stream 0 tag vendor_id: [0][0][0][0] not FFMP
+         stream 1 tag language: und not None
+ours   -y -ss 1 -to 3 -i http://127.0.0.1:8123/b.mp4 -c copy o.mp4 -> done by smear: copied
+         last time 2.13 s not 1.99
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -v error -y -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -v warning -y -i http://127.0.0.1:8123/a.mp3 -ac 1 -ar 16000 o.wav -> done by smear: MP3 to WAV
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 160.00, mean 32.827, later 32.750, level 1221
+ours   -y -i http://127.0.0.1:8123/a.mp4 -vn -ac 1 -ar 16000 -c:a pcm_s16le o.wav -> done by smear: AAC to WAV
+         last time 8.00 s not 7.99
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 46.00, mean 0.375, later 0.351, level 2043
+ours   -y -i http://127.0.0.1:8123/a.mp4 -i http://127.0.0.1:8123/a.m4a -map 0:v -map 1:a -c copy o.mp4 -> done by smear: copied
+         last time 7.92 s not 7.88
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i http://127.0.0.1:8123/a.mp4 -i s16.wav -map 0:v -map 1:a -c:v copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): sound is made from one input only
+ours   -y -i a.mp4 -i http://127.0.0.1:8123/a.m4a -map 0:v -map 1:a -c copy o.mp4 -> done by smear: copied
+         last time 7.92 s not 7.88
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/moved/a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/whole/a.mp4 -c copy o.mp4 -> done by smear: copied
+         no [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] stream 0, offset 0x30: partial file
+         no [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Could not find codec parameters for stream 0 (Video: h264 (avc1 / 0x31637661), none, 320x180, 249 kb/s): unspecified pixel format
+         no Consider increasing the value for the 'analyzeduration' (0) and 'probesize' (5000000) options
+           Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], 249 kb/s, 25 fps, 25 tbr, 12800 tbn (default) not   Stream #0:0[0x1](und): Video: h264 (avc1 / 0x31637661), none, 320x180, 249 kb/s, SAR 1:1 DAR 16:9, 25 fps, 25 tbr, 12800 tbn (default
+           Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default) not   Stream #0:1[0x2](und): Audio: aac (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default)
+         no [mp4 @ 0x] track 1: codec frame size is not set
+           Stream #0:0(und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], q=2-31, 249 kb/s, 25 fps, 25 tbr, 12800 tbn (default) not   Stream #0:0(und): Video: h264 (avc1 / 0x31637661), none, 320x180 [SAR 1:1 DAR 16:9], q=2-31, 249 kb/s, 25 fps, 25 tbr, 12800 tbn (
+           Stream #0:1(und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default) not   Stream #0:1(und): Audio: aac (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default)
+         [out#0/mp4 @ 0x] video:243kB audio:94kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [http @ 0x] Stream ends prematurely at 48, should be 352546
+         no     Last message repeated 1 times
+         no [in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Error during demuxing: Input/output error
+         no [in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Error retrieving a packet from demuxer: Input/output error
+         no [out#0/mp4 @ 0x] video:0kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         no [out#0/mp4 @ 0x] Output file is empty, nothing was encoded
+         nb_streams 2 not 0
+         duration 8.0 not None
+         start_time 0.0 not None
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         2 streams, not 0
+ours   -y -ss 3 -i http://127.0.0.1:8123/whole/a.mp4 -c copy o.mp4 -> done by smear: copied
+         no [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] stream 0, offset 0x30: partial file
+         no [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Could not find codec parameters for stream 0 (Video: h264 (avc1 / 0x31637661), none, 320x180, 249 kb/s): unspecified pixel format
+         no Consider increasing the value for the 'analyzeduration' (0) and 'probesize' (5000000) options
+           Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], 249 kb/s, 25 fps, 25 tbr, 12800 tbn (default) not   Stream #0:0[0x1](und): Video: h264 (avc1 / 0x31637661), none, 320x180, 249 kb/s, SAR 1:1 DAR 16:9, 25 fps, 25 tbr, 12800 tbn (default
+           Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default) not   Stream #0:1[0x2](und): Audio: aac (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default)
+         no [mp4 @ 0x] track 1: codec frame size is not set
+           Stream #0:0(und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 320x180 [SAR 1:1 DAR 16:9], q=2-31, 249 kb/s, 25 fps, 25 tbr, 12800 tbn (default) not   Stream #0:0(und): Video: h264 (avc1 / 0x31637661), none, 320x180 [SAR 1:1 DAR 16:9], q=2-31, 249 kb/s, 25 fps, 25 tbr, 12800 tbn (
+           Stream #0:1(und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default) not   Stream #0:1(und): Audio: aac (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 96 kb/s (default)
+         [out#0/mp4 @ 0x] video:189kB audio:71kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead not [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] stream 0, offset 0x1358e: partial file
+         no [in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Error during demuxing: Invalid data found when processing input
+         no [in#0/mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Error retrieving a packet from demuxer: Invalid data found when processing input
+         no [out#0/mp4 @ 0x] video:0kB audio:0kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead
+         no [out#0/mp4 @ 0x] Output file is empty, nothing was encoded
+         nb_streams 2 not 0
+         duration 5.0 not None
+         start_time 0.0 not None
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         2 streams, not 0
+ours   -y -i http://127.0.0.1:8123/whole/a.mp3 o.wav -> done by smear: MP3 to WAV
+         last time 6.00 s not 5.98
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.032, later 0.031, level 1277
+ours   -y -i http://127.0.0.1:8123/slow/a.mp3 o.wav -> done by smear: MP3 to WAV
+         last time 6.00 s not 5.98
+         tag encoder: None not Lavf60.16.100
+         stream 0: steps of 16 bit apart: most 1.00, mean 0.032, later 0.031, level 1277
+ours   -y -i "http://127.0.0.1:8123/a.mp4?token=abc&x=1" -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4 -> done by smear: remuxed from a playlist
+         last time 8.02 s not 8.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -y -i http://127.0.0.1:8123/a.m3u8 -c copy -bsf:a aac_adtstoasc o.mp4 -> done by smear: remuxed from a playlist
+         last time 8.02 s not 8.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -v error -y -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4 -> done by smear: remuxed from a playlist
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -y -i http://127.0.0.1:8123/moved/a.m3u8 -c copy o.mp4 -> done by smear: remuxed from a playlist
+         last time 8.02 s not 8.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -v error -y -i http://127.0.0.1:8123/live/4/1/tv.m3u8 -c copy o.mp4 -> done by smear: recorded
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -v error -y -i "http://127.0.0.1:8123/live/6/1/tv.m3u8?2" -c copy o.mp4 -> done by smear: recorded
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -v warning -y -i "http://127.0.0.1:8123/live/5/1/tv.m3u8?3" -t 4 -c copy o.mp4 -> done by smear: recorded
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ours   -v error -y -t 3 -i "http://127.0.0.1:8123/live/5/1/tv.m3u8?4" -c copy o.mp4 -> done by smear: recorded
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ffmpeg -y -i http://127.0.0.1:8123/a.m3u8 -c copy -t 3 o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a part of a playlist
+ffmpeg -y -ss 2 -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a part of a playlist
+ffmpeg -y -i http://127.0.0.1:8123/a.m3u8 -vn o.wav -> ffmpeg does it (/usr/bin/ffmpeg): a playlist on a server for something else than a copy
+ffmpeg -y -i http://127.0.0.1:8123/a.m3u8 -c copy o.ts -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'ts'
+ffmpeg -y -i http://127.0.0.1:8123/a.ts -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): such a file on a server
+ffmpeg -y -i http://127.0.0.1:8123/a.mkv -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): such a file on a server
+ffmpeg -y -i http://127.0.0.1:8123/h_8.mkv -frames:v 1 o.png -> ffmpeg does it (/usr/bin/ffmpeg): such a file on a server
+ffmpeg -y -i http://127.0.0.1:8123/words.srt o.vtt -> ffmpeg does it (/usr/bin/ffmpeg): such a file on a server
+ours   -y -i http://127.0.0.1:8123/a.mp4 -i http://127.0.0.1:8123/words.srt -c copy -c:s mov_text o.mp4 -> done by smear: copied with subtitles
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i http://127.0.0.1:8123/nothing.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): http://127.0.0.1:8123/nothing.mp4: the server does not have the file (404)
+ffmpeg -y -i http://127.0.0.1:8123/e500/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): 127.0.0.1 answers with the error 500; 1 tries
+ffmpeg -y -i http://127.0.0.1:8123/e404/a.mp3 o.wav -> ffmpeg does it (/usr/bin/ffmpeg): http://127.0.0.1:8123/e404/a.mp3: the server does not have the file (404)
+ffmpeg -y -i http://127.0.0.1:9/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): no connection to 127.0.0.1:9: Connection refused; 1 tries
+ffmpeg -y -i http://127.0.0.1:8123/cut/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): 127.0.0.1 closed the connection 32768 bytes before the end; 1 tries
+ffmpeg -y -i http://127.0.0.1:8123/cut/a.mp3 o.wav -> ffmpeg does it (/usr/bin/ffmpeg): 127.0.0.1 closed the connection 32768 bytes before the end; 1 tries
+ffmpeg -y -i http://127.0.0.1:8123/lies/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): 127.0.0.1 sends another part than the one asked for
+ffmpeg -y -i http://127.0.0.1:8123/trash.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): http://127.0.0.1:8123/trash.mp4: there is no moov box: not an MP4 or MOV file, or one that was not finished
+ffmpeg -y -i http://127.0.0.1:8123/short.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): http://127.0.0.1:8123/short.mp4: the file ends inside its media data and has no moov box: the list of its packets, which comes last, is lost
+ffmpeg -y -i http://127.0.0.1:8123/a.mp4 -c copy -f mpegts o.ts -> ffmpeg does it (/usr/bin/ffmpeg): the output would get the picture too
+ffmpeg -y -i http://127.0.0.1:8123/a.mp4 -c copy o.mkv -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'mkv'
+ffmpeg -y -i http://127.0.0.1:8123/a.mp4 -c:v libx264 -t 0.4 o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the pictures would be encoded
+ffmpeg -y -headers "X-A: b" -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -headers is not known here
+ffmpeg -y -user_agent me -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -user_agent is not known here
+ffmpeg -y -seekable 0 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -seekable is not known here
+ffmpeg -y -reconnect 1 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -reconnect is not known here
+ffmpeg -y -timeout 5000000 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -timeout is not known here
+ffmpeg -y -i "http://127.0.0.1:8123/a b.mp4" -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the address has letters or a name in it that are not known here
+ffmpeg -y -i http://me:pass@127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the address has letters or a name in it that are not known here
+ffmpeg -y -i ftp://127.0.0.1:9/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): ftp://127.0.0.1:9/a.mp4 cannot be read
+ffmpeg -y -i http://127.0.0.1:8123/a.mp4 -c copy http://127.0.0.1:8123/o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the output http://127.0.0.1:8123/o.mp4 is not a plain file
+ffmpeg -y -re -i http://127.0.0.1:8123/a.mp4 -t 0.3 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -re is not known here
+ffmpeg -y -stream_loop 1 -i http://127.0.0.1:8123/nob.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -stream_loop is not known here
+ours   -n -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -protocol_whitelist file -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -protocol_whitelist is not known here
+ffmpeg -y -f mp4 -i http://127.0.0.1:8123/a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the format mp4 is given for the input
+ffmpeg -y -live_start_index 0 -i http://127.0.0.1:8123/tv.m3u8 -t 2 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -live_start_index is not known here
+ffmpeg -y -http_persistent 0 -i http://127.0.0.1:8123/a.m3u8 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -http_persistent is not known here
+ffmpeg -y -i http://127.0.0.1:8123/list.txt -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): http://127.0.0.1:8123/list.txt: there is no moov box: not an MP4 or MOV file, or one that was not finished
+ffmpeg -y -f concat -safe 0 -protocol_whitelist file,http,tcp -i http://127.0.0.1:8123/list.txt -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -protocol_whitelist is not known here
+111 commands, 65 done by smear, 0 with a difference that has no name

@@ -1,0 +1,89 @@
+/// Huffman codes made for a picture (T.81, annexes C and K.2).
+namespace jpeg
+
+/// A table as it stands in the file: how many codes there are of 1 to 16 bits, and the symbols in order; then the codes by
+/// symbol, with their lengths. Length 0: no code.
+pub struct Codes { counts: [u8; 16], symbols: Vec<u8>, code: [u16; 256], bits: [u8; 256] }
+
+/// The shortest codes for symbols that occur `often`, none longer than 16 bits. As K.2 says, no code is all ones: a
+/// symbol that does not exist and occurs once gets that place.
+pub fn Codes.fitted(often: [u32; 256]) -> Codes {
+    // Leaves from the rarest to the most frequent; the place 256 is the symbol that does not exist.
+    let leaves: Vec<u64> = [256]
+    for s in 0..256u64 { if often[s] > 0 { leaves.push(often[s].to_u64() * 1024 + 255 - s) } }
+    leaves.sort()
+    let n = leaves.len()
+    // Two rows, both ascending: leaves and the trees made of them. The two smallest are joined until one is left.
+    let weight: Vec<u64> = Vec.with_capacity(2 * n)
+    let above: Vec<u64> = Vec.filled(2 * n, 0)
+    for l in leaves { weight.push(if l == 256 { 1 } else { l / 1024 }) }
+    let (leaf, tree) = (0u64, n)
+    for made in n..2 * n - 1 {
+        let sum: u64 = 0
+        for _ in 0..2 {
+            let first = if tree >= made || (leaf < n && weight[leaf] <= weight[tree]) { leaf } else { tree }
+            if first == leaf && first < n { leaf += 1 } else { tree += 1 }
+            above[first] = made
+            sum += weight[first]
+        }
+        weight.push(sum)
+    }
+    // How many codes there are of each length.
+    let depth: Vec<u64> = Vec.filled(2 * n, 0)
+    let count: Vec<u64> = Vec.filled(300, 0)
+    if n == 1 { count[1] = 1 }
+    for i in 2..2 * n {
+        let k = 2 * n - 1 - i
+        depth[k] = depth[above[k]] + 1
+        if k < n { count[depth[k]] += 1 }
+    }
+    // Codes above 16 bits are shortened as in figure K.3: a pair goes up by one, and a shorter code is split instead.
+    for k in 0..283u64 {
+        let i = 299 - k
+        while count[i] > 0 {
+            let j = i - 2
+            while count[j] == 0 { j -= 1 }
+            count[i] -= 2
+            count[i - 1] += 1
+            count[j + 1] += 2
+            count[j] -= 1
+        }
+    }
+    // The longest code belongs to the symbol that does not exist.
+    let last: u64 = 16
+    while count[last] == 0 { last -= 1 }
+    count[last] -= 1
+    let counts: [u8; 16] = [0; 16]
+    for i in 0..16u64 { counts[i] = count[i + 1].to_u8() }
+    let symbols: Vec<u8> = []
+    for i in 0..n {
+        let l = leaves[n - 1 - i]
+        if l != 256 { symbols.push((255 - l % 1024).to_u8()) }
+    }
+    Codes.ready(counts, move symbols)
+}
+
+/// Codes from the counts and symbols of a table (annex C). There must be as many symbols as the counts say.
+pub fn Codes.ready(counts: [u8; 16], move symbols: Vec<u8>) -> Codes {
+    let c = Codes { counts, symbols: move symbols, code: [0; 256], bits: [0; 256] }
+    let next: u32 = 0
+    let k: u64 = 0
+    for i in 0..16u64 {
+        for _ in 0..counts[i] {
+            let s = c.symbols[k].to_u64()
+            c.code[s] = next.to_u16()
+            c.bits[s] = (i + 1).to_u8()
+            next += 1
+            k += 1
+        }
+        next = next << 1
+    }
+    c
+}
+
+/// Bits that all symbols together take, without the bits that follow them.
+pub fn Codes.cost(c: Codes, often: [u32; 256]) -> u64 {
+    let n: u64 = 0
+    for s in 0..256u64 { n += often[s].to_u64() * c.bits[s].to_u64() }
+    n
+}

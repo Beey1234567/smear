@@ -1,0 +1,514 @@
+/// Whole films on all cores. Every worker takes a few frames, codes them and hands them in; [[ffv1.Line]] brings them
+/// back into their order.
+namespace ffv1
+
+/// Bytes that all workers of the decoder together may use for frames, because a file can claim any size. A single worker
+/// always gets what it needs.
+const MEMORY: u64 = 800_000_000
+/// The same for the encoder, whose user names the size.
+const ENCODER_MEMORY: u64 = 4_000_000_000
+
+/// A raw film: standard input, or a file whose whole frames are read from any place.
+@derive(Copy)
+pub enum Source { Stdin, File { size: u64 } }
+
+@derive(Copy)
+pub struct Report { frames: u64, bytes: u64 }
+
+/// The slices of a frame when nothing else is asked for: 16, more for large pictures, fewer for tiny ones.
+pub fn usual_grid(p: Picture) -> (u64, u64) {
+    let n: u64 = 16
+    // Every slice says its length in three bytes, and noise can grow a little.
+    while n < 256 && p.bytes() / n > 8_000_000 { n *= 2 }
+    while n > 1 {
+        if grid(p, n) is .Some(g) { return g }
+        n /= 2
+    }
+    (1, 1)
+}
+
+/// Columns and rows for `n` slices, as even as possible. Nothing when the picture cannot be cut that way.
+pub fn grid(p: Picture, n: u64) -> Option<(u64, u64)> {
+    let best: Option<(u64, u64)> = .None
+    for rows in 1..=n {
+        if n % rows != 0 || rows * rows > n { continue }
+        let columns = n / rows
+        // A slice should have room to learn.
+        if n > 1 && (p.width / columns < 16 || p.height / rows < 16) { continue }
+        if columns <= p.chroma_width() && rows <= p.chroma_height() && covers(p, columns, rows) { best = .Some((columns, rows)) }
+    }
+    best
+}
+
+priv struct Maker { encoder: Encoder, frame: std.bytes.Bytes }
+
+/// Where the next frame of standard input is, and whether there is one.
+priv struct Turn { next: u64, over: bool }
+
+/// Codes raw frames from `input` into the Matroska file `out`, which is open at its start.
+pub fn encode(source: Source, input: Option<view std.os.Fd>, out: std.os.Fd, p: Picture, rate: Rate, columns: u64, rows: u64, threads: u64) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad, std.sys.IoError }
+{
+    let size = p.bytes()
+    // A worker holds a raw frame, eight coded slices and up to two packets.
+    let n = std.num.clamp<u64>(ENCODER_MEMORY / (3 * size), 1, std.num.max<u64>(threads, 1))
+    let makers: Vec<Maker> = []
+    for _ in 0..n { makers.push(Maker { encoder: Encoder.new(p, columns, rows), frame: std.bytes.Bytes.with_capacity(size) }) }
+    let line = Line.new(2 * n)
+    let turn = std.sync.Mutex.new(Turn { next: 0, over: false })
+    let writer = std.sync.Mutex.new(Writer.start(p, rate, write_record(p, columns, rows)))
+    std.tasks.par_for_chunks_mut(mut makers, 1) { _, c =>
+        while line.enter() {
+            let packet = line.buffer()
+            packet.clear()
+            c[0].frame.clear()
+            let (index, why) = turn.with { mut t => take_frame(mut t, source, input, size, mut c[0].frame) }
+            if why.is_empty() && c[0].frame.len() == 0 {
+                line.leave()
+                break
+            }
+            if why.is_empty() { why = code_frame(mut c[0], mut packet) }
+            if !why.is_empty() {
+                why = "frame $index: $why"
+                packet.clear()
+            }
+            line.hand_in(Done { index, frames: 1, bytes: move packet, why }) { d =>
+                writer.with { mut w =>
+                    try {
+                        w.frame(out, d)?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "cannot write the output: ${kind.message()}"
+                    }
+                }
+            }
+        }
+    }
+    let _ = std.sync.Mutex.into_inner(move turn)
+    let w = std.sync.Mutex.into_inner(move writer)
+    let (frames, why) = Line.finish(move line)
+    if !why.is_empty() { fail Bad { why } }
+    if frames == 0 { fail Bad { why: "the input is empty" } }
+    w.finish(out)?
+    Report { frames, bytes: std.sys.Fs.size(out)? }
+}
+
+priv fn code_frame(mut c: Maker, mut packet: Vec<u8>) -> str {
+    try {
+        c.encoder.frame(c.frame.view_of(), mut packet)?
+        ""
+    } catch {
+        Bad { why } => why.clone()
+    }
+}
+
+/// Reads the next frame. Its number, and why it cannot be read; no bytes and no reason when the film is over.
+priv fn take_frame(mut t: Turn, source: Source, input: Option<view std.os.Fd>, size: u64, mut into: std.bytes.Bytes) -> (u64, str) needs { std.sys.Fs, std.sys.Stdio } {
+    if t.over { return (t.next, "") }
+    let index = t.next
+    t.next += 1
+    let why = try {
+        match source {
+            .Stdin => {
+                while into.len() < size {
+                    if std.sys.Stdio.read_in_max(mut into, size - into.len())? == 0 { break }
+                }
+            }
+            .File { size: all } => if input is .Some(fd) {
+                let at = index * size
+                if at < all { let _ = std.sys.Fs.read_at(fd, at, std.num.min<u64>(size, all - at), mut into)? }
+            }
+        }
+        if into.len() > 0 && into.len() < size { "the input ends in the middle of it, after ${into.len()} of $size bytes" } else { "" }
+    } catch {
+        std.sys.IoError { kind, .. } => "cannot read the input: ${kind.message()}"
+    }
+    if into.len() < size { t.over = true }
+    (index, why)
+}
+
+/// An FFV1 track of an open Matroska file.
+pub struct Film { file: mkv.File, track: u64, record: Record }
+
+/// The FFV1 settings of a track, in the head of the file. Nothing for a track of another kind.
+priv fn settings_of(f: mkv.File, i: u64) -> Option<mp4.Span> {
+    let t = f.tracks[i]
+    if t.codec_id == "V_FFV1" { return .Some(t.settings) }
+    // ffmpeg uses the older form: 40 bytes of a Windows header, which names the codec, stand before the settings.
+    if t.codec_id != "V_MS/VFW/FOURCC" || t.settings.len < 40 { return .None }
+    let head = f.head.view_of()[t.settings.at..t.settings.at + 40]
+    if head[16..20] != b"FFV1"[..] { return .None }
+    .Some(mp4.Span { at: t.settings.at + 40, len: t.settings.len - 40 })
+}
+
+/// The packets of a film are not larger than this many raw frames.
+const LARGEST: u64 = 4
+
+pub fn Film.open(fd: std.os.Fd) -> Film needs { std.sys.Fs } fails { Bad, mp4.Bad, std.sys.IoError } {
+    let f = mkv.File.read(fd, .All)?
+    let track: Option<u64> = .None
+    for i in 0..f.tracks.len() { if track is .None && settings_of(f, i) is .Some(_) { track = .Some(i) } }
+    let .Some(i) = track else { fail Bad { why: "the file has no FFV1 track" } }
+    if !f.tracks[i].closed.is_empty() { fail Bad { why: f.tracks[i].closed.clone() } }
+    let s = settings_of(f, i) ?? mp4.Span {}
+    if s.len == 0 { fail Bad { why: "the track has no FFV1 settings; versions before 3 are not supported" } }
+    let record = read_record(f.head.view_of()[s.at..s.at + s.len], f.tracks[i].width, f.tracks[i].height)?
+    Film { file: move f, track: i, record: move record }
+}
+
+/// Whether the slices leave out the last column or row of chroma; see [[ffv1.covers]]. ffmpeg makes such files.
+pub fn Film.lacks_edge(f: Film) -> bool { !covers(f.record.picture, f.record.columns, f.record.rows) }
+
+/// How many frames seem to be missing: gaps in the times of the packets, where the file says how long a frame lasts.
+pub fn Film.gaps(f: Film) -> u64 {
+    let t = f.file.tracks[f.track]
+    let gaps: u64 = 0
+    let tick = f.file.tick
+    if t.step == 0 || tick == 0 { return 0 }
+    for i in 1..t.packets.len() {
+        // A packet that shares its block with another one has no time of its own.
+        if t.packets[i].time == std.i64.MIN || t.packets[i - 1].time == std.i64.MIN { continue }
+        let apart = t.packets[i].time.saturating_sub(t.packets[i - 1].time)
+        if apart > 0 { gaps += (apart.to_u64().saturating_mul(tick).saturating_add(t.step / 2) / t.step).saturating_sub(1) }
+    }
+    gaps
+}
+
+pub fn Film.frames(f: Film) -> u64 { f.file.tracks[f.track].packets.len() }
+
+/// Reads packet `i` behind what is in `into`.
+priv fn Film.packet(f: Film, fd: std.os.Fd, i: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad } {
+    let t = f.file.tracks[f.track]
+    let n = t.packets[i].size.to_u64()
+    if n > LARGEST * f.record.picture.bytes() + 65536 { fail Bad { why: "its packet of $n bytes is too large for such a picture" } }
+    if t.front.len > 0 { into.push_bytes(f.file.head.view_of()[t.front.at..t.front.at + t.front.len]) }
+    let got = std.sys.Fs.read_at(fd, t.packets[i].pos, n, mut into) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the file: ${kind.message()}" } }
+    if got != n { fail Bad { why: "the file became shorter while it was read" } }
+}
+
+/// Writes raw bytes to the file `to`, or to standard output. Gives the reason when that fails.
+priv fn put_out(to: Option<view std.os.Fd>, d: [u8]) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        if to is .Some(fd) { std.sys.Fs.write_all(fd, d)? } else { std.sys.Stdio.write_out(d)? }
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "cannot write the output: ${kind.message()}"
+    }
+}
+
+/// Decodes the film and writes its raw frames to `to`, or to standard output. The first damaged frame ends the work; all
+/// frames before it are written.
+pub fn Film.decode(f: Film, fd: std.os.Fd, threads: u64, to: Option<view std.os.Fd>) -> Report
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad }
+{
+    if f.frames() == 0 { fail Bad { why: "the file has no frames" } }
+    let plan = f.plan(fd, threads)
+    let (frames, why) = if plan.starts.is_empty() { f.decode_chain(fd, threads, to) } else { f.decode_pieces(fd, plan, to) }
+    if !why.is_empty() { fail Bad { why } }
+    if f.file.damaged > 0 { fail Bad { why: "${f.file.damaged} bytes of the file cannot be read, so frames are missing" } }
+    if f.file.incomplete { fail Bad { why: "the file ends too early; it has $frames whole frames" } }
+    Report { frames, bytes: frames * f.record.picture.bytes() }
+}
+
+/// Pieces of a film that can be decoded on their own: the frames where they start, and the end. Each takes at most `each`
+/// bytes of memory. No starts when the frames build on each other over too long a time.
+priv struct Plan { starts: Vec<u64>, each: u64, workers: u64 }
+
+/// Whether frame `i` starts anew, from the first bit of its packet.
+priv fn Film.begins(f: Film, fd: std.os.Fd, i: u64) -> bool needs { std.sys.Fs } {
+    let t = f.file.tracks[f.track]
+    let d = std.bytes.Bytes.new()
+    if t.front.len > 0 { d.push_bytes(f.file.head.view_of()[t.front.at..t.front.at + t.front.len]) }
+    let _ = std.sys.Fs.read_at(fd, t.packets[i].pos, std.num.min<u64>(t.packets[i].size.to_u64(), 2), mut d) ?? 0
+    let r = RangeReader.new(d.view_of()) catch { Bad { .. } => { return false } }
+    let state: u8 = 128
+    r.bit(d.view_of(), f.record.next, mut state)
+}
+
+/// Cuts the film into pieces so that eight slices can be decoded side by side.
+priv fn Film.plan(f: Film, fd: std.os.Fd, threads: u64) -> Plan needs { std.sys.Fs } {
+    let all = f.frames()
+    // A frame is in memory with its packet.
+    let largest: u64 = 0
+    for x in f.file.tracks[f.track].packets { largest = std.num.max<u64>(largest, x.size.to_u64()) }
+    let size = f.record.picture.bytes() + std.num.min<u64>(largest, LARGEST * f.record.picture.bytes())
+    // The places where a group of frames begins that needs nothing before it, and the longest one.
+    let groups: Vec<u64> = [0]
+    let longest: u64 = 1
+    for i in 1..all {
+        if f.record.intra || f.begins(fd, i) { groups.push(i) } else { longest = std.num.max<u64>(longest, i + 1 - groups[groups.len() - 1]) }
+    }
+    // What takes the least time by a rough count: a slice by the plain decoder costs 10, and eight side by side cost about
+    // 24 with Golomb-Rice codes and 44 with the range coder, also when some of the eight are missing.
+    let slices = f.record.columns * f.record.rows
+    let fast = Lanes.fits(f.record)
+    let eight: u64 = if f.record.coder == .Rice { 24 } else { 44 }
+    let n: u64 = 0
+    let workers: u64 = 1
+    let least = if longest > 1 { all * slices * 10 / std.num.min<u64>(threads, slices) } else { std.u64.MAX }
+    for k in 1..=(if fast { std.num.min<u64>(groups.len(), 8) } else { 1u64 }) {
+        if k > 1 && 2 * k * longest * size > MEMORY { break }
+        // One piece more than there are workers is in memory.
+        let hands = std.num.clamp<u64>((MEMORY / (k * longest * size)).saturating_sub(1), 1, threads)
+        let rounds = ((groups.len() + k - 1) / k + hands - 1) / hands
+        let cost = rounds * longest * (if fast { (k * slices + 7) / 8 * eight } else { k * slices * 10 })
+        if cost < least {
+            least = cost
+            n = k
+            workers = hands
+        }
+    }
+    if n == 0 { return Plan { starts: [], each: 0, workers: 0 } }
+    let starts: Vec<u64> = []
+    for i in 0..groups.len() { if i % n == 0 { starts.push(groups[i]) } }
+    starts.push(all)
+    Plan { workers: std.num.min<u64>(workers, starts.len() - 1), starts: move starts, each: n * longest * size }
+}
+
+/// `lanes` holds the fast decoder, or nothing where the stream does not suit it.
+priv struct Reader { lanes: Vec<Lanes>, plain: Plain, data: std.bytes.Bytes }
+
+priv fn Film.decode_pieces(f: Film, fd: std.os.Fd, plan: Plan, to: Option<view std.os.Fd>) -> (u64, str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let size = f.record.picture.bytes()
+    let pieces = plan.starts.len() - 1
+    let fast = Lanes.fits(f.record)
+    let readers: Vec<Reader> = []
+    for _ in 0..plan.workers {
+        readers.push(Reader { lanes: if fast { [Lanes.new(f.record)] } else { [] }, plain: Plain.new(f.record.picture.width), data: std.bytes.Bytes.new() })
+    }
+    let line = Line.new(std.num.clamp<u64>(MEMORY / plan.each, plan.workers + 1, plan.workers * (if f.record.intra { 2 } else { 1 }) + 1))
+    let next = std.sync.Atomic.new(0u64)
+    std.tasks.par_for_chunks_mut(mut readers, 1) { _, r =>
+        while line.enter() {
+            let index = next.fetch_add(1, .Relaxed)
+            if index >= pieces {
+                line.leave()
+                break
+            }
+            let first = plan.starts[index]
+            let count = plan.starts[index + 1] - first
+            let (packets, bad) = r[0].load(f, fd, first, count)
+            // Only now is it worth to take memory for the frames.
+            let px = line.buffer()
+            if px.len() != packets.len() * size { px.resize_u8(packets.len() * size, 0) }
+            let (done, why) = r[0].frames(f.record, packets, mut px)
+            if done == packets.len() { why = move bad }
+            if !why.is_empty() {
+                // The good frames before the damaged one still belong to the film.
+                why = "frame ${first + done}: $why"
+                px.truncate(done * size)
+            }
+            line.hand_in(Done { index, frames: done, bytes: move px, why }) { d => put_out(to, d) }
+        }
+    }
+    Line.finish(move line)
+}
+
+/// Reads up to `count` packets from `first` on, and says what is wrong with the first one that is not good.
+priv fn Reader.load(mut r: Reader, f: Film, fd: std.os.Fd, first: u64, count: u64) -> (Vec<Packet>, str) needs { std.sys.Fs } {
+    r.data.clear()
+    let packets: Vec<Packet> = []
+    let bad = ""
+    for i in 0..count {
+        bad = try {
+            let k = f.load(fd, first + i, mut r.data)?
+            if !k.key {
+                if f.record.intra { fail Bad { why: "it needs the frame before it, which the settings of the file rule out" } }
+                if i == 0 { fail Bad { why: "it needs a frame before it, and there is none" } }
+                follows_on(packets[i - 1].slices, k.slices)?
+            }
+            packets.push(move k)
+            ""
+        } catch {
+            Bad { why } => why.clone()
+        }
+        if !bad.is_empty() { break }
+    }
+    (packets, bad)
+}
+
+/// A frame that builds on another one must be cut in the same way.
+priv fn follows_on(before: [Slice], now: [Slice]) fails { Bad } {
+    if before.len() != now.len() { fail broken("the number of slices changes") }
+    for j in 0..now.len() {
+        if before[j].cell != now[j].cell || before[j].luma != now[j].luma || before[j].chroma != now[j].chroma { fail broken("a slice is not like the one it builds on") }
+    }
+}
+
+/// Reads packet `i` behind what is in `data` and takes it apart. All its checksums are right afterwards.
+priv fn Film.load(f: Film, fd: std.os.Fd, i: u64, mut data: std.bytes.Bytes) -> Packet needs { std.sys.Fs } fails { Bad } {
+    let from = data.len()
+    f.packet(fd, i, mut data)?
+    let d = data.view_of()
+    let p = f.record.picture
+    // With the range coder every sample takes at least 1/512 of a bit, also with the most extreme states.
+    if f.record.coder == .Range && p.bytes() / p.sample() / 4096 > d.len() - from { fail broken("its packet is too short for such a picture") }
+    let k = read_packet(f.record, d, from, d.len())?
+    if f.record.checksums {
+        for s in k.slices { if !sound(d, s) { fail broken("the checksum of a slice is wrong") } }
+    }
+    k
+}
+
+/// The same slice of a few frames, of which only the first starts anew.
+@derive(Copy)
+priv struct Chain { first: u64, count: u64, slice: u64 }
+
+/// Decodes packets that lie in `r.data`. Gives the number of good frames before the first bad one, and what is wrong with
+/// that.
+priv fn Reader.frames(mut r: Reader, rec: Record, packets: [Packet], mut px: [u8]) -> (u64, str) {
+    let size = rec.picture.bytes()
+    let chains: Vec<Chain> = []
+    let even = true
+    let i: u64 = 0
+    while i < packets.len() {
+        let to = i + 1
+        while to < packets.len() && !packets[to].key { to += 1 }
+        for j in 0..packets[i].slices.len() {
+            chains.push(Chain { first: i, count: to - i, slice: j })
+            let s = packets[i].slices[j]
+            even = even && s.luma == packets[0].slices[0].luma && s.chroma == packets[0].slices[0].chroma
+        }
+        i = to
+    }
+    let least = packets.len()
+    let why = "it is damaged: a slice holds impossible values"
+    if !even || r.lanes.is_empty() {
+        for c in chains {
+            for k in 0..c.count {
+                let s = packets[c.first + k].slices[c.slice]
+                try {
+                    r.plain.slice(rec, r.data.view_of(), s, k == 0, areas(rec.picture, rec.columns, rec.rows, s.cell, (c.first + k) * size), mut px)?
+                } catch {
+                    Bad { .. } => {
+                        least = std.num.min<u64>(least, c.first + k)
+                        break
+                    }
+                }
+            }
+        }
+        return (least, why)
+    }
+    let from: u64 = 0
+    while from < chains.len() {
+        let group = chains[from..std.num.min<u64>(from + 8, chains.len())]
+        let longest: u64 = 0
+        for c in group { longest = std.num.max<u64>(longest, c.count) }
+        let bad: u32 = 0
+        for k in 0..longest {
+            let jobs: Vec<Job> = []
+            for n in 0..group.len() {
+                let c = group[n]
+                let at = c.first + std.num.min<u64>(k, c.count - 1)
+                jobs.push(Job { slice: packets[at].slices[c.slice], frame: at, fresh: k == 0, rest: k >= c.count || (bad >> n.to_u32()) & 1 == 1 })
+            }
+            let now = r.lanes[0].decode(rec, r.data.view_of(), jobs, mut px)
+            for n in 0..group.len() { if (now >> n.to_u32()) & 1 == 1 { least = std.num.min<u64>(least, group[n].first + k) } }
+            bad |= now
+        }
+        from += group.len()
+    }
+    (least, why)
+}
+
+/// One slice of a chain: its decoder, and what it made of a few frames, each as three planes without gaps.
+priv struct Link { plain: Plain, px: Vec<u8>, good: u64 }
+
+/// How many frames of a chain are decoded before they are put together.
+const CHAIN: u64 = 8
+
+/// Frames build on the ones before them, but only slice by slice. So each worker follows one slice through a few frames.
+priv fn Film.decode_chain(f: Film, fd: std.os.Fd, threads: u64, to: Option<view std.os.Fd>) -> (u64, str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let rec = f.record
+    let p = rec.picture
+    let size = p.bytes()
+    let most = std.num.clamp<u64>(MEMORY / 4 / size, 1, CHAIN)
+    let links: Vec<Link> = []
+    let cells: Vec<Cell> = []
+    let out = Vec.zeroed_u8(size)
+    let data = std.bytes.Bytes.new()
+    let first: u64 = 0
+    while first < f.frames() {
+        data.clear()
+        let packets: Vec<Packet> = []
+        let bad = ""
+        while packets.len() < most && first + packets.len() < f.frames() {
+            let i = packets.len()
+            bad = try {
+                let k = f.load(fd, first + i, mut data)?
+                if first + i == 0 && !k.key { fail Bad { why: "the film begins with a frame that needs the one before it" } }
+                if cells.is_empty() {
+                    for s in k.slices {
+                        cells.push(s.cell)
+                        links.push(Link { plain: Plain.new(p.width), px: [], good: 0 })
+                    }
+                }
+                if k.slices.len() != cells.len() { fail broken("the number of slices changes") }
+                for j in 0..cells.len() { if k.slices[j].cell != cells[j] { fail broken("a slice is not where it was before") } }
+                packets.push(move k)
+                ""
+            } catch {
+                Bad { why } => why.clone()
+            }
+            if !bad.is_empty() { break }
+        }
+        let count = packets.len()
+        let each = std.num.max<u64>((cells.len() + threads - 1) / threads, 1)
+        std.tasks.par_for_chunks_mut(mut links, each) { c, part =>
+            for j in 0..part.len() { part[j].follow(rec, data.view_of(), packets, c * each + j) }
+        }
+        let done = count
+        for l in links { done = std.num.min<u64>(done, l.good) }
+        for i in 0..done {
+            for j in 0..links.len() { place_slice(rec, cells[j], links[j].px, i, mut out) }
+            let why = put_out(to, out)
+            if !why.is_empty() { return (first + i, why) }
+        }
+        first += done
+        if done < count { return (first, "frame $first: it is damaged: a slice holds impossible values") }
+        if !bad.is_empty() { return (first, "frame $first: $bad") }
+    }
+    (first, "")
+}
+
+/// Decodes slice `j` of the packets.
+priv fn Link.follow(mut l: Link, rec: Record, d: [u8], packets: [Packet], j: u64) {
+    l.good = 0
+    for i in 0..packets.len() {
+        let s = packets[i].slices[j]
+        let to = areas(rec.picture, rec.columns, rec.rows, s.cell, 0)
+        let size = pack_areas(rec.picture, mut to)
+        for a in 0..3u64 { to[a].at += i * size }
+        if l.px.len() < (i + 1) * size { l.px.resize_u8((i + 1) * size, 0) }
+        try {
+            l.plain.slice(rec, d, s, packets[i].key, to, mut l.px)?
+        } catch {
+            Bad { .. } => { return }
+        }
+        l.good += 1
+    }
+}
+
+/// Moves the planes of a slice together so that they lie in a buffer without gaps, and gives its size.
+priv fn pack_areas(p: Picture, mut to: [Area; 3]) -> u64 {
+    let at: u64 = 0
+    for i in 0..3u64 {
+        to[i].at = at
+        to[i].stride = to[i].w * p.sample()
+        at += to[i].stride * to[i].h
+    }
+    at
+}
+
+/// Copies a slice of frame `i` out of its buffer into the raw frame.
+priv fn place_slice(rec: Record, c: Cell, from: [u8], i: u64, mut out: [u8]) {
+    let to = areas(rec.picture, rec.columns, rec.rows, c, 0)
+    let packed = to
+    let size = pack_areas(rec.picture, mut packed)
+    for k in 0..3u64 {
+        let n = packed[k].stride
+        for y in 0..to[k].h {
+            let _ = std.slice.copy_bytes(mut out[to[k].at + y * to[k].stride..to[k].at + y * to[k].stride + n], from[i * size + packed[k].at + y * n..i * size + packed[k].at + (y + 1) * n])
+        }
+    }
+}

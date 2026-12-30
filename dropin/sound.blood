@@ -1,0 +1,834 @@
+/// Sound out of one input into one output: read, cut, made louder or quieter, resampled, written. Every step is one of the packages, called with the
+/// words of its own command line; what lies between two steps is a WAV file beside the output that nobody else sees.
+///
+/// To add a kind of sound: a line in [[look_at_sound]] that recognises it, a line in [[decode]] or [[encode]] that calls the package, and a rule in rules.blood.
+namespace dropin
+
+@derive(Copy, Eq, Show)
+pub enum Coding { Wav, Flac, Mp3, Aac, Opus, Vorbis, Ac3, Dts }
+
+/// What an input has to offer.
+pub struct Source {
+    pub path: str
+    pub coding: Coding
+    pub rate: u64
+    pub channels: u64
+    /// Bits of a sample that count: 16 or 24, or 32 for lossy codings, which are decoded in floating point, and for floating point itself.
+    pub depth: u64
+    pub tags: Tags
+    /// Kinds of all its streams.
+    pub kinds: Vec<Kind>
+    /// The channels are not the usual ones for their number.
+    pub odd_places: bool = false
+    /// Its packets have times that do not follow from the number of samples in them.
+    pub jumps: bool = false
+    /// When the pictures beside the sound begin, in millionths of a second.
+    pub pictures: u64 = 0
+}
+
+/// Reads up to `n` bytes at `at`.
+pub fn piece(fd: std.os.Fd, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Hand } {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n {
+        let got = std.sys.Fs.read_at(fd, at + b.len(), n - b.len(), mut b) catch { _ => fail hand("an input cannot be read") }
+        if got == 0 { break }
+    }
+    b
+}
+
+/// ID3 tags and Vorbis comments larger than this are left to ffmpeg.
+priv const MOST_TAGS: u64 = 4_000_000
+
+/// Recognises the input by its first bytes, as ffmpeg does, not by its name. `whole` says that the output could hold chapters too.
+pub fn look_at_sound(path: str, whole: bool) -> Source needs { std.sys.Fs } fails { Hand } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail hand("$path cannot be read") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd) catch { _ => fail hand("$path cannot be read") }
+    if st.kind != .File { fail hand("$path is not a plain file") }
+    let head = piece(fd, 0, 64)?
+    let d = head.view_of()
+    if d.len() < 64 { fail hand("$path is very short") }
+    if std.bytes.eq(d[0..4], b"RIFF") && std.bytes.eq(d[8..12], b"WAVE") { return look_at_wav(path, fd)? }
+    if std.bytes.eq(d[0..4], b"fLaC") { return look_at_flac(path, fd)? }
+    if std.bytes.eq(d[4..8], b"ftyp") { return look_at_movie(path, whole)? }
+    if std.bytes.eq(d[0..3], b"ID3") || (d[0] == 0xFF && d[1] & 0xE6 == 0xE2) { return look_at_mp3(path, fd, d)? }
+    if std.bytes.eq(d[0..4], b"OggS") && std.bytes.eq(d[28..36], b"OpusHead") { return look_at_opus(path, fd)? }
+    // The first packet of Vorbis (Vorbis I, 4.2.2): a mark, the version, channels and rate.
+    if std.bytes.eq(d[0..4], b"OggS") && std.bytes.eq(d[28..35], b"\x01vorbis") { return plain_source(path, .Vorbis, std.bytes.load_u32_le(d, 40).to_u64(), d[39].to_u64()) }
+    if d[0] == 0x0B && d[1] == 0x77 {
+        // Only AC-3 itself: with E-AC-3 ffmpeg has a wrong table (docs/ac3.md).
+        let .Some(h) = ac3.Start.read(d) else { fail hand("$path is damaged or of a rare kind of AC-3") }
+        if h.extended { fail hand("$path is E-AC-3") }
+        // The kind of the channels in three bits; with two of them two more bits, and then whether there is a bass channel (ETSI TS 102 366, 4.3.2).
+        let mode = d[6] >> 5
+        let low = if mode == 2 { d[6] >> 2 & 1 } else { d[6] >> 4 & 1 }
+        if (mode != 1 && mode != 2) || low == 1 { fail hand("$path has other channels than one or two") }
+        return plain_source(path, .Ac3, ac3.RATES[h.rate_code], mode.to_u64())
+    }
+    if dts.packing_at(d, 0) is .Some(_) {
+        let more = piece(fd, 0, 256)?
+        let .Some(h) = dts.find_head(more.view_of(), 0) else { fail hand("$path is damaged") }
+        if h.extended || h.low > 0 { fail hand("$path has more than a core of DTS") }
+        return plain_source(path, .Dts, h.rate, h.channels)
+    }
+    fail hand("$path is of a kind that is not read here")
+}
+
+/// A source whose tags are not carried and which has nothing but sound.
+priv fn plain_source(path: str, coding: Coding, rate: u64, channels: u64) -> Source { Source { path: path.clone(), coding, rate, channels, depth: 32, tags: Tags {}, kinds: [.Audio] } }
+
+priv fn look_at_wav(path: str, fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { Hand } {
+    let w = resample.read_wav(fd) catch {
+        resample.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+    }
+    // All chunks once more, for the notes and for what ffmpeg would make something of.
+    let size = std.sys.Fs.size(fd) catch { _ => fail hand("$path cannot be read") }
+    let tags = Tags {}
+    let at: u64 = 12
+    let n: u64 = 0
+    while at + 8 <= size {
+        n += 1
+        if n > 64 { fail hand("$path has very many chunks") }
+        let c = piece(fd, at, 12)?
+        let len = std.bytes.load_u32_le(c.view_of(), 4).to_u64()
+        let id = std.text.from_utf8_lossy(c.view_of()[0..4])
+        if len > size - at - 8 { fail hand("$path is cut off") }
+        if id == "LIST" && len >= 4 && c.len() == 12 && std.bytes.eq(c.view_of()[8..12], b"INFO") {
+            if len > MOST_TAGS { fail hand("$path has very long notes") }
+            tags = tags_of_info(piece(fd, at + 12, len - 4)?)
+        } else if id != "fmt " && id != "data" && id != "fact" && id != "LIST" && id != "JUNK" { fail hand("$path has a chunk '$id'") }
+        at += 8 + len + len % 2
+    }
+    let depth: u64 = match w.f.kind { .S16 => 16, .S24 => 24, .S32 => 32, .F32 => 32 }
+    if w.f.kind == .S32 { fail hand("$path has samples of 32 bits") }
+    if w.frames == 0 { fail hand("$path has no sound") }
+    // ffmpeg can find another coding inside of 16 bit samples: DTS and AC-3 in WAV begin with their marks.
+    let first = piece(fd, w.data_at, 16)?
+    if first.len() >= 4 { for i in 0..first.len() - 1 { let pair = std.bytes.load_u16_be(first.view_of(), i); if i < 2 && (pair == 0x7FFE || pair == 0xFE7F || pair == 0x1FFF || pair == 0xFF1F || pair == 0x0B77 || pair == 0x770B || pair == 0x72F8) { fail hand("$path may hold another coding") } } }
+    Source { path: path.clone(), coding: .Wav, rate: w.f.rate, channels: w.f.channels, depth, tags: move tags, kinds: [.Audio], odd_places: w.f.mask != resample.usual_mask(w.f.channels) }
+}
+
+/// Whether a WAV file says where its channels belong (the kind 0xFFFE of "fmt ").
+priv fn tells_places(path: str) -> bool needs { std.sys.Fs } fails { Hand } {
+    let b = front_of(path, 65536)?
+    let at = std.bytes.find(b.view_of(), 0, b.len(), "fmt ") + 8
+    at + 2 <= b.len() && std.bytes.load_u16_le(b.view_of(), at) == 0xFFFE
+}
+
+/// Bytes in front of the first frame of a FLAC file.
+priv fn head_of_flac(path: str) -> u64 needs { std.sys.Fs } fails { Hand } {
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 4
+    loop {
+        let h = piece(fd, at, 4)?
+        if h.len() < 4 { return at }
+        at += 4 + (std.bytes.load_u32_be(h.view_of(), 0) & 0xFF_FFFF).to_u64()
+        if h.byte(0) & 128 != 0 { return at }
+    }
+}
+
+priv fn look_at_flac(path: str, fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { Hand } {
+    let tags = Tags {}
+    let kinds: Vec<Kind> = [.Audio]
+    let at: u64 = 4
+    let info: Option<flac.Info> = .None
+    loop {
+        let h = piece(fd, at, 4)?
+        if h.len() < 4 { fail hand("$path is cut off") }
+        let d = h.view_of()
+        let (last, kind) = (d[0] & 128 != 0, d[0] & 127)
+        let n = d[1].to_u64() << 16 | d[2].to_u64() << 8 | d[3].to_u64()
+        if kind == 0 {
+            let block = piece(fd, at + 4, n)?
+            info = .Some(flac.read_info_block(block) catch { flac.Bad { why } => fail hand("$path: $why") })
+        }
+        if kind == 4 {
+            if n > MOST_TAGS { fail hand("$path has very long comments") }
+            tags = tags_of_comments(piece(fd, at + 4, n)?)
+        }
+        if kind == 6 {
+            tags.cover = true
+            kinds.push(.Video)
+        }
+        if kind == 5 { fail hand("$path has a cue sheet") }
+        at += 4 + n
+        if last { break }
+    }
+    let .Some(i) = info else { fail hand("$path has no information about its sound") }
+    if i.total == 0 { fail hand("$path does not tell how long it is") }
+    if i.depth != 16 && i.depth != 24 { fail hand("$path has samples of ${i.depth} bits") }
+    Source { path: path.clone(), coding: .Flac, rate: i.rate, channels: i.channels, depth: i.depth, tags: move tags, kinds: move kinds }
+}
+
+priv fn look_at_movie(path: str, whole: bool) -> Source needs { std.sys.Fs } fails { Hand } {
+    let (m, _) = open_movie(path)?
+    let tags = tags_of_movie(m)
+    let kinds = [kind_of(t) for t in m.tracks]
+    if tags.cover { kinds.push(.Video) }
+    let found: Option<u64> = .None
+    for i in 0..kinds.len() {
+        if kinds[i] != .Audio { continue }
+        if found is .Some(_) { fail hand("$path has several tracks of sound") }
+        found = .Some(i)
+    }
+    let .Some(k) = found else { fail hand("$path has no sound") }
+    check_movie(m, [k], whole)?
+    if m.tracks[k].codec != "aac" { fail hand("the sound of $path is ${m.tracks[k].codec}") }
+    if start_of(m)? != 0.0 { fail hand("$path does not begin at zero") }
+    // A pause in front of the sound is left out by ffmpeg when only the sound is taken, and kept by nobody.
+    for e in m.tracks[k].edits { if e.start < 0 { fail hand("the sound of $path begins later") } }
+    let pictures: u64 = 0
+    for t in m.tracks {
+        if kind_of(t) != .Video || t.edits.is_empty() || t.edits[0].start >= 0 { continue }
+        pictures = std.num.max(pictures, mp4.scale(t.edits[0].length, 1_000_000, std.num.max(m.timescale, 1)) catch { mp4.Bad { why } => fail hand(why) })
+    }
+    // A packet of AAC has 1024 samples. The last one may be told shorter; others are after a visit to Matroska, whose times are whole milliseconds.
+    let jumps = false
+    let t = m.tracks[k]
+    for i in 0..t.times.count {
+        let (n, each) = (std.bytes.load_u32_be(m.head.view_of(), t.times.at + 8 * i), std.bytes.load_u32_be(m.head.view_of(), t.times.at + 8 * i + 4))
+        if each != 1024 && !(i + 1 == t.times.count && n == 1) { jumps = true }
+    }
+    let cut = false
+    for e in t.edits { if e.start > 1024 { cut = true } }
+    if jumps && cut { fail hand("the times of the sound of $path jump, and it was cut") }
+    Source { pictures, jumps, path: path.clone(), coding: .Aac, rate: m.tracks[k].sample_rate, channels: m.tracks[k].channels, depth: 32, tags: move tags, kinds: move kinds }
+}
+
+priv fn look_at_mp3(path: str, fd: std.os.Fd, d: [u8]) -> Source needs { std.sys.Fs } fails { Hand } {
+    let n = id3_size(d)
+    if n > MOST_TAGS { fail hand("$path has very long tags") }
+    let tags = if n > 0 { tags_of_id3(piece(fd, 0, n)?) } else { Tags {} }
+    let size = std.sys.Fs.size(fd) catch { _ => fail hand("$path cannot be read") }
+    if size > 256 {
+        let end = piece(fd, size - 160, 160)?
+        if std.bytes.find(end.view_of(), 0, 160, "APETAGEX") < 160 { fail hand("$path has an APE tag") }
+        if n == 0 && std.bytes.eq(end.view_of()[32..35], b"TAG") { fail hand("$path has tags of the old kind only") }
+    }
+    let b = piece(fd, n, 4)?
+    if b.len() < 4 { fail hand("$path is cut off") }
+    let .Some(first) = mp3.read_head(std.bytes.load_u32_be(b.view_of(), 0)) else { fail hand("$path has something else than sound behind its tags") }
+    let kinds: Vec<Kind> = [.Audio]
+    if tags.cover { kinds.push(.Video) }
+    Source { path: path.clone(), coding: .Mp3, rate: first.rate(), channels: first.channels, depth: 32, tags: move tags, kinds: move kinds }
+}
+
+priv fn look_at_opus(path: str, fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { Hand } {
+    let s = opus.read_source(fd) catch {
+        opus.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+    }
+    if s.links.len() != 1 || s.bad > 0 || s.junk > 0 || s.missing > 0 { fail hand("$path is damaged or has several parts") }
+    // Its comments belong to the stream, and ffmpeg does not carry them into files that have texts for the whole only.
+    let tags = Tags {}
+    if s.links[0].setup.channels > 2 { fail hand("$path has more than two channels") }
+    Source { path: path.clone(), coding: .Opus, rate: 48000, channels: s.links[0].setup.channels, depth: 32, tags: move tags, kinds: [.Audio] }
+}
+
+/// Reads the whole index of the sound. This takes time with long files, so it comes when nothing else speaks against the job; and it comes before anything is written.
+fn Source.check(s: Source) needs { std.sys.Fs } fails { Hand } {
+    let path = s.path.clone()
+    let (rate, channels) = match s.coding {
+        .Mp3 => {
+            let (fd, input) = open_plain(path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let x = mp3.find_frames(fd) catch {
+                mp3.Bad { why } => fail hand("$path: $why")
+                std.sys.IoError { .. } => fail hand("$path cannot be read")
+            }
+            if x.junk > 0 || x.frames.is_empty() { fail hand("$path is damaged or holds something else too") }
+            // The end: a whole frame, and behind it nothing or an old tag of 128 bytes. ffmpeg makes sound of a part of a frame too.
+            let end = x.frames[x.frames.len() - 1]
+            let behind = if mp3.read_head(end.head) is .Some(h) { end.at + h.len } else { 0 }
+            if behind != input.size && behind + 128 != input.size { fail hand("$path is cut off") }
+            // The number of frames that the encoder wrote into the first one.
+            let start = piece(fd, 0, std.num.min(x.frames[0].at, 65536))?
+            let d = start.view_of()
+            for mark in ["Xing", "Info"] {
+                let at = std.bytes.find(d, 0, d.len(), mark)
+                if at + 12 > d.len() { continue }
+                if std.bytes.load_u32_be(d, at + 4) & 1 == 1 && std.bytes.load_u32_be(d, at + 8).to_u64() != x.frames.len() { fail hand("$path does not have as many frames as it says") }
+            }
+            (x.first.rate(), x.channels)
+        }
+        .Aac => {
+            let (m, _) = open_movie(path)?
+            // The decoder takes AAC-LC with one or two channels and says so.
+            let x = aac.read_song(m) catch {
+                aac.Refused { why } => fail hand("$path: $why")
+                mp4.Bad { why } => fail hand("$path: $why")
+            }
+            (x.rate, x.channels)
+        }
+        .Vorbis => {
+            let (fd, _) = open_plain(path)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let x = vorbis.read_source(fd) catch {
+                vorbis.Bad { why } => fail hand("$path: $why")
+                std.sys.IoError { .. } => fail hand("$path cannot be read")
+            }
+            if x.links.len() != 1 { fail hand("$path has several parts") }
+            (s.rate, s.channels)
+        }
+        _ => (s.rate, s.channels)
+    }
+    if rate != s.rate || channels != s.channels { fail hand("$path tells two things about its sound") }
+}
+
+/// Runs a tool of another package with its messages kept back, and returns what it printed.
+priv fn answer_of(name: str, status: u8) -> str needs { std.sys.Stdio.CaptureControl } fails { Hand } {
+    if status != 0 {
+        let told = std.sys.Stdio.Capture.stderr_text() ?? ""
+        fail hand("$name: ${told.trim()}")
+    }
+    std.sys.Stdio.Capture.stdout_text() ?? ""
+}
+
+/// What the output should be.
+pub struct Goal {
+    pub coding: Coding
+    /// Samples without any head, for -f s16le and the like, or no output at all.
+    pub bare: bool = false
+    pub nothing: bool = false
+    /// Bits of a sample in WAV and FLAC; 32 is floating point.
+    pub depth: u64 = 16
+    pub rate: u64
+    pub channels: u64
+    pub bitrate: u64 = 0
+    /// Quality-based VBR in place of a fixed MP3 bit rate.
+    pub quality: Option<u64> = .None
+    /// Earlier FFmpeg builds decode the last AAC packet in full.
+    pub whole_end: bool = false
+    pub level: u64 = 5
+    /// An MP4 file and not an M4A file.
+    pub plain: bool = false
+}
+
+/// A name for one of the files between two steps.
+priv fn between(place: str, i: u64) -> str { "$place.step$i" }
+
+priv fn kind_name_of(depth: u64) -> str { match depth { 16 => "s16", 24 => "s24", _ => "f32" } }
+
+/// Decodes the source into a WAV file, with at least the depth that is wanted.
+priv fn decode(s: Source, depth: u64, exact: bool, whole_end: bool, to: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let form = if exact || depth > 24 { "f32" } else { kind_name_of(depth) }
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        match s.coding {
+            .Mp3 => {
+                let told = answer_of("mp3", mp3.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                if !told.contains("\"lost_granules\":0,") { fail hand("${s.path} is damaged") }
+                if form == "f32" { 32 } else { depth }
+            }
+            .Opus => {
+                let told = answer_of("opus", opus.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                if !told.contains("\"bad_packets\":0,") { fail hand("${s.path} is damaged") }
+                if form == "f32" { 32 } else { depth }
+            }
+            .Aac => {
+                let args: Vec<str> = ["decode", s.path.clone(), "-o", to.clone()]
+                if whole_end { args.push("--whole-end") }
+                if form == "f32" { args.push("--format"); args.push("f32") }
+                let _ = answer_of("aac", aac.run(args))?
+                if form == "f32" { 32 } else { 16 }
+            }
+            .Flac => {
+                let _ = answer_of("flac", flac.command_line(["decode", s.path.clone(), "-o", to.clone()]))?
+                s.depth
+            }
+            .Vorbis => {
+                let told = answer_of("vorbis", vorbis.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                if !told.contains("\"streams\":1,") || !told.contains("\"missing_samples\":0,\"bad_packets\":0,\"junk_bytes\":0") { fail hand("${s.path} is damaged") }
+                if form == "f32" { 32 } else { depth }
+            }
+            .Ac3 => {
+                let told = answer_of("ac3", ac3.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                if !told.contains("\"codec\":\"ac3\"") || !told.contains("\"bad_frames\":0,\"empty_packets\":0,\"junk_bytes\":0") { fail hand("${s.path} is damaged") }
+                if form == "f32" { 32 } else { depth }
+            }
+            .Dts => {
+                let told = answer_of("dts", dts.run(["decode", s.path.clone(), "--format", form.clone(), "-o", to.clone()], std.tasks.Tasks.width()))?
+                if !told.contains("\"decoded\":\"core\"") || !told.contains("\"junk_bytes\":0") || !told.contains("\"bad_frames\":0,\"bad_extensions\":0") { fail hand("${s.path} is damaged or has more than a core") }
+                if form == "f32" { 32 } else { depth }
+            }
+            .Wav => fail hand("nothing has to be decoded")
+        }
+    }
+}
+
+/// What is done between reading and writing.
+pub struct Change {
+    /// The part is taken out of the finished sound, with the new sample rate, as with -ss behind the input.
+    pub late: bool = false
+    /// Where the part begins and how long it is, in samples: of the input, or with `late` of the output.
+    pub from: u64 = 0
+    pub long: Option<u64> = .None
+    /// Factors for the volume, one after the other.
+    pub gain: Option<f64> = .None
+    pub norm: Option<Norm> = .None
+}
+
+/// Makes the new sound file at `place`. Returns how many frames it has.
+pub fn make_sound(s: Source, c: Change, g: Goal, place: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let steps: u64 = 0
+    let r = try { sound_steps(s, c, g, place, mut steps)? }
+    for i in 0..steps { std.sys.Fs.remove(between(place, i)) ?? () }
+    r?
+}
+
+/// A WAV file between two steps, and the part of it that counts.
+struct Middle { path: str, wav: resample.Wav }
+
+fn Middle.of(path: str) -> Middle needs { std.sys.Fs } fails { Hand } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => fail hand("$path cannot be read") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let wav = resample.read_wav(fd) catch {
+        resample.Bad { why } => fail hand("$path: $why")
+        std.sys.IoError { .. } => fail hand("$path cannot be read")
+    }
+    Middle { path: path.clone(), wav }
+}
+
+priv fn sound_steps(s: Source, c: Change, g: Goal, place: str, mut steps: u64) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let name = s.path.clone()
+    if s.coding != .Wav {
+        name = between(place, steps)
+        steps += 1
+        let _ = decode(s, g.depth, s.rate != g.rate || s.channels != g.channels || c.gain is .Some(_), g.whole_end, name)?
+    }
+    let now = Middle.of(name)?
+    if c.norm is .Some(settings) {
+        let to = between(place, steps)
+        steps += 1
+        let m = normalize(now, settings, g, to)?
+        write_sound(s, m, c, g, place)?
+        return m.wav.frames
+    }
+    let cut = (c.from > 0 || c.long is .Some(_)) && !c.late
+    if cut {
+        if c.from >= now.wav.frames { fail hand("the part begins behind the end of ${s.path}") }
+        now.wav.data_at += c.from * now.wav.f.frame()
+        now.wav.frames = std.num.min(now.wav.frames - c.from, c.long ?? std.u64.MAX)
+    }
+    if c.gain is .Some(x) {
+        // The result gets more bits than the samples have: then the product must not be rounded to those first.
+        let finer = g.depth > 16 && now.wav.f.kind != .F32
+        if cut || finer {
+            let f = resample.Format { ..now.wav.f }
+            if finer { f.kind = .F32 }
+            now = convert_to(now, f, between(place, steps))?
+            steps += 1
+        }
+        let to = between(place, steps)
+        steps += 1
+        provide { std.sys.Stdio.Capture } {
+            let _ = answer_of("sound", sound.command_line(["volume", now.path.clone(), "--gain", "${20.0 * std.f64.log10(x)}", "--over", "clip", "-o", to.clone()]))?
+        }
+        now = Middle.of(to)?
+    }
+    let kind: resample.Kind = match g.depth { 16 => .S16, 24 => .S24, _ => .F32 }
+    let f = resample.Format { kind, channels: g.channels, rate: g.rate, mask: if g.channels == now.wav.f.channels { now.wav.f.mask } else { resample.usual_mask(g.channels) } }
+    if c.late {
+        now = convert_to(now, f, between(place, steps))?
+        steps += 1
+        if c.from >= now.wav.frames { fail hand("the part begins behind the end of ${s.path}") }
+        now.wav.data_at += c.from * f.frame()
+        now.wav.frames = std.num.min(now.wav.frames - c.from, c.long ?? std.u64.MAX)
+    }
+    // Nothing but fewer bits: ffmpeg cuts them off and does not round.
+    if g.coding == .Wav && now.wav.f.kind == .S24 && kind == .S16 && now.wav.f.rate == f.rate && now.wav.f.channels == f.channels {
+        now = cut_bits(now, f, between(place, steps))?
+        steps += 1
+    }
+    // Encoders read whole files, so a part has to become one.
+    let window = now.wav.data_at != Middle.of(now.path)?.wav.data_at || now.wav.frames != Middle.of(now.path)?.wav.frames
+    if now.wav.f != f || window || (g.coding == .Wav && now.path == s.path) {
+        now = convert_to(now, f, between(place, steps))?
+        steps += 1
+    }
+    write_sound(s, now, c, g, place)?
+    now.wav.frames
+}
+
+/// Writes the part of a WAV file that counts as a new one with the format `f`.
+priv fn convert_to(m: Middle, f: resample.Format, to: str) -> Middle needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let input = std.sys.Fs.open(m.path, .Read) catch { _ => fail hand("${m.path} cannot be read") }
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(to, .ReadWriteCreateTrunc) catch { _ => fail hand("the folder of the output cannot be written") }
+    defer std.sys.Fs.close_quiet(move output)
+    try {
+        let p = resample.Plan.new(m.wav.f, f, false)?
+        let (head, tail) = resample.new_header(f, p.shape.count(m.wav.frames), false)
+        std.sys.Fs.write_all(output, head)?
+        let workers = resample.make_workers(p, std.tasks.Tasks.width())
+        let n = resample.convert_file(p, input, m.wav, output, head.len(), mut workers)?
+        if !tail.is_empty() { let _ = std.sys.Fs.write_at(output, head.len() + n * f.frame(), tail)? }
+    } catch {
+        resample.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+    Middle.of(to)?
+}
+
+/// The part of a WAV file with 24 bits that counts, as one with the upper 16 of them.
+priv fn cut_bits(m: Middle, f: resample.Format, to: str) -> Middle needs { std.sys.Fs } fails { Hand } {
+    let input = std.sys.Fs.open(m.path, .Read) catch { _ => fail hand("${m.path} cannot be read") }
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(to, .ReadWriteCreateTrunc) catch { _ => fail hand("the folder of the output cannot be written") }
+    defer std.sys.Fs.close_quiet(move output)
+    let (head, tail) = resample.new_header(f, m.wav.frames, false)
+    let long = m.wav.frames * m.wav.f.frame()
+    try {
+        std.sys.Fs.write_all(output, head)?
+        let at: u64 = 0
+        while at < long {
+            let b = piece(input, m.wav.data_at + at, std.num.min(long - at, 3 * 1_048_576))?
+            let d = b.view_of()
+            if d.len() < 3 { fail hand("${m.path} is cut off") }
+            let out: Vec<u8> = Vec.zeroed_u8(d.len() / 3 * 2)
+            for i in 0..d.len() / 3 {
+                out[2 * i] = d[3 * i + 1]
+                out[2 * i + 1] = d[3 * i + 2]
+            }
+            std.sys.Fs.write_all(output, out)?
+            at += d.len() / 3 * 3
+        }
+        std.sys.Fs.write_all(output, tail)?
+    } catch {
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+        _ => ?
+    }
+    Middle.of(to)?
+}
+
+/// Appends a whole file to another one that is open.
+priv fn pour(from: str, skip: u64, long: u64, to: std.os.Fd) needs { std.sys.Fs } fails { Hand } {
+    let fd = std.sys.Fs.open(from, .Read) catch { _ => fail hand("$from cannot be read") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at = skip
+    while at < skip + long {
+        let b = piece(fd, at, std.num.min(skip + long - at, 4_194_304))?
+        if b.is_empty() { fail hand("$from is cut off") }
+        std.sys.Fs.write_all(to, b.view_of()) catch { _ => fail hand("the output cannot be written") }
+        at += b.len()
+    }
+}
+
+/// The last step: the sound in `m` in the coding that is wanted, with the tags.
+priv fn write_sound(s: Source, m: Middle, c: Change, g: Goal, place: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    if g.nothing { return }
+    let room = "$place.made"
+    if g.coding == .Wav {
+        let long = m.wav.frames * m.wav.f.frame()
+        if g.bare {
+            let out = std.sys.Fs.open(place, .ReadWriteCreateTrunc) catch { _ => fail hand("the output cannot be written") }
+            defer std.sys.Fs.close_quiet(move out)
+            pour(m.path, m.wav.data_at, long, out)?
+            return
+        }
+        let notes = s.tags.for_wav()
+        if !notes.is_empty() {
+            let out = std.sys.Fs.open(m.path, .ReadWriteCreate) catch { _ => fail hand("the output cannot be written") }
+            defer std.sys.Fs.close_quiet(move out)
+            let size = std.sys.Fs.size(out) catch { _ => fail hand("the output cannot be written") }
+            // The size of the whole stands behind RIFF; files that need more bits have another head and no notes here.
+            if size + notes.len() > 4_000_000_000 { fail hand("the output is too long for notes") }
+            let head = std.bytes.Bytes.new()
+            head.push_u32_le((size + notes.len() - 8).to_u32())
+            try {
+                let _ = std.sys.Fs.write_at(out, size, notes)?
+                let _ = std.sys.Fs.write_at(out, 4, head.view_of())?
+            } catch { std.sys.IoError { .. } => fail hand("the output cannot be written") }
+        }
+        std.sys.Fs.rename(m.path, place) catch { _ => fail hand("the output cannot be written") }
+        return
+    }
+    let threads = std.tasks.Tasks.width()
+    provide { std.sys.Stdio.Capture, std.sys.Env.Empty } {
+        match g.coding {
+            .Flac => write_flac(s, m, g, place)?
+            .Aac => {
+                let _ = answer_of("aac", aac.run(["encode", m.path.clone(), "--bitrate", "${g.bitrate}", "-o", room.clone()]))?
+                if s.tags.list.is_empty() && !g.plain { std.sys.Fs.rename(room, place) catch { _ => fail hand("the output cannot be written") } } else { dress_movie(room, s.tags, g.plain, place)? }
+            }
+            .Mp3 => {
+                let (flag, number) = if g.quality is .Some(q) { ("--quality", q) } else { ("--bitrate", g.bitrate / 1000) }
+                let _ = answer_of("mp3", mp3.run(["encode", m.path.clone(), flag, "$number", "-o", room.clone()], threads))?
+                let front = s.tags.for_mp3()
+                if front.is_empty() { std.sys.Fs.rename(room, place) catch { _ => fail hand("the output cannot be written") } } else {
+                    let out = std.sys.Fs.open(place, .ReadWriteCreateTrunc) catch { _ => fail hand("the output cannot be written") }
+                    defer std.sys.Fs.close_quiet(move out)
+                    std.sys.Fs.write_all(out, front) catch { _ => fail hand("the output cannot be written") }
+                    let size = (std.sys.Fs.stat(room) catch { _ => fail hand("the output cannot be written") }).len
+                    pour(room, 0, size, out)?
+                }
+            }
+            .Opus => {
+                if !s.tags.list.is_empty() { fail hand("tags are not written into Opus files here") }
+                let knobs = if stereo_opus(s, c, g) { opus.Knobs.stereo_96() } else { opus.Knobs {} }
+                let _ = answer_of("opus", opus.run_with_knobs(["encode", m.path.clone(), "--bitrate", "${g.bitrate}", "-o", place.clone()], threads, knobs))?
+            }
+            .Vorbis | .Ac3 | .Dts => fail hand("${g.coding.name()} is only read here")
+            .Wav => ()
+        }
+    }
+    std.sys.Fs.remove(room) ?? ()
+}
+
+priv fn write_flac(s: Source, m: Middle, g: Goal, place: str) needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    let input = std.sys.Fs.open(m.path, .Read) catch { _ => fail hand("${m.path} cannot be read") }
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(place, .ReadWriteCreateTrunc) catch { _ => fail hand("the output cannot be written") }
+    defer std.sys.Fs.close_quiet(move output)
+    try {
+        let extra = flac.Extra { tags: [], lost: [] }
+        let w = flac.read_wav(input, mut extra)?
+        let _ = flac.pack(input, w, s.tags.for_flac(), output, flac.effort(g.level), true, std.tasks.Tasks.width())?
+    } catch {
+        flac.Bad { why } => fail hand("flac: $why")
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+}
+
+/// Copies a movie and gives it metadata.
+priv fn dress_movie(path: str, tags: Tags, plain: bool, place: str) needs { std.sys.Fs } fails { Hand } {
+    let (m, input) = open_movie(path)?
+    let user = tags.for_movie()
+    m.user = mp4.Span { at: m.head.len(), len: user.len() }
+    m.head.push_bytes(user)
+    if plain { m.brand = mp4.tag("isom") }
+    try {
+        let takes: Vec<mp4.Take> = []
+        for i in 0..m.tracks.len() {
+            let packets: Vec<mp4.Packet> = []
+            let walk = mp4.Samples.new(i)
+            while walk.next(m)? is .Some(p) { packets.push(p) }
+            takes.push(mp4.Take { track: i, packets: move packets, edits: m.tracks[i].edits.clone() })
+        }
+        let scale = m.timescale
+        mp4.write_file([move input], m, move takes, mp4.Look { timescale: scale, sound: !plain, titles: true }, place)?
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the output cannot be written")
+    }
+}
+
+/// The factor of a volume filter: a number, or decibels with dB behind it.
+priv fn factor_of(s: str) -> f64 fails { Hand } {
+    let (text, loud) = if s.ends_with("dB") { (s[..s.len() - 2].clone(), true) } else { (s.clone(), false) }
+    let b: [u8] = text
+    if b.is_empty() || b.len() > 12 { fail hand("the volume is '$s'") }
+    for x in b { if (x < '0' || x > '9') && x != '.' && x != '-' { fail hand("the volume is '$s'") } }
+    let x = std.num.parse_f64(text) catch { _ => fail hand("the volume is '$s'") }
+    let f = if loud { std.f64.pow(10.0, x / 20.0) } else { x }
+    if !(f >= 0.001 && f <= 100.0) { fail hand("the volume is '$s'") }
+    f
+}
+
+/// MPEG-1 rates the encoder can write. In particular, ffmpeg defaults to
+/// 64 kb/s for mono and 128 kb/s for stereo.
+fn mp3_rate(bits: u64, channels: u64) -> bool {
+    (bits == 64000 && channels == 1) || bits == 128000 || bits == 160000 ||
+        bits == 192000 || bits == 224000 || bits == 256000 || bits == 320000
+}
+
+/// MP3 accepts a fixed rate or a variable quality setting from 0 to 9.
+/// A mixture, a fractional quality or an option for a different stream stays with ffmpeg.
+fn mp3_quality(mut out: Part, bits: Option<str>) -> Option<u64> fails { Hand } {
+    let .Some(v) = out.take_for("q", "a") else { return .None }
+    if bits is .Some(_) { fail hand("-q:a with -b:a") }
+    let q = whole_of(v, "the MP3 quality")?
+    if q > 9 { fail hand("MP3 quality $v") }
+    .Some(q)
+}
+
+/// Reads the options of a command that makes sound out of sound, and does it.
+pub fn sound_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, p: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+    if c.inputs.len() != 1 { fail hand("sound is made from one input only") }
+    // Chapters go into MP3 and MP4, not into WAV, FLAC or raw samples.
+    let s = look_at_sound(c.inputs[0].name, format == "mp3" || format == "ipod" || format == "mp4" || format == "opus")?
+    // Which streams.
+    let wide = format == "wav" || format == "mp3" || format == "s16le" || format == "s24le" || format == "f32le"
+    if c.piped && s.coding == .Aac { fail hand("MP4 through a pipe") }
+    let film = false
+    for k in s.kinds { if k == .Video { film = true } }
+    if film && !wide && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the picture too") }
+    if s.tags.cover && format == "mp3" && !c.outputs[0].has("vn") && !c.outputs[0].has("map") { fail hand("the output would get the cover too") }
+    let shown = s.kinds.clone()
+    if wide && !c.outputs[0].has("map") { shown = [k for k in s.kinds if k == .Audio] }
+    let mapped = c.outputs[0].has("map")
+    let picks = choose(mut c.outputs[0], [move shown])?
+    if picks.len() != 1 { fail hand("the output would get more than one stream") }
+    if mapped && s.kinds[picks[0].number] != .Audio { fail hand("the output would get the picture") }
+    // The coding.
+    let (coding, usual, bare): (Coding, str, bool) = match format {
+        "wav" => (.Wav, "pcm_s16le", false),
+        "s16le" => (.Wav, "pcm_s16le", true),
+        "s24le" => (.Wav, "pcm_s24le", true),
+        "f32le" => (.Wav, "pcm_f32le", true),
+        "null" => (.Wav, "pcm_s16le", false),
+        "flac" => (.Flac, "flac", false),
+        "mp3" => (.Mp3, "libmp3lame", false),
+        "ipod" | "mp4" => (.Aac, "aac", false),
+        "opus" => (.Opus, "libopus", false),
+        _ => fail hand("sound is not written into $format here"),
+    }
+    let asked = c.outputs[0].take_for("c", "a") ?? usual.clone()
+    if asked == "mp3" { asked = "libmp3lame" }
+    let depth: u64 = 16
+    if coding == .Wav {
+        depth = match asked {
+            "pcm_s16le" => 16,
+            "pcm_s24le" => 24,
+            "pcm_f32le" => 32,
+            _ => fail hand("the codec $asked is not written into $format here"),
+        }
+        if bare && asked != usual { fail hand("the codec $asked is not written into $format here") }
+    } else if asked != usual { fail hand("the codec $asked is not written into $format here") }
+    if coding == .Flac { depth = if s.depth == 16 { 16 } else { 24 } }
+    let g = Goal { coding, plain: format == "mp4", bare, depth, rate: s.rate, channels: s.channels }
+    let given_rate = c.outputs[0].has("ar")
+    if c.outputs[0].take("ar", "") is .Some(v) { g.rate = whole_of(v, "the sample rate")? }
+    if c.outputs[0].take("ac", "") is .Some(v) { g.channels = whole_of(v, "the number of channels")? }
+    if g.channels > 2 || s.channels > 2 || g.channels == 0 || s.odd_places { fail hand("sound with ${s.channels} channels, ${g.channels} in the output") }
+    // Two channels become one at half the sum for whole numbers, but at 0.71 times the sum, 3 dB louder, when the output takes floating point.
+    if s.channels == 2 && g.channels == 1 && (depth == 32 || (coding != .Wav && coding != .Flac)) { fail hand("stereo becomes mono in floating point") }
+    if g.rate != s.rate && (g.rate < 8000 || g.rate > 192000 || s.rate < 8000) { fail hand("a sample rate of ${g.rate}") }
+    if s.coding == .Aac && depth == 24 { fail hand("AAC to 24-bit PCM") }
+    // The part and the changes.
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if s.jumps && (part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_)) { fail hand("the times of the sound jump") }
+    // ffmpeg begins at the first key picture then, and the sound in front of it is lost.
+    if part.seek is .Some(at) { if at < s.pictures { fail hand("the start lies in front of the first picture") } }
+    let change = Change {}
+    let measured = false
+    let from = (part.seek ?? 0) + (part.skip ?? 0)
+    change.late = part.skip is .Some(_) && g.rate != s.rate
+    let count = if change.late { g.rate } else { s.rate }
+    change.from = samples_of(from, count)
+    if part.long is .Some(us) { change.long = .Some(samples_of(us, count)) }
+    if c.outputs[0].take_for("filter", "a") is .Some(f) {
+        let (name, value) = split_at(f, "=")
+        if format == "null" && f == "volumedetect" { measured = true }
+        else if name == "volume" && value != "" { change.gain = .Some(factor_of(value)?) }
+        else if name == "loudnorm" {
+            if format != "wav" || c.piped || c.flows || g.channels != s.channels || (given_rate && g.rate != NORM_RATE)
+                || part.seek is .Some(_) || part.skip is .Some(_) || part.long is .Some(_)
+                || (s.coding != .Mp3 && s.coding != .Wav && s.coding != .Flac)
+                || (s.rate != 32000 && s.rate != 44100 && s.rate != 48000) {
+                fail hand("loudnorm needs a whole mono or stereo file at 32, 44.1 or 48 kHz and WAV output at 192 kHz")
+            }
+            g.rate = NORM_RATE
+            change.norm = .Some(norm_settings(value)?)
+        } else { fail hand("the filter '$f' is not one of ours") }
+    }
+    // The filter works in floating point, and FLAC takes 24 bits of that.
+    if coding == .Flac && change.gain is .Some(_) { g.depth = 24 }
+    if format == "null" && !measured { fail hand("the output is thrown away and nothing is measured") }
+    // Sound does not depend on the number of threads.
+    for v in [c.outputs[0].take("threads", ""), c.inputs[0].take("threads", "")] { if v is .Some(n) { whole_of(n, "the number of threads")? } }
+    // How well.
+    if p.m.warnings && c.outputs[0].has("b") { for x in c.outputs[0].given { if x.written == "-b" { fail hand("-b does not say for which stream") } } }
+    let bits = c.outputs[0].take_for("b", "a")
+    if p.m.warnings && coding == .Flac { if bits is .Some(b) { if rate_of(b)? < 1000 { fail hand("-b:a $b") } } }
+    if bits is .Some(b) && coding != .Wav && coding != .Flac { g.bitrate = rate_of(b)? }
+    if g.bitrate == 0 {
+        g.bitrate = match coding {
+            .Opus => if g.channels == 1 { 64000 } else { 96000 },
+            .Aac => if g.channels == 1 { 69000 } else { 128000 },
+            .Mp3 => if g.channels == 1 { 64000 } else { 128000 },
+            _ => 128000
+        }
+    }
+    if coding == .Mp3 {
+        // Avoid introducing quantization noise before a lossy encoder.
+        if s.coding == .Aac || s.coding == .Wav || s.coding == .Flac { g.depth = s.depth }
+        g.quality = mp3_quality(mut c.outputs[0], bits)?
+        if g.quality is .Some(_) { g.bitrate = 0 }
+    }
+    if coding == .Flac { if c.outputs[0].take("compression_level", "") is .Some(v) { g.level = whole_of(v, "the level")? } }
+    if g.level > 8 { fail hand("the level ${g.level} of FLAC") }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for sound here") }
+    if s.tags.odd != "" && coding != .Wav { fail hand("the input has ${s.tags.odd}") }
+    // What a WAV file cannot hold is lost with ffmpeg too, but these it can.
+    if s.tags.odd.contains("text") || s.tags.odd.contains("LANGUAGE") || s.tags.odd.contains("ENCODED") || s.tags.odd.contains("TLAN") || s.tags.odd.contains("TENC") || s.tags.odd.contains("note") { fail hand("the input has ${s.tags.odd}") }
+    what = "${s.coding.name()} to ${coding.name()}"
+    judge(w, s, change, g)?
+    s.check()?
+    if s.coding == .Aac { g.whole_end = whole_aac_packet() }
+    // ffmpeg would take 32 bits from a source in floating point.
+    let late = if coding == .Flac && g.depth == 24 && !(s.depth == 24 && s.rate == g.rate && s.channels == g.channels && change.gain is .None) { "[flac @ 0x0] encoding as 24 bits-per-sample, more is considered experimental. Add -strict experimental if you want to encode more than 24 bits-per-sample\n" } else { "" }
+    // Files without a head do not say how long they are, and WAV files not always where their channels belong.
+    let front = if (s.coding == .Ac3 || s.coding == .Dts) && !c.flows { "[${if s.coding == .Ac3 { "ac3" } else { "dts" }} @ 0x0] Estimating duration from bitrate, this may be inaccurate\n" } else if s.coding == .Wav && !tells_places(s.path)? { "[aist#0:0/pcm_${if s.depth == 32 { "f32" } else { "s${s.depth}" }}le @ 0x0] Guessed Channel Layout: ${channels_name(s.channels)?}\n" } else { "" }
+    if p.m.warnings && !p.m.info { std.sys.Stdio.write_err_bytes("$front$late") ?? () }
+    if p.m.info {
+        let page = page_of_sound(s, if c.piped { c.called } else { c.inputs[0].name }, c.flows)?
+        if page.us is .Some(us) { if (mp4.scale(change.from, 1_000_000, count) ?? 0) >= us { fail hand("the part begins behind the end of ${s.path}") } }
+        let stream: u64 = 0
+        for i in 0..s.kinds.len() { if s.kinds[i] == .Audio { stream = i } }
+        let from = page.lines[stream].clone()
+        if coding == .Flac && bits is .None { g.bitrate = 0 } else if coding == .Flac { if bits is .Some(b) { g.bitrate = rate_of(b)? } }
+        let output = sound_page(from, page.tags, s, g, change.gain is .Some(_) || change.norm is .Some(_), format, c.outputs[0].name)
+        // The filter tells once that it has seen nothing yet, when it is set up.
+        let early = if measured { "[Parsed_volumedetect_0 @ 0x0] n_samples: 0\n" } else { "" }
+        let map: Vec<str> = [turned_line(0, stream, from.codec, split_at(output.lines[0].codec, " ").0)]
+        Speech { inputs: [move page], output: move output, map: move map, front: move front, early, late }.say(p.m)
+    }
+    let frames = make_sound(s, change, g, place)?
+    if measured {
+        let (text, n) = volume_of(place)?
+        return Told { format: "null", behind: text, until: .Some(mp4.scale(frames, 1_000_000, g.rate) ?? 0), audio: 2 * n }
+    }
+    let told = Told { format: format.clone(), until: .Some(mp4.scale(frames, 1_000_000, g.rate) ?? 0), audio: frames * g.channels * depth / 8 }
+    let size = std.sys.Fs.stat(place) catch { _ => fail hand("the output cannot be written") }
+    told.size = .Some(size.len)
+    // Bytes of the sound itself, without heads and tables.
+    if coding == .Aac {
+        let (m, _) = open_as_written(place)?
+        told.audio = packets_of(m, 0) catch { mp4.Bad { why } => fail hand(why) }
+    } else if coding == .Flac { told.audio = size.len - std.num.min(head_of_flac(place)?, size.len) } else if coding != .Wav { told.audio = size.len }
+    told
+}
+
+pub fn Coding.name(c: Coding) -> str { match c { .Wav => "WAV", .Flac => "FLAC", .Mp3 => "MP3", .Aac => "AAC", .Opus => "Opus", .Vorbis => "Vorbis", .Ac3 => "AC-3", .Dts => "DTS" } }
+
+/// The number of samples in a time, rounded to the nearest.
+priv fn samples_of(us: u64, rate: u64) -> u64 {
+    // Times are below 10^15 and rates below 2^21, so the parts of the product fit.
+    us / 1_000_000 * rate + (us % 1_000_000 * rate + 500_000) / 1_000_000
+}
+
+/// The measured WAV to Opus conversion. Keep the settings of other jobs, including WebM.
+fn stereo_opus(s: Source, c: Change, g: Goal) -> bool {
+    c.from == 0 && c.long is .None && c.gain is .None &&
+    s.coding == .Wav && s.depth == 16 && s.rate == 48000 && s.channels == 2 && s.tags.list.is_empty() && s.tags.odd == "" &&
+        g.coding == .Opus && g.bitrate == 96000 && g.rate == s.rate && g.channels == s.channels
+}
+
+/// Asks the rules whether this is a job for us.
+priv fn judge(w: Wish, s: Source, c: Change, g: Goal) fails { Hand } {
+    match g.coding {
+        .Mp3 => {
+            if g.rate != 32000 && g.rate != 44100 && g.rate != 48000 { fail hand("MP3 at ${g.rate} Hz") }
+            if g.quality is .None {
+                if !mp3_rate(g.bitrate, g.channels) { fail hand("MP3 with ${g.bitrate} bits per second") }
+            }
+            ask(w, "mp3 write")?
+        }
+        .Opus => ask(w, "opus write")?
+        .Aac => {
+            if g.rate != 44100 && g.rate != 48000 { fail hand("AAC at ${g.rate} Hz") }
+            if g.bitrate < 48000 || g.bitrate > 256000 { fail hand("AAC with ${g.bitrate} bits per second") }
+            let measured = (g.channels == 2 && (g.bitrate == 128000 || g.bitrate == 192000)) || (g.channels == 1 && g.bitrate == 64000)
+            ask(w, if measured { "aac write" } else { "aac write, other rates" })?
+        }
+        .Flac => ask(w, "flac write")?
+        .Vorbis | .Ac3 | .Dts => fail hand("${g.coding.name()} is only read here")
+        .Wav => ()
+    }
+    ask(w, match s.coding { .Mp3 => "mp3 read", .Aac => "aac read", .Flac => "flac read", .Opus => "opus read", .Vorbis => "vorbis read", .Ac3 => "ac3 read", .Dts => "dts read", .Wav => "wav" })?
+    if s.rate != g.rate { ask(w, "sample rate")? }
+    if c.gain is .Some(_) { ask(w, "volume")? }
+    if c.norm is .Some(_) { ask(w, "loudnorm")? }
+}

@@ -1,0 +1,13 @@
+without noise substitution
+  ffmpeg                    30 files, difference RMS: median   0.0149 highest   0.0298; first and last quarter 0.0147 0.0135; largest single      1; band energy +0.000 to +0.000 dB
+  ffmpeg fast               30 files, difference RMS: median   0.0151 highest   0.0295; first and last quarter 0.0153 0.0145; largest single      1; band energy +0.000 to +0.000 dB
+  ffmpeg main tools off     15 files, difference RMS: median   0.0144 highest   0.0292; first and last quarter 0.0140 0.0138; largest single      1; band energy +0.000 to +0.000 dB
+  fdkaac                    24 files, difference RMS: median   0.0149 highest   0.0294; first and last quarter 0.0156 0.0144; largest single      1; band energy +0.000 to +0.000 dB
+  bbaac, no noise           30 files, difference RMS: median   0.0147 highest   0.0289; first and last quarter 0.0154 0.0131; largest single      1; band energy +0.000 to +0.000 dB
+  faac, no noise            30 files, difference RMS: median   0.0129 highest   0.0250; first and last quarter 0.0135 0.0118; largest single      1; band energy +0.000 to +0.000 dB
+  ffmpeg with noise          1 files, difference RMS: median   0.1679 highest   0.1679; first and last quarter 0.0168 0.0041; largest single     10; band energy +0.000 to +0.000 dB
+with noise substitution
+  fdkaac                     6 files, difference RMS: median 135.0238 highest 1196.1579; first and last quarter 127.5135 113.1225; largest single  21867; band energy -0.001 to +0.001 dB
+  faac                      30 files, difference RMS: median  17.2336 highest 119.1948; first and last quarter 12.3454 11.3161; largest single   3720; band energy -0.000 to -0.000 dB
+  ffmpeg with noise         29 files, difference RMS: median  56.8571 highest 826.0925; first and last quarter 45.0206 19.7562; largest single  28338; band energy -0.001 to +0.001 dB
+  bbaac                     30 files, difference RMS: median  13.5784 highest 289.4640; first and last quarter 11.8632 14.1194; largest single   7325; band energy -0.000 to +0.002 dB

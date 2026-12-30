@@ -1,0 +1,277 @@
+ours   -y -i a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -codec copy o.mov -> done by smear: copied
+         stream 0 tag language: und not None
+         stream 0 tag vendor_id: [0][0][0][0] not FFMP
+         stream 1 tag language: und not None
+ours   -y -i a.mov -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+         stream 0 tag vendor_id: FFMP not [0][0][0][0]
+         stream 1 tag language: None not und
+ours   -y -i b.mp4 -c:v copy -c:a copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i b.mp4 -vcodec copy -acodec copy -movflags +faststart o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i nob.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i silent.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i vfr.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i hevc.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i tall.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i turned.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i full.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i sar.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i ten.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i cut.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i born.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i late.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i frag.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the input is written in fragments
+ffmpeg -y -i two.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): there are several streams of a kind to choose from
+ours   -y -i two.mp4 -map 0:v -map 0:a:1 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i two.mp4 -map 0 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i chap.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): an input has streams beside picture, sound and text
+ours   -y -i subs.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i subs.mp4 -map 0:v -map 0:a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i cover.m4a -c copy o.m4a -> ffmpeg does it (/usr/bin/ffmpeg): the input has chapters or a cover
+ours   -y -i a.m4a -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i a.m4a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i a.mp4 -an -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -an -c:v copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -vn -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i a.mp4 -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i b.mp4 -vn -acodec copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i a.mp4 -map 0:a -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i a.mp4 -map 0:a -map 0:v -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -map 0:1 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -i a.mp4 -map 0:v:0 -map 0:a:0? -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i silent.mp4 -map 0:v -map 0:a? -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 3 -i a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 3.5 -i a.mp4 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 00:00:04 -i a.mp4 -to 00:00:06 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 1.99 -i a.mp4 -t 1 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 0 -i a.mp4 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 0.5 -i a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -i b.mp4 -t 3 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 3.05 -i b.mp4 -t 3.33 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 8.5 -i b.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -i nob.mp4 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 2 -i silent.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -ss 2 -i vfr.mp4 -t 2.5 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a part is cut out of pictures at uneven times
+ours   -y -ss 2 -i hevc.mp4 -t 3 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+ours   -y -ss 1 -i cut.mp4 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 3 -i a.mp4 -an -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -ss 3 -i a.mp4 -vn -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -ss 3 -i a.m4a -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -ss 3 -i a.m4a -t 1.5 -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i a.mp4 -t 3 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -to 3 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -t 1500ms -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -t 3 -i a.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -ss 3 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -ss 3 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -ss 3 -to 5 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i b.mp4 -ss 1 -to 7.7 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.m4a -ss 1 -to 4 -c copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+ours   -y -i cut.mp4 -ss 1 -t 2 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -ss 2 -i a.mp4 -ss 1 -t 2 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -ss is given for the input and for the output
+ffmpeg -y -ss 20 -i a.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): nothing of a stream would be seen or heard
+ffmpeg -y -i a.mp4 -ss 20 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a stream would be empty
+ffmpeg -y -i a.mp4 -t 0 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the output would have no length
+ours   -y -i a.mp4 -vn -acodec copy o.aac -> done by smear: copied
+         last time 8.02 s not 7.97
+ours   -y -i b.mp4 -c:a copy o.aac -> done by smear: copied
+         last time 9.03 s not 8.98
+ours   -y -i a.m4a -c copy o.aac -> done by smear: copied
+         last time 6.03 s not 5.99
+ours   -y -i a.mkv -c copy o.mp4 -> done by smear: remuxed
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 0: dts_time of all packets by 0.040 s
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i b.mkv -c copy o.mp4 -> done by smear: remuxed
+         last time 9.06 s not 9.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i b.mkv -codec copy -movflags +faststart o.mp4 -> done by smear: remuxed
+         last time 9.06 s not 9.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag encoder: None not Lavc60.31.102 libx264
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ours   -y -i hevc.mkv -c copy o.mp4 -> done by smear: remuxed
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 field_order None not progressive
+         stream 0 tag encoder: None not Lavc60.31.102 libx265
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 1 tag handler_name: Sound not SoundHandler
+ffmpeg -y -i a.mkv -an -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): not every stream of the input is wanted
+ffmpeg -y -i a.mkv -map 0:a -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): not every stream of the input is wanted
+ours   -y -i vp9.webm -c copy o.mp4 -> done by smear: remuxed
+         duration 4.0 not 4.021
+         tag compatible_brands: isomiso4mp41 not isomiso2mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 sample_aspect_ratio None not 1:1
+         stream 0 display_aspect_ratio None not 16:9
+         stream 0 field_order None not progressive
+         stream 0 start_time 0.0 not 0.007
+         stream 0 tag encoder: None not Lavc60.31.102 libvpx-vp9
+         stream 0 tag handler_name: Picture not VideoHandler
+         stream 0: pts_time of all packets by -0.007 s
+         stream 0: dts_time of all packets by -0.007 s
+         stream 1 duration 4.0 not 4.021
+         stream 1 tag handler_name: Sound not SoundHandler
+         stream 1: pts_time of all packets by -0.007 s
+         stream 1: dts_time of all packets by -0.007 s
+ffmpeg -y -ss 3 -i a.mkv -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): -ss is not used for this here
+ffmpeg -y -i a.ts -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a transport stream is not described here; with -v warning it is copied
+ffmpeg -y -i b.ts -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a transport stream is not described here; with -v warning it is copied
+ffmpeg -y -i a.ts -c copy -bsf:a aac_adtstoasc o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a transport stream is not described here; with -v warning it is copied
+ours   -y -i a.m3u8 -c copy o.mp4 -> done by smear: remuxed
+         last time 8.02 s not 8.00
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag handler_name: None not VideoHandler
+         stream 1 tag handler_name: None not SoundHandler
+ffmpeg -y -f concat -safe 0 -i list.txt -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): cut.mp4 hides a part of its packets
+ours   -y -f concat -i twice.txt -c copy o.mp4 -> done by smear: joined
+         no [mov,mp4,m4a,3gp,3g2,mj2 @ 0x] Auto-inserting h264_mp4toannexb bitstream filter [2 files]
+         no     Last message repeated 1 times
+         duration 24.0 not 24.021333
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         12 packets more and 12 fewer in the tables
+         stream 0 start_time 0.0 not 0.021016
+         stream 0: pts_time of all packets by -0.021 s
+         stream 0: dts_time of all packets by -0.021 s
+         stream 1 duration 24.0 not 24.021333
+         stream 1: pts_time of 1126 packets by -0.021 to -0.021 s
+         stream 1: dts_time of 1126 packets by -0.021 to -0.021 s
+ffmpeg -y -f concat -safe 0 -i mixed.txt -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): nob.mp4: it does not fit to a.mp4: the picture has 192x108 pixels and not 320x180
+ours   -y -i a.mp4 -c copy -f hls -hls_time 2 -hls_playlist_type vod o.m3u8 -> done by smear: cut into pieces
+         last time 8.00 s not 7.97
+         o.m3u8: start_time 1.058667 not 1.458667
+         o.m3u8: stream 0 start_time 1.08 not 1.48 [2 files]
+         o.m3u8: stream 0: pts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 0: dts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 1 tag language: None not und
+ours   -y -i a.mp4 -c copy -hls_time 4 -hls_list_size 0 o.m3u8 -> done by smear: cut into pieces
+         last time 8.00 s not 7.97
+         o.m3u8: start_time 1.058667 not 1.458667
+         o.m3u8: stream 0 start_time 1.08 not 1.48 [2 files]
+         o.m3u8: stream 0: pts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 0: dts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 1 tag language: None not und
+ours   -y -i a.mp4 -c copy -hls_time 2 -hls_list_size 0 -hls_segment_filename o_%03d.ts o.m3u8 -> done by smear: cut into pieces
+         last time 8.00 s not 7.97
+         o.m3u8: start_time 1.058667 not 1.458667
+         o.m3u8: stream 0 start_time 1.08 not 1.48 [2 files]
+         o.m3u8: stream 0: pts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 0: dts_time of all packets by -0.400 s [2 files]
+         o.m3u8: stream 1 tag language: None not und
+ours   -y -i b.mp4 -c copy -f hls -hls_time 3 -hls_playlist_type vod o.m3u8 -> done by smear: cut into pieces
+         last time 9.00 s not 8.98
+         o.m3u8: start_time 1.046778 not 1.443511
+         o.m3u8: stream 0 start_time 1.07 not 1.466733 [2 files]
+         o.m3u8: stream 0: pts_time of all packets by -0.397 s [2 files]
+         o.m3u8: stream 0: dts_time of all packets by -0.397 s [2 files]
+         o.m3u8: stream 1 tag language: None not deu
+ffmpeg -y -i a.mp4 -c copy -f hls -hls_time 2 o.m3u8 -> ffmpeg does it (/usr/bin/ffmpeg): the playlist would not name every piece
+ours   -y -i a.mp4 -i nob.mp4 -map 0:v -map 1:a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i silent.mp4 -i a.m4a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i silent.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c copy -shortest o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the option -shortest for the output is not used for mp4 here
+ffmpeg -y -i a.mp4 -c copy o.mkv -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'mkv'
+ffmpeg -y -i a.mp4 -c copy o.ts -> ffmpeg does it (/usr/bin/ffmpeg): the output is of the kind 'ts'
+ours   -y -i silent.mp4 -i a.m4a -map 0:v -map 1:a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.mp4 -i a.m4a -map 0:v:0 -map 1:a:0 -c:v copy -c:a copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ours   -y -i a.m4a -i silent.mp4 -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i a.mp4 -i nob.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): there are several streams of a kind to choose from
+ours   -y -i a.mp4 -i nob.mp4 -map 1:v -map 0:a -c copy o.mov -> done by smear: copied
+         stream 0 tag language: und not None
+         stream 0 tag vendor_id: [0][0][0][0] not FFMP
+         stream 1 tag language: und not None
+ffmpeg -y -i a.mp4 -map 0:a -map 0:a -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): a stream is wanted twice
+ours   -y -i cut.mp4 -i a.m4a -map 0:v -map 1:a -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+ffmpeg -y -i place.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the input has metadata of another kind
+ffmpeg -y -i place.mp4 -c copy o.mov -> ffmpeg does it (/usr/bin/ffmpeg): the input has metadata of another kind
+ffmpeg -y -i synopsis.mp4 -c copy o.mp4 -> ffmpeg does it (/usr/bin/ffmpeg): the input has the metadata 'ldes'
+ours   -y -i b.mov -c copy o.mp4 -> done by smear: copied
+         tag compatible_brands: isomiso4mp41 not isomiso2avc1mp41
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+         stream 0 tag vendor_id: FFMP not [0][0][0][0]
+         stream 1 tag language: None not und
+ours   -y -i b.mov -c copy o.mov -> done by smear: copied
+ours   -y -i b.mov -vn -c:a copy o.m4a -> done by smear: copied
+         tag compatible_brands: M4A isomiso4 not M4A isomiso2
+         tag encoder: None not Lavf60.16.100
+         stream 0 tag language: None not und
+110 commands, 84 done by smear, 0 with a difference that has no name

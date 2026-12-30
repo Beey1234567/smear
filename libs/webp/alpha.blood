@@ -1,0 +1,43 @@
+/// The transparency beside a lossy picture (RFC 9649, section 2.7.1.2).
+namespace webp
+
+/// Reads the data of an ALPH chunk: a byte for each pixel.
+pub fn read_alpha(d: [u8], w: u64, h: u64) -> Vec<u8> fails { Bad } {
+    if d.is_empty() { fail Bad { why: "the transparency of a picture is empty" } }
+    let packed = d[0] & 3
+    let filter = (d[0] >> 2) & 3
+    if packed > 1 { fail Bad { why: "the transparency of a picture is packed in an unknown way" } }
+    let out: Vec<u8> = []
+    if packed == 0 {
+        if d.len() - 1 < w * h { fail Bad { why: "the transparency of a picture is cut off" } }
+        out.push_bytes(d[1..1 + w * h])
+    } else {
+        let px: Vec<u32> = []
+        read_stream(d[1..d.len()], w, h, mut px)?
+        out = Vec.zeroed_u8(w * h)
+        for i in 0..w * h { out[i] = (px[i] >> 8).to_u8() }
+    }
+    if filter > 0 { for y in 0..h { unfilter(mut out, y, w, filter) } }
+    out
+}
+
+/// Adds the predictions of one row.
+@overflow(wrap)
+priv fn unfilter(mut a: [u8], y: u64, w: u64, filter: u8) {
+    let at = y * w
+    if y == 0 {
+        for x in 1..w { a[x] += a[x - 1] }
+        return
+    }
+    if filter == 2 {
+        for x in 0..w { a[at + x] += a[at + x - w] }
+        return
+    }
+    a[at] += a[at - w]
+    let left = a[at]
+    for x in 1..w {
+        let v = if filter == 1 { left } else { std.num.clamp(left.to_i32() + a[at + x - w].to_i32() - a[at + x - w - 1].to_i32(), 0, 255).to_u8() }
+        left = a[at + x] + v
+        a[at + x] = left
+    }
+}

@@ -1,0 +1,158 @@
+/// `bbnvidia check`: many small pictures and the real sizes of the jobs through the kernels, each compared with exact arithmetic. A kernel that
+/// stops does not end the run: the case is named and the next one gets a new context.
+namespace nvidia
+
+/// One comparison.
+@derive(Copy)
+pub struct Case {
+    pub width: u64
+    pub height: u64
+    pub out_width: u64
+    pub out_height: u64
+    pub task: Task
+    pub layout: Layout
+    /// Compare a sample of the picture instead of all of it: exact noise reduction of a large one takes minutes.
+    pub some: bool = false
+}
+
+pub fn Case.text(c: Case) -> str {
+    let end = if c.layout == .Gaps { "" } else if c.layout == .Split { ", planar" } else { ", raw layout" }
+    match c.task {
+        .Denoise { strength, patch, range } => "denoise ${c.width}x${c.height} s=$strength p=$patch r=$range$end"
+        .Sdr { peak } => "sdr ${c.width}x${c.height} to ${c.out_width}x${c.out_height} peak $peak$end"
+    }
+}
+
+priv fn denoise_case(width: u64, height: u64, strength: f64, patch: u64, range: u64, layout: Layout, some: bool) -> Case {
+    Case { width, height, out_width: width, out_height: height, task: .Denoise { strength, patch, range }, layout, some }
+}
+
+priv fn sdr_case(width: u64, height: u64, out_width: u64, out_height: u64, peak: f64, layout: Layout) -> Case {
+    Case { width, height, out_width, out_height, task: .Sdr { peak }, layout }
+}
+
+/// All cases. The first ten are those of the first run on a card, in the same order; its fourth one stopped.
+pub fn all_cases() -> Vec<Case> {
+    let out: Vec<Case> = [
+        denoise_case(200, 118, 4.0, 5, 9, .Gaps, false), denoise_case(146, 98, 1.0, 7, 15, .Gaps, false), denoise_case(162, 90, 12.0, 3, 5, .Gaps, false),
+        denoise_case(178, 74, 6.5, 7, 25, .Gaps, false), denoise_case(154, 86, 4.0, 5, 9, .Split, false),
+        sdr_case(480, 270, 240, 134, 1000.0, .Gaps), sdr_case(320, 180, 320, 180, 4000.0, .Gaps), sdr_case(256, 144, 384, 216, 600.0, .Gaps),
+        sdr_case(400, 226, 146, 82, 10000.0, .Gaps), sdr_case(200, 120, 160, 90, 203.0, .Gaps),
+    ]
+    // The jobs of the race at their real sizes and in their real layout, and as a decoder would leave them.
+    out.push(denoise_case(1920, 1080, 4.0, 5, 9, .Raw, true))
+    out.push(denoise_case(1920, 1080, 4.0, 7, 15, .Raw, true))
+    out.push(sdr_case(3840, 2160, 1920, 1080, 1000.0, .Raw))
+    out.push(denoise_case(1920, 1080, 4.0, 5, 9, .Gaps, true))
+    out.push(denoise_case(1920, 1080, 4.0, 7, 15, .Gaps, true))
+    out.push(sdr_case(3840, 2160, 1920, 1080, 1000.0, .Gaps))
+    // All endings of width and height, with the widest search and the largest patch.
+    for width in [48u64, 50, 52, 54] {
+        for height in [48u64, 50, 52, 54] { out.push(denoise_case(width, height, 8.0, 7, 25, if (width + height) % 4 == 0 { .Gaps } else { .Split }, true)) }
+    }
+    for (width, height, patch, range) in [(50u64, 54u64, 7u64, 23u64), (54, 50, 7, 23), (52, 52, 7, 23), (50, 50, 5, 25), (54, 54, 5, 25), (52, 50, 3, 25), (64, 50, 3, 3), (56, 62, 5, 3), (72, 58, 7, 3)] {
+        out.push(denoise_case(width, height, 8.0, patch, range, if width % 8 == 0 { .Raw } else { .Gaps }, true))
+    }
+    for (width, height, out_width, out_height) in [
+        (48u64, 48u64, 48u64, 48u64), (50, 54, 54, 50), (54, 50, 50, 54), (52, 62, 130, 98), (126, 94, 52, 54), (384, 384, 48, 48), (398, 386, 50, 54), (48, 48, 384, 386), (130, 66, 64, 50),
+    ] { out.push(sdr_case(width, height, out_width, out_height, 1000.0, if out_width % 8 == 0 { .Raw } else { .Gaps })) }
+    // The largest sides.
+    out.push(denoise_case(8192, 48, 4.0, 3, 5, .Raw, false))
+    out.push(denoise_case(48, 8190, 4.0, 3, 5, .Gaps, false))
+    out.push(sdr_case(8192, 48, 1024, 48, 1000.0, .Raw))
+    out.push(sdr_case(48, 8192, 48, 8190, 1000.0, .Gaps))
+    out
+}
+
+/// About `count` places spread over a plane, and places along its edges.
+priv fn some_places(width: u64, height: u64, count: u64) -> Vec<u64> {
+    let n = width * height
+    let out: Vec<u64> = []
+    // A step without a common factor with the width reaches all columns.
+    let step = std.num.max(n / count, 1)
+    while mp4.gcd(step, width) != 1 { step += 1 }
+    let i: u64 = 0
+    while i < n {
+        out.push(i)
+        i += step
+    }
+    for line in [0u64, 1, height - 2, height - 1] { for x in 0..width / 61 { out.push(line * width + x * 61 + line % 5) } }
+    for y in 0..height / 41 { for x in [0u64, 1, 2, width - 3, width - 2, width - 1] { out.push(y * 41 * width + x) } }
+    out
+}
+
+/// The differences between what the card makes and exact arithmetic: luma and chroma.
+pub fn Case.gaps(c: Case, g: Gpu) -> (Gap, Gap) needs { Driver, std.mem.Arena, std.tasks.Tasks } fails { Bad } {
+    let s = Sheet.made(c.width, c.height, c.task is .Sdr { .. })
+    let got = s.through(g, c.out_width, c.out_height, c.task, c.layout)?
+    match c.task {
+        .Denoise { strength, patch, range } => {
+            if !c.some {
+                let want = s.exact_denoise(strength, patch, range)
+                return (Gap.of(got.0, want.0), Gap.of(got.1, want.1))
+            }
+            // For the small pictures it is their size that matters, not every sample.
+            let small = c.width * c.height < 100_000
+            let luma = some_places(c.width, c.height, if small { 300 } else { 4000 })
+            let chroma = some_places(c.width, c.height / 2, if small { 150 } else { 2000 })
+            let want = s.exact_denoise_some(luma, chroma, strength, patch, range)
+            let y: Vec<u8> = [got.0[i] for i in luma]
+            let uv: Vec<u8> = [got.1[i] for i in chroma]
+            (Gap.of(y, want.0), Gap.of(uv, want.1))
+        }
+        .Sdr { peak } => {
+            let want = s.exact_sdr(c.out_width, c.out_height, peak)
+            (Gap.of(got.0, want.0), Gap.of(got.1, want.1))
+        }
+    }
+}
+
+/// How a run over the cases ended.
+@derive(Copy)
+pub struct Checked {
+    pub good: u64 = 0
+    pub wrong: u64 = 0
+    pub stopped: u64 = 0
+    /// The card works no more in this process: another one has to go on with this case.
+    pub next: Option<u64> = .None
+}
+
+/// Runs the cases from number `first` on, counted from 1, and prints a line for each.
+pub fn check_all(g: Gpu, first: u64) -> Checked needs { Driver, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = Checked {}
+    let cases = all_cases()
+    provide { std.mem.Arena } {
+        for i in std.num.max(first, 1) - 1..cases.len() {
+            let c = cases[i]
+            let text = "${i + 1}/${cases.len()} ${c.text()}"
+            let gaps: std.Result<(Gap, Gap), Bad> = try c.gaps(g)
+            match gaps {
+                .Ok((y, uv)) => {
+                    let good = y.worst <= 1 && uv.worst <= 1
+                    if good { r.good += 1 } else { r.wrong += 1 }
+                    let note = if good { "" } else { "  WRONG" }
+                    std.sys.Stdio.write_out("$text: luma at most ${y.worst} (${y.differing} of ${y.samples} differ), chroma at most ${uv.worst} (${uv.differing} of ${uv.samples})$note\n")?
+                }
+                .Err(Bad { why }) => {
+                    r.stopped += 1
+                    std.sys.Stdio.write_out("$text: STOPPED: $why\n")?
+                    if !works_again(g) {
+                        r.next = .Some(i + 2)
+                        std.sys.Stdio.write_out("the card works no more in this process\n")?
+                        break
+                    }
+                }
+            }
+        }
+    }
+    r
+}
+
+/// Opens a new context and tries it with a small picture.
+priv fn works_again(g: Gpu) -> bool needs { Driver, std.mem.Arena, std.tasks.Tasks } {
+    let r: std.Result<(Gap, Gap), Bad> = try {
+        g.renew()?
+        denoise_case(64, 48, 4.0, 3, 3, .Gaps, false).gaps(g)?
+    }
+    r is .Ok(_)
+}

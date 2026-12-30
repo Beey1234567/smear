@@ -1,0 +1,210 @@
+/// The headers of a picture and the packets that hold pictures. The counterpart of libs/vp9/header.blood, where each field is explained.
+namespace vp9enc
+
+/// The kinds of filters for blocks between samples as a picture's header counts them: 0 regular, 1 smooth, 2 sharp, 4 if each block has its own.
+pub const EACH_TAPS: u64 = 4
+
+/// The largest picture: that of level 6.2.
+priv const MOST_AREA: u64 = 35_651_584
+priv const MOST_SIDE: u64 = 16_384
+
+/// The size of a picture in several units.
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: u64
+    pub height: u64
+    /// In blocks of 8x8 and of 64x64.
+    pub cols: u64
+    pub rows: u64
+    pub wide: u64
+    pub high: u64
+}
+
+pub fn Size.new(width: u64, height: u64) -> Size fails { Bad } {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || width * height > MOST_AREA { fail Bad { why: "pictures of $width x $height are not supported" } }
+    let (cols, rows) = ((width + 7) / 8, (height + 7) / 8)
+    Size { width, height, cols, rows, wide: (cols + 7) / 8, high: (rows + 7) / 8 }
+}
+
+/// The logarithms of the least and the most columns of tiles that a picture of this size may have.
+pub fn Size.tile_limits(s: Size) -> (u64, u64) {
+    let least: u64 = 0
+    while (64u64 << least) < s.wide { least += 1 }
+    let most: u64 = 1
+    while (s.wide >> most) >= 4 { most += 1 }
+    (least, most - 1)
+}
+
+/// Where column `n` of `1 << log` columns of tiles begins, in blocks of 8x8.
+pub fn Size.tile_start(s: Size, n: u64, log: u64) -> u64 { std.num.min(((n * s.wide) >> log) * 8, s.cols) }
+
+/// What the decoder is told about the colours: the numbers of clause 7.2.2 (1 BT.601, 2 BT.709, 5 BT.2020, 0 unknown).
+@derive(Copy)
+pub struct Colours { pub space: u64 = 0, pub full_range: bool = false }
+
+/// Everything that the headers of one picture say.
+@derive(Copy)
+pub struct Head {
+    pub key: bool = false
+    pub shown: bool = false
+    /// Which of the eight places for references get this picture, as bits.
+    pub replaces: u64 = 0
+    /// The places of the three references and the direction of each.
+    pub refs: [u64; 3] = [0; 3]
+    pub bias: [u8; 3] = [0; 3]
+    /// Whether vectors have eighths.
+    pub fine: bool = false
+    pub taps: u64 = EACH_TAPS
+    /// Which of the four sets of probabilities it starts with and changes.
+    pub place: u64 = 0
+    pub colours: Colours = Colours {}
+    pub factor: u64 = 0
+    pub level: u64 = 0
+    pub sharpness: u64 = 0
+    pub tile_cols: u64 = 0
+    /// The largest size of transforms, or 4 if each block has its own.
+    pub tx_mode: u64 = 4
+    /// 0: one reference for each block, 2: each block says whether it has two.
+    pub reference: u64 = 0
+}
+
+/// The deltas of the filter level that every key picture begins with stay as they are.
+fn write_first(h: Head, s: Size, second: u64) -> std.bytes.Bytes {
+    let b = Bits {}
+    b.put(2, 2)
+    b.put(0, 2)
+    b.flag(false)
+    b.flag(!h.key)
+    b.flag(h.shown)
+    b.flag(false)
+    if h.key {
+        b.put(0x49_83_42, 24)
+        b.put(h.colours.space, 3)
+        b.flag(h.colours.full_range)
+        b.put(s.width - 1, 16)
+        b.put(s.height - 1, 16)
+        b.flag(false)
+    } else {
+        // Not a picture that refers to no other; this is said only when it is hidden.
+        if !h.shown { b.flag(false) }
+        b.put(0, 2)
+        b.put(h.replaces, 8)
+        for i in 0..3 {
+            b.put(h.refs[i], 3)
+            b.put(h.bias[i].to_u64(), 1)
+        }
+        // It has the size of its first reference, and that size is shown.
+        b.flag(true)
+        b.flag(false)
+        b.flag(h.fine)
+        b.flag(h.taps == EACH_TAPS)
+        if h.taps != EACH_TAPS { b.put([1u64, 0, 2, 3][h.taps & 3], 2) }
+    }
+    // Probabilities are kept, and follow what was counted.
+    b.flag(true)
+    b.flag(false)
+    b.put(h.place, 2)
+    b.put(h.level, 6)
+    b.put(h.sharpness, 3)
+    b.flag(true)
+    b.flag(false)
+    b.put(h.factor, 8)
+    b.put(0, 3)
+    // No segments: neither steps by what depends on a place nor by how busy it is made files smaller, see docs/vp9enc.md.
+    b.flag(false)
+    let (least, most) = s.tile_limits()
+    for i in least..most {
+        b.flag(i < h.tile_cols)
+        if i >= h.tile_cols { break }
+    }
+    b.flag(false)
+    b.put(second, 16)
+    b.finish()
+    let Bits { out, .. } = move b
+    move out
+}
+
+/// The second header: which probabilities change. Changes them in `o` as well.
+pub fn write_second(h: Head, c: Changer, x: Prices, mut o: Odds, t: Tally) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(8192)
+    let p = Pen.new(mut out, 0)
+    if h.factor > 0 {
+        p.literal(mut out, std.num.min(h.tx_mode, 3), 2)
+        if h.tx_mode >= 3 { p.literal(mut out, h.tx_mode - 3, 1) }
+        if h.tx_mode == 4 {
+            for i in 0..2 { c.change(x, mut o, t, TX + 6 + i * 3, 1, mut p, mut out) }
+            for i in 0..2 { c.change(x, mut o, t, TX + 12 + i * 3, 2, mut p, mut out) }
+            for i in 0..2 { c.change(x, mut o, t, TX + 18 + i * 3, 3, mut p, mut out) }
+        }
+    }
+    for tx in 0..(if h.factor == 0 { 1 } else { std.num.min(h.tx_mode, 3) + 1 }) { c.change_coefs(x, mut o, t, tx, mut p, mut out) }
+    c.change(x, mut o, t, SKIP, 3, mut p, mut out)
+    if !h.key {
+        c.change(x, mut o, t, INTER_MODE, 21, mut p, mut out)
+        if h.taps == EACH_TAPS { c.change(x, mut o, t, INTERP, 8, mut p, mut out) }
+        c.change(x, mut o, t, IS_INTER, 4, mut p, mut out)
+        if h.bias[1] != h.bias[0] || h.bias[2] != h.bias[0] {
+            p.literal(mut out, if h.reference > 0 { 1 } else { 0 }, 1)
+            if h.reference > 0 { p.literal(mut out, h.reference - 1, 1) }
+        }
+        if h.reference == 2 { c.change(x, mut o, t, COMP_MODE, 5, mut p, mut out) }
+        if h.reference != 1 { c.change(x, mut o, t, SINGLE_REF, 10, mut p, mut out) }
+        if h.reference != 0 { c.change(x, mut o, t, COMP_REF, 5, mut p, mut out) }
+        c.change(x, mut o, t, Y_MODE, 36, mut p, mut out)
+        c.change(x, mut o, t, PARTITION, 48, mut p, mut out)
+        change_vectors(x, mut o, t, MV_JOINT, 3, mut p, mut out)
+        for i in 0..2 {
+            change_vectors(x, mut o, t, MV_SIGN + i, 1, mut p, mut out)
+            change_vectors(x, mut o, t, MV_CLASS + 10 * i, 10, mut p, mut out)
+            change_vectors(x, mut o, t, MV_CLASS0 + i, 1, mut p, mut out)
+            change_vectors(x, mut o, t, MV_BITS + 10 * i, 10, mut p, mut out)
+        }
+        for i in 0..2 {
+            change_vectors(x, mut o, t, MV_CLASS0_FR + 6 * i, 6, mut p, mut out)
+            change_vectors(x, mut o, t, MV_FR + 3 * i, 3, mut p, mut out)
+        }
+        if h.fine {
+            for i in 0..2 {
+                change_vectors(x, mut o, t, MV_CLASS0_HP + i, 1, mut p, mut out)
+                change_vectors(x, mut o, t, MV_HP + i, 1, mut p, mut out)
+            }
+        }
+    }
+    let n = p.finish(mut out)
+    out.truncate(n)
+    move out
+}
+
+/// Puts a picture together: both headers and the tiles, each but the last with its size in front.
+pub fn write_picture(h: Head, s: Size, c: Changer, x: Prices, mut o: Odds, t: Tally, tiles: Vec<Vec<u32>>, mut out: std.bytes.Bytes) {
+    let second = write_second(h, c, x, mut o, t)
+    out.push_bytes(write_first(h, s, second.len()))
+    out.push_bytes(second)
+    for i in 0..tiles.len() {
+        let d: Vec<u8> = Vec.zeroed_u8(64)
+        let p = Pen.new(mut d, 0)
+        write_events(tiles[i], o, mut p, mut d)
+        make_room(mut d, p.at + 32)
+        let n = p.finish(mut d)
+        if i + 1 < tiles.len() { out.push_u32_be(n.to_u32()) }
+        out.push_bytes(d.view_of()[0..n])
+    }
+    // Such a last byte could be taken for the end of a packet with several pictures.
+    if out.view_of()[out.len() - 1] & 0xE0 == 0xC0 { out.push_byte(0) }
+}
+
+/// The picture that shows the reference in place `k` once more.
+pub fn show_again(k: u64) -> u8 { 0x88 | (k & 7).to_u8() }
+
+/// The end of a packet that holds several pictures of these sizes.
+pub fn push_index(mut out: std.bytes.Bytes, sizes: Vec<u64>) {
+    if sizes.len() < 2 { return }
+    let most: u64 = 0
+    for n in sizes { most = std.num.max(most, n) }
+    let bytes: u64 = 1
+    while bytes < 4 && most >> (8 * bytes) > 0 { bytes += 1 }
+    let mark = (0xC0 | ((bytes - 1) << 3) | (sizes.len() - 1)).to_u8()
+    out.push_byte(mark)
+    for n in sizes { for i in 0..bytes { out.push_byte((n >> (8 * i)).to_u8()) } }
+    out.push_byte(mark)
+}

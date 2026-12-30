@@ -1,0 +1,135 @@
+/// Numbered PNG files to an H.264 track. Read a bounded batch in parallel while the encoder works on previous batches.
+namespace dropin
+
+/// ffmpeg's image2 looks for the first file among five numbers from the requested start.
+/// A gap beyond that is ambiguous, so leave the whole job to ffmpeg.
+priv fn sequence_files(pattern: str, start: u64, out: str) -> Vec<str> needs { std.sys.Fs } fails { Hand } {
+    let (folder, leaf) = split_path(pattern)
+    if !is_plain(pattern) || folder.contains("%") || numbered(leaf, start) is .None { fail hand("not a local numbered PNG sequence") }
+    let (before, rest) = split_at(leaf, "%")
+    let after = split_at(rest, "d").1
+    let all = std.sys.Fs.list(if folder == "" { "." } else { folder.clone() }) catch { _ => fail hand("the sequence folder cannot be read") }
+    let indices: Vec<u64> = []
+    for x in all {
+        let name = x.name
+        if !name.starts_with(before) || !name.ends_with(after) || name.len() <= before.len() + after.len() { continue }
+        let i = whole_of(name[before.len()..name.len() - after.len()], "the picture number") catch { _ => continue }
+        if i < start || numbered(leaf, i) != .Some(name.clone()) { continue }
+        indices.push(i)
+    }
+    indices.sort()
+    if indices.is_empty() || indices[0] >= start + 5 || indices[indices.len() - 1] - indices[0] + 1 != indices.len() { fail hand("the PNG sequence is missing pictures") }
+    let paths: Vec<str> = []
+    for i in indices {
+        let .Some(path) = numbered(pattern, i) else { fail hand("the PNG sequence is not numbered") }
+        check_apart(path, out)?
+        paths.push(move path)
+    }
+    paths
+}
+
+priv fn png_canvas(path: str, w: u64, h: u64, first: u64) -> Canvas needs { std.sys.Fs } fails { Hand } {
+    let size = w * h
+    let bytes = std.sys.Fs.read_regular_bounded(path, size * 4 + 1_048_576) catch { _ => fail hand("$path cannot be read") }
+    let d = bytes.view_of()
+    // Check the dimensions before unpacking. A small first frame may be followed by a huge one.
+    if d.len() < 26 || std.bytes.load_u32_be(d, 16).to_u64() != w || std.bytes.load_u32_be(d, 20).to_u64() != h { fail hand("$path is not a picture of the right size") }
+    let (_, _, rgb) = edit.rgb_png(d) catch { edit.Bad { why } => fail hand("$path: $why") }
+    let px: Vec<u8> = Vec.zeroed_u8(size)
+    let cb: Vec<u8> = Vec.zeroed_u8(size / 4)
+    let cr: Vec<u8> = Vec.zeroed_u8(size / 4)
+    let none: Vec<u8> = []
+    let split = webp.Split.new()
+    let _ = webp.from_rgb(rgb, webp.Shape { w, h, colours: .Rgb }, 0, h, mut split, mut px, mut cb, mut cr, mut none)
+    px.push_bytes(cb)
+    px.push_bytes(cr)
+    Canvas { first, count: 1, px: move px }
+}
+
+priv fn feed_sequence(files: Vec<str>, p: Plan, tray: Tray, mut pulse: Pulse) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+    let batch = std.num.clamp(12_000_000 / (p.w * p.h), 1, std.num.min(p.threads, 8))
+    let i: u64 = 0
+    while i < files.len() {
+        let n = std.num.min(batch, files.len() - i)
+        let pictures = std.tasks.for_n_bounded(n, n) { k => try png_canvas(files[i + k], p.w, p.h, i + k) }
+        for item in move pictures {
+            let canvas = item?
+            if tray.canvases.send(move canvas) is .Err(_) { fail hand("the encoder ended early") }
+        }
+        i += n
+        pulse.speak(.None)
+        pulse.beat(i, mp4.scale(i - 1, p.rate.per * 1_000_000, p.rate.n) ?? 0, tray.gauge.with { mut g => g })
+    }
+}
+
+priv fn pack_sequence(p: Plan, roll: Roll, path: str, place: str) -> Told needs { std.sys.Fs } fails { Hand } {
+    let (scale, d) = movie_ticks(p.rate)
+    let n = roll.packets.len()
+    let packets: Vec<mp4.Packet> = Vec.with_capacity(n)
+    let at: u64 = 0
+    for i in 0..n {
+        let x = roll.packets[i]
+        packets.push(mp4.Packet { dts: (i * d).to_i64(), pts: ((x.shown + roll.delay) * d).to_i64(), duration: d, size: x.size, pos: at, key: x.key, entry: 1 })
+        at += x.size
+    }
+    let entry = mp4.video_entry(roll.mark, roll.setup, p.w, p.h, 1, 1)
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: scale, width: p.w, height: p.h, entries: [move entry] }])
+    let (fd, input) = open_plain(path)?
+    std.sys.Fs.close_quiet(move fd)
+    try {
+        let edit = mp4.Edit { length: mp4.scale(n * d, 1000, scale)?, start: (roll.delay * d).to_i64(), rate: 0x10000 }
+        let take = mp4.Take { track: 0, packets: move packets, origins: [mp4.Origin { input: 0, until: n }], edits: [edit] }
+        mp4.write_file([move input], m, [move take], mp4.Look { timescale: 1000 }, place)?
+        Told { format: "mp4", frames: .Some(n), video: roll.bytes, size: size_of_new(place)?, until: .Some(mp4.scale((n - 1) * d, 1_000_000, scale)?) }
+    } catch {
+        mp4.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the new film cannot be written")
+        _ => ?
+    }
+}
+
+pub fn sequence_job(mut c: Command, s: Setting, place: str, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Hand } {
+    let (a, b) = fraction_of(c.inputs[0].take("framerate", "") ?? "25")?
+    let divisor = mp4.gcd(a, b)
+    let rate = Rate { n: a / divisor, per: b / divisor }
+    if a < b || a > 240 * b { fail hand("the picture rate is out of range") }
+    let start = whole_of(c.inputs[0].take("start_number", "") ?? "0", "the first number")?
+    if c.outputs[0].take_for("c", "v") != .Some("libx264") || c.outputs[0].take("pix_fmt", "") != .Some("yuv420p") { fail hand("a sequence needs libx264 with yuv420p") }
+    if c.leftover() is .Some(x) { fail hand("$x is not used for PNG sequences") }
+    ask(s.wish, "PNG sequence to h264")?
+    if s.wish != .Ours && find_other(s) is .Some(o) { if !has_encoder(o, "libx264") { fail hand("the installed ffmpeg has no libx264") } }
+    let files = sequence_files(c.inputs[0].name, start, c.outputs[0].name)?
+    let header = first_bytes(files[0], 26)?
+    let d = header.view_of()
+    if d.len() < 26 || d[0..8] != b"\x89PNG\r\n\x1a\n" || d[24] != 8 || d[25] != 2 { fail hand("the sequence is not 8-bit RGB PNG") }
+    let (w, h) = (std.bytes.load_u32_be(d, 16).to_u64(), std.bytes.load_u32_be(d, 20).to_u64())
+    if w < 16 || h < 16 || w > 8192 || h > 8192 || w % 2 != 0 || h % 2 != 0 || w * h > 8_388_608 { fail hand("the picture dimensions are out of range") }
+    pulse.encoding = .Some(rate)
+    if pulse.m.info {
+        let size = "${w}x$h"
+        let us = mp4.scale(files.len(), rate.per * 1_000_000, rate.n) ?? 0
+        let from = Line { kind: .Video, codec: "png", looks: "rgb24(pc), $size", mean: rate, usual: rate, units: rate }
+        let to = Line { kind: .Video, codec: "h264", tag: "(avc1 / 0x31637661)", looks: "yuv420p(progressive), $size", mean: rate, units: Rate { n: movie_ticks(rate).0 } }
+        let input = Page { format: "image2", name: c.inputs[0].name.clone(), long: long_text(.Some(us), .Some(0), .None), lines: [move from] }
+        let output = Page { format: "mp4", name: c.outputs[0].name.clone(), lines: [move to] }
+        pulse.opening = Speech { inputs: [move input], output: move output, map: [turned_line(0, 0, "png", "h264")] }.text(pulse.m)
+    }
+    // The usual H.264 rate adjustment, with two extra steps to keep the size close to libx264 on RGB sequences.
+    let quality = 25.0 + 2.4 * std.f64.log2(a.to_f64() / b.to_f64() / 25.0)
+    let p = Plan { ink: .H264, w, h, rate, quality, speed: 2, pixel: [1, 1], threads: std.tasks.Tasks.width() }
+    let path = "$place.film"
+    if (try std.sys.Fs.stat(path)) is .Ok(_) { fail hand("the work file already exists") }
+    let tray = Tray.new(Chain.new(w, h, [1, 1]))
+    defer std.sys.Fs.remove(path) ?? ()
+    let (sent, made) = scope {
+        let encoder = fork { try p.run(tray, path) }
+        let result = try feed_sequence(files, p, tray, mut pulse)
+        std.sync.Channel.close(tray.canvases)
+        (move result, encoder.join_ok())
+    }
+    tray.close()
+    sent?
+    let roll = made?
+    if roll.packets.len() != files.len() { fail hand("the encoder gave the wrong number of pictures") }
+    pack_sequence(p, roll, path, place)?
+}

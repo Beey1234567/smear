@@ -1,0 +1,549 @@
+/// Choosing the colour table: a histogram with 6 bits per channel, variance-based splitting (after Wu,
+/// "Efficient statistical computations for optimal color quantization", Graphics Gems II, 1991),
+/// then Lloyd's k-means over the histogram.
+namespace gif
+
+/// Bits per channel of the histogram and of the lookup table.
+pub const BITS: u64 = 6
+/// Histogram cells: one per 6-bit colour. Each has four numbers: pixels, and the sums of the two low bits of r, g, b.
+pub const CELLS: u64 = 262144
+/// Colours a table can hold. One of the 256 entries of a GIF table is kept for "unchanged".
+pub const MAX_COLOURS: u64 = 255
+/// Weight of OkLab in the colour distance; r, g and b (0 to 255) weigh 1.
+const OKLAB: f32 = 600.0
+/// Rounds of k-means at most.
+const ROUNDS: u64 = 24
+
+/// Colours as r, g, b, each 0 to 255.
+pub struct Colours { rgb: Vec<u8> }
+
+pub fn Colours.len(c: Colours) -> u64 { c.rgb.len() / 3 }
+
+/// Up to 255 different colours, exactly. `over` is set as soon as there are more.
+pub struct Few { seen: Vec<u32>, slots: Vec<u32>, over: bool }
+
+pub fn Few.new() -> Few { Few { seen: [], slots: Vec.filled(1024, std.u32.MAX), over: false } }
+
+/// Notes the colours of `px` (r, g, b bytes).
+@overflow(wrap)
+pub fn Few.add(mut f: Few, px: [u8]) {
+    if f.over { return }
+    let last: u32 = std.u32.MAX
+    let i: u64 = 0
+    while i + 3 <= px.len() {
+        let c = (px[i].to_u32() << 16) | (px[i + 1].to_u32() << 8) | px[i + 2].to_u32()
+        i += 3
+        if c == last { continue }
+        last = c
+        let at = slot_of(c)
+        while f.slots[at] != std.u32.MAX && f.slots[at] != c { at = (at + 1) & 1023 }
+        if f.slots[at] == c { continue }
+        if f.seen.len() == MAX_COLOURS {
+            f.over = true
+            return
+        }
+        f.slots[at] = c
+        f.seen.push(c)
+    }
+}
+
+/// The colours seen as a table without error, or none when there were more than fit.
+pub fn Few.table(f: Few) -> Option<Chosen> {
+    if f.over || f.seen.is_empty() { return .None }
+    let rgb: Vec<u8> = []
+    for c in f.seen {
+        rgb.push((c >> 16).to_u8())
+        rgb.push((c >> 8).to_u8())
+        rgb.push(c.to_u8())
+    }
+    .Some(Chosen { colours: Colours { rgb }, error: 0.0, exact: true })
+}
+
+/// Adds the pixels of `px` to the histogram `h` (CELLS * 4 numbers).
+@overflow(wrap)
+pub fn count_pixels(mut h: [u32], px: [u8]) {
+    let i: u64 = 0
+    while i + 3 <= px.len() {
+        let r = px[i].to_u32()
+        let g = px[i + 1].to_u32()
+        let b = px[i + 2].to_u32()
+        i += 3
+        let at = ((((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)) << 2).to_u64()
+        let v = std.simd.u32x4.load_slice(h, at) + std.simd.u32x4.from_array([1, r & 3, g & 3, b & 3])
+        std.simd.u32x4.store_slice(v, mut h, at)
+    }
+}
+
+/// Weighted points: the average colour of every used histogram cell.
+pub struct Points { x: Vec<f32>, y: Vec<f32>, z: Vec<f32>, w: Vec<f32> }
+
+/// Turns a histogram into points.
+pub fn points_of(h: [u64]) -> Points { points_with({ i => h[i] }) }
+
+pub fn small_points(h: [u32]) -> Points { points_with({ i => h[i].to_u64() }) }
+
+priv fn points_with(get: (u64) -> u64 from {}) -> Points {
+    let p = Points { x: [], y: [], z: [], w: [] }
+    for c in 0..CELLS {
+        let n = get(c * 4)
+        if n == 0 { continue }
+        let nf = n.to_f64()
+        p.x.push((((c >> 12) << 2).to_f64() + get(c * 4 + 1).to_f64() / nf).to_f32())
+        p.y.push(((((c >> 6) & 63) << 2).to_f64() + get(c * 4 + 2).to_f64() / nf).to_f32())
+        p.z.push((((c & 63) << 2).to_f64() + get(c * 4 + 3).to_f64() / nf).to_f32())
+        p.w.push(nf.to_f32())
+    }
+    p
+}
+
+const SIDE: u64 = 33
+
+/// Sums over all cells up to and including a corner, on a 32x32x32 grid. Four numbers per corner: weight, r, g, b.
+priv struct Moments { m: Vec<f64> }
+
+priv fn corner(r: u64, g: u64, b: u64) -> u64 { ((r * SIDE + g) * SIDE + b) * 4 }
+
+priv fn moments(p: Points) -> Moments {
+    let m: Vec<f64> = Vec.filled(SIDE * SIDE * SIDE * 4, 0.0)
+    for i in 0..p.w.len() {
+        let at = corner(p.x[i].to_u64() / 8 + 1, p.y[i].to_u64() / 8 + 1, p.z[i].to_u64() / 8 + 1)
+        let w = p.w[i].to_f64()
+        m[at] += w
+        m[at + 1] += w * p.x[i].to_f64()
+        m[at + 2] += w * p.y[i].to_f64()
+        m[at + 3] += w * p.z[i].to_f64()
+    }
+    for axis in 0..3u64 {
+        let back = [SIDE * SIDE * 4, SIDE * 4, 4u64][axis]
+        for r in 1..SIDE {
+            for g in 1..SIDE {
+                for b in 1..SIDE {
+                    let at = corner(r, g, b)
+                    for k in 0..4u64 { m[at + k] += m[at + k - back] }
+                }
+            }
+        }
+    }
+    Moments { m }
+}
+
+/// Cells above `lo` up to and including `hi`, per channel, and the best place to split them.
+@derive(Copy)
+priv struct Cuboid { lo: [u64; 3], hi: [u64; 3], gain: f64, axis: u64, at: u64 }
+
+priv fn sum_in(m: Moments, lo: [u64; 3], hi: [u64; 3]) -> [f64; 4] {
+    let out = [0.0f64, 0.0, 0.0, 0.0]
+    for c in 0..8u64 {
+        let r = if c & 4 != 0 { lo[0] } else { hi[0] }
+        let g = if c & 2 != 0 { lo[1] } else { hi[1] }
+        let b = if c & 1 != 0 { lo[2] } else { hi[2] }
+        let odd = ((c >> 2) + (c >> 1) + c) & 1 == 1
+        let at = corner(r, g, b)
+        for k in 0..4u64 { out[k] = if odd { out[k] - m.m[at + k] } else { out[k] + m.m[at + k] } }
+    }
+    out
+}
+
+priv fn energy(s: [f64; 4]) -> f64 {
+    if s[0] < 0.5 { 0.0 } else { (s[1] * s[1] + s[2] * s[2] + s[3] * s[3]) / s[0] }
+}
+
+/// The same cells with the split that lowers the squared error most.
+priv fn with_best_split(m: Moments, lo: [u64; 3], hi: [u64; 3]) -> Cuboid {
+    let whole = sum_in(m, lo, hi)
+    let base = energy(whole)
+    let best = Cuboid { lo, hi, gain: 0.0, axis: 3, at: 0 }
+    for axis in 0..3u64 {
+        for at in lo[axis] + 1..hi[axis] {
+            let mid = hi
+            mid[axis] = at
+            let a = sum_in(m, lo, mid)
+            let b = [whole[0] - a[0], whole[1] - a[1], whole[2] - a[2], whole[3] - a[3]]
+            if a[0] < 0.5 || b[0] < 0.5 { continue }
+            let gain = energy(a) + energy(b) - base
+            if gain > best.gain {
+                best.gain = gain
+                best.axis = axis
+                best.at = at
+            }
+        }
+    }
+    best
+}
+
+/// A colour as the distance sees it: r, g, b, and OkLab (Björn Ottosson, 2020) times a weight.
+@derive(Copy)
+pub struct Seen { x: f32, y: f32, z: f32, l: f32, a: f32, b: f32 }
+
+priv fn linear(v: f64) -> f64 {
+    let s = v / 255.0
+    if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).pow(2.4) }
+}
+
+/// Values of `linear` for 0 to 255 and one more, to interpolate in.
+priv fn linear_steps() -> Vec<f32> { Vec.from_fn(257, { i => linear(i.to_f64()).to_f32() }) }
+
+priv fn see(steps: [f32], x: f32, y: f32, z: f32) -> Seen {
+    let r = between(steps, x)
+    let g = between(steps, y)
+    let b = between(steps, z)
+    let l = (0.41222147 * r + 0.53633254 * g + 0.05144599 * b).cbrt()
+    let m = (0.2119035 * r + 0.68069955 * g + 0.10739696 * b).cbrt()
+    let s = (0.08830246 * r + 0.28171884 * g + 0.6299787 * b).cbrt()
+    Seen {
+        x, y, z,
+        l: OKLAB * (0.21045426 * l + 0.79361779 * m - 0.00407205 * s),
+        a: OKLAB * (1.9779985 * l - 2.4285922 * m + 0.45059371 * s),
+        b: OKLAB * (0.02590404 * l + 0.78277177 * m - 0.80867577 * s),
+    }
+}
+
+priv fn between(steps: [f32], v: f32) -> f32 {
+    let i = v.to_u64()
+    if i >= 255 { return steps[255] }
+    steps[i] + (steps[i + 1] - steps[i]) * (v - i.to_f32())
+}
+
+/// Table entries as separate channels, padded to a multiple of 8 with entries that are never nearest.
+pub struct Centres { x: Vec<f32>, y: Vec<f32>, z: Vec<f32>, l: Vec<f32>, a: Vec<f32>, b: Vec<f32>, n: u64, steps: Vec<f32> }
+
+priv fn Centres.new() -> Centres { Centres { x: [], y: [], z: [], l: [], a: [], b: [], n: 0, steps: linear_steps() } }
+
+/// Brings the OkLab part of the entries up to date.
+priv fn Centres.shade(mut c: Centres) {
+    c.l.clear()
+    c.a.clear()
+    c.b.clear()
+    for i in 0..c.x.len() {
+        let s = see(c.steps, c.x[i], c.y[i], c.z[i])
+        c.l.push(s.l)
+        c.a.push(s.a)
+        c.b.push(s.b)
+    }
+}
+
+priv fn Centres.pad(mut c: Centres) {
+    c.n = c.x.len()
+    while c.x.len() % 8 != 0 {
+        c.x.push(1000000.0)
+        c.y.push(1000000.0)
+        c.z.push(1000000.0)
+    }
+    c.shade()
+}
+
+/// First table: repeated splitting of the part whose split helps most.
+priv fn split_colours(p: Points, n: u64) -> Centres {
+    let m = moments(p)
+    let parts: Vec<Cuboid> = [with_best_split(m, [0, 0, 0], [32, 32, 32])]
+    while parts.len() < n {
+        let pick: u64 = 0
+        for i in 1..parts.len() {
+            if parts[i].gain > parts[pick].gain { pick = i }
+        }
+        let c = parts[pick]
+        if c.axis == 3 { break }
+        let mid_hi = c.hi
+        mid_hi[c.axis] = c.at
+        let mid_lo = c.lo
+        mid_lo[c.axis] = c.at
+        parts[pick] = with_best_split(m, c.lo, mid_hi)
+        parts.push(with_best_split(m, mid_lo, c.hi))
+    }
+    let out = Centres.new()
+    for c in parts {
+        let s = sum_in(m, c.lo, c.hi)
+        if s[0] < 0.5 { continue }
+        out.x.push((s[1] / s[0]).to_f32())
+        out.y.push((s[2] / s[0]).to_f32())
+        out.z.push((s[3] / s[0]).to_f32())
+    }
+    out.pad()
+    out
+}
+
+/// Index of the nearest entry and its squared distance.
+@inline
+pub fn nearest(c: Centres, s: Seen) -> (u64, f32) {
+    let cx: [f32] = c.x
+    let cy: [f32] = c.y
+    let cz: [f32] = c.z
+    let cl: [f32] = c.l
+    let ca: [f32] = c.a
+    let cb: [f32] = c.b
+    let vl = std.simd.f32x8.splat(s.l)
+    let va = std.simd.f32x8.splat(s.a)
+    let vb = std.simd.f32x8.splat(s.b)
+    let vx = std.simd.f32x8.splat(s.x)
+    let vy = std.simd.f32x8.splat(s.y)
+    let vz = std.simd.f32x8.splat(s.z)
+    let best = std.simd.f32x8.splat(1.0e30)
+    let who = std.simd.i32x8.splat(0)
+    let j: u64 = 0
+    while j + 8 <= cx.len() {
+        let dx = vx - std.simd.f32x8.load_slice(cx, j)
+        let dy = vy - std.simd.f32x8.load_slice(cy, j)
+        let dz = vz - std.simd.f32x8.load_slice(cz, j)
+        let da = va - std.simd.f32x8.load_slice(ca, j)
+        let db = vb - std.simd.f32x8.load_slice(cb, j)
+        let dl = vl - std.simd.f32x8.load_slice(cl, j)
+        let d = dx * dx + dy * dy + dz * dz + dl * dl + da * da + db * db
+        let less = d < best
+        best = std.simd.f32x8.select(less, d, best)
+        who = std.simd.i32x8.select(less, std.simd.i32x8.splat(j.to_i32()), who)
+        j += 8
+    }
+    let b = best.to_array()
+    let w = who.to_array()
+    let k: u64 = 0
+    for i in 1..8u64 {
+        if b[i] < b[k] { k = i }
+    }
+    (w[k].to_u64() + k, b[k])
+}
+
+/// What one run of points adds to a k-means round.
+priv struct Share { previous: Vec<u64>, from: u64, sums: Vec<f64>, error: f64, worst: f64, worst_at: u64 }
+
+const RUN: u64 = 2048
+
+@inline
+priv fn distance(c: Centres, k: u64, s: Seen) -> f32 {
+    let dx = s.x - c.x[k]
+    let dy = s.y - c.y[k]
+    let dz = s.z - c.z[k]
+    let dl = s.l - c.l[k]
+    let da = s.a - c.a[k]
+    let db = s.b - c.b[k]
+    dx * dx + dy * dy + dz * dz + dl * dl + da * da + db * db
+}
+
+/// A point closer than half the distance to the nearest competing centre cannot change sides.
+/// Use slightly less than a quarter of the squared distance to allow for floating point rounding.
+priv fn radii(mut c: Centres) -> Vec<f32> {
+    let limit: Vec<f32> = Vec.filled(c.n, 0.0)
+    for k in 0..c.n {
+        let v = Seen { x: c.x[k], y: c.y[k], z: c.z[k], l: c.l[k], a: c.a[k], b: c.b[k] }
+        // Hide this entry like the padding while looking for its nearest neighbour.
+        c.x[k] = 1000000.0
+        limit[k] = nearest(c, v).1 * 0.2499
+        c.x[k] = v.x
+    }
+    limit
+}
+
+@overflow(wrap)
+priv fn assign(p: Points, seen: [Seen], c: Centres, limit: [f32], mut s: Share) {
+    let to = if s.from + RUN < p.w.len() { s.from + RUN } else { p.w.len() }
+    for i in 0..s.sums.len() { s.sums[i] = 0.0 }
+    s.error = 0.0
+    s.worst = -1.0
+    for i in s.from..to {
+        let (k, d) = if limit.is_empty() { nearest(c, seen[i]) } else {
+            let last = s.previous[i - s.from]
+            let old = distance(c, last, seen[i])
+            if old < limit[last] { (last, old) } else { nearest(c, seen[i]) }
+        }
+        s.previous[i - s.from] = k
+        let w = p.w[i].to_f64()
+        s.sums[k * 4] += w
+        s.sums[k * 4 + 1] += w * p.x[i].to_f64()
+        s.sums[k * 4 + 2] += w * p.y[i].to_f64()
+        s.sums[k * 4 + 3] += w * p.z[i].to_f64()
+        let e = w * d.to_f64()
+        s.error += e
+        if e > s.worst {
+            s.worst = e
+            s.worst_at = i
+        }
+    }
+}
+
+/// How many of `n` equal jobs each of `threads` workers gets.
+pub fn per_worker(n: u64, threads: u64) -> u64 { if n <= threads { 1 } else { (n + threads - 1) / threads } }
+
+/// Runs `f` on runs of `each` items. With one thread it stays on this one: a worker that makes a table for its frame must not
+/// pick up another frame while it waits.
+priv fn spread<T: std.Portable>(mut items: [T], each: u64, threads: u64, f: (u64, mut [T]) -> () from {}) needs { std.tasks.Tasks } {
+    if threads == 1 { std.slice.chunks_mut_each(mut items, each, f) } else { std.tasks.par_for_chunks_mut(mut items, each, f) }
+}
+
+/// A colour table and the mean squared distance of the pixels from it.
+pub struct Chosen { colours: Colours, error: f32, exact: bool }
+
+/// The colour table for a histogram: at most `n` colours. The result does not depend on the number of threads,
+/// because points are always summed in the same runs and the runs are added in order.
+pub fn choose_colours(p: Points, n: u64, threads: u64) -> Chosen needs { std.tasks.Tasks } {
+    let c = split_colours(p, n)
+    let count = p.w.len()
+    let seen: Vec<Seen> = Vec.filled(count, Seen { x: 0.0, y: 0.0, z: 0.0, l: 0.0, a: 0.0, b: 0.0 })
+    let each = per_worker(count, threads)
+    let steps: [f32] = c.steps.clone()
+    spread(mut seen, each, threads) { j, part =>
+        for i in 0..part.len() {
+            let k = j * each + i
+            part[i] = see(steps, p.x[k], p.y[k], p.z[k])
+        }
+    }
+    let shares: Vec<Share> = []
+    let at: u64 = 0
+    while at < count {
+        shares.push(Share { previous: Vec.filled(RUN, 0), from: at, sums: Vec.filled(c.n * 4, 0.0), error: 0.0, worst: -1.0, worst_at: at })
+        at += RUN
+    }
+    let last = 1.0e300f64
+    let pixels = 0.0f64
+    for w in p.w { pixels += w.to_f64() }
+    for round in 0..ROUNDS {
+        // No previous guesses on the first round; a single short run is cheap to search in full.
+        let limit: Vec<f32> = if round == 0 || count <= RUN { [] } else { radii(mut c) }
+        // Neighbour checks can make two equal-sized runs cost very different
+        // amounts. Schedule one run at a time, then sum in the original order.
+        spread(mut shares, 1, threads) { _, part =>
+            assign(p, seen, c, limit, mut part[0])
+        }
+        let sums: Vec<f64> = Vec.filled(c.n * 4, 0.0)
+        let error = 0.0f64
+        let used: u64 = 0
+        for s in shares {
+            for k in 0..sums.len() { sums[k] += s.sums[k] }
+            error += s.error
+        }
+        for k in 0..c.n {
+            let w = sums[k * 4]
+            if w > 0.0 {
+                c.x[k] = (sums[k * 4 + 1] / w).to_f32()
+                c.y[k] = (sums[k * 4 + 2] / w).to_f32()
+                c.z[k] = (sums[k * 4 + 3] / w).to_f32()
+            } else if used < shares.len() {
+                // An entry nobody uses moves to a badly served point.
+                let i = shares[used].worst_at
+                used += 1
+                c.x[k] = p.x[i]
+                c.y[k] = p.y[i]
+                c.z[k] = p.z[i]
+            }
+        }
+        c.shade()
+        if used == 0 && error >= last * 0.9995 { break }
+        last = error
+    }
+    let rgb: Vec<u8> = []
+    for k in 0..c.n {
+        rgb.push((c.x[k] + 0.5).to_u8())
+        rgb.push((c.y[k] + 0.5).to_u8())
+        rgb.push((c.z[k] + 0.5).to_u8())
+    }
+    Chosen { colours: Colours { rgb }, error: if last < 1.0e299 { (last / pixels).to_f32() } else { 0.0 }, exact: false }
+}
+
+const BLANK_SLOT: u32 = 4294967295
+
+/// Where the search for a colour starts in a table of 1024 slots.
+@inline(always) @overflow(wrap)
+priv fn slot_of(c: u32) -> u64 { ((c * 2654435761) >> 22).to_u64() }
+
+/// The entry for a colour that is known to be in an exact table.
+@inline(always) @overflow(wrap)
+pub fn exactly(slots: [u32], c: u32) -> u32 {
+    let at = slot_of(c)
+    while slots[at & 1023] & 16777215 != c { at += 1 }
+    slots[at & 1023]
+}
+
+/// A colour table made ready for pixels.
+pub struct Table {
+    /// Per entry 0xIIRRGGBB, with the index on top.
+    packed: Vec<u32>,
+    /// The nearest entry for the middle of every 6-bit cell.
+    lut: Vec<u8>,
+    n: u64,
+    /// The mean squared distance of the pixels from their entries.
+    error: f32,
+    /// Entries by colour when the table holds every colour of the picture, else empty: packed values, BLANK_SLOT where free.
+    exact: Vec<u32>,
+}
+
+pub fn centres_of(c: Colours) -> Centres {
+    let out = Centres.new()
+    for k in 0..c.len() {
+        out.x.push(c.rgb[k * 3].to_f32())
+        out.y.push(c.rgb[k * 3 + 1].to_f32())
+        out.z.push(c.rgb[k * 3 + 2].to_f32())
+    }
+    out.pad()
+    out
+}
+
+/// A 4x4x4 group of cells occupies a small ball in the six coordinates used
+/// for the colour distance. If a centre is farther from the middle than the
+/// nearest centre plus two radii, it cannot win anywhere in this group.
+/// Measure the radius on the actual samples, including the nonlinear axes.
+priv fn fill_tile(c: Centres, mut lut: [u8], red: u64, green: u64, blue: u64) {
+    let r = (red * 4).to_f32() + 1.5
+    let g = (green * 4).to_f32() + 1.5
+    let b = (blue * 4).to_f32() + 1.5
+    let mid = see(c.steps, r + 6.0, g + 6.0, b + 6.0)
+    let samples = [mid; 64]
+    let radius = 0.0f32
+    for i in 0..64u64 {
+        let v = see(c.steps, r + ((i >> 4) * 4).to_f32(), g + (i & 12).to_f32(), b + ((i & 3) * 4).to_f32())
+        let dl = v.l - mid.l
+        let da = v.a - mid.a
+        let db = v.b - mid.b
+        // Each RGB coordinate differs by at most six.
+        let d = 108.0f32 + dl * dl + da * da + db * db
+        if d > radius { radius = d }
+        samples[i] = v
+    }
+    let (first, least) = nearest(c, mid)
+    let reach = least.sqrt() + 2.0 * radius.sqrt()
+    // Widen the bound to include rounding at the edge.
+    let far = reach * reach * 1.001
+    let keys = [0u64; 256]
+    let n = 0u64
+    for k in 0..c.n {
+        if distance(c, k, mid) <= far {
+            keys[n] = k
+            n += 1
+        }
+    }
+    for i in 0..64u64 {
+        let at = (i >> 4) * 4096 + (green + ((i >> 2) & 3)) * 64 + blue + (i & 3)
+        let best = first
+        if n > 1 {
+            let low = 1.0e30f32
+            for j in 0..n {
+                let k = keys[j]
+                let d = distance(c, k, samples[i])
+                // The vector search breaks ties by lane, then by index.
+                if d < low || (d == low && (k & 7) < (best & 7)) { best = k; low = d }
+            }
+        }
+        lut[at] = best.to_u8()
+    }
+}
+
+/// Builds the lookup table in groups of four red planes.
+pub fn Table.new(chosen: Chosen, threads: u64) -> Table needs { std.tasks.Tasks } {
+    let c: Colours = chosen.colours.clone()
+    let centres = centres_of(c)
+    let t = Table { packed: Vec.filled(256, 0), lut: Vec.zeroed_u8(CELLS), n: c.len(), error: chosen.error, exact: if chosen.exact { Vec.filled(1024, BLANK_SLOT) } else { [] } }
+    for k in 0..c.len() {
+        t.packed[k] = (k.to_u32() << 24) | (c.rgb[k * 3].to_u32() << 16) | (c.rgb[k * 3 + 1].to_u32() << 8) | c.rgb[k * 3 + 2].to_u32()
+    }
+    if chosen.exact {
+        for k in 0..c.len() {
+            let at = slot_of(t.packed[k] & 16777215)
+            while t.exact[at] != BLANK_SLOT { at = (at + 1) & 1023 }
+            t.exact[at] = t.packed[k]
+        }
+        return t
+    }
+    spread(mut t.lut, 4 * 4096, threads) { j, cells =>
+        for g in 0..16u64 {
+            for b in 0..16u64 { fill_tile(centres, mut cells, j * 4, g * 4, b * 4) }
+        }
+    }
+    t
+}

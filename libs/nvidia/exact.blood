@@ -1,0 +1,337 @@
+/// What the kernels should give, in 64 bit arithmetic and written from the formulas alone: no table, constant or function of the
+/// kernels' side is used here. `bbnvidia check` and the tests compare with it.
+namespace nvidia
+
+/// A made-up picture as a card holds it: 4:2:0 with mixed chroma, 8 bits or 10 bits in the high part of 16.
+pub struct Sheet { pub width: u64, pub height: u64, pub deep: bool, pub y: Vec<u16>, pub uv: Vec<u16> }
+
+/// Ramps, hard edges and noise that use all codes of the video range, the same for the same numbers.
+pub fn Sheet.made(width: u64, height: u64, deep: bool) -> Sheet {
+    let y: Vec<u16> = Vec.with_capacity(width * height)
+    let uv: Vec<u16> = Vec.with_capacity(width * height / 2)
+    let seed: u64 = 12345
+    let top: u64 = if deep { 876 } else { 219 }
+    for plane in 0u64..2 {
+        for j in 0..height / (plane + 1) {
+            for i in 0..width {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let noise = seed / 65536 % (top / 6)
+                let block = if (i / 11 + j / 7) % 5 == 0 { top / 2 } else { 0 }
+                let ramp = if plane == 0 { i * top / width } else { (i % 2 * 37 + j * 3 + i) * top / (width + height * 3 + 37) }
+                let v = (ramp + block + noise) % (top + 1) + top * 16 / 219
+                let code = (if deep { v * 64 } else { v }).to_u16()
+                if plane == 0 { y.push(code) } else { uv.push(code) }
+            }
+        }
+    }
+    Sheet { width, height, deep, y, uv }
+}
+
+/// The first difference in a check: how far apart the worst sample is, and how many differ at all.
+@derive(Copy)
+pub struct Gap { pub worst: u64, pub differing: u64, pub samples: u64 }
+
+pub fn Gap.of(a: [u8], b: [u8]) -> Gap {
+    let g = Gap { worst: if a.len() == b.len() { 0 } else { 255 }, differing: 0, samples: a.len() }
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let d = if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() }
+        g.worst = std.num.max(g.worst, d)
+        if d > 0 { g.differing += 1 }
+    }
+    g
+}
+
+/// Non-local means for one sample: the mean of those around it, with weights exp(-D / (10 s)^2). Samples outside repeat the edge.
+priv fn exact_mean(at: (i64, i64) -> f64, x: i64, y: i64, strength: f64, patch: u64, range: u64) -> u8 {
+    let q = (patch / 2).to_i64()
+    let r = (range / 2).to_i64()
+    let sum: f64 = 0.0
+    let all: f64 = 0.0
+    for v in -r..r + 1 {
+        for u in -r..r + 1 {
+            let distance: f64 = 0.0
+            for j in -q..q + 1 {
+                for i in -q..q + 1 {
+                    let d = at(x + i, y + j) - at(x + i + u, y + j + v)
+                    distance += d * d
+                }
+            }
+            let w = std.f64.exp(-distance / (100.0 * strength * strength))
+            sum += w * at(x + u, y + v)
+            all += w
+        }
+    }
+    std.f64.floor(sum / all + 0.5).to_u8()
+}
+
+/// The exact result of noise reduction for the samples with these numbers: of luma, and of mixed chroma, where U and V take turns.
+/// Works on all cores.
+pub fn Sheet.exact_denoise_some(s: Sheet, luma: Vec<u64>, chroma: Vec<u64>, strength: f64, patch: u64, range: u64) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
+    let y: Vec<u8> = []
+    let uv: Vec<u8> = []
+    let shares: u64 = 16
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(Vec<u8>, Vec<u8>), std.tasks.NoError>>()
+        for k in 0..shares {
+            tasks.push_linear(fork {
+                let a = luma.slice(luma.len() * k / shares, luma.len() * (k + 1) / shares)
+                let b = chroma.slice(chroma.len() * k / shares, chroma.len() * (k + 1) / shares)
+                s.exact_share(a, b, strength, patch, range)
+            })
+        }
+        tasks.drain_with { move t =>
+            let (a, b) = t.join_ok()
+            y.push_bytes(a)
+            uv.push_bytes(b)
+        }
+    }
+    (y, uv)
+}
+
+priv fn Sheet.exact_share(s: Sheet, luma: Vec<u64>, chroma: Vec<u64>, strength: f64, patch: u64, range: u64) -> (Vec<u8>, Vec<u8>) {
+    let w = s.width.to_i64()
+    let h = s.height.to_i64()
+    let y: Vec<u8> = Vec.with_capacity(luma.len())
+    for n in luma {
+        y.push(exact_mean({ a: i64, b: i64 => s.y[(std.num.clamp(b, 0, h - 1) * w + std.num.clamp(a, 0, w - 1)).to_u64()].to_f64() }, (n % s.width).to_i64(), (n / s.width).to_i64(), strength, patch, range))
+    }
+    let uv: Vec<u8> = Vec.with_capacity(chroma.len())
+    for n in chroma {
+        let c = (n % 2).to_i64()
+        uv.push(exact_mean({ a: i64, b: i64 => s.uv[(std.num.clamp(b, 0, h / 2 - 1) * w + 2 * std.num.clamp(a, 0, w / 2 - 1) + c).to_u64()].to_f64() }, (n % s.width / 2).to_i64(), (n / s.width).to_i64(), strength, patch, range))
+    }
+    (y, uv)
+}
+
+/// The exact result of noise reduction: luma, then mixed chroma.
+pub fn Sheet.exact_denoise(s: Sheet, strength: f64, patch: u64, range: u64) -> (Vec<u8>, Vec<u8>) needs { std.tasks.Tasks } {
+    let luma: Vec<u64> = [i for i in 0..s.y.len()]
+    let chroma: Vec<u64> = [i for i in 0..s.uv.len()]
+    s.exact_denoise_some(luma, chroma, strength, patch, range)
+}
+
+/// Lanczos with three lobes.
+priv fn exact_kernel(x: f64) -> f64 {
+    let t = std.f64.abs(x)
+    if t < 1.0e-12 { return 1.0 }
+    if t >= 3.0 { return 0.0 }
+    let a = 3.141592653589793 * t
+    std.f64.sin(a) / a * (std.f64.sin(a / 3.0) / (a / 3.0))
+}
+
+priv struct Grid { width: u64, height: u64, v: Vec<f64> }
+
+/// Resamples in one direction: sample `k` of the result lies at `k * scale + shift` between those of the source.
+priv fn Grid.resampled(g: Grid, across: bool, out: u64, scale: f64, shift: f64) -> Grid {
+    let n = if across { g.width } else { g.height }
+    let w = if across { out } else { g.width }
+    let h = if across { g.height } else { out }
+    let wide = std.f64.max(1.0, scale)
+    let v: Vec<f64> = Vec.filled<f64>(w * h, 0.0)
+    for k in 0..out {
+        let place = k.to_f64() * scale + shift
+        let from = std.f64.ceil(place - 3.0 * wide).to_i64()
+        let to = std.f64.floor(place + 3.0 * wide).to_i64()
+        let total: f64 = 0.0
+        for i in from..to + 1 { total += exact_kernel((i.to_f64() - place) / wide) }
+        for i in from..to + 1 {
+            let weight = exact_kernel((i.to_f64() - place) / wide) / total
+            let s = std.num.clamp(i, 0, n.to_i64() - 1).to_u64()
+            if across { for j in 0..h { v[j * w + k] += weight * g.v[j * g.width + s] } }
+            else { for j in 0..w { v[k * w + j] += weight * g.v[s * w + j] } }
+        }
+    }
+    Grid { width: w, height: h, v }
+}
+
+/// BT.2087's matrix from BT.2020 to BT.709 to seven digits.
+priv const TO_709: [f64; 9] = [1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297]
+
+priv fn exact_light(e: f64) -> f64 {
+    let p = std.f64.pow(e, 1.0 / 78.84375)
+    10000.0 * std.f64.pow(std.f64.max(p - 0.8359375, 0.0) / (18.8515625 - 18.6875 * p), 1.0 / 0.1593017578125)
+}
+
+priv fn exact_pq(nits: f64) -> f64 {
+    let p = std.f64.pow(nits / 10000.0, 0.1593017578125)
+    std.f64.pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375)
+}
+
+/// BT.2390-10, section 5.4.1: black level 0, a display of 203 cd/m2.
+priv fn exact_eetf(nits: f64, peak: f64) -> f64 {
+    let top = exact_pq(peak)
+    let most = exact_pq(203.0) / top
+    let knee = 1.5 * most - 0.5
+    let e = std.f64.min(exact_pq(nits) / top, 1.0)
+    if e < knee || knee >= 1.0 { return exact_light(e * top) }
+    let t = (e - knee) / (1.0 - knee)
+    let p = (2.0 * t * t * t - 3.0 * t * t + 1.0) * knee + (t * t * t - 2.0 * t * t + t) * (1.0 - knee) + (-2.0 * t * t * t + 3.0 * t * t) * most
+    exact_light(p * top)
+}
+
+/// The exact result of HDR to SDR for BT.2020 with PQ and chroma samples on the left: luma, then mixed chroma.
+pub fn Sheet.exact_sdr(s: Sheet, width: u64, height: u64, peak: f64) -> (Vec<u8>, Vec<u8>) {
+    let sx = s.width.to_f64() / width.to_f64()
+    let sy = s.height.to_f64() / height.to_f64()
+    let codes: Vec<Grid> = [Grid { width: s.width, height: s.height, v: [x.to_f64() / 64.0 for x in s.y] }]
+    for c in 0u64..2 { codes.push(Grid { width: s.width / 2, height: s.height / 2, v: [s.uv[2 * i + c].to_f64() / 64.0 for i in 0..s.uv.len() / 2] }) }
+    let luma = codes[0].resampled(true, width, sx, 0.5 * sx - 0.5).resampled(false, height, sy, 0.5 * sy - 0.5)
+    // Chroma at every pixel of the result: halfway between two lines, on the left pixel of a pair.
+    let half: Vec<Grid> = [
+        codes[1 + c].resampled(true, width, sx / 2.0, (0.5 * sx - 0.5) / 2.0).resampled(false, height, sy / 2.0, (0.5 * sy - 1.0) / 2.0)
+        for c in 0u64..2
+    ]
+    let y: Vec<u8> = Vec.with_capacity(width * height)
+    let full: Vec<(f64, f64)> = Vec.with_capacity(width * height)
+    for i in 0..width * height {
+        let e = (luma.v[i] - 64.0) / 876.0
+        let b = (half[0].v[i] - 512.0) / 896.0
+        let r = (half[1].v[i] - 512.0) / 896.0
+        let red = e + 2.0 * (1.0 - 0.2627) * r
+        let blue = e + 2.0 * (1.0 - 0.0593) * b
+        let green = (e - 0.2627 * red - 0.0593 * blue) / (1.0 - 0.2627 - 0.0593)
+        let light: [f64; 3] = [0.0, 0.0, 0.0]
+        light[0] = exact_light(std.f64.clamp(red, 0.0, 1.0))
+        light[1] = exact_light(std.f64.clamp(green, 0.0, 1.0))
+        light[2] = exact_light(std.f64.clamp(blue, 0.0, 1.0))
+        let most = std.f64.max(std.f64.max(light[0], light[1]), light[2])
+        let gain = if most > 0.0 { exact_eetf(most, peak) / most / 203.0 } else { 0.0 }
+        let out: [f64; 3] = [0.0, 0.0, 0.0]
+        for c in 0u64..3 {
+            let x = (TO_709[c * 3] * light[0] + TO_709[c * 3 + 1] * light[1] + TO_709[c * 3 + 2] * light[2]) * gain
+            out[c] = std.f64.pow(std.f64.clamp(x, 0.0, 1.0), 1.0 / 2.4)
+        }
+        let l = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2]
+        y.push(std.f64.floor(16.0 + 219.0 * l + 0.5).to_u8())
+        full.push((128.0 + 224.0 * (out[2] - l) / 1.8556, 128.0 + 224.0 * (out[0] - l) / 1.5748))
+    }
+    let uv: Vec<u8> = Vec.with_capacity(width * height / 2)
+    for j in 0..height / 2 {
+        for i in 0..width / 2 {
+            let sum = (0.0f64, 0.0f64)
+            for row in 0u64..2 {
+                for k in 0u64..3 {
+                    let x = std.num.clamp((2 * i + k).to_i64() - 1, 0, width.to_i64() - 1).to_u64()
+                    let v = full[(2 * j + row) * width + x]
+                    let w = if k == 1 { 2.0 } else { 1.0 }
+                    sum = (sum.0 + w * v.0, sum.1 + w * v.1)
+                }
+            }
+            uv.push(std.f64.floor(sum.0 / 8.0 + 0.5).to_u8())
+            uv.push(std.f64.floor(sum.1 / 8.0 + 0.5).to_u8())
+        }
+    }
+    (y, uv)
+}
+
+// ---- On the card
+
+/// How a sheet lies in the card's memory. A decoder leaves gaps behind lines and in front of chroma; raw pictures have none, and noise
+/// reduction gets them with planar chroma. `Split` has gaps and planar chroma.
+@derive(Copy, Eq, Show)
+pub enum Layout { Gaps, Split, Raw }
+
+/// A sheet on the card, a chain for it, and room for the result.
+priv struct Bench { lane: LaneHandle, store: Store, shape: Shape, source: u64, target: u64, chain: Chain }
+
+priv fn Bench.close(b: Bench) needs { Driver } {
+    Driver.lane_close(b.lane)
+    b.chain.close()
+    b.store.close()
+}
+
+priv fn Sheet.on(s: Sheet, g: Gpu, width: u64, height: u64, task: Task, layout: Layout) -> Bench needs { Driver } fails { Bad } {
+    let .Some(lane) = Driver.lane_open(g.handle) else { fail driver_error() }
+    errdefer Driver.lane_close(lane)
+    let store = Store.new(g.handle)
+    errdefer store.close()
+    let size: u64 = if s.deep { 2 } else { 1 }
+    let planar = layout != .Gaps && !s.deep
+    let shape = if layout == .Raw {
+        Shape { width: s.width, height: s.height, pitch: s.width * size, lines: s.height, out_width: width, out_height: height, out_pitch: width, out_lines: height, planar }
+    } else {
+        Shape { width: s.width, height: s.height, pitch: (s.width * size + 255) / 256 * 256, lines: s.height + 8, out_width: width, out_height: height, out_pitch: (width + 511) / 512 * 512, out_lines: height + 2, planar }
+    }
+    let from: Vec<u8> = Vec.filled<u8>(shape.pitch * (shape.lines + s.height / 2), 77)
+    for j in 0..s.height + s.height / 2 {
+        for i in 0..s.width {
+            let v = if j < s.height { s.y[j * s.width + i] } else { s.uv[(j - s.height) * s.width + i] }
+            let at = if j < s.height || !planar {
+                (if j < s.height { j } else { shape.lines + j - s.height }) * shape.pitch + i * size
+            } else {
+                shape.pitch * shape.lines + (i % 2 * (s.height / 2) + j - s.height) * shape.pitch / 2 + i / 2
+            }
+            from[at] = (v & 255).to_u8()
+            if s.deep { from[at + 1] = (v >> 8).to_u8() }
+        }
+    }
+    let source = store.room(from.len())?
+    check(Driver.put(g.handle, source, from))?
+    let target = store.room(shape.out_pitch * (shape.out_lines + height / 2))?
+    let chain = match task {
+        .Denoise { strength, patch, range } => Chain.denoise(g.handle, shape, strength, patch, range)?
+        .Sdr { peak } => Chain.sdr(g.handle, shape, Light { primaries: 9, transfer: 16, matrix: 9, full: false, max_cll: 0.0, mastering: 0.0, peak })?
+    }
+    Bench { lane, store, shape, source, target, chain }
+}
+
+/// Puts a sheet on the card, runs a chain and fetches the result: luma, then mixed chroma, without the ends of the lines.
+pub fn Sheet.through(s: Sheet, g: Gpu, width: u64, height: u64, task: Task, layout: Layout) -> (Vec<u8>, Vec<u8>) needs { Driver, std.mem.Arena } fails { Bad } {
+    let b = s.on(g, width, height, task, layout)?
+    defer b.close()
+    let planar = b.shape.planar
+    // A kernel that stops shall be named.
+    Driver.lane_careful(b.lane)
+    b.chain.run(b.lane, b.source, b.target)?
+    check(Driver.lane_wait(b.lane))?
+    let pitch = b.shape.out_pitch
+    let lines = b.shape.out_lines
+    let to: Vec<u8> = Vec.filled<u8>(pitch * (lines + height / 2), 0)
+    check(Driver.get(g.handle, b.target, mut to))?
+    let y: Vec<u8> = []
+    let uv: Vec<u8> = []
+    for j in 0..height { y.push_bytes(to[j * pitch..j * pitch + width]) }
+    for j in 0..height / 2 {
+        if !planar {
+            uv.push_bytes(to[(lines + j) * pitch..(lines + j) * pitch + width])
+            continue
+        }
+        for i in 0..width { uv.push(to[pitch * lines + (i % 2 * (height / 2) + j) * pitch / 2 + i / 2]) }
+    }
+    (y, uv)
+}
+
+/// Runs noise reduction with a length that is one line too short for it, so that Blood's check of an index fails on the card. Returns the
+/// driver's words for that; none if the kernel ran to its end all the same.
+pub fn fault_on_purpose(g: Gpu) -> Option<str> needs { Driver, std.mem.Arena } fails { Bad } {
+    let b = Sheet.made(178, 74, false).on(g, 178, 74, .Denoise { strength: 6.5, patch: 7, range: 25 }, .Gaps)?
+    defer b.close()
+    Driver.lane_careful(b.lane)
+    let c = b.chain.shortened()
+    let r: std.Result<(), Bad> = try c.run(b.lane, b.source, b.target)
+    match r { .Ok(_) => .None, .Err(Bad { why }) => .Some(why.clone()) }
+}
+
+/// Times the kernels alone, without decoder, encoder and copies: milliseconds for one picture, the best of five series.
+pub fn time_kernels(g: Gpu, rounds: u64) needs { Driver, std.sys.Stdio } fails { Bad, std.sys.IoError } {
+    let small = Sheet.made(1920, 1080, false)
+    let large = Sheet.made(3840, 2160, true)
+    provide { std.mem.Arena } {
+        for (what, task) in [
+            ("denoise 1920x1080 p=3 r=9", Task.Denoise { strength: 4.0, patch: 3, range: 9 }), ("denoise 1920x1080 p=5 r=9", Task.Denoise { strength: 4.0, patch: 5, range: 9 }),
+            ("denoise 1920x1080 p=7 r=15", Task.Denoise { strength: 4.0, patch: 7, range: 15 }), ("sdr 3840x2160 to 1920x1080", Task.Sdr { peak: 1000.0 }),
+        ] {
+            let b = (if task is .Sdr { .. } { large } else { small }).on(g, 1920, 1080, task, .Raw)?
+            defer b.close()
+            let best: f64 = 1.0e30
+            for _ in 0..5 {
+                let start = std.perf.now_ns()
+                for _ in 0..rounds { b.chain.run(b.lane, b.source, b.target)? }
+                check(Driver.lane_wait(b.lane))?
+                best = std.f64.min(best, (std.perf.now_ns() - start).to_f64() / 1.0e6 / rounds.to_f64())
+            }
+            std.sys.Stdio.write_out("$what: $best ms\n")?
+        }
+    }
+}
+

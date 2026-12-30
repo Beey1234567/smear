@@ -1,0 +1,154 @@
+/// One picture of an X11 screen: `-f x11grab -i :0 -frames:v 1 shot.png`.
+///
+/// Recordings are ffmpeg's. A recording lasts as long as it lasts, so nobody can make it faster, and films out of the screen need an encoder with the settings of x264. For a single picture the start
+/// is nearly everything, and ffmpeg looks at several pictures before it takes one.
+namespace dropin
+
+/// What of a screen is wanted.
+pub struct Spot { pub name: str, pub x: u64 = 0, pub y: u64 = 0, pub size: Option<(u64, u64)> = .None, pub rate: Rate = Rate { n: 30000, per: 1001 }, pub pointer: bool = true }
+
+/// Reads `:0.0+100,50` and the options that belong to it.
+pub fn Spot.take(mut p: Part) -> Spot fails { Hand } {
+    let (name, place) = split_at(p.name, "+")
+    let s = Spot { name: name.clone() }
+    if place != "" {
+        let (x, y) = split_at(place, ",")
+        s.x = whole_of(x, "the place on the screen")?
+        s.y = whole_of(y, "the place on the screen")?
+    }
+    if p.take("video_size", "") is .Some(v) {
+        let (w, h) = split_at(v, "x")
+        s.size = .Some((whole_of(w, "the width")?, whole_of(h, "the height")?))
+    }
+    if p.take("framerate", "") is .Some(v) {
+        let (n, per) = fraction_of(v)?
+        s.rate = Rate { n, per }
+    }
+    if p.take("draw_mouse", "") is .Some(v) { s.pointer = match v { "0" => false, "1" => true, _ => fail hand("-draw_mouse $v") } }
+    s
+}
+
+/// The most bytes of one answer: a screen of 16384x16384 would be a gigabyte.
+priv const MOST_SHOT: u64 = 300_000_000
+
+/// A connection that waits for every answer.
+priv linear struct Wire { fd: std.os.Fd, held: std.bytes.Bytes }
+
+/// Reads until so many bytes are there.
+priv fn Wire.fill(mut w: Wire, n: u64) needs { std.sys.Fs } fails { Hand } {
+    while w.held.len() < n {
+        let got = std.sys.Fs.read_some(w.fd, mut w.held) catch { _ => fail hand("the X server is gone") }
+        if got == 0 { fail hand("the X server closes the connection") }
+    }
+}
+
+/// Sends requests and gives the answer to the last one. What the server tells unasked is passed over.
+priv fn Wire.ask(mut w: Wire, out: std.bytes.Bytes) -> Vec<u8> needs { std.sys.Fs } fails { Hand } {
+    std.sys.Fs.write_all(w.fd, out.view_of()) catch { _ => fail hand("the X server is gone") }
+    loop {
+        w.fill(32)?
+        let kind = w.held.byte(0)
+        if kind == 0 { fail hand("the X server refuses, with the error ${w.held.byte(1)}") }
+        let more = if kind == 1 { std.bytes.load_u32_le(w.held.view_of(), 4).to_u64() * 4 } else { 0 }
+        if more > MOST_SHOT { fail hand("the X server sends a very long answer") }
+        w.held.reserve(32 + more)
+        w.fill(32 + more)?
+        let answer = w.held.view_range(0, 32 + more).to_vec()
+        w.held.consume(32 + more)
+        if kind == 1 { return answer }
+    }
+}
+
+/// The secret for a display, if there is one to be found (Xauthority).
+priv fn cookie(display: u64) -> Vec<u8> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("XAUTHORITY") ?? "${std.sys.Env.var("HOME") ?? ""}/.Xauthority"
+    let d = std.sys.Fs.read(path) catch { _ => return [] }
+    let host = std.sys.Fs.read_text("/proc/sys/kernel/hostname") catch { _ => "" }
+    capture.cookie_of(d, display, std.bytes.of_str(host.trim()))
+}
+
+/// Takes the picture: three bytes for each pixel, red first.
+pub fn shoot(s: Spot) -> (Sheet, Vec<u8>) needs { std.sys.Fs, std.sys.Env, std.sys.Unix } fails { Hand } {
+    let display = capture.Display.read(s.name) catch { capture.Bad { why } => fail hand(why) }
+    let fd = std.sys.Unix.connect("/tmp/.X11-unix/X${display.number}") catch { _ => fail hand("there is no X server for the display ${s.name}") }
+    let w = Wire { fd: move fd, held: std.bytes.Bytes.new() }
+    let r = try talk(mut w, s, display)
+    let Wire { fd, .. } = move w
+    std.sys.Fs.close_quiet(move fd)
+    r?
+}
+
+priv fn talk(mut w: Wire, s: Spot, display: capture.Display) -> (Sheet, Vec<u8>) needs { std.sys.Fs, std.sys.Env } fails { Hand } {
+    try {
+        std.sys.Fs.write_all(w.fd, capture.hello(cookie(display.number)).view_of())?
+        w.fill(8)?
+        let n = capture.welcome_length(w.held)?
+        w.fill(n)?
+        let t = capture.Welcome.read(w.held.view_of()[0..n], display.screen)?
+        w.held.consume(n)
+        if !t.plain { fail hand("the screen has colours of a rare kind") }
+        let (wide, high) = s.size ?? (t.width, t.height)
+        if wide == 0 || high == 0 || s.x + wide > t.width || s.y + high > t.height || wide * high * 4 > MOST_SHOT { fail hand("the place is not on the screen of ${t.width}x${t.height}") }
+        // GetImage in the form ZPixmap: rows of 32 bits for a pixel, blue first.
+        let out = std.bytes.Bytes.new()
+        capture.request(mut out, 73, 2, [t.root, capture.both(s.x, s.y), capture.both(wide, high), 0xFFFF_FFFF])
+        let picture = w.ask(out)?
+        if picture.len() < 32 + 4 * wide * high || picture[1] != 24 { fail hand("the X server sends another picture than was asked for") }
+        let px: Vec<u8> = picture.slice(32, 32 + 4 * wide * high)
+        if s.pointer {
+            out.clear()
+            capture.ask_extension(mut out, "XFIXES")
+            let x = capture.Extension.read(w.ask(out)?)?
+            if x is .Some(e) {
+                // XFixesQueryVersion has to come first; then XFixesGetCursorImage.
+                out.clear()
+                capture.request(mut out, e.code, 0, [4, 0])
+                let _ = w.ask(out)?
+                out.clear()
+                capture.request(mut out, e.code, 4, [])
+                let p = capture.Pointer.read(w.ask(out)?)?
+                draw(p, s, wide, high, mut px)
+            }
+        }
+        let rgb: Vec<u8> = Vec.zeroed_u8(3 * wide * high)
+        for i in 0..wide * high {
+            rgb[3 * i] = px[4 * i + 2]
+            rgb[3 * i + 1] = px[4 * i + 1]
+            rgb[3 * i + 2] = px[4 * i]
+        }
+        (Sheet { w: wide, h: high, grain: .Rgb }, move rgb)
+    } catch {
+        capture.Bad { why } => fail hand(why)
+        std.sys.IoError { .. } => fail hand("the X server is gone")
+        _ => ?
+    }
+}
+
+/// Lays the pointer over the picture. Its colours are multiplied with their opacity already.
+priv fn draw(p: capture.Pointer, s: Spot, wide: u64, high: u64, mut px: Vec<u8>) {
+    let (left, top) = (p.x - s.x.to_i64(), p.y - s.y.to_i64())
+    for j in 0..p.height.to_i64() {
+        let y = top + j
+        if y < 0 || y >= high.to_i64() { continue }
+        for i in 0..p.width.to_i64() {
+            let x = left + i
+            if x < 0 || x >= wide.to_i64() { continue }
+            let (from, to) = (4 * (j * p.width.to_i64() + i).to_u64(), 4 * (y * wide.to_i64() + x).to_u64())
+            let opaque = p.pixels[from + 3].to_u64()
+            if opaque == 0 { continue }
+            for c in 0..3u64 { px[to + c] = if opaque == 255 { p.pixels[from + c] } else { std.num.min(p.pixels[from + c].to_u64() + px[to + c].to_u64() * (255 - opaque) / 255, 255).to_u8() } }
+        }
+    }
+}
+
+/// ffmpeg reads so many bytes of an input before it describes it (-probesize), and at least two pictures to learn their rate.
+priv const PROBED: u64 = 5_000_000
+
+/// What the text says about the screen, and a remark in front of it.
+pub fn page_of_screen(name: str, s: Spot, w: u64, h: u64, us: u64) -> (Page, str) {
+    let bits = mp4.scale(w * h * 32, s.rate.n, s.rate.per) ?? 0
+    let short = 2 * 4 * w * h > PROBED
+    let l = Line { kind: .Video, codec: "rawvideo", tag: "(BGR[0] / 0x524742)", looks: "bgr0, ${w}x$h", rate: bits, mean: s.rate, usual: if short { Rate { n: 1_000_000 } } else { s.rate }, units: Rate { n: 1_000_000 } }
+    let p = Page { format: "x11grab", name: name.clone(), long: long_text(.None, .Some(us.to_i64()), .Some(bits)), lines: [move l] }
+    (move p, if short { "[x11grab @ 0x0] Stream #0: not enough frames to estimate rate; consider increasing probesize\n" } else { "" })
+}

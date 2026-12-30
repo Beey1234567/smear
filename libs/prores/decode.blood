@@ -1,0 +1,263 @@
+/// From the slices of a picture to samples.
+namespace prores
+
+/// Where rows of samples go. The samples are 16 bit numbers, low byte first; planes are Y, Cb, Cr and transparency.
+@derive(Copy)
+pub struct Target {
+    /// The byte of the first sample of each plane, and the bytes from one row to the next.
+    pub at: [u64; 4]
+    pub stride: [u64; 4]
+}
+
+/// The samples of a frame and how they lie in memory: plane after plane, without gaps.
+@derive(Copy)
+pub struct Layout {
+    pub width: u64
+    pub height: u64
+    pub full: bool
+    pub planes: u64
+    /// Bits of a sample.
+    pub bits: u64
+}
+
+/// Samples in a row of plane `k`.
+pub fn Layout.across(l: Layout, k: u64) -> u64 { if l.full || k == 0 || k == 3 { l.width } else { (l.width + 1) / 2 } }
+
+/// Bytes in front of plane `k`; with `k` the number of planes, all bytes of the frame.
+pub fn Layout.start(l: Layout, k: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..k { n += l.across(i) * l.height * 2 }
+    n
+}
+
+pub fn Layout.size(l: Layout) -> u64 { l.start(l.planes) }
+
+/// What one thread needs to decode.
+pub struct Decoder {
+    priv table: Reading
+    /// The coefficients of Y, Cb and Cr.
+    priv levels: [i16; 4096] = [0; 4096]
+    priv levels_cb: [i16; 4096] = [0; 4096]
+    priv levels_cr: [i16; 4096] = [0; 4096]
+    /// A slice at the edge of the picture, 128 samples wide, before its visible part is copied.
+    priv edge: [u8; 4096] = [0; 4096]
+    priv clear: [u16; 2048] = [0; 2048]
+    // The last quantization index and matrices, and the weights for them.
+    priv index: u64 = 0
+    priv bits: u64 = 0
+    priv luma: [u8; 64] = [0; 64]
+    priv chroma: [u8; 64] = [0; 64]
+    priv luma_weights: [f32; 64] = [0.0; 64]
+    priv chroma_weights: [f32; 64] = [0.0; 64]
+}
+
+pub fn Decoder.new() -> Decoder { Decoder { table: Reading.new() } }
+
+/// Decodes all of a frame into `out`, which has the size that `l` says. Returns the number of the first damaged slice, if there is one.
+pub fn Decoder.frame(mut w: Decoder, d: [u8], f: Frame, l: Layout, mut out: [u8]) -> Option<u64> fails { Bad } {
+    let pictures = f.layout(d)?
+    let slice: u64 = 0
+    for i in 0..f.pictures() {
+        let p = pictures[i]
+        let from = p.slices
+        for r in 0..p.high {
+            let t = Target { at: [0; 4], stride: [0; 4] }
+            for k in 0..l.planes {
+                let row = l.across(k) * 2
+                t.at[k] = l.start(k) + (p.first + r * 16 * p.stride) * row
+                t.stride[k] = row * p.stride
+            }
+            if w.row(d, f, p, r, mut from, l, t, mut out) is .Some(j) { return .Some(slice + r * p.across + j) }
+        }
+        slice += p.across * p.high
+    }
+    .None
+}
+
+/// Decodes one row of macroblocks. `from` is where its first slice begins, and moves to the next row. Returns the number of a
+/// damaged slice in the row.
+pub fn Decoder.row(mut w: Decoder, d: [u8], f: Frame, p: Picture, r: u64, mut from: u64, l: Layout, t: Target, mut out: [u8]) -> Option<u64> {
+    let rows = std.num.min(p.rows - r * 16, 16)
+    for j in 0..p.across {
+        // The table lies inside the picture, as [[Frame.layout]] has checked.
+        let size = std.bytes.load_u16_be(d, p.table + (r * p.across + j) * 2).to_u64()
+        if size > p.end - from { return .Some(j) }
+        let (mb, count) = slice_at(p.wide, p.size, j)
+        if !w.slice(d, from, from + size, f, mb, count, rows, l, t, mut out) { return .Some(j) }
+        from += size
+    }
+    .None
+}
+
+/// Decodes the slice in the bytes `from..to`: `count` macroblocks from number `mb` of the row on, `rows` rows of samples. False when it is damaged.
+priv fn Decoder.slice(mut w: Decoder, d: [u8], from: u64, to: u64, f: Frame, mb: u64, count: u64, rows: u64, l: Layout, t: Target, mut out: [u8]) -> bool {
+    let least: u64 = if f.alpha > 0 { 8 } else { 6 }
+    if to - from < least { return false }
+    let head = d[from].to_u64() >> 3
+    let index = d[from + 1].to_u64()
+    if head < least || index == 0 || index > 224 { return false }
+    let sizes = [half_at(d, from + 2), half_at(d, from + 4), 0, 0]
+    let used = head + sizes[0] + sizes[1]
+    if used > to - from { return false }
+    sizes[2] = if f.alpha > 0 { half_at(d, from + 6) } else { to - from - used }
+    if sizes[2] > to - from - used { return false }
+    sizes[3] = to - from - used - sizes[2]
+    w.tune(index, f, l.bits)
+    let small = if f.full { 4 * count } else { 2 * count }
+    let reaches = w.table.planes(d, from + head, sizes, [4 * count, small, small], mut w.levels, mut w.levels_cb, mut w.levels_cr)
+    if reaches[0] == 0 { return false }
+    for k in 0..3 {
+        let narrow = k > 0 && !f.full
+        let blocks = if narrow { 2 * count } else { 4 * count }
+        let across: u64 = if narrow { 8 } else { 16 }
+        let wide = l.across(k) - mb * across
+        let first = t.at[k] + mb * across * 2
+        let order = if k == 0 { Order.Luma } else if narrow { Order.Narrow } else { Order.Wide }
+        let reach = (reaches[k] + blocks - 1) / blocks
+        if wide >= count * across && rows == 16 {
+            w.samples(blocks, reach, f.interlace != 0, k, order, l.bits, first, t.stride[k], mut out)
+        } else {
+            w.samples_aside(blocks, reach, f.interlace != 0, k, order, l.bits)
+            let n = std.num.min(wide, count * across) * 2
+            for y in 0..rows {
+                let there = first + y * t.stride[k]
+                let _ = std.slice.copy_bytes(mut out[there..there + n], w.edge[y * 256..y * 256 + n])
+            }
+        }
+    }
+    if f.alpha == 0 { return true }
+    let at = from + used + sizes[2]
+    if !read_clear(d, at, at + sizes[3], f.alpha, count * 16 * rows, l.bits, mut w.clear) { return false }
+    if l.planes < 4 { return true }
+    let n = std.num.min(l.width - mb * 16, count * 16)
+    for y in 0..rows {
+        let there = t.at[3] + mb * 32 + y * t.stride[3]
+        for x in 0..n { std.bytes.store_u16_le_slice(mut out, there + 2 * x, w.clear[y * count * 16 + x]) }
+    }
+    true
+}
+
+/// Prepares the weights for a quantization index.
+priv fn Decoder.tune(mut w: Decoder, index: u64, f: Frame, bits: u64) {
+    if w.index == index && w.bits == bits && std.slice.eq(w.luma, f.luma) && std.slice.eq(w.chroma, f.chroma) { return }
+    w.index = index
+    w.bits = bits
+    w.luma = f.luma
+    w.chroma = f.chroma
+    w.luma_weights = weights_back(f.luma, scale_of(index), bits)
+    w.chroma_weights = weights_back(f.chroma, scale_of(index), bits)
+}
+
+/// How the blocks of a macroblock are numbered (figures 6 to 8).
+@derive(Copy, Eq)
+pub enum Order {
+    /// 0 1 above 2 3.
+    Luma
+    /// 0 above 1.
+    Narrow
+    /// 0 2 above 1 3.
+    Wide
+}
+
+/// Column and row of block `k` of a slice, in blocks.
+@inline(always)
+@overflow(wrap)
+pub fn Order.place(o: Order, k: u64) -> (u64, u64) {
+    match o {
+        .Luma => ((k >> 2) * 2 + (k & 1), (k >> 1) & 1),
+        .Narrow => (k >> 1, k & 1),
+        .Wide => (k >> 1, k & 1),
+    }
+}
+
+/// Where the blocks from number `from` on lie, for samples of two bytes. Nothing can overflow: a slice has at most 32 blocks, and `at` and `stride`
+/// are offsets inside of a frame.
+@inline(always)
+@overflow(wrap)
+pub fn Order.seats(o: Order, from: u64, blocks: u64, at: u64, stride: u64) -> Seats {
+    let s = Seats { at: [at; 8], stride, count: std.num.min(blocks - from, 8) }
+    for i in 0..s.count {
+        let (x, y) = o.place(from + i)
+        s.at[i & 7] = at + x * 16 + y * 8 * stride
+    }
+    s
+}
+
+/// Turns the coefficients of a plane into samples from byte `at` of `out` on.
+priv fn Decoder.samples(mut w: Decoder, blocks: u64, reach: u64, field: bool, plane: u64, order: Order, bits: u64, at: u64, stride: u64, mut out: [u8]) {
+    let k: u64 = 0
+    while k < blocks {
+        let s = order.seats(k, blocks, at, stride)
+        let scan = if field { SCAN_FIELD } else { SCAN_WHOLE }
+        match plane {
+            0 => group_back(w.levels, blocks, k, reach, scan, w.luma_weights, bits, s, mut out),
+            1 => group_back(w.levels_cb, blocks, k, reach, scan, w.chroma_weights, bits, s, mut out),
+            _ => group_back(w.levels_cr, blocks, k, reach, scan, w.chroma_weights, bits, s, mut out),
+        }
+        k += 8
+    }
+}
+
+/// The same into [[Decoder.edge]].
+priv fn Decoder.samples_aside(mut w: Decoder, blocks: u64, reach: u64, field: bool, plane: u64, order: Order, bits: u64) {
+    let k: u64 = 0
+    while k < blocks {
+        let s = order.seats(k, blocks, 0, 256)
+        let scan = if field { SCAN_FIELD } else { SCAN_WHOLE }
+        match plane {
+            0 => group_back(w.levels, blocks, k, reach, scan, w.luma_weights, bits, s, mut w.edge),
+            1 => group_back(w.levels_cb, blocks, k, reach, scan, w.chroma_weights, bits, s, mut w.edge),
+            _ => group_back(w.levels_cr, blocks, k, reach, scan, w.chroma_weights, bits, s, mut w.edge),
+        }
+        k += 8
+    }
+}
+
+/// How many bits of the last value may be missing: ffmpeg's prores_ks cuts them off when they do not fill a byte. They count as zeros.
+priv const SHORT: u64 = 7
+
+/// Reads `total` values of transparency, at most 2048 (7.1.2), and gives them `bits` bits (7.5.2). False when they are damaged.
+///
+/// Without overflow checks: `at` stays below 8 * the size of a file plus 32, a value is masked to 16 bits before it is multiplied by less than 2^13,
+/// and the index is masked.
+@overflow(wrap)
+priv fn read_clear(d: [u8], from: u64, to: u64, depth: u64, total: u64, bits: u64, mut out: [u16; 2048]) -> bool {
+    let (at, end) = (from * 8, to * 8)
+    let mask = (1u64 << depth) - 1
+    // Bits of a small difference behind its first bit: its size less one, then the sign.
+    let small: u64 = if depth == 8 { 4 } else { 7 }
+    let most = (1u64 << bits) - 1
+    let value = mask
+    let n: u64 = 0
+    while n < total {
+        let w = if at < end { window_until(d, at, end) } else { 0 }
+        if w >> 63 == 1 {
+            value = (value + (w >> (63 - depth))) & mask
+            at += depth + 1
+        } else {
+            let x = (w >> (63 - small)) & ((1u64 << small) - 1)
+            let size = (x >> 1) + 1
+            value = (if x & 1 == 1 { value - size } else { value + size }) & mask
+            at += small + 1
+        }
+        if at > end + SHORT { return false }
+        let w = if at < end { window_until(d, at, end) } else { 0 }
+        let run: u64 = 1
+        if w >> 63 == 1 {
+            at += 1
+        } else if w >> 59 != 0 {
+            run = (w >> 59) + 1
+            at += 5
+        } else {
+            run = ((w >> 48) & 2047) + 1
+            at += 16
+        }
+        if at > end + SHORT || total > 2048 { return false }
+        // ffmpeg's prores_ks writes 16 rows also where the picture has fewer; those behind the last are left out.
+        run = std.num.min(run, total - n)
+        let sample = ((value * most * 2 + mask) / (2 * mask)).to_u16()
+        for i in n..n + run { out[i & 2047] = sample }
+        n += run
+    }
+    true
+}

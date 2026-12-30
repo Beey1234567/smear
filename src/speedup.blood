@@ -1,0 +1,149 @@
+/// `--fps` and `--slow`: feeds frames, cuts and wanted times to the converters in `native/bbm_rate.m`.
+namespace smear
+
+/// Neighbouring pairs that go to one converter: it reuses what it knows of the frame they share.
+priv const GROUP: u64 = 4
+/// Frames that one request to the native side may ask for.
+priv const BATCH: u64 = 8
+
+/// Converters at work at the same time. More than four gain nothing on an M4, and each holds
+/// buffers that grow with the picture.
+pub fn sessions_for(width: u64, height: u64) -> u64 { if width * height > 1920 * 1200 { 2 } else { 4 } }
+
+@derive(Copy) pub struct RatePlan { pub rate: Rate, pub slow: u64, pub timescale: i64, pub ticks: i64, pub per_pair: u64 }
+
+/// The output rate and its time units. Whole rates get 1000 units per frame, because a file
+/// with 60 units a second could not hold anything between two frames.
+pub fn plan_rate(source: Rate, wish: Option<Rate>, slow: u64) -> RatePlan fails { Error } {
+    let rate = output_rate(source, wish, slow)?
+    let k = if rate.num < 10000 { 1000i64 } else { 1i64 }
+    let more = std.f64.ceil(rate.per_second() * slow.to_f64() / source.per_second() - 0.001)
+    RatePlan { rate, slow, timescale: rate.num * k, ticks: rate.den * k, per_pair: std.f64.max(more, 1.0).to_u64() }
+}
+
+/// Whether decoded frames already are what the encoder and the converter want.
+pub fn is_direct(p: Picture, mode: Mode) -> bool {
+    let s = p.source
+    mode == .Direct && s.bit_depth == 8 && s.width.to_u64() == p.width && s.height.to_u64() == p.height
+        && s.chroma_x2 == 0 && s.chroma_y2 == 1
+}
+
+pub fn rate_config(p: Picture, direct: bool, plan: RatePlan, look: CutFinder) -> RateConfig {
+    let sessions = sessions_for(p.width, p.height)
+    RateConfig {
+        width: p.width.to_i32()
+        height: p.height.to_i32()
+        direct: if direct { 1 } else { 0 }
+        sessions: sessions.to_i32()
+        group: GROUP.to_i32()
+        slots: std.num.max(sessions * GROUP * 2 * std.num.min(plan.per_pair, 3), BATCH).to_i32()
+        small_width: look.width.to_i32()
+        small_height: look.height.to_i32()
+        ticks: plan.ticks.to_i32()
+    }
+}
+
+priv struct Sender { rate: RateHandle, plan: RatePlan, origin: i64 }
+
+/// Sends the output frames of one pair. An empty list still tells that the frame is done with.
+priv fn Sender.send(s: Sender, index: u64, steps: [Step]) -> () needs { Native } fails { Error } {
+    let at = 0u64
+    while true {
+        let to = std.num.min(at + BATCH, steps.len())
+        let phases: Vec<f32> = []
+        let pts: Vec<i64> = []
+        for i in at..to {
+            phases.push(steps[i].phase)
+            pts.push(s.origin + steps[i].number * s.plan.ticks)
+        }
+        at = to
+        let done = at == steps.len()
+        check(Native.rate_make(s.rate, index.to_i64(), phases, pts, if done { 1 } else { 0 }))?
+        if done { break }
+    }
+}
+
+pub struct RateResult { pub read: u64, pub written: u64, pub cuts: u64 }
+
+/// Reads the video to its end and hands every output frame on.
+pub fn pump_rate(media: MediaHandle, rate: RateHandle, plan: RatePlan, source: Rate, mut look: CutFinder) -> RateResult needs { Native } fails { Error } {
+    let small: Vec<u16> = Vec.filled<u16>(look.width * look.height, 0)
+    let times: Vec<f64> = [0.0, 0.0]
+    let at: Vec<f64> = []
+    let line = Timeline { rate: plan.rate, slow: plan.slow.to_f64(), start: 0.0 }
+    let sender = Sender { rate, plan, origin: 0 }
+    let sent = 0u64
+    let cuts = 0u64
+    let more = true
+    while more {
+        let state = Native.media_next(media)
+        if state == 0 { more = false }
+        else {
+            check(state)?
+            check(Native.rate_push(rate, mut small, mut times))?
+            if at.len() == 0 {
+                line.start = times[0]
+                sender.origin = std.f64.round(times[0] * plan.timescale.to_f64()).to_i64()
+            } else if times[0] <= at[at.len() - 1] { fail Error { message: "the times of the video frames do not rise" } }
+            at.push(times[0])
+            look.push(small)
+        }
+        // a pair is decided once the frames after it are known, or there are no more
+        while sent + 1 < at.len() && (!more || sent + 2 + AHEAD <= at.len()) {
+            let cut = look.is_cut(sent)
+            if cut { cuts += 1 }
+            sender.send(sent, line.between(at[sent], at[sent + 1], cut))?
+            sent += 1
+        }
+    }
+    if at.len() == 0 { fail Error { message: "the input has no video frames" } }
+    let step = if times[1] > 0.0 { times[1] } else { 1.0 / source.per_second() }
+    sender.send(sent, line.rest(at[sent] + step))?
+    check(Native.rate_finish(rate))?
+    RateResult { read: at.len(), written: line.next.to_u64(), cuts }
+}
+
+/// Hard cuts of a file: the number and time of the first frame of every new scene.
+pub fn list_cuts(path: str, info: SourceInfo, with_scores: bool) -> str needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    let look = CutFinder.new(info.width.to_u64(), info.height.to_u64())
+    let p = Picture { source: info, width: info.width.to_u64(), height: info.height.to_u64() }
+    // the colours do not matter here, so HDR needs no --sdr
+    let config = GpuConfig {
+        src_width: info.width, src_height: info.height, src_depth: 8, dst_width: info.width, dst_height: info.height
+        mode: 0, overlay: 0, taps_lh: 0, taps_lv: 0, taps_ch: 0, taps_cv: 0, color: ColorParams {}
+    }
+    let encode = EncodeConfig { bitrate: 0, gop: 0, b_frames: 0, in_flight: 1 }
+    let opened = Native.media_open(std.ffi.CStr.from_str(path)?, std.ffi.CStr.from_str("")?, config, encode, .None)
+    let .Some(media) = opened else { fail native_error() }
+    defer Native.media_free(media)
+    let rc = RateConfig {
+        width: info.width, height: info.height, direct: 1, sessions: 0, group: 1, slots: 1
+        small_width: look.width.to_i32(), small_height: look.height.to_i32(), ticks: 1
+    }
+    let .Some(rate) = Native.rate_open(rc, media, .None) else { fail native_error() }
+    defer Native.rate_free(rate)
+    let small: Vec<u16> = Vec.filled<u16>(look.width * look.height, 0)
+    let times: Vec<f64> = [0.0, 0.0]
+    let at: Vec<f64> = []
+    let out = ""
+    let next = 0u64
+    let more = true
+    while more {
+        let state = Native.media_next(media)
+        if state == 0 { more = false }
+        else {
+            check(state)?
+            check(Native.rate_push(rate, mut small, mut times))?
+            at.push(times[0])
+            look.push(small)
+        }
+        while next + 1 < at.len() && (!more || next + 2 + AHEAD <= at.len()) {
+            let cut = look.is_cut(next)
+            let time = std.f64.round(at[next + 1] * 1000.0) / 1000.0
+            if with_scores { out.push("${next + 1} $time ${std.f64.round(look.scores[next] * 1000.0) / 1000.0} ${if cut { 1u64 } else { 0u64 }}\n") }
+            else if cut { out.push("${next + 1} $time\n") }
+            next += 1
+        }
+    }
+    out
+}

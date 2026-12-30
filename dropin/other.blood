@@ -1,0 +1,128 @@
+/// The other program: where it is, and how a job is handed to it.
+namespace dropin
+
+/// Text that only this program has in it, so that a copy of it is not taken for ffmpeg.
+priv const MARK: str = "smear-dropin-41c7a2"
+
+/// Programs larger than this are not searched for [[MARK]]: this one is many times smaller.
+priv const LARGEST: u64 = 40_000_000
+
+/// What the environment asks for.
+@derive(Copy, Eq)
+pub enum Wish { Best, Ours, Theirs, Standalone }
+
+pub struct Setting {
+    pub wish: Wish = .Best
+    /// Whether to tell who does the job.
+    pub say: bool = false
+    /// The ffmpeg that was named, or nothing.
+    pub named: str = ""
+}
+
+/// Reads SMEAR_USE (`best`, `ours` or `ffmpeg`), SMEAR_SAY and SMEAR_FFMPEG.
+pub fn Setting.read() -> Setting needs { std.sys.Env } {
+    let s = Setting {}
+    let use = std.sys.Env.var("SMEAR_USE") ?? ""
+    if use == "ours" { s.wish = .Ours } else if use == "ffmpeg" { s.wish = .Theirs }
+    let say = std.sys.Env.var("SMEAR_SAY") ?? ""
+    s.say = say != "" && say != "0"
+    s.named = std.sys.Env.var("SMEAR_FFMPEG") ?? ""
+    s
+}
+
+/// Whether the file at `path` is this program, or a script that calls it. Calling that would never end.
+priv fn is_own(path: str, own: Option<std.sys.Stat>) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    if own is .Some(o) { if o.inode == there.inode && o.inode_hi == there.inode_hi && o.dev == there.dev { return true } }
+    if there.len > LARGEST { return false }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    let d = map.view_of()
+    let found = if d.len() > 2 && d[0] == '#' && d[1] == '!' { std.bytes.find(d, 0, d.len(), "smear") < d.len() } else { std.bytes.find(d, 0, d.len(), MARK) < d.len() }
+    std.ReadMap.close(move map) ?? ()
+    found
+}
+
+/// Whether a file can be run by this user as far as its bits tell; `execv` has the last word.
+priv fn can_run(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind == .File && s.mode.to_u32() & 0o111 != 0
+}
+
+/// The ffmpeg to use: the one that is named, else the first in the path that is not this program.
+pub fn find_other(s: Setting) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let own: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("/proc/self/exe"))?) } catch { std.sys.IoError { .. } => .None }
+    if s.named != "" { return if can_run(s.named) && !is_own(s.named, own) { .Some(s.named.clone()) } else { .None } }
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for folder in path.split(":") {
+        // An empty entry stands for the folder one is in.
+        let name = if folder == "" { "./ffmpeg" } else { "$folder/ffmpeg" }
+        if can_run(name) && !is_own(name, own) { return .Some(move name) }
+    }
+    .None
+}
+
+/// Older releases decode complete AAC packets and shift the muxing timeline
+/// past a negative start. Inspect the installed binary without starting another
+/// process. Use the modern edit-list behavior when running standalone.
+fn older_avformat() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = find_other(Setting.read()) else { return false }
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    if info.len > LARGEST { return false }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    let whole = legacy_aac(map.view_of())
+    std.ReadMap.close(move map) ?? ()
+    whole
+}
+
+fn whole_aac_packet() -> bool needs { std.sys.Env, std.sys.Fs } { older_avformat() }
+
+/// Match only the full library name or the beginning of a static version banner.
+@inline
+priv fn old_muxer_at(d: [u8]) -> bool {
+    std.bytes.starts_with(d, b"libavformat.so.60") || std.bytes.starts_with(d, b"libavformat.60.dylib") ||
+    std.bytes.starts_with(d, b"libavformat.so.61") || std.bytes.starts_with(d, b"libavformat.61.dylib") ||
+    std.bytes.starts_with(d, b"FFmpeg version 6.") || std.bytes.starts_with(d, b"FFmpeg version 7.")
+}
+
+/// Native remuxing and audio conversion both need to know how to handle
+/// priming. Scan the installed executable once for the two possible prefixes.
+fn legacy_aac(d: [u8]) -> bool {
+    let i: u64 = 0
+    let a = std.simd.u8x32.splat('l')
+    let b = std.simd.u8x32.splat('i')
+    let f = std.simd.u8x32.splat('F')
+    while i + 33 <= d.len() {
+        let front = std.simd.u8x32.load(d, i)
+        let next = std.simd.u8x32.load(d, i + 1)
+        let hits = (((front == a) & (next == b)) | ((front == f) & (next == f))).bitmask()
+        while hits != 0 {
+            let at = i + hits.trailing_zeros().to_u64()
+            if old_muxer_at(d[at..]) { return true }
+            hits &= hits - 1
+        }
+        i += 32
+    }
+    while i < d.len() {
+        if old_muxer_at(d[i..]) { return true }
+        i += 1
+    }
+    false
+}
+
+/// Lets ffmpeg do the job. Only comes back when there is no ffmpeg, with the exit status for that: 127, as a shell has it.
+pub fn hand_over(s: Setting, args: Vec<std.bytes.Bytes>, why: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } {
+    let .Some(path) = find_other(s) else {
+        if s.named != "" {
+            std.sys.Stdio.eprintln("smear: SMEAR_FFMPEG names ${s.named}, which cannot be run or is this program itself")
+        } else {
+            std.sys.Stdio.eprintln("smear: this needs ffmpeg, and there is none in the path. smear cannot do it itself: $why")
+        }
+        return 127
+    }
+    if s.say { std.sys.Stdio.eprintln("smear: ffmpeg does it ($path): $why") }
+    let all: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(path))]
+    for a in args { all.push(a.clone()) }
+    let e = dropin.system.replace_by(path, all)
+    std.sys.Stdio.eprintln("smear: $path cannot be started: $e")
+    126
+}

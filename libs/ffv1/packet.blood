@@ -1,0 +1,88 @@
+/// Takes a packet apart into its slices (RFC 9043, 4.4 to 4.9) without decoding any sample.
+namespace ffv1
+
+/// A slice of a packet. `from..to` are its coded bytes without the footer, `end` is behind the footer.
+@derive(Copy)
+struct Slice {
+    from: u64
+    to: u64
+    end: u64
+    cell: Cell
+    /// The sets of quantization tables of luma and chroma.
+    luma: u64
+    chroma: u64
+    /// The range coder behind the slice header.
+    reader: RangeReader
+}
+
+struct Packet { key: bool, slices: Vec<Slice> }
+
+fn broken(what: str) -> Bad { Bad { why: "it is damaged: $what" } }
+
+/// `from..to` is the packet in `d`. The checksums are not looked at here; that is work for all cores.
+fn read_packet(rec: Record, d: [u8], from: u64, to: u64) -> Packet fails { Bad } {
+    let footer: u64 = if rec.checksums { 8 } else { 3 }
+    let cells = rec.columns * rec.rows
+    let slices: Vec<Slice> = []
+    let end = to
+    while end > from {
+        if slices.len() == cells { fail broken("too many slices") }
+        if end - from < footer + 2 { fail broken("a slice is too short") }
+        let at = end - footer
+        let size = std.bytes.load_u24_be(d, at).to_u64()
+        if size > at - from || size < 2 { fail broken("a slice has a wrong length") }
+        if rec.checksums && d[at + 3] != 0 { fail broken("a slice is marked as faulty") }
+        slices.push(Slice { from: at - size, to: at, end, cell: Cell { x: 0, y: 0, w: 1, h: 1 }, luma: 0, chroma: 0, reader: RangeReader { low: 0 } })
+        end = at - size
+    }
+    if slices.is_empty() { fail broken("it is empty") }
+    slices.reverse()
+    let taken: Vec<bool> = Vec.filled(cells, false)
+    let covered: u64 = 0
+    let key = true
+    for i in 0..slices.len() {
+        let s = slices[i]
+        let body = d[s.from..s.to]
+        let r = RangeReader.new(body)?
+        if i == 0 {
+            let state: u8 = 128
+            key = r.bit(body, rec.next, mut state)
+        }
+        let h: [u8; 32] = [128; 32]
+        let f: [u64; 9] = [0; 9]
+        for j in 0..9u64 {
+            let v = r.number(body, rec.next, mut h, false) ?? -1
+            if v < 0 { fail broken("a slice header holds an impossible number") }
+            f[j] = v.to_u64()
+        }
+        let c = Cell { x: f[0], y: f[1], w: f[2] + 1, h: f[3] + 1 }
+        if c.x + c.w > rec.columns || c.y + c.h > rec.rows { fail broken("a slice lies outside of the picture") }
+        for y in c.y..c.y + c.h {
+            for x in c.x..c.x + c.w {
+                if taken[y * rec.columns + x] { fail broken("two slices cover the same place") }
+                taken[y * rec.columns + x] = true
+                covered += 1
+            }
+        }
+        if f[4] >= rec.sets.len() || f[5] >= rec.sets.len() { fail broken("a slice names quantization tables that do not exist") }
+        s.cell = c
+        s.luma = f[4]
+        s.chroma = f[5]
+        s.reader = r
+        slices[i] = s
+    }
+    if covered != cells { fail broken("a slice is missing") }
+    Packet { key, slices: move slices }
+}
+
+/// Whether the checksum of a slice is right.
+fn sound(d: [u8], s: Slice) -> bool { crc32(0, d[s.from..s.end]) == 0 }
+
+/// Where the Golomb-Rice codes begin, counted from the start of the slice. The header ends with one more value, and
+/// behind it the reader is one byte ahead (RFC 9043, 3.8.1.1.1).
+fn Slice.first_bits(s: Slice, d: [u8], next: [u8; 512]) -> u64 {
+    let r = s.reader
+    let state: u8 = 129
+    let _ = r.bit(d[s.from..s.to], next, mut state)
+    r.at - 1
+}

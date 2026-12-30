@@ -1,0 +1,166 @@
+/// Bindings for the C layer in `native/`. Layouts match `native/card.h`, which also says what each function does.
+namespace nvidia
+
+@derive(Copy) @repr(transparent) pub struct CardHandle { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct LaneHandle { priv raw: u64 }
+
+@derive(Copy) @repr(C)
+pub struct VideoSettings {
+    /// 4 for H.264, 8 for HEVC.
+    pub codec: i32
+    pub deep: i32
+    pub width: i32
+    pub height: i32
+    pub out_width: i32
+    pub out_height: i32
+    pub rate: i32
+    pub scale: i32
+    pub preset: i32
+    pub bitrate: i32
+    pub gop: i32
+    pub between: i32
+    pub sdr: i32
+}
+
+/// A decoded picture on the card, and the picture that has to be made from it.
+@derive(Copy) @repr(C)
+pub struct CardFrame {
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub stamp: i64 = 0
+    pub from_pitch: u32 = 0
+    pub to_pitch: u32 = 0
+    /// Lines in front of the chroma plane.
+    pub from_lines: u32 = 0
+    pub to_lines: u32 = 0
+    pub slot: i32 = 0
+    pub found: i32 = 0
+}
+
+@derive(Copy) @repr(C)
+pub struct CardPacket {
+    pub stamp: i64 = 0
+    pub size: u64 = 0
+    pub key: i32 = 0
+    pub found: i32 = 0
+}
+
+/// Threads may call these at the same time, as long as each lane belongs to one of them. The C layer keeps nothing outside cards and
+/// lanes but the last message, which is per thread.
+pub shareable extern service Driver {
+    fn error(mut text: [u8]) -> u64 = "bbn_error"
+    fn card_open(device: i32) -> Option<CardHandle> = "bbn_card_open"
+    fn card_close(card: CardHandle) = "bbn_card_close"
+    fn card_name(card: CardHandle, mut text: [u8]) -> i32 = "bbn_card_name"
+    fn card_facts(card: CardHandle, mut facts: [i64]) -> i32 = "bbn_card_facts"
+    fn card_video(card: CardHandle, which: i32) -> i32 = "bbn_card_video"
+    fn card_renew(card: CardHandle) -> i32 = "bbn_card_renew"
+    fn card_load(card: CardHandle, text: [u8]) -> i32 = "bbn_card_load"
+    fn alloc(card: CardHandle, size: u64) -> u64 = "bbn_alloc"
+    fn free(card: CardHandle, place: u64) = "bbn_free"
+    fn put(card: CardHandle, place: u64, bytes: [u8]) -> i32 = "bbn_put"
+    fn put_shorts(card: CardHandle, place: u64, numbers: [u16]) -> i32 = "bbn_put_shorts"
+    fn put_words(card: CardHandle, place: u64, numbers: [u32]) -> i32 = "bbn_put_words"
+    fn put_reals(card: CardHandle, place: u64, numbers: [f32]) -> i32 = "bbn_put_reals"
+    fn get(card: CardHandle, place: u64, mut bytes: [u8]) -> i32 = "bbn_get"
+    fn lane_open(card: CardHandle) -> Option<LaneHandle> = "bbn_lane_open"
+    fn lane_close(lane: LaneHandle) = "bbn_lane_close"
+    fn lane_run(lane: LaneHandle, kernel: std.ffi.CStr, across: u32, down: u32, values: [u64]) -> i32 = "bbn_lane_run"
+    fn lane_wait(lane: LaneHandle) -> i32 = "bbn_lane_wait"
+    fn lane_careful(lane: LaneHandle) = "bbn_lane_careful"
+    fn lane_put(lane: LaneHandle, place: u64, bytes: [u8]) -> i32 = "bbn_lane_put"
+    fn lane_get(lane: LaneHandle, place: u64, mut bytes: [u8]) -> i32 = "bbn_lane_get"
+    fn video_open(lane: LaneHandle, settings: VideoSettings) -> i32 = "bbn_video_open"
+    fn video_feed(lane: LaneHandle, bytes: [u8], stamp: i64) -> i32 = "bbn_video_feed"
+    fn video_next(lane: LaneHandle, from: i64, until: i64, mut frame: CardFrame) -> i32 = "bbn_video_next"
+    fn video_colour(lane: LaneHandle, mut codes: [i32]) -> i32 = "bbn_video_colour"
+    fn video_encode(lane: LaneHandle, frame: CardFrame) -> i32 = "bbn_video_encode"
+    fn video_end(lane: LaneHandle) -> i32 = "bbn_video_end"
+    fn video_take(lane: LaneHandle, mut bytes: [u8], mut packet: CardPacket) -> i32 = "bbn_video_take"
+    fn video_sets(lane: LaneHandle, mut bytes: [u8]) -> i64 = "bbn_video_sets"
+}
+
+/// Why something was refused, in words for the person who runs the tool.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// The sentence that the C layer left behind on this thread.
+pub fn driver_error() -> Bad needs { Driver } {
+    let text: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let n = std.num.min(Driver.error(mut text), 1024)
+    Bad { why: std.text.from_utf8_lossy(text[0..n]) }
+}
+
+/// Fails with that sentence unless `status` is positive.
+pub fn check(status: i32) needs { Driver } fails { Bad } {
+    if status <= 0 { fail driver_error() }
+}
+
+/// An open card with the kernels loaded.
+pub struct Gpu { pub handle: CardHandle, pub name: str }
+
+/// Opens card number `device` and gives its driver the kernels. Decoder and encoder stay closed until [[Gpu.video]].
+pub fn Gpu.open(device: i32, kernels: [u8]) -> Gpu needs { Driver } fails { Bad } {
+    let .Some(handle) = Driver.card_open(device) else { fail driver_error() }
+    errdefer Driver.card_close(handle)
+    let text: Vec<u8> = Vec.filled<u8>(256, 0)
+    let n = Driver.card_name(handle, mut text)
+    check(n)?
+    check(Driver.card_load(handle, kernels))?
+    Gpu { handle, name: std.text.from_utf8_lossy(text[0..std.num.min(n.to_u64(), 256)]) }
+}
+
+pub fn Gpu.close(g: Gpu) needs { Driver } { Driver.card_close(g.handle) }
+
+/// The CUDA version of the driver, bytes of memory, multiprocessors, decoders for H.264 and for HEVC with 10 bits, encoders. What the driver
+/// has no library for counts as none.
+pub fn Gpu.facts(g: Gpu) -> [i64; 6] needs { Driver } fails { Bad } {
+    let facts: [i64; 6] = [0; 6]
+    check(Driver.card_facts(g.handle, mut facts))?
+    facts
+}
+
+/// Opens the driver's libraries for decoding and encoding, or says which one is missing.
+pub fn Gpu.video(g: Gpu) needs { Driver } fails { Bad } {
+    check(Driver.card_video(g.handle, 0))?
+    check(Driver.card_video(g.handle, 1))?
+}
+
+/// Why there is no decoding (0) or encoding (1), if so.
+pub fn Gpu.missing(g: Gpu, which: i32) -> Option<str> needs { Driver } {
+    if Driver.card_video(g.handle, which) > 0 { .None } else { .Some(driver_error().why) }
+}
+
+/// A new context after a kernel has stopped. Lanes, chains and memory of the old one must be closed before.
+pub fn Gpu.renew(g: Gpu) needs { Driver } fails { Bad } { check(Driver.card_renew(g.handle))? }
+
+/// Memory on the card that belongs together and goes away together.
+pub struct Store { pub card: CardHandle, priv places: Vec<u64> = [], priv total: u64 = 0 }
+
+pub fn Store.new(card: CardHandle) -> Store { Store { card } }
+
+/// More than any allowed picture needs: 16 numbers of 4 bytes for each of 8192 x 8192 samples.
+priv const ROOM: u64 = 4_294_967_296
+
+pub fn Store.room(mut s: Store, size: u64) -> u64 needs { Driver } fails { Bad } {
+    if size == 0 || size > ROOM - s.total { fail Bad { why: "the pictures are too large: they need more than 4 GiB on the card" } }
+    let place = Driver.alloc(s.card, size)
+    if place == 0 { fail driver_error() }
+    s.places.push(place)
+    s.total += size
+    place
+}
+
+pub fn Store.words(mut s: Store, numbers: [u32]) -> u64 needs { Driver } fails { Bad } {
+    let place = s.room(4 * numbers.len())?
+    check(Driver.put_words(s.card, place, numbers))?
+    place
+}
+
+pub fn Store.reals(mut s: Store, numbers: [f32]) -> u64 needs { Driver } fails { Bad } {
+    let place = s.room(4 * numbers.len())?
+    check(Driver.put_reals(s.card, place, numbers))?
+    place
+}
+
+pub fn Store.close(s: Store) needs { Driver } { for p in s.places { Driver.free(s.card, p) } }

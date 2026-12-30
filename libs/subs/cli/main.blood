@@ -1,0 +1,6 @@
+/// The bbsubs command.
+namespace subs.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, mp4.disk.Kernel, mp4.disk.Linux } { run(std.os.args()) }
+}

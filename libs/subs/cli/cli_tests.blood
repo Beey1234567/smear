@@ -1,0 +1,60 @@
+/// Whole command lines on files in memory.
+namespace subs.cli
+
+/// A film with one picture track of 5 seconds, made here.
+priv fn make_film(path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let entry = mp4.video_entry("avc1", mp4.boxed("avcC", [1u8, 100, 0, 30, 0xFF, 0xE0, 0]), 320, 180, 1, 1)
+    let m = mp4.Movie.made([mp4.NewTrack { handler: mp4.VIDEO, timescale: 25, width: 320, height: 180, entries: [move entry] }])
+    let packets: Vec<mp4.Packet> = []
+    for i in 0..125u64 { packets.push(mp4.Packet { dts: i.to_i64(), pts: i.to_i64(), duration: 1, size: 10, pos: 10 * i, key: true, entry: 1 }) }
+    let take = mp4.Take { track: 0, packets: move packets, edits: [mp4.Edit { length: 5000, start: 0, rate: 0x10000 }] }
+    mp4.write_file([mp4.Input.held(Vec.filled<u8>(1250, 7))], m, [move take], mp4.Look { timescale: 1000 }, path)?
+}
+
+priv fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.bytes.to_str(std.sys.Fs.read(path)?) ?? "?" }
+
+test "tracks go into a film and come out again" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        make_film("film.mp4")?
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\n<b>one</b>\n\n2\n00:00:03,000 --> 00:00:04,000\ntwo\nlines\n\n"
+        std.sys.Fs.write("a.srt", std.bytes.of_str(srt))?
+        std.sys.Fs.write("b.vtt", std.bytes.of_str("WEBVTT\n\nid\n00:01.000 --> 00:02.000 line:0\n<v Bob>x\n"))?
+        assert run(["add", "film.mp4", "a.srt", "--language", "de", "--name", "Deutsch", "--default", "b.vtt", "--language", "pt-BR", "--forced", "--as", "wvtt", "-o", "out.mp4"]) == 0
+        let fd = std.sys.Fs.open("out.mp4", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let f = subs.film.open(fd)?
+        assert f.tracks.len() == 2
+        assert f.tracks[0].language == "deu" && f.tracks[0].name == "Deutsch" && f.tracks[0].main && !f.tracks[0].forced
+        assert f.tracks[1].language == "pt-BR" && f.tracks[1].codec == "webvtt" && !f.tracks[1].main && f.tracks[1].forced
+        assert run(["extract", "out.mp4", "--track", "1", "-o", "x.srt"]) == 0 && text("x.srt")? == srt
+        assert run(["extract", "out.mp4", "--track", "2", "-o", "x.vtt"]) == 0 && text("x.vtt")? == "WEBVTT\n\nid\n00:00:01.000 --> 00:00:02.000 line:0\n<v Bob>x\n"
+        // The one marked as default is taken when none is named.
+        assert run(["convert", "out.mp4", "-o", "y.srt"]) == 0 && text("y.srt")? == srt
+        assert run(["add", "film.mp4", "a.srt", "--in-place"]) == 0
+        assert run(["extract", "film.mp4", "-o", "z.srt"]) == 0 && text("z.srt")? == srt
+        assert run(["shift", "a.srt", "--by", "-1.5", "--stretch", "2", "-o", "s.srt"]) == 0
+        assert text("s.srt")?.starts_with("1\n00:00:00,500 --> 00:00:02,500\n")
+    }
+}
+
+test "wrong use and wrong files leave nothing behind" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, mp4.Blocks.No } {
+        make_film("film.mp4")?
+        std.sys.Fs.write("a.srt", std.bytes.of_str("1\n00:00:01,000 --> 00:00:02,000\nx\n"))?
+        assert run([]) == 2 && run(["list"]) == 2 && run(["convert", "a.srt"]) == 2 && run(["add", "film.mp4", "a.srt"]) == 2
+        assert run(["convert", "a.srt", "-o", "a.srt"]) == 1
+        assert run(["add", "film.mp4", "a.srt", "-o", "film.mp4"]) == 1
+        assert run(["add", "a.srt", "a.srt", "-o", "x.mp4"]) == 1
+        assert run(["add", "film.mp4", "a.srt", "--language", "x y", "-o", "x.mp4"]) == 1
+        assert run(["add", "film.mp4", "--default", "a.srt", "-o", "x.mp4"]) == 1
+        assert run(["extract", "film.mp4", "-o", "x.srt"]) == 1
+        assert run(["extract", "film.mp4", "--track", "7", "-o", "x.srt"]) == 1
+        assert run(["shift", "a.srt", "--stretch", "0", "-o", "x.srt"]) == 1 && run(["shift", "a.srt", "--stretch", "1/0", "-o", "x.srt"]) == 1
+        for x in ["x.mp4", "x.srt", "x.mp4.part", "x.srt.part"] { assert !std.sys.Fs.exists(x)? }
+    }
+}
+
+test "a film cannot choose where files are written" {
+    assert in_name("../../x") == "und" && in_name("a/b") == "und" && in_name("") == "und" && in_name("pt-BR") == "pt-BR"
+    assert printable("a\u{1B}[2Jb") == "a [2Jb"
+}

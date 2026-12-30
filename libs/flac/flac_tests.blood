@@ -1,0 +1,368 @@
+namespace flac
+
+/// Pseudo random numbers (splitmix64).
+@derive(Copy)
+struct Dice { state: u64 }
+
+@overflow(wrap)
+fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+fn Dice.below(mut r: Dice, n: u64) -> u64 { r.next() % n }
+
+/// The three files of RFC 9639, appendix D, in hexadecimal.
+const EXAMPLES: [str; 7] = [
+    "664c6143800000221000100000000f00000f0ac442f0000000013e84b41807dc690307586a3dad1a2e0ffff869180000bf0358fd03128baa9a",
+    "664c614300000022001000100000170000440ac442f000000013d5b0564975e98b8d8b930422757b8103030000120000000000000000000000000000",
+    "000000100400003a200000007265666572656e6365206c6962464c414320312e332e33203230313930383034010000000e0000005449544c453dd7a9",
+    "d79cd795d79d81000006000000000000fff86998000f9912086701623d1442998f5df70d6fe00c17caeb21000ee7a77a24a1590c1217b603097b784f",
+    "aa9a33d285e070ad5b1b4851b4010d99d2cd1a68f1e6b810fff869180102a402c382c40bc14a03ee48dd03b67c1330",
+    "664c6143800000221000100000001f00001f07d0007000000018f8f9e396f5cbcfc6dc807f9977906b32fff868020017e944004f6f313d1047d227cb",
+    "6d090831452bdc2822228057a3",
+]
+
+fn unhex(lines: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for l in lines { let _ = out.push_hex_decoded(l) ?? 0 }
+    out.into_vec()
+}
+
+fn ask(encode: bool, input: str, output: str, threads: u64) -> Asked { Asked { encode, input: input.clone(), output: output.clone(), threads } }
+
+/// Runs the tool on files in memory. Returns what it said when it refused.
+fn refused(q: Asked) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let lost: Vec<str> = []
+    try {
+        run(q, mut lost)?
+        ""
+    } catch {
+        Bad { why } => why
+        std.sys.IoError { .. } => "io"
+    }
+}
+
+/// A WAV file with one of several kinds of sound.
+fn make_wav(f: Format, n: u64, kind: u64, mut r: Dice) -> Vec<u8> {
+    let bits = f.kind.bytes() * 8
+    let out = new_header(f, bits, n, n * f.frame() % 2, false)
+    let top = (1i64 << (bits - 1).to_i64()) - 1
+    let level: Vec<i64> = Vec.filled(f.channels, 0)
+    for i in 0..n {
+        for c in 0..f.channels {
+            let noise = (r.next() >> (64 - bits)).to_i64() - top - 1
+            let v = match kind {
+                0 => noise
+                1 => {
+                    // A walk: easy to predict.
+                    let x = level[c] + noise / 64
+                    x = if x > top { top } else if x < 0 - top { 0 - top } else { x }
+                    level[c] = x
+                    x
+                }
+                2 => ((i.to_f64() * (0.01 + 0.003 * c.to_f64())).sin() * top.to_f64() * 0.9).to_i64()
+                3 => 0
+                4 => if (i / 7) % 2 == 0 { top } else { 0 - top - 1 }
+                5 => (noise >> 4) << 4
+                _ => if i < n / 2 { 5 } else { noise >> 3 }
+            }
+            let u = if bits == 8 { v + 128 } else { v }
+            for b in 0..f.kind.bytes() { out.push((u >> (8 * b).to_i64()).to_u8()) }
+        }
+    }
+    if n * f.frame() % 2 == 1 { out.push(0) }
+    out
+}
+
+const KINDS: [Kind; 4] = [.U8, .S16, .S24, .S32]
+
+test "the checksums are those of their catalogue entries" {
+    let t = Crc.new()
+    assert t.of_header(b"123456789") == 0xF4
+    assert t.of_frame(b"123456789") == 0xFEE8
+    // Sixteen bytes at a time give the same as one after the other.
+    let r = Dice { state: 1 }
+    let b: Vec<u8> = []
+    for _ in 0..100u64 {
+        b.push(r.next().to_u8())
+        let c: u32 = 0
+        for x in b {
+            c = c ^ (x.to_u32() << 8)
+            for _ in 0u64..8 { c = if c & 0x8000 != 0 { ((c << 1) ^ 0x8005) & 0xFFFF } else { c << 1 } }
+        }
+        assert t.of_frame(b) == c.to_u16()
+    }
+}
+
+test "the MD5 is right, however the sound is cut" {
+    let r = Dice { state: 2 }
+    let b: Vec<u8> = []
+    for _ in 0..1000u64 { b.push(r.next().to_u8()) }
+    for n in 0..200u64 {
+        let m = Md5.new()
+        let at: u64 = 0
+        while at < n * 5 {
+            let step = std.num.min(r.below(150), n * 5 - at)
+            m.add(b.view_of()[at..at + step])
+            at += step
+        }
+        assert m.sum() == std.crypto.md5(b.view_of()[0..n * 5])
+    }
+}
+
+test "bits come back as they were written" {
+    let r = Dice { state: 3 }
+    let p = Put.new()
+    p.room(100000)
+    let want: Vec<(u64, u64)> = []
+    for _ in 0u64..5000 {
+        let n = r.below(57)
+        let v = r.next() & ((1u64 << n) - 1)
+        p.bits(v, n)
+        want.push((v, n))
+    }
+    p.align()
+    let end = p.at
+    p.room(PAD)
+    let g = Get { at: 0, end: end * 8 }
+    let good = try {
+        for w in want { assert g.bits(p.b.view_of(), w.1)? == w.0 }
+        true
+    } catch { Short {} => false }
+    assert good
+    assert (g.at + 7) / 8 == end
+    let over = try {
+        let _ = g.bits(p.b.view_of(), 9)?
+        false
+    } catch { Short {} => true }
+    assert over
+}
+
+test "the example files of the RFC are decoded and their MD5 is right" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let ends = [1u64, 5, 7]
+        let from: u64 = 0
+        for k in 0u64..3 {
+            let d = unhex(EXAMPLES[from..ends[k]])
+            from = ends[k]
+            std.sys.Fs.write("in", d.clone())?
+            assert refused(ask(false, "in", "out", 2)) == ""
+            let w = std.sys.Fs.read("out")?
+            // The second one has a title, which is kept.
+            assert w.len() == [48u64, 150, 68][k]
+            // One bit of damage anywhere in the frames is noticed.
+            let n = d.len()
+            for bit in 0u64..100 {
+                let bad = d.clone()
+                let at = n - 1 - bit / 8
+                let old = bad[at]
+                std.bytes.set_byte(mut bad, at, old ^ (1u8 << (bit % 8).to_u8()))
+                std.sys.Fs.write("in", bad)?
+                assert refused(ask(false, "in", "out", 1)) != ""
+                assert !std.sys.Fs.exists("out")?
+            }
+        }
+    }
+}
+
+test "every depth, number of channels, level and length comes back" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Dice { state: 4 }
+        let lengths = [0u64, 1, 2, 15, 16, 17, 4095, 4096, 4097, 9000, 70000]
+        for k in 0u64..160 {
+            let f = Format { kind: KINDS[k % 4], channels: 1 + (k / 4) % 8, rate: [8000u64, 44100, 48000, 96000, 35467, 1, 655350, 1048575][r.below(8)], mask: usual_mask(1 + (k / 4) % 8) }
+            let n = lengths[r.below(11)] / f.channels
+            let wav = make_wav(f, n, r.below(7), mut r)
+            std.sys.Fs.write("a.wav", wav.clone())?
+            let q = ask(true, "a.wav", "a.flac", 1)
+            q.level = k % 9
+            assert refused(q) == ""
+            let first = std.sys.Fs.read("a.flac")?
+            q.threads = 4
+            assert refused(q) == ""
+            assert std.sys.Fs.read("a.flac")? == first
+            // The file is cut into parts of all sizes, most of them shorter than a frame.
+            for span in [SPAN, 1 + r.below(50), 1 + r.below(5000), 1 + r.below(50000)] {
+                let q = ask(false, "a.flac", "b.wav", 1 + r.below(4))
+                q.span = if first.len() / span > 20000 { SPAN } else { span }
+                assert refused(q) == ""
+                let back = std.sys.Fs.read("b.wav")?
+                // FLAC cannot say that there is no sound, only that the length is not known, so the header has room for any length.
+                if n > 0 { assert back == wav } else { assert back.len() == wav.len() + 36 }
+            }
+        }
+    }
+}
+
+test "frames inside of the sound do not mislead the search" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Dice { state: 5 }
+        let f = Format { kind: .S16, channels: 1, rate: 44100, mask: 4 }
+        std.sys.Fs.write("a.wav", make_wav(f, 20000, 1, mut r))?
+        assert refused(ask(true, "a.wav", "a.flac", 1)) == ""
+        let inner = std.sys.Fs.read("a.flac")?
+        // Samples whose bytes are another FLAC file, the high byte first, between noise. They cannot be predicted, so they are
+        // stored as they are.
+        let noise = make_wav(f, 100000, 0, mut r)
+        for k in 0u64..60 {
+            let at = 44 + 2 * r.below(40000)
+            let n = std.num.min(inner.len() / 2 * 2, 4000 + r.below(30000))
+            let i: u64 = 0
+            while i + 1 < n {
+                let (h, l) = (inner[i], inner[i + 1])
+                std.bytes.set_byte(mut noise, at + i / 2 * 2, l)
+                std.bytes.set_byte(mut noise, at + i / 2 * 2 + 1, h)
+                i += 2
+            }
+        }
+        std.sys.Fs.write("n.wav", noise.clone())?
+        assert refused(ask(true, "n.wav", "n.flac", 2)) == ""
+        for span in [100u64, 1000, 3333, 8000, 20000, 60000] {
+            let q = ask(false, "n.flac", "b.wav", 4)
+            q.span = span
+            assert refused(q) == ""
+            assert std.sys.Fs.read("b.wav")? == noise
+        }
+    }
+}
+
+test "long silence is short in the file and long in memory" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Dice { state: 6 }
+        let f = Format { kind: .S24, channels: 2, rate: 48000, mask: 3 }
+        let wav = make_wav(f, 3000000, 3, mut r)
+        std.sys.Fs.write("a.wav", wav.clone())?
+        assert refused(ask(true, "a.wav", "a.flac", 4)) == ""
+        assert std.sys.Fs.read("a.flac")?.len() < 30000
+        for t in 1u64..5 {
+            assert refused(ask(false, "a.flac", "b.wav", t)) == ""
+            assert std.sys.Fs.read("b.wav")? == wav
+        }
+    }
+}
+
+test "the length of a Rice code is known before it is written" {
+    let r = Dice { state: 7 }
+    let q = Parts.new()
+    for _ in 0u64..300 {
+        let n = [16u64, 100, 192, 1024, 4096][r.below(5)]
+        let skip = r.below(13)
+        let bits = 1 + r.below(31)
+        let u: Vec<i32> = []
+        for _ in 0..n { u.push((r.next() >> (64 - 1 - r.below(bits))).to_i32()) }
+        q.plan(u, skip, r.below(9))
+        let p = Put.new()
+        p.room(q.bits / 8 + 8)
+        q.write(u, skip, mut p)
+        assert p.at * 8 + p.n == q.bits
+        p.align()
+        let end = p.at
+        p.room(PAD)
+        let g = Get { at: 0, end: end * 8 }
+        let back: Vec<i32> = Vec.filled(n, 0)
+        let good = try {
+            read_left(p.b.view_of(), mut g, skip, mut back)?
+            true
+        } catch { _ => false }
+        assert good && g.at == q.bits
+        for i in skip..n { assert back[i] == unfold(u[i].to_u32().to_u64()) }
+    }
+}
+
+test "prediction is undone exactly, for every order and all ways to add up" {
+    let r = Dice { state: 8 }
+    let ways: [u64; 4] = [0, 0, 0, 0]
+    for k in 0u64..40000 {
+        let order = 1 + k % 32
+        let depth = 4 + r.below(28)
+        let shift = r.below(16)
+        let p = Predictor { order, shift, bits: 15, c: [0; 32] }
+        // Smaller coefficients for some, so that sums in 32 bits are enough.
+        let small = r.below(12)
+        for j in 0..order { p.c[j] = ((r.next() >> 49).to_i32() - 16384) >> small.to_i32() }
+        let x: Vec<i32> = []
+        for _ in 0u64..60 { x.push((r.next().to_i64() >> (64 - depth).to_i64()).to_i32()) }
+        let left: Vec<i32> = Vec.filled(60, 0)
+        if !leave_large(x, p, mut left) { continue }
+        if order <= 12 {
+            let quick: Vec<i32> = Vec.filled(60, 0)
+            assert leave(x, p, depth, mut quick)
+            assert quick == left
+            if !p.is_small(depth) && p.place(depth) is .Some(t) && by_order(x, p, true, t, mut quick) {
+                ways[3] += 1
+                assert quick == left
+            }
+        }
+        let y: Vec<i32> = []
+        for i in 0u64..60 { y.push(if i < order { x[i] } else { unfold(left[i].to_u32().to_u64()) }) }
+        ways[if p.is_small(depth) { 0 } else if p.is_cut() { 1 } else { 2 }] += 1
+        restore(mut y, p, depth)
+        assert y == x
+    }
+    assert ways[0] > 100
+    assert ways[1] > 100
+    assert ways[2] > 100
+    assert ways[3] > 100
+}
+
+test "damaged beginnings are refused" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Dice { state: 9 }
+        let f = Format { kind: .S16, channels: 2, rate: 44100, mask: 3 }
+        std.sys.Fs.write("a.wav", make_wav(f, 5000, 1, mut r))?
+        assert refused(ask(true, "a.wav", "a.flac", 1)) == ""
+        let good = std.sys.Fs.read("a.flac")?
+        // Place, new byte, what is said.
+        let cases: [(u64, u8, str); 7] = [
+            (0, 'g', "not a FLAC file"),
+            (4, 4, "the file does not begin with the format of the sound"),
+            (7, 33, "the first block has 33 bytes instead of 34"),
+            (42, 0, "the block with the format of the sound comes twice, or not first"),
+            (43, 255, "a block in front of the sound is longer than the rest of the file"),
+            (18, 0, ""),
+            (30, 77, "the MD5 of the sound is not the one in the file"),
+        ]
+        for c in cases {
+            let b = good.clone()
+            std.bytes.set_byte(mut b, c.0, c.1)
+            if c.0 == 18 {
+                std.bytes.set_byte(mut b, 19, 0)
+                std.bytes.set_byte(mut b, 20, b[20] & 15)
+            }
+            std.sys.Fs.write("in", b)?
+            let said = refused(ask(false, "in", "out", 2))
+            if c.2.is_empty() { assert said == "the file has no sample rate, so it holds no sound" } else { assert said == c.2 }
+        }
+        let cut = good.clone()
+        cut.truncate(good.len() - 1)
+        std.sys.Fs.write("in", cut)?
+        assert refused(ask(false, "in", "out", 2)).starts_with("the file ends inside of a frame")
+        // Something behind the last frame does not matter, because the first block tells the length.
+        let more = good.clone()
+        more.push_str("TAG and more")
+        std.sys.Fs.write("in", more)?
+        assert refused(ask(false, "in", "out", 2)) == ""
+    }
+}
+
+test "texts and loudspeakers survive both ways" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let r = Dice { state: 10 }
+        let f = Format { kind: .S16, channels: 4, rate: 44100, mask: 0x107 }
+        let wav = make_wav(f, 100, 1, mut r)
+        let lost: Vec<str> = []
+        let text = make_info([Tag { name: "TITLE", text: "Grüße" }, Tag { name: "ARTIST", text: "a" }, Tag { name: "MOOD", text: "b" }], mut lost)
+        assert lost.len() == 1 && lost[0] == "tag MOOD"
+        let whole = new_header(f, 16, 100, text.len(), false)
+        whole.push_bytes(wav.view_of()[wav.len() - 800..])
+        whole.push_bytes(text)
+        std.sys.Fs.write("a.wav", whole.clone())?
+        assert refused(ask(true, "a.wav", "a.flac", 1)) == ""
+        assert refused(ask(false, "a.flac", "b.wav", 1)) == ""
+        assert std.sys.Fs.read("b.wav")? == whole
+    }
+}

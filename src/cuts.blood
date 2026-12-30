@@ -1,0 +1,220 @@
+/// Finds hard cuts: places where the picture changes to another scene from one frame to the next.
+/// Works on small pictures, the means of the luma over areas, times 16 (`Native.rate_push`).
+namespace smear
+
+/// Width or height of the small picture, whichever is longer.
+priv const LONG: u64 = 128
+/// Side of the blocks that are looked for in the other picture, and how far they may have moved:
+/// an eighth of the width. Every second place is tried first, then those around the best.
+priv const BLOCK: u64 = 8
+priv const REACH: i64 = 16
+/// Detail that every block is taken to have at least: about one step of 8 bit per pixel.
+priv const FLOOR: u32 = 1024
+/// Frames that a decision looks at beyond the pair itself, on both sides.
+pub const AHEAD: u64 = 3
+priv const KEEP: u64 = 16
+
+pub struct CutFinder {
+    pub width: u64
+    pub height: u64
+    priv frames: Vec<u16>   // ring of KEEP small pictures
+    pub scores: Vec<f64>    // of every pair so far, by its first frame
+    pub count: u64 = 0
+}
+
+pub fn CutFinder.new(width: u64, height: u64) -> CutFinder {
+    let long = std.num.max(width, height)
+    let w = std.num.max(width * LONG / long / BLOCK, 1) * BLOCK
+    let h = std.num.max(height * LONG / long / BLOCK, 1) * BLOCK
+    CutFinder { width: w, height: h, frames: Vec.filled<u16>(w * h * KEEP, 0), scores: [] }
+}
+
+priv fn CutFinder.offset(c: CutFinder, frame: u64) -> u64 { frame % KEEP * c.width * c.height }
+
+/// Sum of differences between the block at `p` and the one at `q`, or more than `limit`.
+@overflow(wrap)
+priv fn block_difference(f: [u16], p: u64, q: u64, width: u64, limit: u32) -> u32 {
+    let sum = 0u32
+    for row in 0..BLOCK {
+        let a = f[p + row * width..p + row * width + BLOCK]
+        let b = f[q + row * width..q + row * width + BLOCK]
+        for i in 0..BLOCK {
+            let x = a[i].to_i32() - b[i].to_i32()
+            sum += (if x < 0 { -x } else { x }).to_u32()
+        }
+        if sum > limit { return sum }
+    }
+    sum
+}
+
+/// How much of frame `b` cannot be found in frame `a`, even after motion: 0 nothing, 1 everything.
+/// The measure is the detail of the block itself, so dark and flat pictures count as well.
+pub fn CutFinder.mismatch(c: CutFinder, a: u64, b: u64) -> f64 {
+    let from = c.offset(a)
+    let to = c.offset(b)
+    let lost = 0u64
+    let all = 0u64
+    let max_x = (c.width - BLOCK).to_i64()
+    let max_y = (c.height - BLOCK).to_i64()
+    for by in 0..c.height / BLOCK {
+        for bx in 0..c.width / BLOCK {
+            let at = to + by * BLOCK * c.width + bx * BLOCK
+            let sum = 0u32
+            for y in 0..BLOCK { for x in 0..BLOCK { sum += c.frames[at + y * c.width + x].to_u32() } }
+            let mean = ((sum + 32) / 64).to_i32()
+            let own = FLOOR
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    let d = c.frames[at + y * c.width + x].to_i32() - mean
+                    own += (if d < 0 { -d } else { d }).to_u32()
+                }
+            }
+            let px = (bx * BLOCK).to_i64()
+            let py = (by * BLOCK).to_i64()
+            let best = std.num.min(own, block_difference(c.frames, at, from + by * BLOCK * c.width + bx * BLOCK, c.width, own))
+            // good enough where it stands: no need to search
+            if best * 8 > own {
+                let bx0 = px
+                let by0 = py
+                for step in [2i64, 1] {
+                    let reach = if step == 2 { REACH } else { 1i64 }
+                    let cx = bx0
+                    let cy = by0
+                    let y = cy - reach
+                    while y <= cy + reach {
+                        if y >= 0 && y <= max_y {
+                            let x = cx - reach
+                            while x <= cx + reach {
+                                if x >= 0 && x <= max_x {
+                                    let d = block_difference(c.frames, at, from + y.to_u64() * c.width + x.to_u64(), c.width, best)
+                                    if d < best { best = d; bx0 = x; by0 = y }
+                                }
+                                x += step
+                            }
+                        }
+                        y += step
+                    }
+                }
+            }
+            lost += best.to_u64()
+            all += own.to_u64()
+        }
+    }
+    lost.to_f64() / all.to_f64()
+}
+
+/// Takes the next small picture.
+pub fn CutFinder.push(mut c: CutFinder, small: [u16]) {
+    let at = c.offset(c.count)
+    for i in 0..c.width * c.height { c.frames[at + i] = small[i] }
+    c.count += 1
+    if c.count >= 2 { c.scores.push(c.mismatch(c.count - 2, c.count - 1)) }
+}
+
+/// Detail of a picture: the mean difference from the mean of its block, in steps of 8 bit.
+pub fn CutFinder.detail(c: CutFinder, frame: u64) -> f64 {
+    let from = c.offset(frame)
+    let all = 0u64
+    for by in 0..c.height / BLOCK {
+        for bx in 0..c.width / BLOCK {
+            let at = from + by * BLOCK * c.width + bx * BLOCK
+            let sum = 0u32
+            for y in 0..BLOCK { for x in 0..BLOCK { sum += c.frames[at + y * c.width + x].to_u32() } }
+            let mean = ((sum + 32) / 64).to_i32()
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    let d = c.frames[at + y * c.width + x].to_i32() - mean
+                    all += (if d < 0 { -d } else { d }).to_u64()
+                }
+            }
+        }
+    }
+    all.to_f64() / (c.width * c.height * 16).to_f64()
+}
+
+/// How the light changes from frame `a` to `b`: the mean, in steps of 8 bit, and the share of
+/// blocks that become darker and brighter by more than half a step.
+priv struct Light { before: f64, after: f64, darker: f64, brighter: f64 }
+
+priv fn CutFinder.light(c: CutFinder, a: u64, b: u64) -> Light {
+    let from = c.offset(a)
+    let to = c.offset(b)
+    let before = 0u64
+    let after = 0u64
+    let darker = 0u64
+    let brighter = 0u64
+    for by in 0..c.height / BLOCK {
+        for bx in 0..c.width / BLOCK {
+            let at = by * BLOCK * c.width + bx * BLOCK
+            let x0 = 0u64
+            let x1 = 0u64
+            for y in 0..BLOCK {
+                for x in 0..BLOCK {
+                    let k = at + y * c.width + x
+                    x0 += c.frames[from + k].to_u64()
+                    x1 += c.frames[to + k].to_u64()
+                }
+            }
+            before += x0
+            after += x1
+            if x1 + 512 < x0 { darker += 1 }
+            if x0 + 512 < x1 { brighter += 1 }
+        }
+    }
+    let blocks = ((c.width / BLOCK) * (c.height / BLOCK)).to_f64()
+    Light {
+        before: before.to_f64() / blocks / 1024.0 - 16.0, after: after.to_f64() / blocks / 1024.0 - 16.0
+        darker: darker.to_f64() / blocks, brighter: brighter.to_f64() / blocks
+    }
+}
+
+/// Whether `flash` is much brighter than `before` and `after`, nearly everywhere, and most of the rise
+/// is gone again after it: not all, for the scene may be fading at the same time.
+priv fn CutFinder.is_flash(c: CutFinder, before: u64, flash: u64, after: u64) -> bool {
+    let up = c.light(before, flash)
+    let down = c.light(flash, after)
+    let rise = up.after - up.before
+    rise > 12.0 && up.darker <= 0.15 && down.brighter <= 0.15 && std.f64.abs(down.after - up.before) < rise * 0.5
+}
+
+/// Whether the light goes down, or up, over the pair `i` and the pairs next to it: a fade.
+priv fn CutFinder.is_fade(c: CutFinder, i: u64) -> bool {
+    if i == 0 || i + 2 >= c.count { return false }
+    let down = true
+    let up = true
+    for k in i - 1..i + 2 {
+        let l = c.light(k, k + 1)
+        if l.brighter > 0.1 || l.after > l.before * 0.96 { down = false }
+        if l.darker > 0.1 || l.before > l.after * 0.96 { up = false }
+    }
+    down || up
+}
+
+/// Whether a new scene starts with frame `i + 1`. Frames up to `i + 1 + AHEAD` should be there,
+/// unless the video ends before.
+pub fn CutFinder.is_cut(c: CutFinder, i: u64) -> bool {
+    let s = c.scores[i]
+    if s < 0.5 { return false }
+    // fades, fast motion and shaking last for several frames, a cut is one step
+    let around = 0.0
+    if i > 0 { around = std.f64.max(around, c.scores[i - 1]) }
+    if i + 1 < c.scores.len() { around = std.f64.max(around, c.scores[i + 1]) }
+    if s < around * 1.5 {
+        // a cut in the middle of fast motion: nothing is found again, and both pictures show something
+        if s < 0.85 || s < around * 1.15 { return false }
+        if std.f64.min(c.detail(i), c.detail(i + 1)) < 1.0 { return false }
+    }
+    if c.is_fade(i) { return false }
+    // a flash: a few frames later, or before, the old picture is back
+    let last = std.num.min(i + 1 + AHEAD, c.count - 1)
+    for j in i + 2..last + 1 {
+        if c.mismatch(i, j) < s * 0.65 { return false }
+        // with motion under the flash little of it is found again, but the light goes on and off
+        if c.is_flash(i, i + 1, j) { return false }
+    }
+    let first = if i >= AHEAD { i - AHEAD } else { 0 }
+    for j in first..i {
+        if c.mismatch(j, i + 1) < s * 0.65 || c.is_flash(j, i, i + 1) { return false }
+    }
+    true
+}

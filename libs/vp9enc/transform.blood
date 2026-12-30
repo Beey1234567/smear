@@ -1,0 +1,485 @@
+/// From samples to coefficients and levels. The way back is that of the decoder, libs/vp9/transform.blood.
+///
+/// Coefficients lie with their columns as rows, because that saves a change of places; [[Scans]] has the order in which they are coded for that.
+///
+/// Numbers have 16 bits. A coefficient of a transform is at most size * 255 * 8 with 4x4 to 16x16 and size * 255 * 4 with 32x32, which is 32,640; the
+/// steps before the last ones have less. So nothing wraps with differences of samples.
+namespace vp9enc
+
+/// The rows of all buffers for one superblock are this long.
+pub const LINE: u64 = 64
+
+/// Memory for one transform on its way.
+pub struct Forward { a: [i16; 512] = [0; 512], b: [i16; 1024] = [0; 1024] }
+
+@inline(always)
+@overflow(wrap)
+priv fn pass(mut v: [simd<i16, 16>; 32], n: u64, sine: bool) {
+    v = match n {
+        2 => if sine { adst_4(v) } else { dct_4(v) }
+        3 => if sine { adst_8(v) } else { dct_8(v) }
+        _ => if sine { adst_16(v) } else { dct_16(v) }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn adst_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let out = v
+    out[0] = scaled(v[0], 5283) + scaled(v[1], 9929) + scaled(v[2], 13377) + scaled(v[3], 15212) + all(2)
+    out[1] = scaled(v[0] + v[1] - v[3], 13377) + all(1)
+    out[2] = scaled(v[0], 15212) - scaled(v[1], 5283) - scaled(v[2], 13377) + scaled(v[3], 9929)
+    out[3] = scaled(v[0], 9929) - scaled(v[1], 15212) + scaled(v[2], 13377) - scaled(v[3], 5283)
+    out
+}
+
+/// The differences of sixteen columns and `n` rows.
+@inline(always)
+@overflow(wrap)
+priv fn differences(now: [u8], pred: [u8], at: u64, n: u64, shift: i16) -> [simd<i16, 16>; 32] {
+    let v: [simd<i16, 16>; 32] = [all(0); 32]
+    for i in 0..n { v[i] = (load_16(now, at + i * LINE) - load_16(pred, at + i * LINE)) << all(shift) }
+    v
+}
+
+/// Transforms the differences of a strip of blocks: four blocks of 4x4, two of 8x8, one of 16x16 or one of 32x32. `at` is their place in both buffers, whose rows
+/// are [[LINE]] long. The blocks follow each other in `out` from `to` on. `kind` is the transform type of the format.
+@inline(never)
+@overflow(wrap)
+pub fn Forward.run(mut w: Forward, now: [u8], pred: [u8], at: u64, tx: u64, kind: u64, mut out: [i16], to: u64) {
+    let (down, across) = (kind & 1 != 0, kind & 2 != 0)
+    if tx == 3 { return w.run_32(now, pred, at, mut out, to) }
+    if tx == 0 {
+        let v = differences(now, pred, at, 4, 2)
+        pass(mut v, 2, down)
+        let r = h264enc.turn_4([v[0], v[1], v[2], v[3]])
+        for i in 0..4 { v[i] = r[i] }
+        pass(mut v, 2, across)
+        for i in 0..4 { v[i].store_slice(mut w.b, i * 16) }
+        for k in 0..4 { for i in 0..4 { for j in 0..4 { out[to + k * 16 + i * 4 + j] = w.b[i * 16 + k * 4 + j] } } }
+        return
+    }
+    if tx == 1 {
+        let v = differences(now, pred, at, 8, 1)
+        pass(mut v, 3, down)
+        let r = h264enc.turn_8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+        for i in 0..8 { v[i] = r[i] }
+        pass(mut v, 3, across)
+        for i in 0..8 {
+            let t: [i16; 16] = [0; 16]
+            v[i].store_slice(mut t, 0)
+            std.simd.i16x8.load_slice(t, 0).store_slice(mut out, to + i * 8)
+            std.simd.i16x8.load_slice(t, 8).store_slice(mut out, to + 64 + i * 8)
+        }
+        return
+    }
+    w.run_16(now, pred, at, down, across, mut out, to)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Forward.run_16(mut w: Forward, now: [u8], pred: [u8], at: u64, down: bool, across: bool, mut out: [i16], to: u64) {
+    let v = differences(now, pred, at, 16, 0)
+    pass(mut v, 4, down)
+    for i in 0..16 { v[i].store_slice(mut w.a, i * 16) }
+    turn_half(w.a, 0, mut w.b, 0)
+    turn_half(w.a, 8, mut w.b, 128)
+    for i in 0..16 { v[i] = std.simd.i16x16.load_slice(w.b, i * 16) }
+    pass(mut v, 4, across)
+    for i in 0..16 { v[i].store_slice(mut out, to + i * 16) }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Forward.run_32(mut w: Forward, now: [u8], pred: [u8], at: u64, mut out: [i16], to: u64) {
+    // `b` has the vertical frequencies 0 to 15 of all columns first, then 16 to 31: for each column a row of sixteen.
+    for half in 0..2 {
+        let v = dct_32(differences(now, pred, at + 16 * half, 32, 0))
+        for i in 0..32 { ((v[i] + all(2)) >> all(2)).store_slice(mut w.a, i * 16) }
+        for g in 0..2 {
+            turn_half(w.a, g * 256, mut w.b, g * 512 + half * 256)
+            turn_half(w.a, g * 256 + 8, mut w.b, g * 512 + half * 256 + 128)
+        }
+    }
+    for g in 0..2 {
+        let v: [simd<i16, 16>; 32] = [all(0); 32]
+        for i in 0..32 { v[i] = std.simd.i16x16.load_slice(w.b, g * 512 + i * 16) }
+        let r = dct_32(v)
+        for i in 0..32 { r[i].store_slice(mut out, to + i * 32 + g * 16) }
+    }
+}
+
+// --- The order of coefficients ---
+
+/// The ten orders in which coefficients are coded.
+pub struct Scans {
+    /// For each place in the order: the place of the coefficient, and of the two neighbours for its context, ten bits each.
+    word: [u32; 2032]
+    /// The way back: 1 + the number of each place.
+    number: [i16; 2032]
+}
+
+/// Where each order begins, by size of transform * 3 + kind of order.
+priv const SCAN_AT: [u64; 12] = [0, 16, 32, 48, 112, 176, 240, 496, 752, 1008, 1008, 1008]
+
+/// Which order belongs to a size and a transform type.
+@inline(always)
+@overflow(wrap)
+pub fn scan_at(tx: u64, kind: u64) -> u64 { SCAN_AT[(tx & 3) * 3 + (if kind == 1 { 2 } else if kind == 2 { 1 } else { 0 })] }
+
+priv fn Scans.take(mut s: Scans, k: u64, t: [u32], log: u32) {
+    let at = SCAN_AT[k]
+    let mask = (1u32 << log) - 1
+    for i in 0..t.len() {
+        let w: u32 = 0
+        for j in 0..3 {
+            let p = (t[i] >> (10 * j).to_u32()) & 1023
+            w |= (((p & mask) << log) | (p >> log)) << (10 * j).to_u32()
+        }
+        s.word[at + i] = w
+        s.number[at + (w & 1023).to_u64()] = (i + 1).to_i16()
+    }
+}
+
+pub fn Scans.new() -> Scans {
+    let s = Scans { word: [0; 2032], number: [0; 2032] }
+    s.take(0, vp9.SCAN_4, 2)
+    s.take(1, vp9.SCAN_4_COLS, 2)
+    s.take(2, vp9.SCAN_4_ROWS, 2)
+    s.take(3, vp9.SCAN_8, 3)
+    s.take(4, vp9.SCAN_8_COLS, 3)
+    s.take(5, vp9.SCAN_8_ROWS, 3)
+    s.take(6, vp9.SCAN_16, 4)
+    s.take(7, vp9.SCAN_16_COLS, 4)
+    s.take(8, vp9.SCAN_16_ROWS, 4)
+    s.take(9, vp9.SCAN_32, 5)
+    s
+}
+
+// --- Levels ---
+
+/// How coefficients become levels: a factor for the first one of a block and one for all others.
+@derive(Copy)
+pub struct Steps {
+    /// The factors, 65536 * 2^shift divided by them, the shifts, and what is added before.
+    q: [u16; 2]
+    inverse: [u16; 2]
+    shift: [u16; 2]
+    add: [u16; 2]
+    /// Sizes from here on may give a level that is not zero.
+    least: [i16; 2]
+}
+
+/// Steps for these factors. `rounding` is in 1/128: 64 rounds to the nearest. With 32x32 a level counts half a factor.
+pub fn Steps.new(dc: u64, ac: u64, half: bool, round_dc: u64, round_ac: u64) -> Steps {
+    let s = Steps { q: [0; 2], inverse: [0; 2], shift: [0; 2], add: [0; 2], least: [0; 2] }
+    for i in 0..2 {
+        let q = if i == 0 { dc } else { ac }
+        let r = if i == 0 { round_dc } else { round_ac }
+        let log = 63 - std.u64.leading_zeros(q)
+        s.q[i] = q.to_u16()
+        s.inverse[i] = std.num.min((65536 << log) / q + 1, 65535).to_u16()
+        s.shift[i] = (if half { log - 1 } else { log }).to_u16()
+        s.add[i] = ((if half { q * r / 2 } else { q * r }) / 128).to_u16()
+        s.least[i] = std.num.min((if half { q / 2 } else { q }) - s.add[i].to_u64(), 32767).to_i16()
+    }
+    s
+}
+
+/// What [[quantize]] found out about a block.
+@derive(Copy)
+pub struct Coded {
+    /// The place of the last level that is not zero in the order of coding, plus 1.
+    end: u64
+    /// The sums of squares of what is left, and of the coefficients.
+    left: u64
+    whole: u64
+}
+
+@inline(always)
+priv fn unsigned_16(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn signed_16(v: simd<u16, 16>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn least_16(a: simd<u16, 16>, b: simd<u16, 16>) -> simd<u16, 16> { a - a.sat_sub(b) }
+
+/// Sums of squares, kept as their lower and upper sixteen bits so that 64 vectors can never run over.
+@derive(Copy)
+priv struct Squares { low: simd<i32, 8>, high: simd<i32, 8> }
+
+@inline(always)
+priv fn no_squares() -> Squares { Squares { low: std.simd.i32x8.splat(0), high: std.simd.i32x8.splat(0) } }
+
+@inline(always)
+@overflow(wrap)
+priv fn add_squares(mut s: Squares, v: simd<i16, 16>) {
+    // Two squares of at most 32,767 are below 2^31.
+    let p = v.madd(v)
+    s.low = s.low + (p & std.simd.i32x8.splat(0xFFFF))
+    s.high = s.high + ((p >> std.simd.i32x8.splat(16)) & std.simd.i32x8.splat(0xFFFF))
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sum_of(s: Squares) -> u64 { s.low.reduce_add().to_u64() + (s.high.reduce_add().to_u64() << 16) }
+
+/// Turns the `n` coefficients at `at` into levels at `to` of `levels`. `order` is where the scan begins.
+@inline(never)
+@overflow(wrap)
+pub fn quantize(c: [i16], at: u64, n: u64, s: Steps, tx: u64, sc: Scans, order: u64, mut levels: Vec<i16>, to: u64) -> Coded {
+    let half = tx == 3
+    let from = c[at..at + n]
+    // First which vectors have anything that is large enough. The first coefficient has a limit of its own.
+    let all_squares = no_squares()
+    let least = all(s.least[1] - 1)
+    let last: u64 = 0
+    let first = size_of_one(from[0]) >= s.least[0].to_u64()
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.i16x16.load_slice(from, i)
+        add_squares(mut all_squares, v)
+        if (size_16(v) > least).any() { last = i + 16 }
+        i += 16
+    }
+    let whole = sum_of(all_squares)
+    if last == 0 && !first { return Coded { end: 0, left: whole, whole } }
+    last = std.num.max(last, 16)
+    // Then the levels, up to the last one of those; all behind are 0, and nothing reads them.
+    let ends = all(0)
+    let kept = no_squares()
+    let gone = no_squares()
+    let q = std.simd.u16x16.splat(s.q[1])
+    let inverse = all(s.inverse[1].to_i16())
+    let shift = std.simd.u16x16.splat(s.shift[1])
+    let add = std.simd.u16x16.splat(s.add[1])
+    let most = std.simd.u16x16.splat((if half { 65534 } else { 32767 }) / s.q[1])
+    let out = levels.slice_mut(to, to + n)
+    let numbers = sc.number[order..order + n]
+    i = 0
+    while i < last {
+        let v = std.simd.i16x16.load_slice(from, i)
+        let size = size_16(v)
+        if i == 0 {
+            // Written out for the first sixteen.
+            let (qs, ivs, ss, ad, ms) = (q.to_array(), inverse.to_array(), shift.to_array(), add.to_array(), most.to_array())
+            qs[0] = s.q[0]
+            ivs[0] = s.inverse[0].to_i16()
+            ss[0] = s.shift[0]
+            ad[0] = s.add[0]
+            ms[0] = (if half { 65534 } else { 32767 }) / s.q[0]
+            let f = std.simd.u16x16.from_array(qs)
+            let raw = unsigned_16(h264enc.high(signed_16(unsigned_16(size) + std.simd.u16x16.from_array(ad)), std.simd.i16x16.from_array(ivs))) >> std.simd.u16x16.from_array(ss)
+            let level = least_16(raw, std.simd.u16x16.from_array(ms))
+            let back = if half { (level * f) >> std.simd.u16x16.splat(1) } else { level * f }
+            finish_16(v, size, level, back, numbers, 0, mut out, mut ends, mut kept)
+        } else {
+            let raw = unsigned_16(h264enc.high(signed_16(unsigned_16(size) + add), inverse)) >> shift
+            let level = least_16(raw, most)
+            let back = if half { (level * q) >> std.simd.u16x16.splat(1) } else { level * q }
+            finish_16(v, size, level, back, numbers, i, mut out, mut ends, mut kept)
+        }
+        add_squares(mut gone, v)
+        i += 16
+    }
+    while i < n {
+        all(0).store_slice(mut out, i)
+        i += 16
+    }
+    let e = ends.to_array()
+    let end: i16 = 0
+    for x in e { end = std.num.max(end, x) }
+    Coded { end: end.to_u64(), left: whole - sum_of(gone) + sum_of(kept), whole }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn finish_16(v: simd<i16, 16>, size: simd<i16, 16>, level: simd<u16, 16>, back: simd<u16, 16>, numbers: [i16], i: u64, mut out: [i16], mut ends: simd<i16, 16>, mut kept: Squares) {
+    let l = signed_16(level)
+    // The sign of the coefficient.
+    let sign = v >> all(15)
+    ((l ^ sign) - sign).store_slice(mut out, i)
+    add_squares(mut kept, size - signed_16(back))
+    ends = ends.max(std.simd.i16x16.select(l > all(0), std.simd.i16x16.load_slice(numbers, i), all(0)))
+}
+
+/// What the levels of a block cost, and where they end after [[Prices.trim]].
+@derive(Copy)
+pub struct Trimmed { end: u64, left: u64, bits: u64 }
+
+/// Finds out where a block's levels should end: cutting off the last ones makes the error larger and saves bits. Levels behind the new end become 0. `c` has the coefficients
+/// from `from` on, `found` is what [[quantize]] said, `shift` brings its squares to those of samples, and `lambda` is the price of 1/256 bit in 1/65536 of a square.
+/// `type` is the kind of plane * 2 + whether other pictures predict it; `ctx` whether the neighbours have levels. With `lower` each level may become one less.
+@inline(never)
+@overflow(wrap)
+pub fn Prices.trim(x: Prices, c: [i16], from: u64, mut levels: [i16], at: u64, tx: u64, sc: Scans, order: u64, s: Steps, found: Coded, shift: u64, lambda: u64, type: u64, ctx: u64, lower: bool, kind: u64, mut cache: [u8; 1024]) -> Trimmed {
+    let base = (((tx & 3) * 4 + (type & 3)) * 36) * 24
+    let n = 16u64 << (2 * tx)
+    // Nothing at all.
+    let empty = x.token[base + ctx * 24 + 11].to_u64()
+    let best = Trimmed { end: 0, left: found.whole >> shift, bits: empty }
+    if found.end == 0 { return best }
+    let least = (found.whole << 16 >> shift) + empty * lambda
+    let left = found.whole
+    let bits: u64 = 0
+    // The sizes of all that is left together, now and at the best end.
+    let (sizes, best_sizes): (u64, u64) = (0, 0)
+    let ctx = ctx
+    let after_zero: u64 = 0
+    let stop = s.q[1].to_u64()
+    let q = s.q[0].to_u64()
+    // The prices and the order of this block alone, so that one check for each is enough.
+    let prices = x.token[base..base + 864]
+    let words = sc.word[order..order + n]
+    let real_ones = c[from..from + n]
+    let near = words[0]
+    for k in 0..found.end {
+        let pos = (near & 1023).to_u64()
+        let v = levels[at + pos]
+        let row = band_of(tx, k) * 144 + ctx * 24 + after_zero
+        let end = k + 1
+        // One level less may cost more in error than it saves in bits, or not. What it changes for the levels after it is left out.
+        if v != 0 && lower {
+            let size = size_of_one(v)
+            if size < 1023 {
+                let real = size_of_one(real_ones[pos])
+                let (high, low) = (if tx == 3 { (size * q) >> 1 } else { size * q }, if tx == 3 { ((size - 1) * q) >> 1 } else { (size - 1) * q })
+                if real < high {
+                    let more = ((real - low) * (real - low) - (high - real) * (high - real)) << 16 >> shift
+                    let one = prices[row + x.size_token[size].to_u64()].to_u64() + x.size_more[size].to_u64()
+                    let two = prices[row + x.size_token[size - 1].to_u64()].to_u64() + x.size_more[size - 1].to_u64()
+                    if one > two && more < (one - two) * lambda {
+                        v = if v < 0 { v + 1 } else { v - 1 }
+                        levels[at + pos] = v
+                    }
+                }
+            }
+        }
+        if v == 0 {
+            bits += prices[row].to_u64()
+            cache[pos] = 0
+            after_zero = 12
+            if end == n { break }
+            near = words[end]
+            ctx = ((1 + cache[((near >> 10) & 1023).to_u64()] + cache[((near >> 20) & 1023).to_u64()]) >> 1).to_u64()
+        } else {
+            let size = size_of_one(v)
+            let few = std.num.min(size, 1023)
+            let token = x.size_token[few].to_u64()
+            bits += prices[row + token].to_u64() + x.size_more[few].to_u64()
+            cache[pos] = ENERGY[token & 15]
+            after_zero = 0
+            let back = if tx == 3 { (size * q) >> 1 } else { size * q }
+            sizes += back
+            // What this level takes off the error: r^2 - (r - b)^2.
+            left = left + back * back - 2 * size_of_one(real_ones[pos]) * back
+            let ending: u64 = 0
+            if end < n {
+                near = words[end]
+                ctx = ((1 + cache[((near >> 10) & 1023).to_u64()] + cache[((near >> 20) & 1023).to_u64()]) >> 1).to_u64()
+                ending = prices[band_of(tx, end) * 144 + ctx * 24 + 11].to_u64()
+            }
+            let cost = (left << 16 >> shift) + (bits + ending) * lambda
+            if cost < least {
+                least = cost
+                best = Trimmed { end, left: left >> shift, bits: bits + ending }
+                best_sizes = sizes
+            }
+        }
+        q = stop
+    }
+    for k in best.end..found.end { levels[at + (sc.word[order + k] & 1023).to_u64()] = 0 }
+    if best_sizes > MOST_COLUMNS && !stays_inside(levels, at, tx, s, kind) {
+        // First every level that was rounded up is rounded down, then the last ones have to go.
+        for k in 0..best.end {
+            let pos = (sc.word[order + k] & 1023).to_u64()
+            let v = levels[at + pos]
+            let q = (if k == 0 { s.q[0] } else { s.q[1] }).to_u64()
+            let back = if tx == 3 { (size_of_one(v) * q) >> 1 } else { size_of_one(v) * q }
+            if back > size_of_one(c[from + pos]) { levels[at + pos] = if v < 0 { v + 1 } else { v - 1 } }
+        }
+        while best.end > 0 && levels[at + (sc.word[order + best.end - 1] & 1023).to_u64()] == 0 { best.end -= 1 }
+        while best.end > 1 && !stays_inside(levels, at, tx, s, kind) { best.end = shortened(mut levels, at, sc, order, best.end) }
+        // One coefficient alone can still be too large for a sine transform.
+        let first = at + (sc.word[order] & 1023).to_u64()
+        while best.end == 1 && levels[first] != 0 && !stays_inside(levels, at, tx, s, kind) { levels[first] = if levels[first] < 0 { levels[first] + 1 } else { levels[first] - 1 } }
+        if best.end == 1 && levels[first] == 0 { best.end = 0 }
+    }
+    best
+}
+
+// **Sixteen bits.** The format demands that nothing in the way back passes 16 bits, and decoders do different things when it does. The differences of real samples never go that
+// far: a block of 255 everywhere gives 23,080 behind the first pass and 16,320 behind the second. But what coarse levels make of noise can.
+//
+// Behind the first pass 32,767 / sqrt(2) = 23,170 is the limit: FFmpeg 6.1 adds two numbers first and then multiplies the sum by 0.7071, which gives one of the results. With limits of
+// 26,000 and 21,000 it still gave other pictures for three in a thousand of the hardest files, with 23,200 for one in ten thousand (tools/extreme.py).
+priv const MOST_ROWS: u64 = 23_100
+priv const MOST_COLUMNS: u64 = 18_000
+
+/// Whether the way back of a block stays within 16 bits. It is only asked for the few blocks whose coefficients together are so large that it might not.
+@inline(never)
+@overflow(wrap)
+priv fn stays_inside(levels: [i16], at: u64, tx: u64, s: Steps, kind: u64) -> bool {
+    let log = tx + 2
+    let n = 1u64 << log
+    let v: [i64; 1024] = [0; 1024]
+    for i in 0..n * n {
+        let l = levels[at + i].to_i64()
+        if l == 0 { continue }
+        let q = (if i == 0 { s.q[0] } else { s.q[1] }).to_i64()
+        let size = (if l < 0 { 0 - l } else { l }) * q
+        if tx == 3 { size >>= 1 }
+        // Columns lie as rows here.
+        v[((i & (n - 1)) << log) | (i >> log)] = if l < 0 { 0 - size } else { size }
+    }
+    for pass in 0..2 {
+        let most = (if pass == 0 { MOST_ROWS } else { MOST_COLUMNS }).to_i64()
+        for i in 0..n {
+            let (old, t): ([i64; 32], [i64; 32]) = ([0; 32], [0; 32])
+            for j in 0..n { old[j] = v[if pass == 0 { (i << log) | j } else { (j << log) | i }] }
+            if (pass == 0 && kind & 2 != 0) || (pass == 1 && kind & 1 != 0) {
+                t = old
+                vp9.plain_adst(mut t, log)
+            } else {
+                for j in 0..n { t[j] = old[vp9.reversed(log, j)] }
+                vp9.plain_dct(mut t, log)
+            }
+            for j in 0..n {
+                if t[j] > most || t[j] < 0 - most { return false }
+                v[if pass == 0 { (i << log) | j } else { (j << log) | i }] = t[j]
+            }
+        }
+    }
+    true
+}
+
+/// Leaves only the first half of the levels, and returns where they end then.
+@inline(never)
+@overflow(wrap)
+priv fn shortened(mut levels: [i16], at: u64, sc: Scans, order: u64, end: u64) -> u64 {
+    let half = end / 2
+    for k in half..end { levels[at + (sc.word[order + k] & 1023).to_u64()] = 0 }
+    while half > 0 && levels[at + (sc.word[order + half - 1] & 1023).to_u64()] == 0 { half -= 1 }
+    half
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn size_of_one(v: i16) -> u64 { (if v < 0 { 0 - v.to_i64() } else { v.to_i64() }).to_u64() }
+
+/// What each token means for the context of its neighbours.
+pub const ENERGY: [u8; 16] = [0, 1, 2, 3, 3, 4, 4, 5, 5, 5, 5, 0, 0, 0, 0, 0]
+
+@inline(always)
+@overflow(wrap)
+pub fn band_of(tx: u64, c: u64) -> u64 { if tx == 0 { vp9.BANDS_4[c & 15].to_u64() } else if c < 32 { vp9.BANDS[c & 31].to_u64() } else { 5 } }

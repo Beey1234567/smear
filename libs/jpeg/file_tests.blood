@@ -1,0 +1,262 @@
+/// Whole files: written and read again, read in parts, damaged, refused.
+namespace jpeg
+
+/// 20x18 pixels of a photograph (NASA) by cjpeg of libjpeg-turbo 3.2.2: progressive, 4:2:0, with restart markers.
+priv const PROGRESSIVE: [u8; 619] = [
+    255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67, 0, 13, 9, 10, 11, 10, 8, 13,
+    11, 10, 11, 14, 14, 13, 15, 19, 32, 21, 19, 18, 18, 19, 39, 28, 30, 23, 32, 46, 41, 49, 48, 46, 41, 45, 44, 51, 58, 74, 62, 51,
+    54, 70, 55, 44, 45, 64, 87, 65, 70, 76, 78, 82, 83, 82, 50, 62, 90, 97, 90, 80, 96, 74, 81, 82, 79, 255, 219, 0, 67, 1, 14, 14,
+    14, 19, 17, 19, 38, 21, 21, 38, 79, 53, 45, 53, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79,
+    79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 255, 194,
+    0, 17, 8, 0, 18, 0, 20, 3, 1, 34, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 22, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 4, 255, 196, 0, 21, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    255, 221, 0, 4, 0, 2, 255, 218, 0, 12, 3, 1, 0, 2, 16, 3, 16, 0, 0, 1, 216, 178, 194, 15, 255, 208, 215, 75, 0, 255, 196, 0,
+    21, 16, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 255, 218, 0, 8, 1, 1, 0, 1, 5, 2, 63, 255,
+    208, 63, 255, 209, 63, 255, 210, 63, 255, 211, 191, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    16, 255, 218, 0, 8, 1, 3, 1, 1, 63, 1, 63, 255, 208, 63, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 16, 255, 218, 0, 8, 1, 2, 1, 1, 63, 1, 63, 255, 208, 63, 255, 196, 0, 21, 16, 1, 1, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 16, 0, 255, 218, 0, 8, 1, 1, 0, 6, 63, 2, 63, 255, 208, 63, 255, 209, 63, 255, 210, 63, 255, 211,
+    191, 255, 196, 0, 24, 16, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 17, 16, 33, 255, 218, 0, 8, 1,
+    1, 0, 1, 63, 33, 172, 127, 255, 208, 243, 159, 255, 209, 172, 127, 255, 210, 71, 255, 211, 127, 255, 218, 0, 12, 3, 1, 0, 2, 0, 3, 0,
+    0, 0, 16, 139, 239, 255, 208, 136, 47, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 16, 255,
+    218, 0, 8, 1, 3, 1, 1, 63, 16, 63, 255, 208, 63, 255, 196, 0, 20, 17, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 16, 255, 218, 0, 8, 1, 2, 1, 1, 63, 16, 63, 255, 208, 63, 255, 196, 0, 25, 16, 1, 1, 1, 0, 3, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 17, 65, 81, 97, 255, 218, 0, 8, 1, 1, 0, 1, 63, 16, 53, 95, 255, 208, 134, 199, 255, 209, 171, 219,
+    213, 127, 255, 210, 114, 127, 255, 211, 175, 255, 217,
+]
+
+/// Its luma as djpeg gives it with the accurate transform.
+priv const PROGRESSIVE_LUMA: [u8; 360] = [
+    172, 171, 170, 169, 168, 167, 166, 166, 168, 167, 167, 166, 165, 164, 163, 163, 163, 164, 164, 165, 172, 171, 170, 169, 168, 167, 166, 166, 167, 167, 166, 165,
+    164, 164, 163, 163, 166, 166, 166, 167, 172, 171, 170, 169, 168, 167, 166, 166, 166, 165, 165, 165, 164, 164, 163, 163, 169, 169, 169, 170, 172, 171, 170, 169,
+    168, 167, 166, 166, 165, 165, 165, 165, 164, 164, 164, 164, 171, 171, 171, 172, 172, 171, 170, 169, 168, 167, 166, 166, 165, 166, 166, 166, 166, 166, 166, 166,
+    171, 171, 171, 172, 172, 171, 170, 169, 168, 167, 166, 166, 167, 167, 167, 168, 168, 169, 169, 170, 169, 169, 169, 170, 172, 171, 170, 169, 168, 167, 166, 166,
+    169, 169, 170, 170, 171, 172, 172, 173, 166, 166, 166, 167, 172, 171, 170, 169, 168, 167, 166, 166, 170, 170, 171, 172, 173, 174, 174, 175, 163, 164, 164, 165,
+    170, 170, 170, 170, 170, 170, 170, 170, 175, 175, 174, 173, 172, 170, 170, 169, 166, 165, 165, 164, 171, 171, 171, 171, 171, 171, 171, 171, 172, 171, 171, 169,
+    168, 167, 166, 166, 163, 163, 163, 162, 172, 172, 172, 172, 172, 172, 172, 172, 168, 168, 167, 166, 165, 164, 163, 162, 161, 161, 161, 161, 172, 172, 172, 172,
+    172, 172, 172, 172, 168, 167, 166, 165, 164, 163, 162, 161, 161, 162, 162, 163, 172, 172, 172, 172, 172, 172, 172, 172, 169, 169, 168, 167, 165, 164, 163, 163,
+    165, 165, 166, 167, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 169, 168, 167, 165, 165, 164, 168, 168, 169, 169, 168, 168, 168, 168, 168, 168, 168, 168,
+    170, 169, 168, 167, 166, 165, 164, 164, 170, 169, 169, 169, 167, 167, 167, 167, 167, 167, 167, 167, 169, 168, 167, 166, 165, 164, 163, 162, 169, 169, 168, 168,
+    165, 165, 165, 165, 165, 165, 165, 165, 166, 164, 163, 165, 169, 171, 170, 168, 169, 168, 168, 167, 165, 165, 165, 165, 165, 165, 165, 165, 166, 164, 163, 165,
+    169, 171, 170, 168, 169, 168, 168, 167,
+]
+
+/// The same pixels: sequential, 4:2:2, a restart marker behind every unit.
+priv const SEQUENTIAL: [u8; 679] = [
+    255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 255, 219, 0, 67, 0, 13, 9, 10, 11, 10, 8, 13,
+    11, 10, 11, 14, 14, 13, 15, 19, 32, 21, 19, 18, 18, 19, 39, 28, 30, 23, 32, 46, 41, 49, 48, 46, 41, 45, 44, 51, 58, 74, 62, 51,
+    54, 70, 55, 44, 45, 64, 87, 65, 70, 76, 78, 82, 83, 82, 50, 62, 90, 97, 90, 80, 96, 74, 81, 82, 79, 255, 219, 0, 67, 1, 14, 14,
+    14, 19, 17, 19, 38, 21, 21, 38, 79, 53, 45, 53, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79,
+    79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 79, 255, 192,
+    0, 17, 8, 0, 18, 0, 20, 3, 1, 33, 0, 2, 17, 1, 3, 17, 1, 255, 196, 0, 31, 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0,
+    0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 16, 0, 2, 1, 3, 3, 2, 4, 3, 5,
+    5, 4, 4, 0, 0, 1, 125, 1, 2, 3, 0, 4, 17, 5, 18, 33, 49, 65, 6, 19, 81, 97, 7, 34, 113, 20, 50, 129, 145, 161, 8, 35,
+    66, 177, 193, 21, 82, 209, 240, 36, 51, 98, 114, 130, 9, 10, 22, 23, 24, 25, 26, 37, 38, 39, 40, 41, 42, 52, 53, 54, 55, 56, 57, 58,
+    67, 68, 69, 70, 71, 72, 73, 74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122,
+    131, 132, 133, 134, 135, 136, 137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183,
+    184, 185, 186, 194, 195, 196, 197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 241,
+    242, 243, 244, 245, 246, 247, 248, 249, 250, 255, 196, 0, 31, 1, 0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1,
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 255, 196, 0, 181, 17, 0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 119, 0,
+    1, 2, 3, 17, 4, 5, 33, 49, 6, 18, 65, 81, 7, 97, 113, 19, 34, 50, 129, 8, 20, 66, 145, 161, 177, 193, 9, 35, 51, 82, 240, 21,
+    98, 114, 209, 10, 22, 36, 52, 225, 37, 241, 23, 24, 25, 26, 38, 39, 40, 41, 42, 53, 54, 55, 56, 57, 58, 67, 68, 69, 70, 71, 72, 73,
+    74, 83, 84, 85, 86, 87, 88, 89, 90, 99, 100, 101, 102, 103, 104, 105, 106, 115, 116, 117, 118, 119, 120, 121, 122, 130, 131, 132, 133, 134, 135, 136,
+    137, 138, 146, 147, 148, 149, 150, 151, 152, 153, 154, 162, 163, 164, 165, 166, 167, 168, 169, 170, 178, 179, 180, 181, 182, 183, 184, 185, 186, 194, 195, 196,
+    197, 198, 199, 200, 201, 202, 210, 211, 212, 213, 214, 215, 216, 217, 218, 226, 227, 228, 229, 230, 231, 232, 233, 234, 242, 243, 244, 245, 246, 247, 248, 249,
+    250, 255, 221, 0, 4, 0, 1, 255, 218, 0, 12, 3, 1, 0, 2, 17, 3, 17, 0, 63, 0, 217, 106, 77, 164, 213, 146, 127, 255, 208, 217, 27,
+    104, 170, 36, 255, 209, 218, 200, 166, 177, 62, 181, 100, 159, 255, 210, 215, 219, 234, 104, 171, 185, 39, 255, 211, 215, 165, 94, 245, 100, 159, 255, 212,
+    216, 52, 85, 146, 127, 255, 217,
+]
+
+/// Its luma as djpeg gives it with the accurate transform.
+priv const SEQUENTIAL_LUMA: [u8; 360] = [
+    172, 171, 170, 169, 168, 167, 166, 166, 168, 167, 167, 166, 165, 164, 163, 163, 163, 164, 164, 165, 172, 171, 170, 169, 168, 167, 166, 166, 167, 167, 166, 165,
+    164, 164, 163, 163, 166, 166, 166, 167, 172, 171, 170, 169, 168, 167, 166, 166, 166, 165, 165, 165, 164, 164, 163, 163, 169, 169, 169, 170, 172, 171, 170, 169,
+    168, 167, 166, 166, 165, 165, 165, 165, 164, 164, 164, 164, 171, 171, 171, 172, 172, 171, 170, 169, 168, 167, 166, 166, 165, 166, 166, 166, 166, 166, 166, 166,
+    171, 171, 171, 172, 172, 171, 170, 169, 168, 167, 166, 166, 167, 167, 167, 168, 168, 169, 169, 170, 169, 169, 169, 170, 172, 171, 170, 169, 168, 167, 166, 166,
+    169, 169, 170, 170, 171, 172, 172, 173, 166, 166, 166, 167, 172, 171, 170, 169, 168, 167, 166, 166, 170, 170, 171, 172, 173, 174, 174, 175, 163, 164, 164, 165,
+    170, 170, 170, 170, 170, 170, 170, 170, 175, 175, 174, 173, 172, 170, 170, 169, 166, 165, 165, 164, 171, 171, 171, 171, 171, 171, 171, 171, 172, 171, 171, 169,
+    168, 167, 166, 166, 163, 163, 163, 162, 172, 172, 172, 172, 172, 172, 172, 172, 168, 168, 167, 166, 165, 164, 163, 162, 161, 161, 161, 161, 172, 172, 172, 172,
+    172, 172, 172, 172, 168, 167, 166, 165, 164, 163, 162, 161, 161, 162, 162, 163, 172, 172, 172, 172, 172, 172, 172, 172, 169, 169, 168, 167, 165, 164, 163, 163,
+    165, 165, 166, 167, 170, 170, 170, 170, 170, 170, 170, 170, 170, 170, 169, 168, 167, 165, 165, 164, 168, 168, 169, 169, 168, 168, 168, 168, 168, 168, 168, 168,
+    170, 169, 168, 167, 166, 165, 164, 164, 170, 169, 169, 169, 167, 167, 167, 167, 167, 167, 167, 167, 169, 168, 167, 166, 165, 164, 163, 162, 169, 169, 168, 168,
+    165, 165, 165, 165, 165, 165, 165, 165, 166, 164, 163, 165, 169, 171, 170, 168, 169, 168, 168, 167, 165, 165, 165, 165, 165, 165, 165, 165, 166, 164, 163, 165,
+    169, 171, 170, 168, 169, 168, 168, 167,
+]
+
+/// All pixels of a file, or its bare samples.
+priv fn read_all(d: [u8], planes: bool) -> Vec<u8> fails { Bad } {
+    let p = Picture.open(d, planes)?
+    let out = Output.new()
+    if planes { for k in 0..p.h.parts.len() { p.plane(k, 0, p.h.parts[k].down, mut out) } } else { while p.rows(d, mut out)? {} }
+    std.slice.to_vec(out.view())
+}
+
+priv fn why_not(d: [u8]) -> str {
+    try {
+        let _ = read_all(d, false)?
+        ""
+    } catch { Bad { why } => why }
+}
+
+/// The largest difference of two rows of samples; 255 if one is longer.
+priv fn furthest(a: [u8], b: [u8]) -> u64 {
+    if a.len() != b.len() { return 255 }
+    let most: u64 = 0
+    for i in 0..a.len() { most = std.num.max(most, if a[i] > b[i] { a[i] - b[i] } else { b[i] - a[i] }.to_u64()) }
+    most
+}
+
+test "files of libjpeg-turbo give its samples, one step off at most" {
+    assert furthest(read_all(PROGRESSIVE, true)?.view_of()[0..360], PROGRESSIVE_LUMA) <= 1
+    assert furthest(read_all(SEQUENTIAL, true)?.view_of()[0..360], SEQUENTIAL_LUMA) <= 1
+    assert read_all(PROGRESSIVE, false)?.len() == 1080 && read_all(SEQUENTIAL, false)?.len() == 1080
+    let h = inspect(PROGRESSIVE)?
+    assert h.w == 20 && h.h == 18 && h.progressive && h.colours == .Ycc && h.orientation == 1
+}
+
+test "every beginning of a file is refused with a reason, up to the last marker" {
+    for d in [std.slice.to_vec(PROGRESSIVE), std.slice.to_vec(SEQUENTIAL)] {
+        for n in 0..d.len() - 4 {
+            let why = why_not(d.view_of()[0..n])
+            // A progressive picture may end after any scan, and nobody can see that there should have been more.
+            assert !why.is_empty() || (n > 250 && d.len() == PROGRESSIVE.len())
+        }
+    }
+}
+
+test "every byte may be anything" {
+    for d in [std.slice.to_vec(PROGRESSIVE), std.slice.to_vec(SEQUENTIAL)] {
+        for i in 0..d.len() {
+            for v in [0u8, 1, 127, 254, 255] {
+                let b = d.clone()
+                b[i] = v
+                // Only that it comes back counts here.
+                assert why_not(b).len() < 200
+            }
+        }
+    }
+}
+
+/// Where the frame header begins.
+priv fn frame_at(d: Vec<u8>) -> u64 { for i in 0..d.len() - 1 { if d[i] == 255 && (d[i + 1] == 0xC0 || d[i + 1] == 0xC2) { break i } } else { 0 } }
+
+test "other kinds of JPEG are refused by name" {
+    for (kind, name) in [(0xC3u8, "lossless"), (0xC9u8, "arithmetic"), (0xC5u8, "hierarchical"), (0xF7u8, "JPEG-LS")] {
+        let d = std.slice.to_vec(SEQUENTIAL)
+        d[frame_at(d) + 1] = kind
+        assert why_not(d).contains(name)
+    }
+    let d = std.slice.to_vec(SEQUENTIAL)
+    d[frame_at(d) + 4] = 12
+    assert why_not(d).contains("12 bits")
+    d = std.slice.to_vec(SEQUENTIAL)
+    d[frame_at(d) + 5] = 255
+    d[frame_at(d) + 7] = 255
+    assert why_not(d).contains("too large")
+    d[frame_at(d) + 5] = 60
+    d[frame_at(d) + 7] = 60
+    assert why_not(d).contains("too short")
+    assert why_not(b"GIF89a").contains("not a JPEG")
+}
+
+/// Pixels with soft slopes and some edges.
+priv fn drawing(n: u64, seed: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    let r = noise(n, seed)
+    for i in 0..n { v.push(((i * (seed + 3) / 7) % 256).to_u8() / 2 + r[i] / 8 + (if i / 40 % 5 == 0 { 60 } else { 0 })) }
+    v
+}
+
+priv fn options_of(w: u64, h: u64, format: Format, s: Subsampling, quality: u64, restart: u64) -> Options {
+    Options { shape: Shape { w, h, format }, quality, subsampling: s, restart }
+}
+
+test "planes come back at the best quality" {
+    for (w, h) in [(1u64, 1u64), (16, 16), (17, 33), (40, 9), (300, 31)] {
+        for (format, s) in [(Format.Gray, Subsampling.S420), (Format.Yuv420, Subsampling.S420), (Format.Yuv422, Subsampling.S422), (Format.Yuv444, Subsampling.S444)] {
+            for restart in 0..3u64 {
+                let o = options_of(w, h, format, s, 100, restart)
+                o.check()?
+                for kind in 0..3u64 {
+                    let px = if kind == 0 { drawing(o.shape.bytes(), w) } else if kind == 1 { noise(o.shape.bytes(), h) } else { Vec.filled(o.shape.bytes(), 200) }
+                    let m = Maker.new(o)
+                    let back = read_all(m.make(px), true)?
+                    // Steps of one, and rounding twice.
+                    assert furthest(back, px) <= 3
+                }
+            }
+        }
+    }
+}
+
+test "the same picture is the same file from memory, from a file and on several cores" {
+    provide { std.tasks.PoolTasks } {
+        // Small ones are counted as a whole, larger ones by samples.
+        for (w, h) in [(50u64, 70u64), (330, 500), (130, 1100)] {
+            for (format, s) in [(Format.Rgb24, Subsampling.S420), (Format.Rgb24, Subsampling.S444), (Format.Yuv420, Subsampling.S420), (Format.Gray, Subsampling.S420)] {
+                for restart in [0u64, 1, 3] {
+                    let o = options_of(w, h, format, s, 85, restart)
+                    let px = drawing(o.shape.bytes(), h)
+                    let m = Maker.new(o)
+                    let one = std.slice.to_vec(m.make(px))
+                    let two = std.slice.to_vec(m.make_from() { (at: u64, count: u64, mut b: std.bytes.Bytes) -> bool => {
+                        b.push_bytes(px.view_of()[at..at + count])
+                        true
+                    } } ?? [])
+                    assert one == two
+                    for threads in [1u64, 2, 5] { assert encode_wide(o, px, threads) == one }
+                    assert read_all(one, false)?.len() == w * h * (if format == .Gray { 1 } else { 3 })
+                }
+            }
+        }
+    }
+}
+
+test "parts of a picture are the rows of the whole" {
+    for (format, s) in [(Format.Rgb24, Subsampling.S420), (Format.Rgb24, Subsampling.S422), (Format.Rgb24, Subsampling.S444), (Format.Gray, Subsampling.S420)] {
+        for restart in 1..4u64 {
+            let o = options_of(130, 230, format, s, 70, restart)
+            let m = Maker.new(o)
+            let d = std.slice.to_vec(m.make(drawing(o.shape.bytes(), 9)))
+            let whole = read_all(d, false)?
+            let line = whole.len() / 230
+            let p = Picture.open(d, false)?
+            assert p.divides()
+            let starts = p.intervals(d)?
+            for from in 0..p.h.units_down {
+                let own = Picture.open(d, false)?
+                own.go(d, starts, from)
+                let end = own.edge(from + 2)
+                let first = own.edge(from)
+                let out = Output.new()
+                while own.y < end { let _ = own.rows(d, mut out)? }
+                assert whole.view_of()[first * line..end * line] == out.view()
+            }
+        }
+    }
+}
+
+test "names of files" {
+    let n = Name.parse("a%%/%05d.jpg")?
+    assert n.at(7) == "a%/00007.jpg" && n.at(1234567) == "a%/1234567.jpg"
+    assert Name.parse("x.jpg")?.at(3) == "x.jpg"
+    for bad in ["%d%d", "%5d", "%x", "a%"] {
+        let refused = try {
+            let _ = Name.parse(bad)?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+    let t = Target.Folder("out")
+    assert t.name("a.b/c.d.jpg", "ppm") == "out/c.d.ppm" && t.name("c", "pgm") == "out/c.pgm" && t.name("/x/.jpg", "ppm") == "out/.jpg.ppm"
+}
+
+test "wrong wishes are refused" {
+    for o in [options_of(0, 5, .Gray, .S420, 50, 0), options_of(5, 70000, .Gray, .S420, 50, 0), options_of(5, 5, .Gray, .S420, 0, 0), options_of(5, 5, .Yuv420, .S444, 50, 0)] {
+        let refused = try {
+            o.check()?
+            false
+        } catch { Bad { .. } => true }
+        assert refused
+    }
+}

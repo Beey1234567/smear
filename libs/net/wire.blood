@@ -1,0 +1,207 @@
+/// Connections with time limits.
+namespace net
+
+/// Why something was refused or failed, in words for the person who runs the tool. Never holds a password.
+@derive(Show)
+pub struct Bad { pub why: str }
+
+/// What went wrong on the way to or from another machine. Trying again can help.
+@derive(Show)
+pub struct Broken { pub why: str }
+
+pub const SECOND: u64 = 1_000_000_000
+
+/// Limits of time for one connection, in nanoseconds.
+@derive(Copy)
+pub struct Patience {
+    pub connect: u64 = 10_000_000_000
+    /// The longest silence of the other side.
+    pub silence: u64 = 15_000_000_000
+}
+
+/// The secure channel. `net.tls` puts OpenSSL behind it. A session is a number; the bytes that go over the network
+/// pass through `feed` and `take`, so that all waiting and every limit is in one place.
+pub shareable service Secure {
+    /// Starts a session with `host`, whose certificate must be valid and have this name.
+    fn start(host: str) -> u64 fails { Bad }
+    /// Gives what came from the network.
+    fn feed(session: u64, d: [u8]) fails { Broken }
+    /// Moves what has to go to the network to the end of `out`.
+    fn take(session: u64, mut out: std.bytes.Bytes)
+    /// Goes on with the opening. Returns whether it is complete.
+    fn shake(session: u64) -> bool fails { Bad, Broken }
+    /// Reads up to `most` bytes of content.
+    fn read(session: u64, mut into: std.bytes.Bytes, most: u64) -> Got fails { Broken }
+    fn write(session: u64, d: [u8]) fails { Broken }
+    fn stop(session: u64)
+}
+
+@derive(Copy, Eq)
+pub enum Got { Some, Nothing, End }
+
+/// No secure channel: every https address is refused.
+pub layer Secure.No: Secure {
+    fn start(_host: str) -> u64 fails { Bad } { fail Bad { why: "this program was built without TLS" } }
+    fn feed(_session: u64, _d: [u8]) fails { Broken } {}
+    fn take(_session: u64, mut _out: std.bytes.Bytes) {}
+    fn shake(_session: u64) -> bool fails { Bad, Broken } { false }
+    fn read(_session: u64, mut _into: std.bytes.Bytes, _most: u64) -> Got fails { Broken } { .End }
+    fn write(_session: u64, _d: [u8]) fails { Broken } {}
+    fn stop(_session: u64) {}
+}
+
+/// Everything that a connection needs from the machine.
+pub bundle Machine = { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, Secure }
+
+/// An open connection. Every call that waits gives up at a time limit.
+pub linear struct Wire {
+    fd: std.os.Fd
+    poller: std.sys.Poller
+    /// Whether the poller also tells when there is room to write.
+    both: bool = false
+    session: Option<u64> = .None
+    raw: std.bytes.Bytes
+    out: std.bytes.Bytes
+    pub patience: Patience
+    /// Bytes that came in and went out, as the network carries them.
+    pub came: u64 = 0
+    pub went: u64 = 0
+    pub peer: str = ""
+    /// Whether the other end is neither this machine nor in a local network.
+    pub outside: bool = false
+}
+
+/// The most that is taken from a socket in one go.
+priv const GULP: u64 = 256 * 1024
+
+/// Watches an open socket.
+pub fn Wire.of(move fd: std.os.Fd, patience: Patience) -> Wire needs { std.sys.Net, std.sys.Poll } fails { Broken } {
+    let opened = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register_fd(mut p, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        p
+    }
+    match move opened {
+        .Ok(p) => Wire { fd: move fd, poller: move p, raw: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), patience }
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Broken { why: "a socket could not be opened: ${e.kind.message()}" }
+        }
+    }
+}
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, Secure } {
+    let Wire { fd, poller, session, .. } = move w
+    if session is .Some(s) { Secure.stop(s) }
+    std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Waits until the socket can be read, or written if `writing`. Returns false at the time `until`.
+fn Wire.wait(mut w: Wire, writing: bool, until: u64) -> bool needs { std.sys.Poll, std.sys.Clock } fails { Broken } {
+    try {
+        if writing != w.both {
+            let i = std.sys.Interest.of(.Readable)
+            std.sys.Poll.modify_fd(mut w.poller, w.fd.borrow(), std.sys.Token { raw: 1 }, if writing { i.with(.Writable) } else { i })?
+            w.both = writing
+        }
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { return false }
+            if std.sys.Poll.wait(mut w.poller, mut events, .Some(until - now))? > 0 {
+                for e in events { if e.readable || e.hangup || e.error || (writing && e.writable) { return true } }
+            }
+        }
+    } catch { std.sys.IoError { kind, .. } => fail Broken { why: "waiting for ${w.peer} failed: ${kind.message()}" } }
+}
+
+/// Reads once from the socket. `.Nothing` when there is nothing now.
+fn gulp(fd: std.os.Fd, peer: str, mut came: u64, mut into: std.bytes.Bytes, most: u64) -> Got needs { std.sys.Net } fails { Broken } {
+    let n = std.sys.Net.recv_upto(fd, mut into, most) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return .Nothing
+        std.sys.IoError { kind, .. } => fail Broken { why: "the connection to $peer broke: ${kind.message()}" }
+    }
+    came += n
+    if n == 0 { .End } else { .Some }
+}
+
+/// Appends what comes next, at most `most` bytes. `.Nothing` at the time `until`, `.End` when the other side is done.
+pub fn Wire.read_until(mut w: Wire, mut into: std.bytes.Bytes, most: u64, until: u64) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Secure } fails { Broken } {
+    let want: u64 = std.num.min(most, GULP)
+    if want == 0 { return .Some }
+    loop {
+        if w.session is .Some(s) {
+            match Secure.read(s, mut into, want)? {
+                .Some => return .Some
+                .End => return .End
+                .Nothing => {}
+            }
+            w.flush_until(until)?
+            w.raw.clear()
+            match gulp(w.fd, w.peer, mut w.came, mut w.raw, GULP)? {
+                .Some => {
+                    Secure.feed(s, w.raw)?
+                    continue
+                }
+                // TLS says good-bye itself; without that the content may have been cut off.
+                .End => fail Broken { why: "${w.peer} closed the connection without the end that TLS has" }
+                .Nothing => {}
+            }
+        } else {
+            let got = gulp(w.fd, w.peer, mut w.came, mut into, want)?
+            if got != .Nothing { return got }
+        }
+        if !w.wait(false, until)? { return .Nothing }
+    }
+}
+
+/// [[Wire.read_until]] with the usual patience.
+pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes, most: u64) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Secure } fails { Broken } {
+    let got = w.read_until(mut into, most, std.sys.Clock.now() + w.patience.silence)?
+    if got == .Nothing { fail Broken { why: "${w.peer} sent nothing for ${w.patience.silence / SECOND} s" } }
+    got
+}
+
+/// Sends everything, or fails when the other side takes nothing for too long.
+pub fn Wire.write(mut w: Wire, d: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Secure } fails { Broken } {
+    if w.session is .Some(s) { Secure.write(s, d)? } else { w.out.push_bytes(d) }
+    w.flush_until(std.sys.Clock.now() + w.patience.silence)?
+}
+
+fn Wire.flush_until(mut w: Wire, end: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Secure } fails { Broken } {
+    if w.session is .Some(s) { Secure.take(s, mut w.out) }
+    let until = end
+    let at: u64 = 0
+    while at < w.out.len() {
+        let n = std.sys.Net.send_from(w.fd, w.out, at) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { kind, .. } => fail Broken { why: "the connection to ${w.peer} broke: ${kind.message()}" }
+        }
+        at += n
+        w.went += n
+        if n > 0 {
+            // Slow progress is progress.
+            until = std.num.max(until, std.sys.Clock.now() + w.patience.silence)
+            continue
+        }
+        if !w.wait(true, until)? { fail Broken { why: "${w.peer} took no data for ${w.patience.silence / SECOND} s" } }
+    }
+    w.out.clear()
+}
+
+/// Says good-bye and waits a moment until the other side has taken everything. Closing at once could throw away what is
+/// still on its way.
+pub fn Wire.finish(mut w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Secure } {
+    std.sys.Net.shutdown_write(w.fd) ?? ()
+    let until = std.sys.Clock.now() + 3 * SECOND
+    let b = std.bytes.Bytes.new()
+    loop {
+        b.clear()
+        let got = gulp(w.fd, w.peer, mut w.came, mut b, GULP) catch { _ => return }
+        if got == .End { return }
+        if got == .Nothing { if !(w.wait(false, until) catch { _ => return }) { return } }
+        if std.sys.Clock.now() >= until { return }
+    }
+}

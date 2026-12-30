@@ -1,0 +1,140 @@
+namespace gif
+
+const USAGE: str = """
+    bbgif make --size WxH --fps N[/D] [options] -o OUT.gif
+
+    Reads raw RGB24 frames from standard input and writes an animated GIF.
+
+      --size WxH       frame size in pixels
+      --fps N[/D]      frames per second, for example 12 or 30000/1001; at most 100
+      -o FILE          the GIF to write
+      --in FILE        read the frames from FILE instead of standard input
+      --loop N         0 plays forever (default), N repeats N times, no plays once
+      --dither KIND    diffusion (default), ordered or none
+      --table SCOPE    clip: one colour table for the whole clip (default); frame: one per frame
+      --threads N      workers; default and maximum: the number of processors
+      --memory MB      raw frames kept in memory before a temporary file is used (default 512)
+      --hold N         how readily a pixel keeps its old colour, in percent: more gives smaller and calmer files
+                       (default 50 with diffusion, 20 with ordered, 15 with none)
+      --stats          print times and sizes to standard error
+    """
+
+priv struct Asked { o: Options, input: Option<str>, output: str, stats: bool }
+
+priv fn number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+/// Reads the command line after "make".
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let o = Options {
+        w: 0, h: 0, rate: 0, per: 1, loops: .Some(0), style: style_of(.Diffusion), scope: .Clip, threads: width,
+        memory: 536870912,
+    }
+    let q = Asked { o: move o, input: .None, output: "", stats: false }
+    let hold: Option<i32> = .None
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        if f == "--stats" {
+            q.stats = true
+            i += 1
+            continue
+        }
+        if i + 1 >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i + 1].clone()
+        i += 2
+        if f == "--size" {
+            let p = v.split("x")
+            if p.len() != 2 { fail Bad { why: "--size must look like 640x360" } }
+            q.o.w = number(f, p[0], 1, 65535)?
+            q.o.h = number(f, p[1], 1, 65535)?
+        } else if f == "--fps" {
+            let p = v.split("/")
+            if p.len() > 2 { fail Bad { why: "--fps must look like 12 or 30000/1001" } }
+            q.o.rate = number(f, p[0], 1, 1000000)?
+            q.o.per = if p.len() == 2 { number(f, p[1], 1, 1000000)? } else { 1 }
+            if q.o.rate > 100 * q.o.per { fail Bad { why: "GIF counts time in hundredths of a second, so --fps can be at most 100" } }
+            if q.o.per * 100 > 65535 * q.o.rate { fail Bad { why: "--fps is too low for GIF, a frame can last 655 seconds at most" } }
+        } else if f == "--loop" {
+            q.o.loops = if v == "no" { .None } else { .Some(number(f, v, 0, 65535)?) }
+        } else if f == "--dither" {
+            q.o.style = style_of(if v == "none" { .Plain } else if v == "ordered" { .Ordered } else if v == "diffusion" { .Diffusion } else {
+                fail Bad { why: "--dither is none, ordered or diffusion" }
+            })
+        } else if f == "--table" {
+            q.o.scope = if v == "clip" { .Clip } else if v == "frame" { .Frame } else { fail Bad { why: "--table is clip or frame" } }
+        } else if f == "--threads" {
+            let n = number(f, v, 1, 4096)?
+            q.o.threads = if n < width { n } else { width }
+        } else if f == "--memory" {
+            q.o.memory = number(f, v, 0, 1000000)? * 1048576
+        } else if f == "--hold" {
+            hold = .Some(number(f, v, 0, 1000)?.to_i32())
+        } else if f == "--in" {
+            q.input = .Some(move v)
+        } else if f == "-o" {
+            q.output = move v
+        } else {
+            fail Bad { why: "unknown option $f" }
+        }
+    }
+    if q.o.w == 0 { fail Bad { why: "--size is missing" } }
+    if q.o.rate == 0 { fail Bad { why: "--fps is missing" } }
+    if q.output.is_empty() { fail Bad { why: "-o is missing" } }
+    if q.input is .Some(p) {
+        if p == q.output { fail Bad { why: "--in and -o name the same file" } }
+    }
+    if hold is .Some(n) { q.o.style.hold = n }
+    move q
+}
+
+priv fn close_source(move s: Source) {
+    match move s {
+        .File { map } => std.ReadMap.close(move map) ?? ()
+        .Stdin => ()
+    }
+}
+
+priv fn run(a: Vec<str>) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, Bad } {
+    let q = read_flags(a, std.tasks.Tasks.width())?
+    let source: Source = if q.input is .Some(p) { .File { map: std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(p))? } } else { .Stdin }
+    let out = std.sys.Fs.open(q.output, .ReadWriteCreateTrunc) catch {
+        e => {
+            close_source(move source)
+            fail e
+        }
+    }
+    let made: Result<Report, Bad> = try { .Ok(make(q.o, source, out)?) } catch { Bad { why } => .Err(Bad { why }) }
+    close_source(move source)
+    std.sys.Fs.close(move out)?
+    let r = made?
+    if q.stats {
+        std.sys.Stdio.eprintln("frames ${r.frames} bytes ${r.bytes} colours ${r.colours} read_ms ${r.read_ns / 1000000} table_ms ${r.table_ns / 1000000} draw_ms ${r.draw_ns / 1000000}")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.is_empty() || a[0] != "make" {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            run(a)?
+            0
+        } catch {
+            Bad { why } => {
+                std.sys.Stdio.eprintln("bbgif: $why")
+                2
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("bbgif: cannot read or write $path")
+                1
+            }
+        }
+    }
+}

@@ -1,0 +1,122 @@
+# Subtitles: command lines on the files of `media.py films`.
+-y -i words.srt o.srt
+-y -i words.srt o.vtt
+-y -i words.srt o.ass
+-y -i crlf.srt o.srt
+-y -i crlf.srt o.vtt
+-y -i crlf.srt o.ass
+-y -i colour.srt o.srt
+-y -i colour.srt o.vtt
+-y -i colour.srt o.ass
+-y -i words.vtt o.srt
+-y -i words.vtt o.vtt
+-y -i words.vtt o.ass
+-y -i long.srt o.srt
+-y -i long.srt o.vtt
+-y -i long.srt o.ass
+-y -i one.srt o.srt
+-y -i one.srt o.vtt
+-y -i one.srt o.ass
+-y -i zero.srt o.srt
+-y -i zero.srt o.vtt
+-y -i zero.srt o.ass
+-y -i late.srt o.srt
+-y -i late.srt o.vtt
+-y -i late.srt o.ass
+-y -i settings.vtt o.srt
+-y -i settings.vtt o.vtt
+-y -i settings.vtt o.ass
+-y -i s1.mp4 -map 0:s:0 o.srt
+-y -i s1.mp4 o.vtt
+-y -i s1.mp4 -vn -an -c:s ass o.ass
+-y -i s1.mp4 -map 0:2 -f srt -
+-y -i s1.mkv -map 0:s:0 o.srt
+-y -i s1.mkv o.vtt
+-y -i s1.mkv -vn -an -c:s ass o.ass
+-y -i s1.mkv -map 0:2 -f srt -
+-y -i s3.webm -map 0:s:0 o.srt
+-y -i s3.webm o.vtt
+-y -i s3.webm -vn -an -c:s ass o.ass
+-y -i s3.webm -map 0:2 -f srt -
+-y -i s2.mp4 -map 0:s:1 o.srt
+-y -i s2.mkv -map 0:s:1 -c:s webvtt o.vtt
+-y -i s2.mkv -map 0:s:0 -c:s subrip o.srt
+-v error -y -i s1.mkv -map 0:s:0 o.srt
+-v error -y -i words.srt -f webvtt -
+-y -i h_8.mp4 -i words.srt -map 0 -map 1 -c copy -c:s mov_text o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 language=eng o.mp4
+-y -i h_8.mp4 -i words.srt -c:v copy -c:a copy -c:s mov_text -metadata:s:s language=deu o.mp4
+-y -i x_8.mp4 -i words.vtt -map 0:v -map 0:a -map 1:s -c:v copy -c:a copy -c:s mov_text o.mp4
+-y -i h_8.mp4 -i words.srt -i one.srt -map 0 -map 1 -map 2 -c copy -c:s mov_text -metadata:s:s:0 language=eng -metadata:s:s:1 language=fra o.mp4
+-y -i h_422.mp4 -i colour.srt -c copy -c:s mov_text o.mov
+-y -i a_8.mp4 -i zero.srt -c copy -c:s mov_text -movflags +faststart o.mp4
+-y -i h_8.mp4 -i long.srt -c copy -c:s mov_text o.mp4
+-y -i s1.mkv -c copy -c:s mov_text o.mp4
+-y -i s1.mkv -map 0 -c copy -c:s mov_text o.mp4
+-y -i s2.mkv -map 0 -c:v copy -c:a copy -c:s mov_text o.mp4
+-y -i s3.webm -map 0 -c copy -c:s mov_text o.mp4
+-y -i s1.mkv -c copy o.mp4
+-y -i s1.mkv -c copy -sn o.mp4
+-y -i s1.mp4 -c copy o.mp4
+-y -i s1.mp4 -map 0 -c copy o.mp4
+-y -i s2.mp4 -map 0 -c copy o.mp4
+-y -i s2.mp4 -map 0:v -map 0:s:1 -c copy o.mp4
+-y -i s1.mp4 -map 0 -c copy -movflags +faststart o.mov
+-y -i s1.mp4 -c copy -c:s mov_text o.mp4
+-y -i s1.mp4 -c copy -sn o.mp4
+-v warning -y -i s1.mp4 -c copy o.mp4
+-y -i s1.mp4 -vn -c:a copy o.m4a
+-y -ss 1 -i s1.mp4 -frames:v 1 o.png
+-y -i s1.mkv -vf fps=2 o%d.png
+-y -i s1.mp4 -vn o.wav
+-y -i s1.mp4 -map 0:s:0 -map 0:s:0 o.srt
+-y -i s1.mp4 -map 0:s:1 o.srt
+-y -i s1.mp4 -map 0:v -c copy -map 0:s -c:s mov_text o.mp4
+-y -i s2.mkv o.srt
+-y -i s1.mkv -map 0:s:0 -c copy o.srt
+-y -i s1.mkv -map 0:s:0 -c:s copy o.srt
+-y -i s1.mkv -map 0 -c copy o.mkv
+-y -i s1.mkv -map 0 -c copy o.mp4
+-y -i s1.mp4 -map 0 -c:v copy -c:a copy o.mp4
+-y -i s1.mp4 -map 0 -c copy -c:s srt o.mkv
+-y -i ass.mkv o.ass
+-y -i ass.mkv o.srt
+-y -i ass.mkv -c copy -c:s mov_text o.mp4
+-y -i ass.mkv -vf fps=1 o%d.png
+-y -i words.ass o.srt
+-y -i bom.srt o.vtt
+-y -i places.srt o.srt
+-y -i over.srt o.srt
+-y -i h_8.mp4 -i over.srt -c copy -c:s mov_text o.mp4
+-y -i classes.vtt o.srt
+-y -i styles.vtt o.vtt
+-y -i blank.srt o.srt
+-y -i wrong.srt o.vtt
+-y -i back.srt o.vtt
+-y -i latin.srt o.vtt
+-y -ss 1 -i words.srt o.vtt
+-y -i words.srt -t 2 o.vtt
+-y -itsoffset 1 -i words.srt o.srt
+-y -sub_charenc latin1 -i latin.srt o.srt
+-y -i words.srt -c:s copy o.srt
+-y -i words.srt o.ssa
+-y -i words.srt -f ass -
+-y -i words.srt -c:s mov_text o.mp4
+-y -i words.srt -i h_8.mp4 -c copy -c:s mov_text o.mp4
+-y -i h_8.mp4 -i words.srt -c copy o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -disposition:s:0 default o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 title=English o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata title=Film o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:s:0 language=en o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -metadata:s:a:0 language=eng o.mp4
+-y -i h_8.mp4 -vf subtitles=words.srt -frames:v 2 o%d.png
+-y -ss 1 -i h_8.mp4 -i words.srt -c copy -c:s mov_text o.mp4
+-y -i h_8.mp4 -i words.srt -c copy -c:s mov_text -t 3 o.mp4
+-y -i h_8.mp4 -i words.srt -map 0:v -map 1 -c:v copy -c:s mov_text -shortest o.mp4
+-y -i nested.srt o.srt
+-y -i nested.srt o.vtt
+-y -i nested.srt o.ass
+-y -i h_8.mp4 -i nested.srt -c copy -c:s mov_text o.mp4
+-y -i s2.mp4 -map 0:v -map 0:s:1 -c copy -c:s mov_text o.mp4
+-y -i s2.mp4 -map 0:v -map 0:s:1 -c copy -c:s mov_text -metadata:s:s:0 language=ita o.mp4

@@ -1,0 +1,209 @@
+{
+"commands": {
+"copy, packets 32 KB": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list32.txt -c copy /dev/shm/m/o.wav",
+"copy, packets 64 KB": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list64.txt -c copy /dev/shm/m/o.wav",
+"copy, packets 256 KB": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list256.txt -c copy /dev/shm/m/o.wav",
+"copy, usual packets": "ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list.txt -c copy /dev/shm/m/o.wav",
+"copy, 64 KB, held on one processor": "taskset -c 1 ffmpeg -v error -nostdin -y -f concat -safe 0 -i /dev/shm/m/list64.txt -c copy /dev/shm/m/o.wav",
+"concat filter, 256 KB": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/h1.wav -max_size 262144 -i /dev/shm/m/h2.wav -filter_complex concat=n=2:v=0:a=1 /dev/shm/m/o.wav",
+"sox": "sox -D --buffer 262144 /dev/shm/m/h1.wav /dev/shm/m/h2.wav /dev/shm/m/o.wav"
+},
+"runs": [
+{
+"name": "copy, packets 32 KB",
+"run": 1,
+"wall": 0.764,
+"cpu": 1.2769,
+"mb": 51.7
+},
+{
+"name": "copy, packets 64 KB",
+"run": 1,
+"wall": 0.7535,
+"cpu": 1.062,
+"mb": 54.8
+},
+{
+"name": "copy, packets 256 KB",
+"run": 1,
+"wall": 1.3209,
+"cpu": 1.5712,
+"mb": 61.3
+},
+{
+"name": "copy, usual packets",
+"run": 1,
+"wall": 2.2823,
+"cpu": 4.1582,
+"mb": 50.5
+},
+{
+"name": "copy, 64 KB, held on one processor",
+"run": 1,
+"wall": 0.8,
+"cpu": 0.7995,
+"mb": 54.1
+},
+{
+"name": "concat filter, 256 KB",
+"run": 1,
+"wall": 1.5574,
+"cpu": 2.1116,
+"mb": 67.8
+},
+{
+"name": "sox",
+"run": 1,
+"wall": 0.9286,
+"cpu": 0.9281,
+"mb": 12.6
+},
+{
+"name": "copy, packets 32 KB",
+"run": 2,
+"wall": 0.7543,
+"cpu": 1.2417,
+"mb": 51.9
+},
+{
+"name": "copy, packets 64 KB",
+"run": 2,
+"wall": 0.9257,
+"cpu": 1.3341,
+"mb": 54.0
+},
+{
+"name": "copy, packets 256 KB",
+"run": 2,
+"wall": 1.3209,
+"cpu": 1.4906,
+"mb": 59.8
+},
+{
+"name": "copy, usual packets",
+"run": 2,
+"wall": 1.873,
+"cpu": 3.399,
+"mb": 50.6
+},
+{
+"name": "copy, 64 KB, held on one processor",
+"run": 2,
+"wall": 0.7862,
+"cpu": 0.7857,
+"mb": 55.5
+},
+{
+"name": "concat filter, 256 KB",
+"run": 2,
+"wall": 1.2187,
+"cpu": 1.5208,
+"mb": 67.2
+},
+{
+"name": "sox",
+"run": 2,
+"wall": 0.9303,
+"cpu": 0.9298,
+"mb": 12.6
+},
+{
+"name": "copy, packets 32 KB",
+"run": 3,
+"wall": 0.5978,
+"cpu": 0.9822,
+"mb": 52.1
+},
+{
+"name": "copy, packets 64 KB",
+"run": 3,
+"wall": 0.6258,
+"cpu": 0.8898,
+"mb": 53.9
+},
+{
+"name": "copy, packets 256 KB",
+"run": 3,
+"wall": 1.248,
+"cpu": 1.3905,
+"mb": 58.9
+},
+{
+"name": "copy, usual packets",
+"run": 3,
+"wall": 1.4708,
+"cpu": 2.6497,
+"mb": 50.7
+},
+{
+"name": "copy, 64 KB, held on one processor",
+"run": 3,
+"wall": 0.7574,
+"cpu": 0.7566,
+"mb": 55.1
+},
+{
+"name": "concat filter, 256 KB",
+"run": 3,
+"wall": 1.4014,
+"cpu": 1.8937,
+"mb": 68.0
+},
+{
+"name": "sox",
+"run": 3,
+"wall": 0.905,
+"cpu": 0.9047,
+"mb": 12.6
+},
+{
+"name": "copy, packets 32 KB",
+"run": 4,
+"wall": 0.5557,
+"cpu": 0.9228,
+"mb": 52.7
+},
+{
+"name": "copy, packets 64 KB",
+"run": 4,
+"wall": 0.7425,
+"cpu": 1.0731,
+"mb": 54.2
+},
+{
+"name": "copy, packets 256 KB",
+"run": 4,
+"wall": 1.2538,
+"cpu": 1.4006,
+"mb": 63.2
+},
+{
+"name": "copy, usual packets",
+"run": 4,
+"wall": 1.4073,
+"cpu": 2.6206,
+"mb": 51.0
+},
+{
+"name": "copy, 64 KB, held on one processor",
+"run": 4,
+"wall": 0.8487,
+"cpu": 0.8475,
+"mb": 54.8
+},
+{
+"name": "concat filter, 256 KB",
+"run": 4,
+"wall": 1.4468,
+"cpu": 1.9658,
+"mb": 67.8
+},
+{
+"name": "sox",
+"run": 4,
+"wall": 0.878,
+"cpu": 0.8774,
+"mb": 12.6
+}
+]
+}

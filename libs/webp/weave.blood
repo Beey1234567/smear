@@ -1,0 +1,160 @@
+/// Turning small blocks and packing samples. These are the functions of `libs/h264/weave.blood` and `libs/h264/kernels.blood`, taken over because the
+/// compiler (v0.0.25) does not always put a function of another package in the place of its call, even with `@inline(always)`; as
+/// calls they made the transforms a third slower.
+namespace webp
+
+priv const NONE: u8 = 128
+
+@inline(always)
+pub fn low_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, NONE, 1, NONE, 2, NONE, 3, NONE, 4, NONE, 5, NONE, 6, NONE, 7, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, 0, NONE, 1, NONE, 2, NONE, 3, NONE, 4, NONE, 5, NONE, 6, NONE, 7]))
+}
+
+@inline(always)
+pub fn high_1(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, NONE, 9, NONE, 10, NONE, 11, NONE, 12, NONE, 13, NONE, 14, NONE, 15, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, 8, NONE, 9, NONE, 10, NONE, 11, NONE, 12, NONE, 13, NONE, 14, NONE, 15]))
+}
+
+@inline(always)
+pub fn low_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, NONE, NONE, 2, 3, NONE, NONE, 4, 5, NONE, NONE, 6, 7, NONE, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, NONE, 0, 1, NONE, NONE, 2, 3, NONE, NONE, 4, 5, NONE, NONE, 6, 7]))
+}
+
+@inline(always)
+pub fn high_2(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, NONE, NONE, 10, 11, NONE, NONE, 12, 13, NONE, NONE, 14, 15, NONE, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, NONE, 8, 9, NONE, NONE, 10, 11, NONE, NONE, 12, 13, NONE, NONE, 14, 15]))
+}
+
+@inline(always)
+pub fn low_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, NONE, NONE, NONE, NONE, 4, 5, 6, 7, NONE, NONE, NONE, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, NONE, NONE, NONE, 0, 1, 2, 3, NONE, NONE, NONE, NONE, 4, 5, 6, 7]))
+}
+
+@inline(always)
+pub fn high_4(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, 10, 11, NONE, NONE, NONE, NONE, 12, 13, 14, 15, NONE, NONE, NONE, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, NONE, NONE, NONE, 8, 9, 10, 11, NONE, NONE, NONE, NONE, 12, 13, 14, 15]))
+}
+
+@inline(always)
+pub fn low_8(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE]))
+        | b.swizzle(std.simd.u8x16.from_array([NONE, NONE, NONE, NONE, NONE, NONE, NONE, NONE, 0, 1, 2, 3, 4, 5, 6, 7]))
+}
+
+/// The high half in the low place.
+@inline(always)
+pub fn high_half(a: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15]))
+}
+
+/// Eight samples of each of sixteen rows from `at` on, as eight columns.
+@inline(always)
+@overflow(wrap)
+pub fn turn_in(image: [u8], at: u64, stride: u64) -> [simd<u8, 16>; 8] {
+    let a: [simd<u8, 16>; 8] = [std.simd.u8x16.splat(0); 8]
+    for i in 0..8 { a[i] = low_1(row_of_8(image, at + i * stride), row_of_8(image, at + (i + 8) * stride)) }
+    let b = [
+        low_1(a[0], a[4]), low_1(a[1], a[5]), low_1(a[2], a[6]), low_1(a[3], a[7]),
+        high_1(a[0], a[4]), high_1(a[1], a[5]), high_1(a[2], a[6]), high_1(a[3], a[7]),
+    ]
+    let c = [
+        low_1(b[0], b[2]), low_1(b[1], b[3]), high_1(b[0], b[2]), high_1(b[1], b[3]),
+        low_1(b[4], b[6]), low_1(b[5], b[7]), high_1(b[4], b[6]), high_1(b[5], b[7]),
+    ]
+    [
+        low_1(c[0], c[1]), high_1(c[0], c[1]), low_1(c[2], c[3]), high_1(c[2], c[3]),
+        low_1(c[4], c[5]), high_1(c[4], c[5]), low_1(c[6], c[7]), high_1(c[6], c[7]),
+    ]
+}
+
+/// The way back of [[turn_in]].
+@inline(always)
+@overflow(wrap)
+pub fn turn_out(mut image: [u8], at: u64, stride: u64, v: [simd<u8, 16>; 8]) {
+    let a = [
+        low_1(v[0], v[1]), low_1(v[2], v[3]), low_1(v[4], v[5]), low_1(v[6], v[7]),
+        high_1(v[0], v[1]), high_1(v[2], v[3]), high_1(v[4], v[5]), high_1(v[6], v[7]),
+    ]
+    for half in 0..2 {
+        let k = half * 4
+        let (l, m) = (low_2(a[k], a[k + 1]), low_2(a[k + 2], a[k + 3]))
+        let (n, o) = (high_2(a[k], a[k + 1]), high_2(a[k + 2], a[k + 3]))
+        two_rows(mut image, at + (half * 8) * stride, stride, low_4(l, m))
+        two_rows(mut image, at + (half * 8 + 2) * stride, stride, high_4(l, m))
+        two_rows(mut image, at + (half * 8 + 4) * stride, stride, low_4(n, o))
+        two_rows(mut image, at + (half * 8 + 6) * stride, stride, high_4(n, o))
+    }
+}
+
+/// Reads four rows of four samples.
+@inline(always)
+@overflow(wrap)
+pub fn four_in(image: [u8], at: u64, stride: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut t, i * 4, std.bytes.load_u32_le(image, at + i * stride)) }
+    std.simd.u8x16.load(t, 0)
+}
+
+/// Writes four rows of four samples.
+@inline(always)
+@overflow(wrap)
+pub fn four_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    for i in 0..4 { std.bytes.store_u32_le_slice(mut image, at + i * stride, std.bytes.load_u32_le(t, i * 4)) }
+}
+
+@inline(always)
+priv fn row_of_8(image: [u8], at: u64) -> simd<u8, 16> {
+    let t: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(image, at))
+    std.simd.u8x16.load(t, 0)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn two_rows(mut image: [u8], at: u64, stride: u64, v: simd<u8, 16>) {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.bytes.store_u64_le_slice(mut image, at, std.bytes.load_u64_le(t, 0))
+    std.bytes.store_u64_le_slice(mut image, at + stride, std.bytes.load_u64_le(t, 8))
+}
+
+@inline(always)
+pub fn clip_16(v: simd<i16, 16>) -> simd<i16, 16> { v.max(std.simd.i16x16.splat(0)).min(std.simd.i16x16.splat(255)) }
+
+/// Takes the low bytes of sixteen values from 0 to 255.
+@inline(always)
+@overflow(wrap)
+pub fn pack(v: simd<i16, 16>) -> simd<u8, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    let low = std.simd.u8x16.from_array([0, 2, 4, 6, 8, 10, 12, 14, 128, 128, 128, 128, 128, 128, 128, 128])
+    let high = std.simd.u8x16.from_array([128, 128, 128, 128, 128, 128, 128, 128, 0, 2, 4, 6, 8, 10, 12, 14])
+    std.simd.u8x16.load(t, 0).swizzle(low) | std.simd.u8x16.load(t, 16).swizzle(high)
+}
+
+/// Writes bits, lowest first. Between calls fewer than 8 bits wait in `acc`. This is `Bits` of the package `frames`, for the same reason.
+@derive(Copy)
+pub struct BitWriter { at: u64, acc: u64, used: u64 }
+
+/// Adds up to 56 bits. Eight bytes from `at` on must be free.
+@inline(always)
+@overflow(wrap)
+pub fn BitWriter.put(mut w: BitWriter, mut out: [u8], value: u64, count: u64) {
+    let acc = w.acc | (value << w.used)
+    let used = w.used + count
+    std.bytes.store_u64_le_slice(mut out, w.at, acc)
+    w.at += used >> 3
+    w.acc = acc >> (used & 56)
+    w.used = used & 7
+}
+
+/// Fills up the last byte with zeros.
+pub fn BitWriter.align(mut w: BitWriter, mut out: [u8]) { if w.used > 0 { w.put(mut out, 0, 8 - w.used) } }

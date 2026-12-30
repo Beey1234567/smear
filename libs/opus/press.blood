@@ -1,0 +1,464 @@
+/// Coding one frame of 20 ms with the CELT layer (RFC 6716, section 5.3).
+///
+/// The order of the symbols is that of celt.blood. How the energies are rounded, and which of two ways of writing them is
+/// shorter, follows the source listing (quant_bands.c, laplace.c; copyright notice in tables.blood).
+///
+/// The functions run without overflow checks: bits are at most 81600 eighths, and places come from the 21 bands.
+namespace opus
+
+/// The state that goes from frame to frame.
+struct Press {
+    s: Shaper
+    /// The energies as the decoder knows them.
+    old: [f32; 42] = [0.0; 42]
+    /// For the choice how far pulses are spread.
+    evenness: i32 = 256
+    spread: u64 = 2
+    /// Bands coded in the last frame, and frames with short blocks in a row.
+    coded: u64 = 0
+    shorts: u64 = 0
+}
+
+fn Press.new() -> Press { Press { s: Shaper.new() } }
+
+/// Starts a part: nothing is known, and the decoder's state is not used.
+fn Press.start(mut p: Press) {
+    p.old = [0.0; 42]
+    p.evenness = 256
+    p.spread = 2
+    p.coded = 0
+    p.shorts = 0
+}
+
+/// Writes a change of energy; returns the one that was written, which can be smaller.
+@overflow(wrap)
+priv fn write_change(mut w: Writer, wanted: i32, zero: u32, decay: u32) -> i32 {
+    if wanted == 0 {
+        w.put(0, zero, 32768)
+        return 0
+    }
+    let low = zero
+    let size = ((32768 - 32 - zero) * (16384 - decay)) >> 15
+    let v = wanted.abs()
+    let i: i32 = 1
+    while size > 0 && i < v {
+        size *= 2
+        low += size + 2
+        size = (size * decay) >> 15
+        i += 1
+    }
+    let minus: u32 = if wanted < 0 { 1 } else { 0 }
+    if size == 0 {
+        // Far away each step has the smallest probability.
+        let most = ((32768 - low + 1 - 1 + minus) >> 1).to_i32()
+        let d = std.num.min(v - i, most - 1)
+        low += (2 * d).to_u32() + 1 - minus
+        w.put(low, std.num.min(low + 1, 32768), 32768)
+        return if wanted < 0 { 0 - i - d } else { i + d }
+    }
+    size += 1
+    if wanted > 0 { low += size }
+    w.put(low, low + size, 32768)
+    wanted
+}
+
+/// Writes the energies, with or without what the last frame lets expect. Returns how far they are off: `rest` gets the error of
+/// each band.
+@overflow(wrap)
+priv fn write_energy(mut w: Writer, energy: [f32; 42], mut old: [f32; 42], mut rest: [f32; 42], alone: bool, channels: u64, log: u64, total: i32) -> i32 {
+    if w.tell() + 3 <= total { w.flag(alone, 3) }
+    let model = 42 * (2 * log + (if alone { 1u64 } else { 0 }))
+    let kept = if alone { 0.0 } else { KEPT[log] }
+    let passed = if alone { PASSED_ALONE } else { PASSED[log] }
+    let drift = [0.0f32; 2]
+    let bad: i32 = 0
+    for i in 0..BANDS {
+        for k in 0..channels {
+            let at = i + BANDS * k
+            let x = energy[at]
+            let before = std.f32.max(-9.0, old[at])
+            let f = x - kept * before - drift[k]
+            let q = std.f32.floor(0.5 + f).to_i32()
+            // Not down by more than 96 dB at a time, so that a band of one line does not flutter.
+            let lowest = std.f32.max(SILENT, old[at]) - 16.0
+            if q < 0 && x < lowest { q = std.num.min(q + (lowest - x).to_i32(), 0) }
+            let wanted = q
+            let tell = w.tell()
+            let left = total - tell - 3 * (channels * (BANDS - i)).to_i32()
+            if i != 0 && left < 30 {
+                if left < 24 { q = std.num.min(1, q) }
+                if left < 16 { q = std.num.max(-1, q) }
+            }
+            if total - tell >= 15 {
+                let p = model + 2 * std.num.min(i, 20)
+                q = write_change(mut w, q, ENERGY_MODEL[p].to_u32() << 7, ENERGY_MODEL[p + 1].to_u32() << 6)
+            } else if total - tell >= 2 {
+                q = std.num.max(-1, std.num.min(q, 1))
+                w.symbol(((2 * q) ^ (0 - (if q < 0 { 1 } else { 0 }))).to_u64(), SMALL_ENERGY, 2)
+            } else if total - tell >= 1 {
+                q = std.num.min(0, q)
+                w.flag(q < 0, 1)
+            } else {
+                q = -1
+            }
+            let d = q.to_f32()
+            rest[at] = f - d
+            bad += (wanted - q).abs()
+            old[at] = kept * before + drift[k] + d
+            drift[k] = drift[k] + d - passed * d
+        }
+    }
+    bad
+}
+
+/// Chooses finer steps in time or in frequency for each band, by the sum of the sizes of the lines: few large ones are cheaper.
+/// Returns the flags; their meaning depends on `short`.
+@overflow(wrap)
+priv fn choose_changes(x: [f32], two: bool, short: bool) -> [u64; 21] {
+    let metric: [i32; 21] = [0; 21]
+    let y: [f32; 184] = [0.0; 184]
+    for i in 0..BANDS {
+        let at = BAND_EDGES[i] << 3
+        let n = (BAND_EDGES[i + 1] << 3) - at
+        for j in 0..n { y[j] = x[at + j] }
+        if two { for j in 0..n { y[j] = y[j] + x[RIGHT + at + j] } }
+        let each = n >> 3
+        let bias = if each == 1 { 0.12 } else if each == 2 { 0.05 } else { 0.02 }
+        let best_level: i32 = 0
+        let best = measure(y, n, if short { 3 } else { 0 }, bias)
+        for level in 0..3u64 {
+            if short { haar(mut y, 0, n >> (3 - level), 1u64 << (3 - level)) } else { haar(mut y, 0, n >> level, 1u64 << level) }
+            let l = measure(y, n, if short { 2 - level } else { level + 1 }, bias)
+            if l < best {
+                best = l
+                best_level = level.to_i32() + 1
+            }
+        }
+        metric[i] = if short { best_level } else { 0 - best_level }
+    }
+    // The cheapest way through the bands: a change of the flag has a price.
+    let price: i32 = 3
+    let row: u64 = 24 + (if short { 4u64 } else { 0 })
+    let c0: i32 = 0
+    let c1 = if short { 0 } else { price }
+    let from0: [u64; 21] = [0; 21]
+    let from1: [u64; 21] = [0; 21]
+    for i in 1..BANDS {
+        let a = if c0 < c1 + price { c0 } else { c1 + price }
+        from0[i] = if c0 < c1 + price { 0 } else { 1 }
+        let b = if c0 + price < c1 { c0 + price } else { c1 }
+        from1[i] = if c0 + price < c1 { 0 } else { 1 }
+        c0 = a + (metric[i] - TF_SELECT[row]).abs()
+        c1 = b + (metric[i] - TF_SELECT[row + 1]).abs()
+    }
+    let out: [u64; 21] = [0; 21]
+    out[20] = if c0 < c1 { 0 } else { 1 }
+    for n in 0..20u64 {
+        let i = 19 - n
+        out[i] = if out[i + 1] == 1 { from1[i + 1] } else { from0[i + 1] }
+    }
+    out
+}
+
+/// The sum over the blocks of the root of their energy, with a small price for finer steps in time.
+@inline
+@overflow(wrap)
+priv fn measure(y: [f32; 184], n: u64, log: u64, bias: f32) -> f32 {
+    let sum: f32 = 0.0
+    for b in 0..1u64 << log {
+        let e: f32 = 0.0
+        let j = b
+        while j < n {
+            e += y[j] * y[j]
+            j += 1u64 << log
+        }
+        sum += std.f32.sqrt(e)
+    }
+    let g: f32 = if log == 0 { 1.0 } else if log == 1 { 0.70710678 } else if log == 2 { 0.5 } else { 0.35355339 }
+    sum * g * (1.0 + bias * log.to_f32())
+}
+
+/// How far pulses are spread: the more even the lines are, the less.
+@overflow(wrap)
+priv fn Press.choose_spread(mut p: Press, two: bool) -> u64 {
+    let sum: i32 = 0
+    let count: i32 = 0
+    for ch in 0..(if two { 2u64 } else { 1 }) {
+        for i in 8..BANDS {
+            let at = RIGHT * ch + (BAND_EDGES[i] << 3)
+            let n = (BAND_EDGES[i + 1] - BAND_EDGES[i]) << 3
+            let a: u64 = 0
+            let b: u64 = 0
+            let c: u64 = 0
+            let g = n.to_f32()
+            for j in at..at + n {
+                let e = p.s.x[j] * p.s.x[j] * g
+                a += if e < 0.25 { 1 } else { 0 }
+                b += if e < 0.0625 { 1 } else { 0 }
+                c += if e < 0.015625 { 1 } else { 0 }
+            }
+            sum += (if 2 * c >= n { 256 } else { 0 }) + (if 2 * b >= n { 256 } else { 0 }) + (if 2 * a >= n { 256 } else { 0 })
+            count += 1
+        }
+    }
+    p.evenness = (sum / count + p.evenness) >> 1
+    let x = (3 * p.evenness + (((3 - p.spread.to_i32()) << 7) + 64) + 2) >> 2
+    if x < 80 { 3 } else if x < 256 { 2 } else if x < 384 { 1 } else { 0 }
+}
+
+/// Whether left and right are coded one by one: if the sizes of their lines add up to less than those of sum and difference.
+@overflow(wrap)
+priv fn choose_dual(x: [f32]) -> bool {
+    let lr: f32 = 0.0
+    let ms: f32 = 0.0
+    for j in 0..BAND_EDGES[13] << 3 {
+        let l = x[j]
+        let r = x[RIGHT + j]
+        lr += l.abs() + r.abs()
+        ms += (l + r).abs() + (l - r).abs()
+    }
+    let n = (BAND_EDGES[13] << 4).to_f32()
+    (n + 13.0) * ms * 0.70710678 > n * lr
+}
+
+/// How many steps of extra bits each band gets because it stands out from its neighbours. Those hide less of its noise than
+/// the usual division of the bits takes for granted.
+@overflow(wrap)
+priv fn standing_out(l: Look, channels: u64, k: Knobs, available: i32) -> [u64; 21] {
+    let most: [f32; 21] = [0.0; 21]
+    for ch in 0..channels {
+        // The envelope rises and falls only so fast from band to band. What is above it stands out.
+        let e: [f32; 21] = [0.0; 21]
+        let f: [f32; 21] = [0.0; 21]
+        for i in 0..BANDS { e[i] = std.f32.max(l.energy[BANDS * ch + i], k.ground - MEANS[i]) }
+        f[0] = std.f32.min(e[0], e[1] + k.rise)
+        for i in 1..BANDS { f[i] = std.f32.min(e[i], f[i - 1] + k.rise) }
+        for n in 1..BANDS {
+            let i = 20 - n
+            f[i] = std.f32.min(f[i], f[i + 1] + k.fall)
+        }
+        for i in 0..BANDS { most[i] = std.f32.max(most[i], e[i] - f[i]) }
+    }
+    let out: [u64; 21] = [0; 21]
+    // Work in eighths of a bit. Several large peaks can consume all available bits
+    // before the higher bands are reached. Reserve some for the usual allocation.
+    let extra: [f32; 21] = [0.0; 21]
+    let need: f32 = 0.0
+    let room = available.to_f32() * k.peak_share
+    let g = k.boost * (if l.short { 1.0 + (k.boost_short - 1.0) * std.f32.min(std.f32.max((l.attack - k.weak) / k.strong, 0.0), 1.0) } else { 1.0 })
+    for i in 0..BANDS {
+        let n = (channels.to_i32() * (width(i) << 3)).to_f32()
+        let step = std.f32.min(n * 8.0, std.f32.max(48.0, n))
+        // Bits for each line in eighths, by 6 dB.
+        let weight = if i < 8 { k.low } else if i < 13 { k.middle } else { k.high }
+        let x = std.f32.min(most[i], 4.0) * g * n * 8.0
+        out[i] = (x * weight / step + 0.5).to_u64()
+        if !l.short && k.peak_share > 0.0 {
+            // The usual high-band weight assumes masking by nearby noise. A peak
+            // 18 to 30 dB above the envelope gradually loses that protection.
+            let focus = std.f32.min(1.0, std.f32.max(0.0, (most[i] - 3.0) * 0.5))
+            let add = x * focus * (if i < 8 { 0.5 } else if i < 13 { 0.6 } else { 1.15 })
+            room -= step * out[i].to_f32()
+            need += add
+            extra[i] = add / step
+        }
+    }
+    if room > 0.0 && need > 0.0 {
+        let scale = std.f32.min(1.0, room / need)
+        for i in 0..BANDS { out[i] += (scale * extra[i] + 0.5).to_u64() }
+    }
+    out
+}
+
+/// The tilt of the division of the bits: 5 is even, less gives more to high tones.
+@overflow(wrap)
+priv fn choose_trim(x: [f32], energy: [f32; 42], two: bool) -> u64 {
+    let trim: i32 = 5
+    if two {
+        let sum: f32 = 0.0
+        for i in 0..8u64 { sum += dot(x, BAND_EDGES[i] << 3, x, RIGHT + (BAND_EDGES[i] << 3), (BAND_EDGES[i + 1] - BAND_EDGES[i]) << 3) }
+        sum = sum.abs() / 8.0
+        trim -= if sum > 0.995 { 4 } else if sum > 0.92 { 3 } else if sum > 0.85 { 2 } else if sum > 0.8 { 1 } else { 0 }
+    }
+    let tilt: f32 = 0.0
+    for ch in 0..(if two { 2u64 } else { 1 }) { for i in 0..20u64 { tilt += energy[BANDS * ch + i] * (2.0 * i.to_f32() - 19.0) } }
+    tilt = tilt / (if two { 80.0 } else { 40.0 })
+    if tilt > 2.0 { trim -= 1 }
+    if tilt > 8.0 { trim -= 1 }
+    if tilt < -4.0 { trim += 1 }
+    if tilt < -10.0 { trim += 1 }
+    std.num.min(std.num.max(trim, 0), 10).to_u64()
+}
+
+/// Codes a frame of `size` bytes. Its lines, each band of length 1, are in `p.s.x`. `first` says that the frame before is not known.
+@overflow(wrap)
+fn Press.frame(mut p: Press, t: Turns, l: Look, size: u64, two: bool, first: bool, k: Knobs) -> Writer {
+    let channels: u64 = if two { 2 } else { 1 }
+    let log: u64 = 3
+    let w = Writer.new(size)
+    let total = (size * 8).to_i32()
+    w.flag(l.silent, 15)
+    if l.silent {
+        w.fill(total)
+        for i in 0..42u64 { p.old[i] = SILENT }
+        w.finish()
+        return w
+    }
+    // The pitch filter.
+    if w.tell() + 16 <= total {
+        w.flag(l.comb.gain > 0.0, 1)
+        if l.comb.gain > 0.0 {
+            let lag = l.comb.lag.to_u32() + 1
+            let octave = 27 - std.u32.leading_zeros(lag)
+            w.even(octave, 6)
+            w.raw(lag - (16u32 << octave), 4 + octave.to_u64())
+            w.raw((l.comb.gain * 10.666667 + 0.5).to_u32() - 1, 3)
+            w.symbol(l.comb.kind, TAPSET_CDF, 2)
+        }
+    }
+    let short = l.short
+    w.flag(short, 3)
+
+    // Which way is shorter: energies as they are, or as a difference to the last frame?
+    let before = w
+    let old = p.old
+    let rest: [f32; 42] = [0.0; 42]
+    let bad = write_energy(mut w, l.energy, mut p.old, mut rest, first, channels, log, total)
+    if !first {
+        let w2 = before
+        let rest2: [f32; 42] = [0.0; 42]
+        let bad2 = write_energy(mut w2, l.energy, mut old, mut rest2, true, channels, log, total)
+        if bad2 < bad || (bad2 == bad && w2.tell_eighths() < w.tell_eighths()) {
+            w = w2
+            p.old = old
+            rest = rest2
+        }
+    }
+    p.shorts = if short { p.shorts + 1 } else { 0 }
+
+    let flags = choose_changes(p.s.x, two, short)
+    let change = write_changes(mut w, flags, short, total)
+    if w.tell() + 4 <= total {
+        p.spread = if short { 2 } else { p.choose_spread(two) }
+        w.symbol(p.spread, SPREAD_CDF, 5)
+    } else {
+        p.spread = 2
+    }
+
+    let cap: [i32; 21] = [0; 21]
+    read_caps(log, channels, mut cap)
+    let boost: [i32; 21] = [0; 21]
+    let stand = standing_out(l, channels, k, total * 8 - w.tell_eighths())
+    let price: i32 = 6
+    let eighths = total * 8
+    let used = w.tell_eighths()
+    for i in 0..BANDS {
+        let want: u64 = if size > 50 { stand[i] } else { 0 }
+        let n = channels.to_i32() * (width(i) << 3)
+        let step = std.num.min(n << 3, std.num.max(48, n))
+        let c = price
+        let done: u64 = 0
+        while used + (c << 3) < eighths && boost[i] < cap[i] {
+            let more = done < want
+            w.flag(more, c.to_u32())
+            used = w.tell_eighths()
+            if !more { break }
+            done += 1
+            boost[i] += step
+            eighths -= step
+            c = 1
+        }
+        if done > 0 { price = std.num.max(2, price - 1) }
+    }
+    let trim: u64 = 5
+    if used + 48 <= eighths {
+        trim = choose_trim(p.s.x, l.energy, two)
+        w.symbol(trim, TRIM_CDF, 7)
+    }
+    let bits = total * 8 - w.tell_eighths() - 1
+    let wake: i32 = if short && bits >= 40 { 8 } else { 0 }
+    let s = Share.new(0, BANDS, boost, cap, trim.to_i32(), bits - wake, channels, log)
+    while s.asks() {
+        // A band is worth coding with about half a bit for each line, and a little less if it was coded before.
+        let n = width(s.coded - 1)
+        let keep = s.asked > (((if s.coded - 1 < p.coded { 7 } else { 9 }) * n) << 6) >> 4
+        w.flag(keep, 1)
+        if keep { break }
+        s.skip()
+    }
+    p.coded = s.coded
+    let intensity: u64 = 0
+    if s.intensity_cost > 0 {
+        // Kilobits in a second.
+        let rate = (size * 8 - 80).to_f32() * 0.05
+        let wish: u64 = if rate < 35.0 { 8 } else if rate < 50.0 { 12 } else if rate < 68.0 { 16 } else if rate < 84.0 { 18 } else if rate < 102.0 { 19 } else if rate < 130.0 { 20 } else { 21 }
+        intensity = std.num.min(wish, s.coded)
+        w.even(intensity.to_u32(), (s.coded + 1).to_u32())
+    }
+    if intensity == 0 {
+        s.total += s.dual_cost
+        s.dual_cost = 0
+    }
+    let dual = s.dual_cost > 0 && choose_dual(p.s.x)
+    if s.dual_cost > 0 { w.flag(dual, 1) }
+    s.finish(cap, intensity, dual)
+
+    for i in 0..BANDS {
+        if s.fine[i] <= 0 { continue }
+        let n = s.fine[i].to_u64()
+        let steps = (1u64 << n).to_f32()
+        for c in 0..channels {
+            let at = i + BANDS * c
+            let q = std.f32.min(std.f32.max(std.f32.floor((rest[at] + 0.5) * steps), 0.0), steps - 1.0)
+            w.raw(q.to_u32(), n)
+            let d = (q + 0.5) / steps - 0.5
+            p.old[at] = p.old[at] + d
+            rest[at] = rest[at] - d
+        }
+    }
+    p.s.write_all(t, mut w, two, s, short, p.spread, dual, intensity, change, l.loud, total * 8 - wake, log)
+    if wake > 0 { w.raw(if p.shorts < 2 { 1 } else { 0 }, 1) }
+    let left = total - w.tell()
+    for turn in 0..2u64 {
+        for i in 0..BANDS {
+            if left < channels.to_i32() { break }
+            if s.fine[i] >= MOST_FINE || s.later[i] != (turn == 1) { continue }
+            for c in 0..channels {
+                let at = i + BANDS * c
+                let up = rest[at] >= 0.0
+                w.raw(if up { 1 } else { 0 }, 1)
+                p.old[at] = p.old[at] + (if up { 0.5 } else { -0.5 }) / (2u64 << s.fine[i].to_u64()).to_f32()
+                left -= 1
+            }
+        }
+    }
+    if !two { for i in 0..BANDS { p.old[BANDS + i] = p.old[i] } }
+    w.finish()
+    w
+}
+
+/// Writes the flags for finer steps and turns them into the steps themselves.
+@overflow(wrap)
+priv fn write_changes(mut w: Writer, flags: [u64; 21], short: bool, total: i32) -> [i32; 21] {
+    let price: u32 = if short { 2 } else { 4 }
+    let spare = w.tell() + price.to_i32() + 1 <= total
+    let budget = total - (if spare { 1 } else { 0 })
+    let now: u64 = 0
+    let any: u64 = 0
+    let row: u64 = 24 + (if short { 4u64 } else { 0 })
+    let out: [i32; 21] = [0; 21]
+    let f = flags
+    for i in 0..BANDS {
+        if w.tell() + price.to_i32() <= budget {
+            w.flag(f[i] != now, price)
+            now = f[i]
+            any |= now
+        } else {
+            f[i] = now
+        }
+        price = if short { 4 } else { 5 }
+    }
+    if spare && TF_SELECT[row + any] != TF_SELECT[row + 2 + any] { w.flag(false, 1) }
+    for i in 0..BANDS { out[i] = TF_SELECT[row + f[i]] }
+    out
+}

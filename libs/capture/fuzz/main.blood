@@ -1,0 +1,208 @@
+/// Runs until the time is over: `fuzz SECONDS SEED`. Every round makes one input of a random kind. A trap ends the program with its place; a round that
+/// takes longer than 5 s ends it too. At the end it says how many rounds of each kind there were.
+namespace capture.fuzz
+
+@overflow(wrap)
+priv fn dice(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 29) ^ (seed >> 47)
+}
+
+/// A number that likes the borders of its range.
+priv fn odd(mut s: u64) -> u64 {
+    match dice(mut s) % 8 {
+        0 => 0
+        1 => 1
+        2 => 0xFFFF_FFFF
+        3 => 0x7FFF_FFFF
+        4 => 0xFFFF
+        5 => dice(mut s) % 64
+        6 => dice(mut s) % 5000
+        _ => dice(mut s) & 0xFFFF_FFFF
+    }
+}
+
+priv fn noise(n: u64, mut s: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(dice(mut s).to_u8()) }
+    v
+}
+
+/// Bytes full of numbers that a protocol could mean.
+priv fn message(n: u64, mut s: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    while b.len() < n {
+        match dice(mut s) % 4 {
+            0 => b.push_u32_le(odd(mut s).to_u32()),
+            1 => b.push_u16_le(odd(mut s).to_u16()),
+            2 => b.push_u32_le((dice(mut s) % 40).to_u32()),
+            _ => b.push_byte(dice(mut s).to_u8()),
+        }
+    }
+    b.into_vec()
+}
+
+priv fn block(mut s: u64) -> [u8; 256] {
+    let d: [u8; 256] = [0; 256]
+    let m = message(256, mut s)
+    for i in 0..256u64 { d[i] = m[i] }
+    d
+}
+
+/// Answers of X servers.
+priv fn server(mut s: u64) {
+    let d = message(dice(mut s) % 700, mut s)
+    if d.len() > 1 && dice(mut s) % 2 == 0 { d[0] = 1 }
+    let _ = try capture.welcome_length(d)
+    let _ = try capture.Welcome.read(d, dice(mut s) % 3)
+    if (try capture.next_message(d)) is .Ok(.Some((_, n))) { assert n >= 32 && n <= d.len() }
+    let _ = try capture.Extension.read(d)
+    let _ = try capture.Monitor.read_all(d)
+    let _ = try capture.atom_name(d)
+    let _ = capture.cookie_of(d, dice(mut s) % 3, b"host")
+    if (try capture.Pointer.read(d)) is .Ok(p) {
+        let row = noise(4 * (dice(mut s) % 200), mut s)
+        for y in p.y - 2..p.y + 6 { p.draw(y, p.x + (dice(mut s) % 300).to_i64() - 150, mut row) }
+    }
+}
+
+/// Answers of camera drivers, and pictures as they say.
+priv fn camera(mut s: u64) {
+    let d = block(mut s)
+    let _ = capture.Device.read(d)
+    let _ = capture.rate_of(d)
+    let _ = capture.Size.read(d).show()
+    let _ = capture.letters(odd(mut s))
+    let count = dice(mut s) % 33
+    if (try capture.Taken.read(d, count, 1000)) is .Ok(t) { assert t.index < count && t.used <= 1000 }
+    let w = 2 * (1 + dice(mut s) % 60)
+    let h = 2 * (1 + dice(mut s) % 40)
+    let i = dice(mut s) % capture.KINDS.len()
+    let f = capture.wish_format(std.bytes.load_u32_le(std.bytes.of_str(capture.KINDS[i].0), 0).to_u64(), 16 + w, 16 + h)
+    for _ in 0..dice(mut s) % 3 {
+        let at = 4 * (2 + dice(mut s) % 12)
+        let v = odd(mut s)
+        for k in 0..4u64 { f[at + k] = (v >> (8 * k)).to_u8() }
+    }
+    if (try capture.Look.read(f)) is .Ok(l) {
+        if l.width * l.height <= 200_000 && l.size <= 4_000_000 {
+            // As many bytes as promised, or fewer.
+            let n = if dice(mut s) % 2 == 0 { l.size } else { dice(mut s) % (l.size + 1) }
+            let picture = Vec.zeroed_u8(n)
+            for _ in 0..std.num.min(n, 2000) { picture[dice(mut s) % n] = dice(mut s).to_u8() }
+            let out: Vec<u8> = Vec.zeroed_u8(l.width * l.height * 3 / 2)
+            let _ = if l.kind == .Jpeg { try capture.unpack(picture, l.width, l.height, mut out) } else { try l.kind.convert(capture.Mixer.of(l.hd), picture, l.line, l.width, l.height, mut out) }
+        }
+    }
+}
+
+/// Sound whose times jump, stand still and run backwards. However it comes, the length must be right at the end.
+priv fn sound(mut s: u64) {
+    let rate = [8000u64, 44100, 48000][dice(mut s) % 3]
+    let channels = 1 + dice(mut s) % 2
+    let start = 10_000_000_000u64
+    let x = capture.Strand.new(rate, channels, start)
+    let lists: Vec<Vec<f32>> = []
+    for _ in 0..channels { lists.push([]) }
+    let now = start
+    let made: u64 = 0
+    for _ in 0..dice(mut s) % 200 {
+        let n = dice(mut s) % 700
+        now += n * 1_000_000_000 / rate
+        match dice(mut s) % 40 {
+            0 => now += dice(mut s) % 2_000_000_000
+            1 => now -= std.num.min(dice(mut s) % 1_000_000_000, now / 2)
+            2 => x.idle(now, dice(mut s) % 500_000_000, mut lists),
+            _ => {}
+        }
+        let piece: Vec<f32> = []
+        for _ in 0..n * channels { piece.push(if dice(mut s) % 50 == 0 { std.f32.from_bits(dice(mut s).to_u32()) } else { 0.1 }) }
+        x.feed(piece, now, mut lists)
+        if dice(mut s) % 4 == 0 {
+            made += lists[0].len()
+            for l in mut lists { l.clear() }
+        }
+    }
+    let rest = lists[0].len()
+    let want = made + rest + dice(mut s) % 5000
+    want -= std.num.min(want - made, dice(mut s) % 6000)
+    x.end(want, mut lists)
+    assert x.made == want
+    for l in lists {
+        assert l.len() == want - made
+        for v in l { assert v > -20.0 && v < 20.0 }
+    }
+}
+
+/// Whole recordings from odd events.
+priv fn whole(mut s: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let (w, h) = (16 + 2 * (dice(mut s) % 20), 16 + 2 * (dice(mut s) % 20))
+    let (rate, per) = capture.simple_rate(1 + dice(mut s) % 240, 1 + dice(mut s) % 3)
+    let threads = 1 + dice(mut s) % 3
+    let (sound, film) = (dice(mut s) % 3 > 0, dice(mut s) % 4 > 0)
+    let studio = capture.Studio.new(w * h * 3 / 2, threads)
+    let frame: u64 = 0
+    for _ in 0..dice(mut s) % 60 {
+        if film {
+            frame += if dice(mut s) % 20 == 0 { dice(mut s) % (60 * rate / per + 2) } else { 1 }
+            // Now and then one that comes twice, or much too late.
+            let shown = if dice(mut s) % 15 == 0 { frame - std.num.min(frame, dice(mut s) % 5) } else { frame }
+            let _ = studio.waiting.fetch_add(1, .AcqRel)
+            studio.send(.Picture { frame: shown, samples: noise(w * h * 3 / 2, mut s) })
+        }
+        if sound {
+            let x: Vec<f32> = Vec.filled(2 * (dice(mut s) % 2000), 0.3)
+            studio.send(.Sound { x: move x, end: frame * 1_000_000_000 * per / rate + dice(mut s) % 100_000_000 })
+        }
+        if dice(mut s) % 10 == 0 { studio.send(.Quiet(frame * 1_000_000_000 * per / rate)) }
+    }
+    studio.send(.End { frames: frame + 1, samples: (frame + 1) * 48000 * per / rate })
+    let f: Option<h264enc.Options> = if film { .Some(h264enc.Options { width: w, height: h, rate, per, threads }) } else { .None }
+    let o = capture.Options { film: move f, tone: if sound || !film { .Some(capture.Tones { rate: 48000, channels: 2, bitrate: 96000 }) } else { .None } }
+    let opened = try std.sys.Fs.open("out.mp4", .ReadWriteCreateTrunc)
+    let .Ok(fd) = move opened else {
+        studio.close()
+        return
+    }
+    match try capture.record(o, studio, fd) {
+        .Ok(r) => if r.why != "" {
+            std.sys.Stdio.eprintln("a recording failed: ${r.why}")
+            assert false
+        }
+        .Err(_) => assert false
+    }
+    assert studio.waiting.load(.Acquire) == 0
+    std.sys.Fs.close_quiet(move fd)
+    studio.close()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        let time = (std.num.parse_u64(a[0]) ?? 10) * 1_000_000_000
+        let seed = std.num.parse_u64(a[1]) ?? 1
+        let start = std.sys.Clock.now()
+        let count: [u64; 4] = [0; 4]
+        let longest: u64 = 0
+        while std.sys.Clock.now() - start < time {
+            let kind = [0u64, 0, 0, 0, 1, 1, 1, 1, 2, 3][dice(mut seed) % 10]
+            let before = std.sys.Clock.now()
+            let state = seed
+            match kind {
+                0 => for _ in 0..50 { server(mut seed) }
+                1 => for _ in 0..10 { camera(mut seed) }
+                2 => sound(mut seed),
+                _ => provide { std.sys.MemFs } { whole(mut seed) }
+            }
+            let took = std.sys.Clock.now() - before
+            longest = std.num.max(longest, took)
+            if took > 5_000_000_000 {
+                std.sys.Stdio.eprintln("kind $kind from state $state took ${took / 1_000_000} ms")
+                return 1
+            }
+            count[kind] += match kind { 0 => 50, 1 => 10, _ => 1 }
+        }
+        std.sys.Stdio.eprintln("no fault: ${count[0]} answers of X servers, ${count[1]} of cameras, ${count[2]} sounds, ${count[3]} recordings; longest ${longest / 1_000_000} ms")
+        0
+    }
+}

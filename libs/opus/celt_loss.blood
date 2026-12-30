@@ -1,0 +1,268 @@
+/// Sound for lost CELT frames.
+///
+/// The RFC leaves this open (section 4.4.1). The method and its numbers are those of the source listing (celt_decode_lost in
+/// celt.c, pitch.c, celt_lpc.c; copyright notice in tables.blood): for up to 100 ms the last pitch period goes on through a filter
+/// with the last spectrum, and fades when it was fading; after that, or above a SILK layer, noise with the last energies, which
+/// sink to those of the quietest sound of late.
+///
+/// Where libopus 1.4 differs from the listing, this follows libopus, as far as its output shows (docs/opus.md): the 100 ms instead
+/// of five frames, the fading by periods, the overlap, the sinking noise, and noise at once if only one frame came since a gap.
+///
+/// The functions run without overflow checks: all numbers are places in the sound buffer, and the pitch is 100 to 720 samples.
+namespace opus
+
+const LPC_ORDER: u64 = 24
+const PERIOD: u64 = 1024
+
+/// How alike x[0..len] and the same `lag` samples earlier are, for each lag up to `most`.
+@overflow(wrap)
+priv fn likeness(x: [f32], from: u64, len: u64, most: u64, mut out: [f32]) {
+    for lag in 0..most + 1 {
+        let sum: f64 = 0.0
+        for i in lag..len { sum += (x[from + i] * x[from + i - lag]).to_f64() }
+        out[lag] = sum.to_f32()
+    }
+}
+
+/// The filter that predicts a signal with this autocorrelation, as numbers to add (Levinson and Durbin).
+@overflow(wrap)
+fn predictor(ac: [f32], order: u64, mut out: [f32]) {
+    for i in 0..order { out[i] = 0.0 }
+    let error = ac[0]
+    if ac[0] == 0.0 { return }
+    for i in 0..order {
+        let sum = ac[i + 1]
+        for j in 0..i { sum += out[j] * ac[i - j] }
+        let r = - sum / error
+        out[i] = r
+        for j in 0..(i + 1) / 2 {
+            let a = out[j]
+            let b = out[i - 1 - j]
+            out[j] = a + r * b
+            out[i - 1 - j] = b + r * a
+        }
+        error -= r * r * error
+        if error < 0.001 * ac[0] { return }
+    }
+}
+
+/// Finds the pitch in the last 2048 samples, 100 to 720 samples long.
+@inline(never)
+@overflow(wrap)
+priv fn Celt.find_pitch(mut c: Celt, outs: u64) -> u64 {
+    // At half the rate, both channels together.
+    let y: [f32; 1024] = [0.0; 1024]
+    let from = c.at - KEEP
+    for k in 0..outs {
+        for i in 0..1024u64 {
+            let p = from + 2 * i
+            let before = if i == 0 { 0.0 } else { c.sound[k][p - 1] }
+            y[i] += 0.5 * c.sound[k][p] + 0.25 * (before + c.sound[k][p + 1])
+        }
+    }
+    let ac = [0.0f32; 5]
+    likeness(y, 0, 1024, 4, mut ac)
+    ac[0] = (ac[0] + 10.0) * 1.0001
+    for i in 1..5u64 {
+        let w = 0.008 * i.to_f32()
+        ac[i] -= ac[i] * w * w
+    }
+    let f = [0.0f32; 4]
+    predictor(ac, 4, mut f)
+    let g: f32 = 1.0
+    for i in 0..4u64 {
+        g *= 0.9
+        f[i] = f[i] * g
+    }
+    // The spectrum is made flat, then the high tones a little weaker.
+    let m = [0.0f32; 4]
+    let last: f32 = 0.0
+    for i in 0..1024u64 {
+        let x = y[i]
+        let e = x + f[0] * m[0] + f[1] * m[1] + f[2] * m[2] + f[3] * m[3]
+        m = [x, m[0], m[1], m[2]]
+        y[i] = e + 0.8 * last
+        last = e
+    }
+    // The last 664 samples against those 50 to 360 earlier, first at every other sample, then around the two best places.
+    let best: [u64; 2] = [0, 2]
+    let xy: [f32; 310] = [0.0; 310]
+    for turn in 0..2u64 {
+        let step: u64 = if turn == 0 { 2 } else { 1 }
+        let old = best
+        // The best place and the next one, as fractions: xy^2 / yy.
+        let num: [f32; 2] = [-1.0, -1.0]
+        let den: [f32; 2] = [0.0, 0.0]
+        best = [0, step]
+        let yy: f32 = 1.0
+        let i: u64 = 0
+        while i < 664 {
+            yy += y[i] * y[i]
+            i += step
+        }
+        let lag: u64 = 0
+        while lag < 310 {
+            let near = lag + 2 >= old[0] && lag <= old[0] + 2 || lag + 2 >= old[1] && lag <= old[1] + 2
+            xy[lag] = 0.0
+            if turn == 0 || near {
+                let sum: f32 = 0.0
+                i = 0
+                while i < 664 {
+                    sum += y[360 + i] * y[lag + i]
+                    i += step
+                }
+                xy[lag] = std.f32.max(sum, -1.0)
+                let q = sum * sum
+                if sum > 0.0 && q * den[1] > num[1] * yy {
+                    if q * den[0] > num[0] * yy {
+                        num = [q, num[0]]
+                        den = [yy, den[0]]
+                        best = [lag, best[0]]
+                    } else {
+                        num[1] = q
+                        den[1] = yy
+                        best[1] = lag
+                    }
+                }
+            }
+            yy = std.f32.max(yy + (y[lag + 664] * y[lag + 664] - y[lag] * y[lag]), 1.0)
+            lag += step
+        }
+    }
+    // One sample to the side when the curve leans there.
+    let lag = 720 - 2 * best[0]
+    if best[0] > 0 && best[0] < 309 {
+        let a = xy[best[0] - 1]
+        let b = xy[best[0]]
+        let c = xy[best[0] + 1]
+        if c - a > 0.7 * (b - a) { lag += 1 } else if a - c > 0.7 * (b - c) { lag -= 1 }
+    }
+    lag
+}
+
+/// Makes up 120 * 2^`log` samples.
+@overflow(wrap)
+fn Celt.conceal(mut c: Celt, t: Turns, start: u64, end: u64, outs: u64, log: u64, mut left: [f32], mut right: [f32], at: u64) {
+    let n = SHORT << log
+    c.room(n)
+    if c.lost >= 40 || start != 0 || c.shaky {
+        c.hiss(t, start, end, outs, log)
+    } else {
+        if c.lost == 0 { c.pitch = c.find_pitch(outs) }
+        for k in 0..outs { c.go_on(t, k, n) }
+    }
+    c.write(0, n, mut left, at)
+    if outs == 2 { c.write(1, n, mut right, at) }
+    c.at += n
+    c.lost += 1 << log
+}
+
+/// Noise with the last energies, falling, or with the quietest of late.
+@overflow(wrap)
+priv fn Celt.hiss(mut c: Celt, t: Turns, start: u64, end: u64, outs: u64, log: u64) {
+    let fall: f32 = if c.lost == 0 { 1.5 } else { 0.5 }
+    let seed = c.f.seed
+    for k in 0..outs {
+        for i in start..end {
+            c.energy[i + BANDS * k] = std.f32.max(c.energy[i + BANDS * k] - fall, c.quiet[i + BANDS * k])
+            let from = RIGHT * k + (BAND_EDGES[i] << log)
+            let n = (BAND_EDGES[i + 1] - BAND_EDGES[i]) << log
+            for j in from..from + n {
+                seed = dice(seed)
+                c.f.x[j] = (seed.to_i32() >> 20).to_f32()
+            }
+            normalise(mut c.f.x, from, n, 1.0)
+        }
+    }
+    c.f.seed = seed
+    c.lines(start, end, outs, outs, log, false)
+    for k in 0..outs {
+        if k == 1 { std.mem.swap(mut c.m.line, mut c.f.other) }
+        backward(t, mut c.m, log, false, mut c.sound[k], c.at)
+    }
+}
+
+/// Lets the last pitch period of one channel go on.
+@overflow(wrap)
+priv fn Celt.go_on(mut c: Celt, t: Turns, k: u64, n: u64) {
+    let at = c.at
+    let lag = c.pitch
+    let old: [f32; 1048] = [0.0; 1048]
+    for i in 0..PERIOD + LPC_ORDER { old[i] = c.sound[k][at - PERIOD - LPC_ORDER + i] }
+    if c.lost == 0 {
+        let x: [f32; 1024] = [0.0; 1024]
+        for i in 0..PERIOD { x[i] = old[LPC_ORDER + i] }
+        for i in 0..SHORT {
+            x[i] = x[i] * t.window[i]
+            x[PERIOD - 1 - i] = x[PERIOD - 1 - i] * t.window[i]
+        }
+        let ac = [0.0f32; 25]
+        likeness(x, 0, PERIOD, LPC_ORDER, mut ac)
+        ac[0] = (ac[0] + 10.0) * 1.0001
+        for i in 1..LPC_ORDER + 1 {
+            let w = 0.008 * i.to_f32()
+            ac[i] -= ac[i] * w * w
+        }
+        predictor(ac, LPC_ORDER, mut c.lpc[k])
+    }
+    // What the filter does not explain, and whether it was fading over the last two periods.
+    let drive: [f32; 1024] = [0.0; 1024]
+    for i in 0..PERIOD {
+        let s = old[LPC_ORDER + i]
+        for j in 0..LPC_ORDER { s += c.lpc[k][j] * old[LPC_ORDER + i - 1 - j] }
+        drive[i] = s
+    }
+    let span = std.num.min(lag, PERIOD / 2)
+    let e1: f32 = 1.0
+    let e2: f32 = 1.0
+    for i in 0..span {
+        e1 += drive[PERIOD - span + i] * drive[PERIOD - span + i]
+        e2 += drive[PERIOD - 2 * span + i] * drive[PERIOD - 2 * span + i]
+    }
+    let decay = std.f32.sqrt(std.f32.min(e1, e2) / e2)
+    let fade: f32 = if c.lost == 0 { 1.0 } else { 0.8 }
+    let len = n + SHORT
+    // The new sound stands behind the memory of its filter.
+    let e: [f32; 1224] = [0.0; 1224]
+    for i in 0..LPC_ORDER { e[i] = old[PERIOD + i] }
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let from = PERIOD - lag
+    let g = decay
+    let i: u64 = 0
+    while i < len {
+        if i > 0 && i % lag == 0 { g *= decay }
+        let p = from + i % lag
+        s1 += old[LPC_ORDER + p] * old[LPC_ORDER + p]
+        let y = fade * g * drive[p]
+        for j in 0..LPC_ORDER { y -= c.lpc[k][j] * e[LPC_ORDER + i - 1 - j] }
+        e[LPC_ORDER + i] = y
+        s2 += y * y
+        i += 1
+    }
+    // The filter must not explode. Written so that a number that is none counts as an explosion.
+    let scale: f32 = if !(s1 > 0.2 * s2) { 0.0 } else if s1 < s2 { std.f32.sqrt((s1 + 1.0) / (s2 + 1.0)) } else { 1.0 }
+    for j in 0..len { e[LPC_ORDER + j] = e[LPC_ORDER + j] * (if scale > 0.0 && j < SHORT { 1.0 - t.window[j] * (1.0 - scale) } else { scale }) }
+    for j in 0..n { c.sound[k][at + j] = e[LPC_ORDER + j] }
+    // The 120 samples behind it wait for the next frame, which puts its pitch filter over them: it is taken out first. Then they
+    // are folded as a frame would leave them.
+    for j in 0..SHORT { c.sound[k][at + n + j] = e[LPC_ORDER + n + j] }
+    let tail: [f32; 120] = [0.0; 120]
+    for j in 0..SHORT { tail[j] = e[LPC_ORDER + n + j] }
+    let q = c.comb
+    if q.gain > 0.0 {
+        let l = std.num.min(std.num.max(q.lag, 15), 1022)
+        let a = q.gain * COMB[3 * q.kind]
+        let b = q.gain * COMB[3 * q.kind + 1]
+        let d = q.gain * COMB[3 * q.kind + 2]
+        for j in 0..SHORT {
+            let p = at + n + j - l
+            tail[j] -= a * c.sound[k][p] + b * (c.sound[k][p - 1] + c.sound[k][p + 1]) + d * (c.sound[k][p - 2] + c.sound[k][p + 2])
+        }
+    }
+    for j in 0..60u64 {
+        let x = t.window[j] * tail[119 - j] + t.window[119 - j] * tail[j]
+        c.sound[k][at + n + j] = t.window[119 - j] * x
+        c.sound[k][at + n + 119 - j] = t.window[j] * x
+    }
+}

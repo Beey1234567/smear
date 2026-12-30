@@ -1,0 +1,98 @@
+/// How large the small picture is, and how a film wants to be turned.
+namespace thumbs
+
+/// One of the eight ways to lay a picture down: first its axes change places, then it is mirrored.
+@derive(Copy, Eq)
+pub struct Turn { pub swap: bool = false, pub flip_x: bool = false, pub flip_y: bool = false }
+
+/// What the movie says about a track beside the pictures themselves.
+@derive(Copy)
+pub struct Setting { pub turn: Turn = Turn {}, pub look: h264.Look = h264.Look {} }
+
+/// Reads the matrix of the track header and the boxes for colours and for the shape of samples (ISO/IEC 14496-12: tkhd, colr, pasp).
+pub fn setting_of(m: mp4.Movie, track: u64) -> Setting {
+    let s = Setting {}
+    try { s.turn = turn_of(m.head, m.tracks[track].track_header)? } catch { mp4.Bad { .. } => () }
+    try { read_boxes(m, track, mut s.look)? } catch { mp4.Bad { .. } => () }
+    s
+}
+
+priv fn turn_of(d: [u8], h: mp4.Span) -> Turn fails { mp4.Bad } {
+    let at: u64 = if mp4.get8(d, h, 0)? == 1 { 52 } else { 40 }
+    // A point goes to (a x + c y, b x + d y).
+    let a = mp4.get32(d, h, at)?.to_u32().to_i32()
+    let b = mp4.get32(d, h, at + 4)?.to_u32().to_i32()
+    let c = mp4.get32(d, h, at + 12)?.to_u32().to_i32()
+    let e = mp4.get32(d, h, at + 16)?.to_u32().to_i32()
+    if b == 0 && c == 0 && a != 0 && e != 0 { return Turn { flip_x: a < 0, flip_y: e < 0 } }
+    if a == 0 && e == 0 && b != 0 && c != 0 { return Turn { swap: true, flip_x: c < 0, flip_y: b < 0 } }
+    // Other angles are not turned.
+    Turn {}
+}
+
+priv fn read_boxes(m: mp4.Movie, track: u64, mut look: h264.Look) fails { mp4.Bad } {
+    let entries = mp4.sample_entries(m, track)?
+    if entries.is_empty() || entries[0].body.len < 78 { return }
+    let d: [u8] = m.head
+    let rest = mp4.tail(entries[0].body, 78)?
+    if mp4.find_atom(d, rest, mp4.tag("pasp")) is .Some(p) {
+        let (x, y) = (mp4.get32(d, p, 0)?, mp4.get32(d, p, 4)?)
+        if x > 0 && y > 0 {
+            look.across = x
+            look.down = y
+        }
+    }
+    if mp4.find_atom(d, rest, mp4.tag("colr")) is .Some(c) {
+        let kind = mp4.get32(d, c, 0)?.to_u32()
+        if kind != mp4.tag("nclx") && kind != mp4.tag("nclc") { return }
+        look.matrix = .Some(mp4.get16(d, c, 8)?)
+        if kind == mp4.tag("nclx") { look.full = .Some(mp4.get8(d, c, 10)? >= 128) }
+    }
+}
+
+/// What holds for a picture: the stream's own word, else the movie's.
+pub fn joined(own: h264.Look, movie: h264.Look) -> h264.Look {
+    let l = own
+    if own.across == own.down {
+        l.across = movie.across
+        l.down = movie.down
+    }
+    if own.full is .None { l.full = movie.full }
+    if own.matrix is .None || own.matrix is .Some(2) { l.matrix = movie.matrix }
+    l
+}
+
+/// The size of the small picture before it is turned. `width` is the wanted width as it is seen, 0 for that of the film; pictures do
+/// not become larger than the film.
+pub fn small_size(wide: u64, high: u64, look: h264.Look, swap: bool, width: u64) -> (u64, u64) {
+    // Shapes beyond 4 to 1 are damage, not a film.
+    let good = look.across <= 4 * look.down && look.down <= 4 * look.across
+    let (a, b): (u64, u64) = if good { (look.across, look.down) } else { (1, 1) }
+    // Both products are below 2^14 * 2^32.
+    let (x, y) = (wide * a, high * b)
+    let limit = if swap { high } else { wide }
+    let side = if width == 0 || width > limit { limit } else { width }
+    let (over, under) = if swap { (x, y) } else { (y, x) }
+    let other = std.num.clamp((side * over + under / 2) / under, 1, 16384)
+    if swap { (other, side) } else { (side, other) }
+}
+
+/// A picture as it is shown.
+pub struct Small { pub w: u64, pub h: u64, pub rgb: Vec<u8> }
+
+/// Lays a picture of `w` times `h` pixels down as `t` says.
+pub fn turned(move rgb: Vec<u8>, w: u64, h: u64, t: Turn) -> Small {
+    if !t.swap && !t.flip_x && !t.flip_y { return Small { w, h, rgb: move rgb } }
+    let (nw, nh) = if t.swap { (h, w) } else { (w, h) }
+    let out: Vec<u8> = Vec.filled(rgb.len(), 0)
+    for y in 0..nh {
+        let sy = if t.flip_y { nh - 1 - y } else { y }
+        for x in 0..nw {
+            let sx = if t.flip_x { nw - 1 - x } else { x }
+            let from = if t.swap { (sx * w + sy) * 3 } else { (sy * w + sx) * 3 }
+            let to = (y * nw + x) * 3
+            for c in 0..3 { out[to + c] = rgb[from + c] }
+        }
+    }
+    Small { w: nw, h: nh, rgb: move out }
+}

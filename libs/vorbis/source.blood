@@ -1,0 +1,110 @@
+/// Where the packets of a file are: the same list for Ogg and for Matroska.
+namespace vorbis
+
+/// More packets than this are refused: 47 hours of 1024 samples at 48 kHz.
+pub const MOST_PACKETS: u64 = 8000000
+/// More streams in a file than this, one after another, are refused.
+pub const MOST_LINKS: u64 = 100000
+/// The longest packet, header or sound, that is taken for one. Real ones have some thousand bytes.
+pub const MOST_PACKET: u64 = 16777216
+/// Words and values of codebooks that are worked out for all streams of a file together: so many, and so many for each byte.
+const MOST_WORK: u64 = 67108864
+const WORK_PER_BYTE: u64 = 64
+
+/// A packet or a piece of one, or a gap where packets are missing.
+@derive(Copy)
+pub struct Piece {
+    /// The place in the file; 0 for a gap.
+    pub at: u64
+    /// Bytes, or the samples of a gap.
+    pub len: u32
+    /// Samples that the packet starting here gives.
+    pub samples: u16 = 0
+    /// The packet goes on in the next piece.
+    pub more: bool = false
+    /// The packet that starts here does not go on from the one before.
+    pub fresh: bool = false
+}
+
+/// No packet stands at the very start of a file. There can be millions of pieces, so that a mark of its own would count.
+@inline(always)
+fn Piece.gap(p: Piece) -> bool { p.at == 0 }
+
+/// One stream from its headers to its end. A file can have several, one after another.
+pub struct Link {
+    pub head: Head
+    /// The pieces of the third header, in `heads`.
+    setup_from: u64
+    setup_to: u64
+    pub first: u64
+    pub end: u64
+    /// Samples of all packets and gaps, and how many of them are to be heard, from `skip` on.
+    pub made: u64 = 0
+    pub skip: u64 = 0
+    pub heard: u64 = 0
+}
+
+pub struct Source {
+    pub kind: str
+    pub links: Vec<Link>
+    pub pieces: Vec<Piece>
+    heads: Vec<Piece>
+    /// Packets that were counted and their samples, samples in gaps, and packets that are none.
+    pub packets: u64 = 0
+    sound: u64 = 0
+    pub missing: u64 = 0
+    pub bad: u64 = 0
+    /// Bytes that belong to nothing.
+    pub junk: u64 = 0
+    /// Matroska: when the first sample is heard, counted in samples from the start of the file's clock.
+    pub start: i64 = 0
+    /// Bytes that every packet starts with (Matroska can leave them out), and the settings of a Matroska track.
+    front: Vec<u8> = []
+    private: Vec<u8> = []
+}
+
+/// A setup and the bytes it was made from, so that the next stream with the same one need not make it again.
+struct Kept { bytes: Vec<u8> = [], setup: Option<Setup> = .None, work: u64 = 0 }
+
+/// Reads the third header in the pieces of a link, unless the setup of the link before was the same.
+fn Kept.load(mut k: Kept, fd: std.os.Fd, s: Source, l: Link) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if s.private.len() > 0 {
+        if k.setup is .None { k.setup = .Some(read_private(s.private)?) }
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    for i in l.setup_from..l.setup_to { opus.read_more(fd, s.heads[i].at, s.heads[i].len.to_u64(), mut b)? }
+    let len = b.len()
+    for _ in 0..GUARD { b.push_byte(0) }
+    if k.setup is .Some(x) && x.head == l.head && std.bytes.eq(k.bytes, b.view_of()) { return }
+    let x = read_setup(l.head, b.view_of(), len)?
+    k.work += x.work()
+    k.setup = .Some(move x)
+    k.bytes = b.into_vec()
+}
+
+/// Finds the packets in an open file: those of all streams in an Ogg file, or of the first Vorbis track in a Matroska or WebM file.
+pub fn read_source(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let b = std.bytes.Bytes.new()
+    opus.read_more(fd, 0, 4, mut b)?
+    if std.bytes.eq(b.view_of(), b"OggS") { return read_ogg(fd)? }
+    if std.bytes.eq(b.view_of(), b"\x1A\x45\xDF\xA3") { return read_matroska(fd, .None)? }
+    // Some programs put tags of MP3 in front.
+    opus.read_more(fd, 4, 1048576, mut b)?
+    if std.bytes.find(b.view_of(), 0, b.len(), b"OggS") < b.len() { return read_ogg(fd)? }
+    fail Bad { why: "neither an Ogg nor a Matroska or WebM file" }
+}
+
+/// The longest gap that is filled, in seconds: beyond that the numbers in the file are wrong, or it was cut.
+const GAP_SECONDS: u64 = 10
+/// Samples that all gaps together may have beyond the sound that is there. Otherwise some bytes could ask for hours of silence.
+const GAP_ROOM: u64 = 4194304
+
+/// Adds a gap of `n` samples to the last link, or leaves it out if it is too long.
+fn Source.add_gap(mut s: Source, n: u64) {
+    let last = s.links.len() - 1
+    if n == 0 || n > GAP_SECONDS * s.links[last].head.rate || n >= 0xFFFF_FFFF || s.missing + n > GAP_ROOM + s.sound { return }
+    s.missing += n
+    s.links[last].made += n
+    s.pieces.push(Piece { at: 0, len: n.to_u32() })
+}

@@ -1,0 +1,8 @@
+bbmp3                         0.601 s (0.573 to 0.751)   1.00 x  cpu   2.34 s    18.2 MB  {'bytes': 9600940}
+bbmp3 --threads 1             2.207 s (2.139 to 2.649)   3.67 x  cpu   2.21 s    13.2 MB  {'bytes': 9600940}
+ffmpeg libmp3lame             4.808 s (4.437 to 6.125)   8.00 x  cpu   4.95 s    52.3 MB  {'bytes': 9600984}
+ffmpeg libmp3lame -compression_level 5  3.988 s (3.715 to 4.512)   6.64 x  cpu   4.13 s    52.4 MB  {'bytes': 9600984}
+ffmpeg libmp3lame -compression_level 7  2.859 s (2.640 to 3.777)   4.76 x  cpu   3.03 s    52.3 MB  {'bytes': 9600984}
+ffmpeg libmp3lame -compression_level 9  2.769 s (2.642 to 4.566)   4.61 x  cpu   2.97 s    52.3 MB  {'bytes': 9600984}
+lame -b 128                   4.377 s (4.066 to 4.718)   7.28 x  cpu   4.38 s    13.2 MB  {'bytes': 9600939}
+ffmpeg libshine               4.037 s (3.733 to 5.021)   6.72 x  cpu   4.24 s    51.9 MB  {'bytes': 9600149}

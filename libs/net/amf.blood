@@ -1,0 +1,155 @@
+/// Values of the Action Message Format 0, as Adobe published it ("Action Message Format -- AMF 0", 2007).
+namespace net
+
+pub enum Value {
+    Number { x: f64 }
+    Truth { x: bool }
+    Text { x: str }
+    /// An object or an array with names.
+    Fields { list: Vec<(str, Value)> }
+    List { list: Vec<Value> }
+    Null
+}
+
+/// Limits for what comes from outside.
+priv const DEPTH: u64 = 8
+priv const VALUES: u64 = 2000
+
+priv fn torn_value() -> Bad { Bad { why: "a command ends in the middle or has a value of an unknown kind" } }
+
+/// Reads all values of a command.
+pub fn read_values(d: [u8]) -> Vec<Value> fails { Bad } {
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < d.len() { out.push(read_value(d, mut at, 0, mut count)?) }
+    out
+}
+
+priv fn read_name(d: [u8], mut at: u64) -> str fails { Bad } {
+    if d.len() - at < 2 { fail torn_value() }
+    let n: u64 = std.bytes.load_u16_be(d, at).to_u64()
+    if d.len() - at - 2 < n { fail torn_value() }
+    let s = std.text.from_utf8_lossy(d[at + 2..at + 2 + n])
+    at += 2 + n
+    s
+}
+
+priv fn read_fields(d: [u8], mut at: u64, depth: u64, mut count: u64) -> Vec<(str, Value)> fails { Bad } {
+    let list: Vec<(str, Value)> = []
+    loop {
+        let name = read_name(d, mut at)?
+        if at >= d.len() { fail torn_value() }
+        // An empty name and the byte 9 are the end.
+        if d[at] == 9 {
+            at += 1
+            return list
+        }
+        list.push((name, read_value(d, mut at, depth + 1, mut count)?))
+    }
+}
+
+priv fn read_value(d: [u8], mut at: u64, depth: u64, mut count: u64) -> Value fails { Bad } {
+    count += 1
+    if depth > DEPTH || count > VALUES { fail Bad { why: "a command has too many values" } }
+    if at >= d.len() { fail torn_value() }
+    let kind = d[at]
+    at += 1
+    let left = d.len() - at
+    if kind == 0 {
+        if left < 8 { fail torn_value() }
+        at += 8
+        return .Number(std.f64.from_bits(std.bytes.load_u64_be(d, at - 8)))
+    }
+    if kind == 1 {
+        if left < 1 { fail torn_value() }
+        at += 1
+        return .Truth(d[at - 1] != 0)
+    }
+    if kind == 2 { return .Text(read_name(d, mut at)?) }
+    if kind == 3 { return .Fields(read_fields(d, mut at, depth, mut count)?) }
+    if kind == 5 || kind == 6 { return .Null }
+    if kind == 8 {
+        // The number of entries in front is only a hint.
+        if left < 4 { fail torn_value() }
+        at += 4
+        return .Fields(read_fields(d, mut at, depth, mut count)?)
+    }
+    if kind == 10 {
+        if left < 4 { fail torn_value() }
+        let n: u64 = std.bytes.load_u32_be(d, at).to_u64()
+        at += 4
+        let list: Vec<Value> = []
+        // Each value takes a byte at least, so a wrong number ends here soon.
+        for _ in 0..n { list.push(read_value(d, mut at, depth + 1, mut count)?) }
+        return .List(move list)
+    }
+    if kind == 11 {
+        if left < 10 { fail torn_value() }
+        at += 10
+        return .Null
+    }
+    if kind == 12 {
+        if left < 4 { fail torn_value() }
+        let n: u64 = std.bytes.load_u32_be(d, at).to_u64()
+        if left - 4 < n { fail torn_value() }
+        at += 4 + n
+        return .Text(std.text.from_utf8_lossy(d[at - n..at]))
+    }
+    fail torn_value()
+}
+
+priv fn put_name(mut out: std.bytes.Bytes, s: str) {
+    // Everything that we write is short.
+    let n = std.num.min(s.len(), 65535)
+    let d: [u8] = s
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(d[0..n])
+}
+
+pub fn put_value(mut out: std.bytes.Bytes, v: Value) {
+    match v {
+        .Number { x } => {
+            out.push_byte(0)
+            out.push_u64_be(x.to_bits())
+        }
+        .Truth { x } => {
+            out.push_byte(1)
+            out.push_byte(if x { 1 } else { 0 })
+        }
+        .Text { x } => {
+            out.push_byte(2)
+            put_name(mut out, x)
+        }
+        .Fields { list } => {
+            out.push_byte(3)
+            for f in list {
+                put_name(mut out, f.0)
+                put_value(mut out, f.1)
+            }
+            out.push_u16_be(0)
+            out.push_byte(9)
+        }
+        .List { list } => {
+            out.push_byte(10)
+            out.push_u32_be(list.len().to_u32())
+            for x in list { put_value(mut out, x) }
+        }
+        .Null => out.push_byte(5)
+    }
+}
+
+pub fn values(list: Vec<Value>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for v in list { put_value(mut out, v) }
+    out.into_vec()
+}
+
+pub fn Value.text(v: Value) -> Option<str> { if v is .Text { x } { .Some(x.clone()) } else { .None } }
+pub fn Value.number(v: Value) -> Option<f64> { if v is .Number { x } { .Some(x) } else { .None } }
+
+/// The value of a field.
+pub fn Value.field(v: Value, name: str) -> Option<Value> {
+    if v is .Fields { list } { for f in list { if f.0 == name { return .Some(f.1.clone()) } } }
+    .None
+}

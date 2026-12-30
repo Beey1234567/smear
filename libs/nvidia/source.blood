@@ -1,0 +1,164 @@
+/// The video of an MP4 file, ready for the card's decoder: its packets, its settings, and where it can be cut into parts.
+namespace nvidia
+
+/// The picture track of a file, with the packets in decode order.
+pub struct Source {
+    pub movie: mp4.Movie
+    pub track: u64
+    pub hevc: bool
+    /// Parameter sets with start codes, for the start of each part.
+    pub sets: Vec<u8>
+    /// Bytes in front of every NAL unit that hold its length.
+    pub width_of_length: u64
+    pub packets: Vec<mp4.Packet>
+    /// Pictures are shown from the first of these times on and before the second.
+    pub from: i64
+    pub until: i64
+    /// The other tracks that go along, and how long the picture is shown in units of `timescale`.
+    pub others: Vec<mp4.Take>
+    pub timescale: u64
+    pub length: u64
+    pub left_out: Vec<u64>
+    pub max_cll: f64
+    pub mastering: f64
+}
+
+/// The end of the longest video that is taken, in nanoseconds: about 115 days.
+priv const END: u64 = 10_000_000_000_000_000
+
+pub fn Source.open(path: str) -> Source needs { std.sys.Fs } fails { mp4.Bad, Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    if mp4.what_is_missing(m) is .Some(_) { fail Bad { why: "the file is not complete: it was cut off, or its header names packets that are not there" } }
+    let c = mp4.cut(m, 0, END)?
+    let takes = std.mem.take(mut c.takes)
+    let video = takes.try_remove(0) ?? fail Bad { why: "the file has no picture track" }
+    let t = m.tracks[video.track]
+    if t.handler != mp4.VIDEO { fail Bad { why: "the file has no picture track" } }
+    let hevc = t.codec == "hevc"
+    if !hevc && t.codec != "h264" { fail Bad { why: "the video is ${t.codec}; only H.264 and HEVC are supported" } }
+    let settings = mp4.decoder_settings(m, video.track)?
+    if settings.is_empty() || settings[0].is_empty() { fail Bad { why: "the file does not say how to decode the video" } }
+    for p in video.packets {
+        if p.entry != 1 { fail Bad { why: "the video changes its settings on the way, which is not supported" } }
+        if p.size == 0 { fail Bad { why: "the video has an empty packet" } }
+    }
+    let (sets, width) = hls.read_setup(settings[0], hevc)?
+
+    let first = video.packets[0]
+    let shown = video.edits[video.edits.len() - 1]
+    let from = first.dts + shown.start - video.bump
+    let until = from + mp4.scale(shown.length, t.timescale, c.timescale)?.to_i64()
+    let max_cll: f64 = 0.0
+    let mastering: f64 = 0.0
+    let entries = mp4.sample_entries(m, video.track)?
+    let d = m.head.view_of()
+    let boxes = mp4.tail(entries[0].body, 78)?
+    if mp4.find_atom(d, boxes, mp4.tag("clli")) is .Some(x) { max_cll = (mp4.get16(d, x, 0) ?? 0).to_f64() }
+    if mp4.find_atom(d, boxes, mp4.tag("mdcv")) is .Some(x) { mastering = (mp4.get32(d, x, 16) ?? 0).to_f64() / 10000.0 }
+    let track = video.track
+    Source {
+        movie: move m, track, hevc, sets, width_of_length: width, packets: std.mem.take(mut video.packets),
+        from, until, others: move takes, timescale: c.timescale, length: shown.length, left_out: c.left_out.clone(), max_cll, mastering,
+    }
+}
+
+/// Appends a packet to `out` with start codes in place of the lengths.
+pub fn Source.unit(s: Source, d: [u8], i: u64, mut out: std.bytes.Bytes) fails { Bad } {
+    let (at, end) = s.bytes_of(d, i)?
+    while at < end {
+        let (from, to) = next_nal(d, mut at, end, s.width_of_length)?
+        out.push_bytes(b"\x00\x00\x00\x01")
+        out.push_bytes(d[from..to])
+    }
+}
+
+/// Where a packet lies in the file `d`.
+priv fn Source.bytes_of(s: Source, d: [u8], i: u64) -> (u64, u64) fails { Bad } {
+    let p = s.packets[i]
+    if p.pos > d.len() || p.size > d.len() - p.pos { fail Bad { why: "a packet lies outside the file" } }
+    (p.pos, p.pos + p.size)
+}
+
+/// The NAL unit at `at` as a range of `d`; moves `at` behind it.
+priv fn next_nal(d: [u8], mut at: u64, end: u64, width: u64) -> (u64, u64) fails { Bad } {
+    if width > end - at { fail Bad { why: "the video is damaged: a packet ends inside a length" } }
+    let n: u64 = 0
+    for k in 0..width { n = (n << 8) | d[at + k].to_u64() }
+    at += width
+    if n == 0 || n > end - at { fail Bad { why: "the video is damaged: a unit is longer than its packet" } }
+    let from = at
+    at += n
+    (from, at)
+}
+
+/// Whether decoding can start with packet `i`: an IDR picture of H.264, or any of the pictures that HEVC has for it.
+priv fn Source.starts(s: Source, d: [u8], i: u64) -> bool fails { Bad } {
+    let (at, end) = s.bytes_of(d, i)?
+    while at < end {
+        let (from, to) = next_nal(d, mut at, end, s.width_of_length)?
+        let kind = hls.nal_kind(d[from..to], s.hevc)
+        if s.hevc && kind < 32 { return kind >= 16 && kind <= 21 }
+        if !s.hevc && kind >= 1 && kind <= 5 { return kind == 5 }
+    }
+    false
+}
+
+/// A stretch of the video that one lane does: the packets first..last go to the decoder, and the pictures with times from..until
+/// are used. The last packets of a part may belong to the next one, if pictures of this part need them.
+@derive(Copy, Eq, Show)
+pub struct Part { pub first: u64, pub last: u64, pub from: i64, pub until: i64 }
+
+/// Cuts the video at key frames into at most `wanted` parts of about the same length.
+pub fn Source.parts(s: Source, d: [u8], wanted: u64) -> Vec<Part> fails { Bad } {
+    let n = s.packets.len()
+    let cuts: Vec<u64> = []
+    let i: u64 = 1
+    for k in 1..wanted {
+        // Shorter parts cost more for opening than they gain.
+        i = std.num.max(std.num.max(i, n * k / wanted), (if cuts.is_empty() { 0 } else { cuts[cuts.len() - 1] }) + SHORTEST)
+        while i < n && !(s.packets[i].key && s.starts(d, i)?) { i += 1 }
+        if i >= n || n - i < SHORTEST { break }
+        cuts.push(i)
+    }
+    let out: Vec<Part> = []
+    let first: u64 = 0
+    let from = s.from
+    for c in cuts {
+        let time = s.packets[c].pts
+        // Pictures that follow the key frame in the file but are shown before it.
+        let last = c
+        while last + 1 < n && s.packets[last + 1].pts < time { last += 1 }
+        out.push(Part { first, last: if last > c { last + 1 } else { c }, from, until: std.num.min(time, s.until) })
+        first = c
+        from = std.num.max(time, s.from)
+    }
+    out.push(Part { first, last: n, from, until: s.until })
+    out
+}
+
+priv const SHORTEST: u64 = 48
+
+/// How many pictures of the file have their time in a part.
+pub fn Source.pictures(s: Source, p: Part) -> u64 {
+    let n: u64 = 0
+    for x in s.packets { if x.pts >= p.from && x.pts < p.until { n += 1 } }
+    n
+}
+
+/// Frames per second as a fraction that fits 31 bits, from the times of all pictures.
+pub fn Source.rate(s: Source) -> (u64, u64) {
+    let ticks: u64 = 0
+    for p in s.packets { ticks = ticks.saturating_add(p.duration) }
+    let up = s.movie.tracks[s.track].timescale.saturating_mul(s.packets.len())
+    if ticks == 0 || up == 0 { return (30, 1) }
+    let g = mp4.gcd(up, ticks)
+    let a = up / g
+    let b = ticks / g
+    while a > 1_000_000 || b > 1_000_000 {
+        a = a / 2
+        b = b / 2
+    }
+    if a == 0 || b == 0 || a / b > 1000 { (30, 1) } else { (a, b) }
+}

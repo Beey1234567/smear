@@ -1,0 +1,236 @@
+/// The blocks before the first frame (RFC 9639, section 8): writing them.
+namespace flac
+
+pub const BLOCK_INFO: u64 = 0
+pub const BLOCK_PADDING: u64 = 1
+pub const BLOCK_APPLICATION: u64 = 2
+pub const BLOCK_SEEK: u64 = 3
+pub const BLOCK_TAGS: u64 = 4
+pub const BLOCK_CUES: u64 = 5
+pub const BLOCK_PICTURE: u64 = 6
+
+/// Free bytes that are left behind the blocks, so that programs can add tags without writing the file again.
+const SPARE: u64 = 8192
+/// Seek points at most. An hour gets one for every ten seconds.
+const MOST_POINTS: u64 = 8640
+const VENDOR: str = "bbflac 0.1.0"
+
+/// What the first block says about the sound.
+@derive(Copy)
+pub struct Info {
+    least_block: u64,
+    most_block: u64,
+    /// Bytes of the smallest and the largest frame, 0 when not known.
+    least_frame: u64,
+    most_frame: u64,
+    rate: u64,
+    channels: u64,
+    depth: u64,
+    /// Samples of each channel, 0 when not known.
+    total: u64,
+    /// All zeros when not known.
+    md5: [u8; 16],
+}
+
+pub fn Info.bytes(i: Info) -> [u8; 34] {
+    let p = Put.new()
+    p.room(34)
+    p.bits(i.least_block, 16)
+    p.bits(i.most_block, 16)
+    // 24 bits; a frame that is larger is "not known".
+    p.bits(if i.most_frame < 1 << 24 { i.least_frame } else { 0 }, 24)
+    p.bits(if i.most_frame < 1 << 24 { i.most_frame } else { 0 }, 24)
+    p.bits(i.rate, 20)
+    p.bits(i.channels - 1, 3)
+    p.bits(i.depth - 1, 5)
+    p.bits(i.total, 36)
+    for b in i.md5 { p.bits(b.to_u64(), 8) }
+    let out: [u8; 34] = [0; 34]
+    for k in 0u64..34 { out[k] = p.b.byte(k) }
+    out
+}
+
+priv fn push_block(mut out: Vec<u8>, kind: u64, last: bool, len: u64) {
+    out.push((if last { 128 + kind } else { kind }).to_u8())
+    out.push((len >> 16).to_u8())
+    out.push((len >> 8).to_u8())
+    out.push(len.to_u8())
+}
+
+/// Where the seek points go: a point for every `step` frames, `count` of them.
+@derive(Copy)
+pub struct Points { step: u64, count: u64 }
+
+pub fn Points.new(total: u64, rate: u64, block: u64) -> Points {
+    let frames = (total + block - 1) / block
+    let step = 10 * rate / block
+    if step == 0 { step = 1 }
+    while (frames + step - 1) / step > MOST_POINTS { step *= 2 }
+    Points { step, count: (frames + step - 1) / step }
+}
+
+/// All blocks. The first one and the seek points are written again when the frames are done; the points begin at the returned place.
+pub fn blocks(i: Info, p: Points, tags: [Tag]) -> (Vec<u8>, u64) {
+    let out: Vec<u8> = []
+    out.push_str("fLaC")
+    push_block(mut out, BLOCK_INFO, false, 34)
+    out.push_bytes(i.bytes())
+    push_block(mut out, BLOCK_SEEK, false, 18 * p.count)
+    let points = out.len()
+    for _ in 0..18 * p.count { out.push(0) }
+    let t: Vec<u8> = []
+    t.push_u32_le(VENDOR.len().to_u32())
+    t.push_str(VENDOR)
+    t.push_u32_le(tags.len().to_u32())
+    for x in tags {
+        t.push_u32_le((x.name.len() + 1 + x.text.len()).to_u32())
+        t.push_str(x.name)
+        t.push('=')
+        t.push_str(x.text)
+    }
+    push_block(mut out, BLOCK_TAGS, false, t.len())
+    out.push_bytes(t)
+    push_block(mut out, BLOCK_PADDING, true, SPARE)
+    for _ in 0..SPARE { out.push(0) }
+    (out, points)
+}
+
+pub fn push_point(mut out: Vec<u8>, sample: u64, at: u64, len: u64) {
+    out.push_u64_le(sample.swap_bytes())
+    out.push_u64_le(at.swap_bytes())
+    out.push((len >> 8).to_u8())
+    out.push(len.to_u8())
+}
+
+/// Blocks at most in front of the sound; more are taken for a damaged file.
+const MOST_BLOCKS: u64 = 65536
+
+/// The first block. Its limits for lengths of frames and blocks are taken as hints only.
+pub fn read_info_block(b: [u8]) -> Info fails { Bad } {
+    if b.len() != 34 { fail Bad { why: "the first block has ${b.len()} bytes instead of 34" } }
+    let w = std.bytes.load_u64_be(b, 10)
+    let md5: [u8; 16] = [0; 16]
+    for k in 0u64..16 { md5[k] = b[18 + k] }
+    let two = std.bytes.load_u32_be(b, 0).to_u64()
+    let i = Info {
+        least_block: two >> 16, most_block: two & 0xFFFF,
+        least_frame: std.bytes.load_u32_be(b, 4).to_u64() >> 8, most_frame: std.bytes.load_u32_be(b, 6).to_u64() & 0xFF_FFFF,
+        rate: w >> 44, channels: ((w >> 41) & 7) + 1, depth: ((w >> 36) & 31) + 1, total: w & 0xF_FFFF_FFFF, md5,
+    }
+    if i.rate == 0 { fail Bad { why: "the file has no sample rate, so it holds no sound" } }
+    if i.depth < 4 { fail Bad { why: "the file has ${i.depth} bits per sample; 4 to 32 are allowed" } }
+    i
+}
+
+/// Tags with an equals sign behind a name; names are turned to capitals. False when the block is damaged; what came before the
+/// damage is kept.
+pub fn read_tags(b: [u8], mut extra: Extra) -> bool {
+    if b.len() < 8 { return false }
+    let at: u64 = 4
+    let vendor = std.bytes.load_u32_le(b, 0).to_u64()
+    if vendor > b.len() - 8 { return false }
+    at += vendor
+    let count = std.bytes.load_u32_le(b, at).to_u64()
+    at += 4
+    let room = MAX_TEXT
+    let left_out: u64 = 0
+    for _ in 0..count {
+        if b.len() - at < 4 { return false }
+        let len = std.bytes.load_u32_le(b, at).to_u64()
+        at += 4
+        if len > b.len() - at { return false }
+        let t = b[at..at + len]
+        at += len
+        let eq = std.bytes.find_byte(t, 0, t.len(), '=')
+        // Every tag costs room, also an empty one.
+        if eq == t.len() || eq == 0 || len + 64 > room {
+            left_out += 1
+            continue
+        }
+        room -= len + 64
+        let name = std.bytes.Bytes.new()
+        for c in t[0..eq] { name.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+        extra.tags.push(Tag { name: std.text.from_utf8_lossy(name.view_of()), text: std.text.from_utf8_lossy(t[eq + 1..]) })
+    }
+    if left_out > 0 { extra.lost.push("$left_out tags that are too long or have no name") }
+    true
+}
+
+/// Reads all blocks. Returns the first one and where the first frame begins.
+pub fn read_blocks(fd: std.os.Fd, mut extra: Extra) -> (Info, u64) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let b = std.bytes.Bytes.new()
+    let at: u64 = 0
+    read_piece(fd, 0, 10, mut b)?
+    if b.len() == 10 && std.bytes.eq(b.view_of()[0..3], b"ID3") {
+        // Some programs put tags for MP3 files in front.
+        let n: u64 = 0
+        for k in 6u64..10 { n = n << 7 | (b.byte(k) & 127).to_u64() }
+        at = 10 + n + if b.byte(5) & 16 != 0 { 10 } else { 0 }
+        extra.lost.push("an ID3 tag in front of the file")
+    }
+    read_piece(fd, at, 4, mut b)?
+    if !std.bytes.eq(b.view_of(), b"fLaC") { fail Bad { why: "not a FLAC file" } }
+    at += 4
+    let info: Option<Info> = .None
+    let have_tags = false
+    let (pictures, others): (u64, u64) = (0, 0)
+    for k in 0..MOST_BLOCKS {
+        read_piece(fd, at, 4, mut b)?
+        if b.len() < 4 { fail Bad { why: "the file ends before the sound" } }
+        let kind = (b.byte(0) & 127).to_u64()
+        let last = b.byte(0) >= 128
+        let len = std.bytes.load_u32_be(b.view_of(), 0).to_u64() & 0xFF_FFFF
+        at += 4
+        if len > size - at { fail Bad { why: "a block in front of the sound is longer than the rest of the file" } }
+        if kind == BLOCK_INFO {
+            if k > 0 { fail Bad { why: "the block with the format of the sound comes twice, or not first" } }
+            read_piece(fd, at, std.num.min(len, 64), mut b)?
+            info = .Some(read_info_block(b.view_of())?)
+        } else if k == 0 {
+            fail Bad { why: "the file does not begin with the format of the sound" }
+        } else if kind == BLOCK_TAGS && !have_tags {
+            have_tags = true
+            read_piece(fd, at, len, mut b)?
+            if !read_tags(b.view_of(), mut extra) { extra.lost.push("some of the tags (damaged)") }
+        } else if kind == BLOCK_PICTURE {
+            pictures += 1
+        } else if kind == BLOCK_CUES {
+            extra.lost.push("a cue sheet")
+        } else if kind == 127 {
+            fail Bad { why: "a block of a forbidden kind comes before the sound" }
+        } else if kind != BLOCK_PADDING && kind != BLOCK_SEEK {
+            others += 1
+        }
+        at += len
+        if last {
+            if pictures > 0 { extra.lost.push("pictures ($pictures)") }
+            if others > 0 { extra.lost.push("other blocks ($others)") }
+            let .Some(i) = info else { fail Bad { why: "the file does not begin with the format of the sound" } }
+            return (i, at)
+        }
+    }
+    fail Bad { why: "more than $MOST_BLOCKS blocks before the sound" }
+}
+
+/// Takes the loudspeakers out of the tags, where FLAC keeps those that differ from the usual ones (RFC 9639, 8.6.2).
+pub fn take_mask(mut extra: Extra, channels: u64) -> u32 {
+    let mask = usual_mask(channels)
+    let kept: Vec<Tag> = []
+    for t in extra.tags {
+        if t.name != "WAVEFORMATEXTENSIBLE_CHANNEL_MASK" {
+            kept.push(Tag { name: t.name.clone(), text: t.text.clone() })
+            continue
+        }
+        let b = std.bytes.of_str(t.text)
+        let v: u64 = 0
+        let good = b.len() > 2 && b.len() <= 18 && b[0] == '0' && (b[1] | 32) == 'x'
+        for c in b[std.num.min(2, b.len())..] {
+            let x = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { 255 }
+            if x > 15 { good = false } else { v = v.wrapping_mul(16).wrapping_add(x.to_u64()) }
+        }
+        if good && v < 1 << 18 && v.popcount() <= channels { mask = v.to_u32() } else { extra.lost.push("the loudspeakers (damaged)") }
+    }
+    extra.tags = move kept
+    mask
+}

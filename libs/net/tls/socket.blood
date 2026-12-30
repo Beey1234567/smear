@@ -1,0 +1,21 @@
+/// One option of sockets that Blood's library has no call for: how much the kernel keeps until a program reads it.
+namespace net.tls
+
+@repr(C)
+@derive(Copy)
+priv struct Size { n: i32 }
+
+pub shareable extern service Sockets {
+    @target(os = "linux") fn set(fd: i32, level: i32, name: i32, value: Size, len: u32) -> i32 = "setsockopt"
+}
+
+// Numbers from asm-generic/socket.h of Linux, which hold for x86 and ARM.
+priv const SOL_SOCKET: i32 = 1
+priv const SO_RCVBUF: i32 = 8
+
+/// Asks Linux for the room. It gives at most net.core.rmem_max and does not say so, which is no fault.
+pub layer Room: net.Tune needs { Sockets } {
+    fn room(fd: std.os.Fd, bytes: u64) {
+        if std.os.target() is .Linux { let _ = Sockets.set(fd.borrow().raw_fd(), SOL_SOCKET, SO_RCVBUF, Size { n: std.num.min(bytes, 0x4000_0000).to_i32() }, 4) }
+    }
+}

@@ -1,0 +1,36 @@
+/// Prints the coverage of glyphs, for the comparison with another program. Used by bench/glyphs.py.
+namespace titles.probe
+
+/// FONT SIZE GLYPH...: for each glyph its left, top, width and height as 32 bits, then the coverage.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let a = std.os.args()
+        try {
+            let f = titles.Font.open(a[0], std.sys.Fs.read(a[0])?)?
+            let size = std.num.parse_f64(a[1])?
+            let paper = titles.Paper.new()
+            let out = std.bytes.Bytes.new()
+            for i in 2..a.len() {
+                let g = std.num.parse_u64(a[i])?
+                let lines: Vec<titles.Line> = []
+                titles.flatten(f.outline(g)?, titles.Placing { scale: size / f.em.to_f64() }, mut lines)?
+                let (l, t, r, b) = titles.box_of(lines, 0.0)
+                paper.renew(titles.MOST_WORK)
+                let m = paper.fill(lines, l, t, (r - l).to_u64(), (b - t).to_u64())?
+                out.push_u32_le(l.to_i32().to_u32())
+                out.push_u32_le(t.to_i32().to_u32())
+                out.push_u32_le(m.w.to_u32())
+                out.push_u32_le(m.h.to_u32())
+                out.push_bytes(m.px)
+            }
+            std.sys.Stdio.write_out(out)?
+            0
+        } catch {
+            titles.Bad { why } => {
+                std.sys.Stdio.eprintln(why)
+                1
+            }
+            _ => 1
+        }
+    }
+}

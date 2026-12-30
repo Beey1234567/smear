@@ -1,0 +1,185 @@
+namespace subs
+
+fn sample(text: str, to: Format) -> str fails { mp4.Bad } { write(convert(read(text)?, to)).to_str() ?? "?" }
+
+/// A title as SubRip has it.
+fn shown(mut r: Rich) -> str {
+    let bits: u64 = 0
+    let out = srt_from_rich(r, mut bits)
+    r.lost |= bits
+    out
+}
+
+fn why(d: [u8]) -> str { try { decode(d, .None)?.text } catch { mp4.Bad { why } => "refused: $why" } }
+
+test "character sets are found out" {
+    assert decode("a\r\nb\rc\n", .None)?.text == "a\nb\nc\n"
+    assert decode(b"\xEF\xBB\xBFx", .None)?.how == "by its byte order mark"
+    let wide = decode(b"\xFF\xFEa\x00=\xD8\x00\xDE", .None)?
+    assert wide.charset == .Utf16Le && wide.text == "a😀"
+    assert decode(b"\xFE\xFF\x00a\x20\xAC", .None)?.text == "a€"
+    // Without a mark the zeros tell.
+    assert decode(b"1\x002\x003\x004\x005\x00", .None)?.charset == .Utf16Le
+    assert decode(b"\x001\x002\x003\x004\x005", .None)?.charset == .Utf16Be
+    let old = decode(b"caf\xE9 et th\xE9", .None)?
+    assert old.charset == .Latin1 && old.text == "café et thé"
+    let windows = decode(b"it\x92s \x80 5 and more", .None)?
+    assert windows.charset == .Windows1252 && windows.text == "it’s € 5 and more"
+    // The user's word goes before a guess, a byte order mark before the user's word.
+    assert decode(b"caf\xC3\xA9", .Some(.Latin1))?.text == "cafÃ©"
+    assert decode(b"\xEF\xBB\xBF\xC3\xA9", .Some(.Latin1))?.text == "é"
+}
+
+test "text that fits no character set is refused" {
+    // Russian in Windows-1251.
+    assert why(b"\xCF\xF0\xE8\xE2\xE5\xF2, \xEA\xE0\xEA \xE4\xE5\xEB\xE0? \xD5\xEE\xF0\xEE\xF8\xEE").starts_with("refused: the text is neither")
+    assert why(b"\xFF\xFEa").contains("ends inside a character")
+    assert why(b"\xFF\xFE\x00\xD8a\x00").contains("half a character")
+    assert why(b"\xEF\xBB\xBFa\nb\xFF").contains("line 2")
+}
+
+test "SubRip with the mistakes that files have" {
+    let s = read_srt("\n\n1\n00:00:01,000 --> 00:00:02,000\nfirst\n\nafter a gap\n\n\n2\n0:0:3,5 -> 0:0:4.250  X1:10 X2:20\n\n77\n00:00:05,000 --> 00:00:06,000glued\nx\n42\n")?
+    assert s.cues.len() == 3
+    assert s.cues[0].text == "first\n\nafter a gap" && s.cues[0].from == 1000 * MS
+    assert s.cues[1].from == 3005 * MS && s.cues[1].to == 4250 * MS && s.cues[1].settings == "X1:10 X2:20" && s.cues[1].text == ""
+    // A number in the last title is text: no times follow it.
+    assert s.cues[2].text == "glued\nx\n42"
+}
+
+test "a title that ends before it begins is shown until the next one" {
+    let s = read_srt("1\n00:00:05,000 --> 00:00:01,000\na\n\n2\n00:00:07,000 --> 00:00:08,000\nb\n")?
+    s.repair()
+    assert s.cues[0].to == 7000 * MS && s.notes.len() == 1
+    let v = read_vtt("WEBVTT\n\n00:05.000 --> 00:01.000\na\n\n00:07.000 --> 00:08.000\nb\n")?
+    v.repair()
+    assert v.cues.len() == 1 && v.cues[0].text == "b"
+}
+
+test "markup of SubRip in the other formats" {
+    let s = "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<b>a <i>b</b> c</i> <3 & {x}\n<font color=\"red\">d</font>\n"
+    assert sample(s, .Vtt)? == "WEBVTT\n\n00:00:01.000 --> 00:00:02.000 line:0\n<b>a <i>b</i></b><i> c</i> &lt;3 &amp; {x}\n<c.red>d</c>\n"
+    assert sample(s, .Ass)?.ends_with(r##"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\an8}{\b1}a {\i1}b{\b0} c{\i0} <3 & \{x\}\N{\c&H0000FF&}d
+"##)
+}
+
+test "WebVTT keeps its blocks, identifiers and settings" {
+    let s = "WEBVTT title\nKind: captions\n\nSTYLE\n::cue{}\n\nid 1\n01:00:01.000 --> 01:00:02.000 line:0\na\n\nNOTE x\n\n00:03.000 --> 00:04.000\nb\n\nNOTE end\n"
+    let v = read_vtt(s)?
+    assert v.head == "WEBVTT title\nKind: captions\n\nSTYLE\n::cue{}" && v.tail == "NOTE end"
+    assert v.cues[0].id == "id 1" && v.cues[0].settings == "line:0" && v.cues[1].notes == "NOTE x"
+    let again = write_vtt(v).to_str()?
+    assert again == s.replace("00:03.000 --> 00:04.000", "00:00:03.000 --> 00:00:04.000")
+    // An arrow ends a title, and times need all their digits.
+    let odd = read_vtt("WEBVTT\n\n00:01.000 --> 00:02.000\na\n00:02.000 --> 00:03.000\nb\n\n0:1.000 --> 00:02.000\nc\n")?
+    assert odd.cues.len() == 2 && odd.cues[0].text == "a" && odd.notes.len() == 1
+}
+
+test "tags and characters of WebVTT" {
+    let c = Cue { text: "<v Bob>Hi <c.yellow.big>y</c> <i.x>i</i></b> &lt;&nbsp;&#65;&#x42;&amp <ruby>k<rt>r</ruby> <00:01.000>z <b" }
+    let r = rich_from_vtt(c)
+    assert shown(mut r) == "Hi <font color=\"#FFFF00\">y</font> <i>i</i> <\u{A0}AB&amp k(r) z"
+    assert r.lost == VOICE | CLASS | RUBY | PARTS
+}
+
+test "ASS: fields by name, styles and overrides" {
+    let s = "[Script Info]\n\n[V4+ Styles]\nFormat: Name, PrimaryColour, Bold, Alignment\nStyle: A,&H0000FFFF,-1,8\nStyle: Default,&H00FFFFFF,0,2\n\n[Events]\nFormat: Start, End, Style, Text\nDialogue: 0:00:01.50,0:00:02.00,A,one, two{\\b0}{note}\\nthree{\\r}\\hx\nComment: 0:00:01.50,0:00:02.00,A,no\nDialogue: 0:00:03.00,0:00:04.00,Lost,{\\p1}m 0 0{\\p0}{\\i1\\c&HFF0000&}b{\\c}c\n\n[Fonts]\nx\n"
+    let a = read_ass(s)?
+    assert a.cues.len() == 3 && a.cues[1].silent && a.tail == "[Fonts]\nx" && a.cues[0].settings == ",A,,,,,"
+    let t = convert(move a, .Srt)
+    assert t.cues.len() == 2
+    assert t.cues[0].text == "{\\an8}<font color=\"#FFFF00\"><b>one, two</b> three<b>\u{A0}x</b></font>"
+    assert t.cues[1].text == "<font color=\"#0000FF\"><i>b</i></font><i>c</i>"
+    assert t.notes.contains("lost: drawings (in 1 title)")
+}
+
+test "SSA becomes ASS" {
+    let s = "[Script Info]\nScriptType: v4.00\n\n[V4 Styles]\nFormat: Name, PrimaryColour, BackColour, Alignment\nStyle: Up,65535,-2147483640,6\n\n[Events]\nFormat: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: Marked=0,0:00:01.00,0:00:02.00,Up,,0,0,0,,x\n"
+    let out = sample(s, .Ass)?
+    assert out.contains("[V4+ Styles]") && out.contains("Style: Up,Arial,18,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000008,0,0,0,0,100,100,0,0,1,0,0,8,")
+    assert out.ends_with("Dialogue: 0,0:00:01.00,0:00:02.00,Up,,0,0,0,,x\n")
+}
+
+test "times move and stretch" {
+    let v = read_vtt("WEBVTT\n\n00:01.000 --> 00:02.000\ngone\n\n00:03.000 --> 00:05.000\n<00:04.000>half\n\n00:10.000 --> 00:20.000\nx\n")?
+    v.shift(25, 24, -4000 * MS)?
+    assert v.cues.len() == 2 && v.cues[0].from == 0 && v.cues[0].text == "<00:00:00.167>half" && v.notes.len() == 2
+    assert v.cues[1].from == 6_416_666_667 && units(v.cues[1].from, MS) == 6417
+    assert (try v.shift(1, 1, MOST_TIME)) is .Err(_)
+}
+
+fn title(from: i64, to: i64, text: str) -> Title { Title { from: from * MS, to: to * MS, rich: rich_from_srt(Cue { text: text.clone() }) } }
+
+test "tx3g: overlapping titles stand below each other" {
+    let all: Vec<Title> = [title(1000, 3000, "ä<b>b</b>"), title(2000, 4000, "<i>c</i>"), title(5000, 5000, "short")]
+    let lost = Losses.new()
+    let row = tx3g_row(all, 1000, Box.of(1920, 1080), mut lost)?
+    assert row.together == 2 && row.short == 1
+    let lengths = [x.length for x in row.samples]
+    assert lengths == [1000u32, 1000, 1000, 1000]
+    let entry = read_entry(tx3g_entry(Box.of(1920, 1080), true)[8..])
+    assert entry.forced
+    let at: u64 = 0
+    let seen: Vec<str> = []
+    for x in row.samples {
+        let forced = false
+        let r = rich_from_tx3g(row.data.view_range(at, at + x.size.to_u64()), entry, mut forced)
+        seen.push(shown(mut r))
+        assert r.lost == 0
+        at += x.size.to_u64()
+    }
+    assert seen == ["", "ä<b>b</b>", "ä<b>b</b>\n<i>c</i>", "<i>c</i>"]
+}
+
+test "tx3g of others: UTF-16, damaged records, other line ends" {
+    let forced = false
+    let r = rich_from_tx3g(b"\x00\x08\xFE\xFF\x00a\x00\x0D\x00b\x00\x00\x00\x16styl\x00\x01\x00\x02\x00\x03\x00\x01\x02\x12\xFF\x00\x00\xFF", read_entry([]), mut forced)
+    assert shown(mut r) == "a\n<font color=\"#FF0000\"><i>b</i></font>"
+    // A text longer than its sample, and a box that says it is longer than the rest.
+    assert rich_from_tx3g(b"\x00\xFFab", read_entry([]), mut forced).text.to_str()? == "ab"
+    assert rich_from_tx3g(b"\x00\x01a\x00\x00\xFF\x16styl\x00\x01", read_entry([]), mut forced).text.to_str()? == "a"
+    assert rich_from_tx3g(b"\x00", read_entry([]), mut forced).is_blank()
+}
+
+test "wvtt: titles go through several samples and come back whole" {
+    let v = read_vtt("WEBVTT\n\nid\n00:01.000 --> 00:04.000 line:0\n<00:02.000>a\n\n00:02.000 --> 00:03.000\nb\n\n00:04.000 --> 00:05.000\nb\n")?
+    let row = wvtt_row(v, 1000)?
+    assert row.samples.len() == 5
+    let g = Gather.new()
+    let (at, now) = (0u64, 0i64)
+    for x in row.samples {
+        let to = now + x.length.to_i64() * MS
+        g.add(row.data.view_range(at, at + x.size.to_u64()), now, to)?
+        at += x.size.to_u64()
+        now = to
+    }
+    let back = Script { format: .Vtt, head: read_wvtt_entry(wvtt_entry("WEBVTT x")[8..]), cues: std.mem.take(mut g.cues) }
+    assert write(back).to_str()? == write(v).to_str()?.replace("WEBVTT\n", "WEBVTT x\n")
+}
+
+test "too much text at one time is refused" {
+    let long = ""
+    for _ in 0..40_000 { long.push("x") }
+    let all: Vec<Title> = [title(0, 10, long), title(0, 10, long)]
+    let lost = Losses.new()
+    assert (try tx3g_row(all, 1000, Box.of(640, 360), mut lost)) is .Err(_)
+}
+
+test "random text never stops a reader, and what is written can be read" {
+    let parts: [str; 24] = ["-->", "\n", "\n\n", "<i>", "</i>", "<", ">", "<font color=red>", "</font>", "{\\an8}", "{\\i1}", "}", "\\N", "&amp;", "&", "x", " ", "WEBVTT\n\n", "00:00:01,000 --> 00:00:02,000\n", "00:01.000 --> 00:02.000\n", "[Events]\n", "Dialogue: 0,0:00:01.00,0:00:02.00,,,,,,,", "ä", "1"]
+    let state: u64 = 7
+    for _ in 0..3000 {
+        let text = ""
+        for _ in 0..12 {
+            state = (state * 1_103_515_245 + 12345) % 2_147_483_648
+            text.push(parts[(state >> 8) % 24])
+        }
+        let s = read(text) catch { _ => continue }
+        for to in [Format.Srt, .Vtt, .Ass] {
+            let once = convert(s.clone(), to)
+            if once.cues.is_empty() { continue }
+            let again = read(write(once).to_str()?)?
+            assert again.format == to || s.format == .Ssa
+        }
+    }
+}

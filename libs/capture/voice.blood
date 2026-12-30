@@ -1,0 +1,71 @@
+/// AAC while the sound still comes. The encoder of the package `aac` works on stretches of a file; here the stretches are short, and each
+/// begins and ends with the usual level of the bit reservoir, so that none has to wait for the next.
+namespace capture
+
+/// Frames of 1024 samples that are encoded together: a quarter of a second.
+priv const BATCH: u64 = 12
+
+pub struct Voice {
+    pub plan: aac.Plan
+    priv worker: aac.Worker
+    /// Samples for each channel, from [[aac.BEFORE]] frames before the next frame on.
+    priv sound: Vec<Vec<f32>>
+    /// The number of the next frame, and how many samples came so far.
+    priv next: u64 = 0
+    priv total: u64 = 0
+}
+
+pub fn Voice.new(rate: u64, channels: u64, bitrate: u64) -> Voice {
+    let plan = aac.Plan.new(rate, channels, 0, bitrate, aac.Knobs.new(bitrate / channels))
+    let worker = aac.Worker.new(plan)
+    let sound: Vec<Vec<f32>> = []
+    for _ in 0..channels { sound.push(Vec.filled(aac.BEFORE * aac.FRAME, 0.0)) }
+    Voice { plan: move plan, worker: move worker, sound: move sound }
+}
+
+/// Takes the samples out of the lists, which stay empty.
+pub fn Voice.add(mut v: Voice, mut x: Vec<Vec<f32>>) {
+    v.total += x[0].len()
+    for k in 0..v.sound.len() {
+        v.sound[k].append_copy(x[k])
+        x[k].clear()
+    }
+}
+
+/// The next packets, if there is enough sound. With `last` no more comes, and everything is given out bit by bit.
+pub fn Voice.make(mut v: Voice, last: bool) -> Option<aac.Made> {
+    let have = v.sound[0].len() - aac.BEFORE * aac.FRAME
+    // The first frame holds only the start of the first samples, so there is one more than the samples fill.
+    let all = (v.total + aac.FRAME - 1) / aac.FRAME + 1
+    let frames = if have >= (BATCH + aac.AFTER) * aac.FRAME { BATCH } else if last { std.num.min(all - v.next, BATCH) } else { 0 }
+    if frames == 0 { return .None }
+    let whole = (frames + aac.BEFORE + aac.AFTER) * aac.FRAME
+    for k in 0..v.sound.len() {
+        let at = k * (aac.PART + aac.BEFORE + aac.AFTER) * aac.FRAME
+        let n = std.num.min(whole, v.sound[k].len())
+        for i in 0..n { v.worker.sound[at + i] = std.f32.clamp(v.sound[k][i], -4.0, 4.0) * 32768.0 }
+        for i in n..whole { v.worker.sound[at + i] = 0.0 }
+    }
+    let level = v.plan.usual_level()
+    let made = aac.encode_part(v.plan, frames, v.next == 0, level, level, mut v.worker)
+    let gone = frames * aac.FRAME
+    for k in 0..v.sound.len() {
+        let n = v.sound[k].len()
+        if n >= gone + aac.BEFORE * aac.FRAME {
+            v.sound[k].copy_within(0, gone, n - gone)
+            v.sound[k].truncate(n - gone)
+        } else {
+            // Only at the end: nothing but the frames before is left.
+            v.sound[k].clear()
+            for _ in 0..aac.BEFORE * aac.FRAME { v.sound[k].push(0.0) }
+        }
+    }
+    v.next += frames
+    .Some(move made)
+}
+
+/// The settings that a decoder needs (AudioSpecificConfig of AAC-LC).
+pub fn Voice.setup(v: Voice) -> [u8; 2] {
+    let x = (2u64 << 11) | (v.plan.rate_index << 7) | (v.plan.channels << 3)
+    [(x >> 8).to_u8(), (x & 255).to_u8()]
+}

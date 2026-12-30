@@ -1,0 +1,15 @@
+ok   the reader takes 100 bytes and leaves -> 224 
+ok   the same from MP3 with another rate -> 224 
+ok   the same in floating point -> 224 
+ok   the same with SIGPIPE ignored -> 224 
+ok   the reader never reads -> 224 
+ok   little sound, the reader is gone -> 224 
+ok   no space left -> 228 
+ok   no space left for little sound -> 228 
+known standard output is closed -> 0 not 247: '' / '[aost#0:0/pcm_s16le @ 0x] Error submitting a packet to the muxer: Bad file descriptor\n[out#0/s16le @ 0x] Error muxing a packet\n[out#0/s16le @ 0x] Error writing trailer: Bad file descriptor\n[out#0/s16le @ 0x] Error closing file: Bad file descriptor\n'
+ok   standard output can only be read -> 247 
+ok   no space left, the device as a file -> 228 
+ok   a limit for the size of files -> 153 
+ok   the same with a name -> 153 
+ok   all goes well -> 0 
+14 cases, 0 not as with ffmpeg

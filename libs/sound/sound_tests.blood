@@ -1,0 +1,293 @@
+namespace sound
+
+fn format(kind: resample.Kind, channels: u64) -> resample.Format { resample.Format { kind, channels, rate: 48000, mask: resample.usual_mask(channels) } }
+
+/// 16-bit samples as bytes.
+fn small(xs: [i32]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in xs { out.push_u16_le(x.to_u16()) }
+    out
+}
+
+/// Bytes as 16-bit samples.
+fn read_small(b: [u8]) -> Vec<i32> {
+    let out: Vec<i32> = []
+    for i in 0..b.len() / 2 { out.push(std.bytes.load_u16_le(b, i * 2).to_i16().to_i32()) }
+    out
+}
+
+/// Noise up to `top` steps of 16 bit.
+fn noisy(n: u64, top: i64, seed: u64) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((s >> 33).to_i64() % (2 * top + 1) - top).to_i32())
+    }
+    out
+}
+
+/// Writes the inputs, 16 bit each, runs `job` on them and returns the output with what is known about it.
+fn made(channels: u64, sounds: Vec<Vec<i32>>, threads: u64, job: (Vec<resample.Wav>, [std.os.Fd]) -> Result<Plan, resample.Bad> from {}) -> (Vec<u8>, Done)
+    needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, resample.Bad }
+{
+    let dir = std.r#test.TempDir.new()?
+    let files = Vec.new_linear<std.os.Fd>()
+    let done: Result<Done, resample.Bad> = try {
+        let wavs: Vec<resample.Wav> = []
+        for i in 0..sounds.len() {
+            let name = "${dir.path()}/$i"
+            std.sys.Fs.write(name, small(sounds[i]))?
+            files.push_linear(std.sys.Fs.open(name, .Read)?)
+            wavs.push(resample.Wav { f: format(.S16, channels), data_at: 0, frames: sounds[i].len() / channels })
+        }
+        let p = job(wavs, files.view_linear())?
+        let output = std.sys.Fs.open("${dir.path()}/out", .ReadWriteCreateTrunc)?
+        let workers = make_workers(threads)
+        let r: Result<Done, resample.Bad> = try { .Ok(make(p, files, output, 0, mut workers)?) } catch { resample.Bad { why } => .Err(resample.Bad { why }) }
+        std.sys.Fs.close(move output) ?? ()
+        r
+    } catch {
+        std.sys.IoError { .. } => .Err(resample.Bad { why: "io" })
+        resample.Bad { why } => .Err(resample.Bad { why })
+    }
+    files.drain_with { move fd => std.sys.Fs.close_quiet(move fd) }
+    let bytes = std.sys.Fs.read("${dir.path()}/out") ?? []
+    dir.close() ?? ()
+    (move bytes, done?)
+}
+
+/// One clip for each input, one behind the other or at the given places.
+fn laid(wavs: Vec<resample.Wav>, starts: [u64], gain: f64, over: Over) -> Plan fails { resample.Bad } {
+    let tracks: Vec<Track> = []
+    let clips: Vec<Clip> = []
+    let end: u64 = 0
+    for i in 0..wavs.len() {
+        tracks.push(Track.new(wavs[i], gain, wavs[0].f)?)
+        clips.push(Clip.plain(i, 0, wavs[i].frames, starts[i]))
+        end = std.num.max(end, starts[i] + wavs[i].frames)
+    }
+    Plan.new(wavs[0].f, end, move tracks, move clips, over, .None)?
+}
+
+test "times are exact" {
+    assert read_time("12") == .Some(Time { secs: 12, nanos: 0 })
+    assert read_time("0.000020833") == .Some(Time { secs: 0, nanos: 20833 })
+    assert read_time(".5") == .Some(Time { secs: 0, nanos: 500000000 })
+    assert read_time("1:02.25") == .Some(Time { secs: 62, nanos: 250000000 })
+    assert read_time("10:00:01") == .Some(Time { secs: 36001, nanos: 0 })
+    for s in ["", ".", "-1", "1:60", "1:2:3:4", "1.2.3", "1e3", "0.1234567891", "99999999999", "1000000001", "1:", ":1", " 1", "1.", "nan"] { assert read_time(s).is_none() }
+    // Every frame of a second at every usual rate can be named with nine places.
+    for rate in [44100u64, 48000, 192000] {
+        for k in 0..rate { assert Time { secs: 7, nanos: (k * 1000000000 + rate / 2) / rate }.frames(rate) == 7 * rate + k }
+    }
+}
+
+test "levels" {
+    assert read_db("-6") == .Some(-6.0) && read_db("+3.5dB") == .Some(3.5)
+    for s in ["", "dB", "nan", "inf", "1e2", "61", "-201", "--3", "6db"] { assert read_db(s).is_none() }
+    assert factor(0.0) == 1.0
+    assert (factor(-20.0) - 0.1).abs() < 1e-15
+}
+
+test "names with gains and starts" {
+    let plain = read_voice("a.wav")
+    assert plain.name == "a.wav" && plain.gain == 0.0 && plain.start == Time { secs: 0, nanos: 0 }
+    let one = read_voice("a.wav:-3")
+    assert one.name == "a.wav" && one.gain == -3.0
+    let two = read_voice("d:x/a.wav:-3dB:2.5")
+    assert two.name == "d:x/a.wav" && two.gain == -3.0 && two.start == Time { secs: 2, nanos: 500000000 }
+    assert read_voice("a::4").start.secs == 4
+    assert read_voice("take:2::").name == "take:2"
+    assert read_voice("a:b:c").name == "a:b:c"
+}
+
+test "the pieces that touch a stretch are found" {
+    let f = format(.S16, 1)
+    let wav = resample.Wav { f, data_at: 0, frames: 1000 }
+    // A long one that covers all the others.
+    let clips: Vec<Clip> = [Clip.plain(0, 0, 1000, 0), Clip.plain(0, 0, 10, 100), Clip.plain(0, 0, 10, 200), Clip.plain(0, 0, 300, 1200)]
+    let p = Plan.new(f, 1500, [Track.new(wav, 1.0, f)?], move clips, .Limit, .None)?
+    assert p.touching(0, 50) == (0, 1)
+    assert p.touching(150, 250) == (0, 3)
+    assert p.touching(1000, 1100) == (3, 3)
+    assert p.touching(1100, 1201) == (3, 4)
+    assert p.touching(1500, 1600) == (4, 4)
+}
+
+test "plans that make no sense are refused" {
+    let f = format(.S16, 1)
+    let wav = resample.Wav { f, data_at: 0, frames: 100 }
+    let wrong = [
+        Clip.plain(0, 50, 51, 0), Clip.plain(0, 101, 0, 0), Clip.plain(1, 0, 1, 0), Clip.plain(0, 0, 100, std.u64.MAX), Clip.plain(0, std.u64.MAX, 1, 0),
+        Clip { track: 0, curve: .Linear, from: 0, frames: 100, start: 0, fade_in: 101, fade_out: 0 },
+    ]
+    for c in wrong { assert (try Plan.new(f, 100, [Track.new(wav, 1.0, f)?], [c], .Limit, .None)).is_err() }
+    assert (try Plan.new(f, 100, [Track.new(wav, std.f64.NAN, f)?], [], .Limit, .None)).is_err()
+    assert (try Plan.new(f, std.u64.MAX, [], [], .Limit, .None)).is_err()
+}
+
+test "the curve allows for every point and is the same wherever the work starts" {
+    let r = Ride.new(20, 30, 200)
+    let need: Vec<u32> = Vec.filled(3000, ONE.to_u32())
+    for (at, g) in [(0u64, 700000000u32), (700, 200000000), (715, 900000000), (1500, 1), (2999, 500000000)] { need[at] = g }
+    let paths = Paths.new()
+    let all = need.clone()
+    r.shape(mut all, mut paths)
+    for i in 0..3000u64 { assert all[i] <= need[i] }
+    // Far from every peak nothing happens.
+    assert all[699 - 60] == ONE.to_u32() && all[1470] == ONE.to_u32() && all[2900] == ONE.to_u32()
+    for from in [600u64, 731, 1400, 1501, 2000] {
+        let part = need.slice(from, 3000)
+        r.shape(mut part, mut paths)
+        for i in r.before()..part.len() { assert part[i] == all[from + i] }
+    }
+    // The end of a stretch needs `ahead` points more.
+    let cut = need.slice(0, 1495)
+    r.shape(mut cut, mut paths)
+    for i in 0..1495 - 20u64 { assert cut[i] == all[i] }
+}
+
+test "silences are found frame by frame" {
+    // Against a slow search, for sound with gaps of many lengths.
+    for seed in 1..40u64 {
+        let channels = 1 + seed % 3
+        let n: u64 = 4000 + seed
+        let x: Vec<f32> = Vec.filled((n * channels + 7) / 8 * 8, 0.0)
+        let s = seed
+        let loud: Vec<bool> = Vec.filled(n, false)
+        let i: u64 = 0
+        while i < n {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            loud[i] = true
+            x[i * channels + (s >> 40) % channels] = if s >> 63 == 1 { 0.6 } else { -0.6 }
+            i += 1 + if (s >> 33) % 8 == 0 { (s >> 45) % 200 } else { 0 }
+        }
+        // Exactly at the level is silence.
+        for k in 0..n * channels { if x[k] == 0.0 { x[k] = 0.5 } }
+        let got = Found.none()
+        listen<f32>(x, channels, 1000, 0.5, 64, mut got)
+        let first: Option<u64> = .None
+        let last: u64 = 0
+        let gaps: Vec<Gap> = []
+        for k in 0..n {
+            if !loud[k] { continue }
+            if first.is_none() { first = .Some(k) } else if k - last > 64 { gaps.push(Gap { at: 1000 + last + 1, len: k - last - 1 }) }
+            last = k
+        }
+        assert got.first == 1000 + (first ?? 0) && got.last == 1000 + last + 1 && got.gaps == gaps
+    }
+}
+
+test "what is kept of a silence" {
+    let f = Found { first: 100, last: 1000, gaps: [Gap { at: 300, len: 200 }, Gap { at: 700, len: 65 }] }
+    assert kept(f, 1200, 0) == [Gap { at: 100, len: 200 }, Gap { at: 500, len: 200 }, Gap { at: 765, len: 235 }]
+    assert kept(f, 1200, 65) == [Gap { at: 35, len: 298 }, Gap { at: 468, len: 597 }]
+    assert kept(f, 1010, 500) == [Gap { at: 0, len: 1010 }]
+    assert kept(Found.none(), 1000, 10).is_empty()
+}
+
+test "unchanged sound stays as it is, and gaps are silent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b) = (noisy(200000, 32767, 1), noisy(50001, 32767, 2))
+        let (out, d) = made(1, [a.clone(), b.clone()], 3) { w, _ => try laid(w, [0, 250000], 1.0, .Limit) }?
+        let y = read_small(out)
+        assert d.frames == 300001 && y.len() == 300001 && d.lowest == 1.0 && d.cut == 0
+        for i in 0..200000u64 { assert y[i] == a[i] }
+        for i in 200000..250000u64 { assert y[i] == 0 }
+        for i in 0..50001u64 { assert y[250000 + i] == b[i] }
+    }
+}
+
+test "sums are exact, also where three sounds overlap" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (a, b, c) = (noisy(400002, 9000, 3), noisy(300000, 9000, 4), noisy(4, 9000, 5))
+        let (out, d) = made(2, [a.clone(), b.clone(), c.clone()], 4) { w, _ => try laid(w, [0, 100000, 150000], 1.0, .Limit) }?
+        let y = read_small(out)
+        assert d.frames == 250000 && y.len() == 500000
+        for i in 0..500000u64 {
+            let want = (if i < 400002 { a[i] } else { 0 }) + (if i >= 200000 { b[i - 200000] } else { 0 }) + (if i >= 300000 && i < 300004 { c[i - 300000] } else { 0 })
+            assert y[i] == want
+        }
+    }
+}
+
+test "the limiter keeps full scale for any number of threads, or the peaks are counted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = noisy(1200000, 12000, 6)
+        // Peaks at the start, at the end and at the edge of a block.
+        for i in [0u64, 1, 262143, 262144, 700000, 1199999] { a[i] = 32767 }
+        let first: Vec<u8> = []
+        for threads in 1..5u64 {
+            let (out, d) = made(2, [a.clone()], threads) { w, _ => try laid(w, [0], 2.0, .Limit) }?
+            assert d.lowest < 0.5001 && d.lowest > 0.4999 && d.cut == 0 && d.top > 1.999
+            let y = read_small(out)
+            for i in [0u64, 1, 262143, 262144, 700000, 1199999] { assert y[i] >= 32765 }
+            // More than half a second after the last peak the sound is only doubled.
+            for i in 500000..690000u64 { assert y[i] == 2 * a[i] }
+            if first.is_empty() { first = move out } else { assert first == out }
+        }
+        let (out, d) = made(2, [a.clone()], 2) { w, _ => try laid(w, [0], 2.0, .Clip) }?
+        assert d.cut == 6 && d.lowest == 1.0
+        assert read_small(out)[700000] == 32767
+    }
+}
+
+test "a fall and a rise over each other add up to one" {
+    for c in [Curve.Linear, Curve.Smooth] {
+        let a = Clip { track: 0, curve: c, from: 0, frames: 1000, start: 0, fade_in: 0, fade_out: 77 }
+        let b = Clip { track: 0, curve: c, from: 0, frames: 1000, start: 923, fade_in: 77, fade_out: 0 }
+        for i in 0..77u64 { assert (a.fade(923 + i) + b.fade(i) - 1.0).abs() < 1e-12 }
+    }
+    let p = Clip { track: 0, curve: .Power, from: 0, frames: 100, start: 0, fade_in: 50, fade_out: 50 }
+    for i in 0..50u64 { assert (p.fade(i) * p.fade(i) + p.fade(50 + i) * p.fade(50 + i) - 1.0).abs() < 1e-12 }
+}
+
+/// The second input is lowered to a quarter while the first is loud.
+fn ducking(w: Vec<resample.Wav>) -> Plan fails { resample.Bad } {
+    let tracks: Vec<Track> = [Track.new(w[0], 1.0, w[0].f)?, Track.new(w[1], 1.0, w[0].f)?]
+    tracks[1].ducked = true
+    Plan.new(w[0].f, 480000, move tracks, [Clip.plain(0, 0, 480000, 0), Clip.plain(1, 0, 480000, 0)], .Limit, .Some(Duck { low: 0.25, level: 0.01 }))?
+}
+
+test "music goes down while the first sound is loud" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Loud from 2 s to 3 s.
+        let voice: Vec<i32> = Vec.filled(480000, 0)
+        for i in 96000..144000u64 { voice[i] = if i % 2 == 0 { 8000 } else { -8000 } }
+        let music: Vec<i32> = Vec.filled(480000, 10000)
+        let (out, _) = made(1, [voice.clone(), move music], 4) { w, _ =>
+            try ducking(w)
+        }?
+        let y = read_small(out)
+        let left: Vec<i32> = []
+        for i in 0..480000u64 { left.push(y[i] - voice[i]) }
+        // Untouched until a tenth of a second before, low in time, back after hold and rise.
+        for i in 0..91200u64 { assert left[i] == 10000 }
+        for i in 96000..162000u64 { assert left[i] == 2500 }
+        for i in 210000..480000u64 { assert left[i] == 10000 }
+        for i in 1..480000u64 { assert (left[i] - left[i - 1]).abs() < 10 }
+    }
+}
+
+fn searched(w: Vec<resample.Wav>, file: std.os.Fd, level: f64) -> Plan needs { std.sys.Fs, std.tasks.Tasks } fails { resample.Bad } {
+    let s = Search.new(w[0].f, level / 32768.0, 1000, 3)
+    let (a, b) = s.ends(file, w[0])?
+    let all = s.all(file, w[0])?
+    // -4 is louder than 3.5, but not than 4.
+    assert a == 350000 && b == 600000 && all.first == a && all.last == b
+    if level == 4.0 { assert all.gaps == [Gap { at: 450000, len: 50000 }] } else { assert all.gaps.is_empty() }
+    laid(w, [0], 1.0, .Limit)?
+}
+
+test "both ends of a file are found, and all of its silences" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let x: Vec<i32> = Vec.filled(2000000, 3)
+        for i in 700001..1200000u64 { x[i] = 5000 }
+        for i in 900000..1000000u64 { x[i] = -4 }
+        for level in [4.0f64, 3.5] {
+            let (_, d) = made(2, [x.clone()], 3) { w, files => try searched(w, files[0], level) }?
+            assert d.frames == 1000000
+        }
+    }
+}

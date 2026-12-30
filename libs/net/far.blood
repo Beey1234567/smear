@@ -1,0 +1,368 @@
+/// Files on servers in place of local ones: a layer over [[std.sys.Fs]] that any package can be run with.
+///
+/// Only a name that [[Web.name]] gave out leads to a server. A path from anywhere else, even one that looks like an
+/// address, goes to the file system below as before. So no file that is read can make the program load another one.
+namespace net
+
+pub shareable service Web {
+    /// Opens the file at an address and returns the name under which `Fs.open` finds it. The name is fit for messages:
+    /// it has no password and no query.
+    fn name(url: str) -> str fails { Bad }
+    /// Announces which parts, as places and lengths in rising order, will be read one after the other. From then on
+    /// `helpers` threads must run `help`.
+    fn expect(name: str, parts: Vec<(u64, u64)>, helpers: u64)
+    /// Loads announced parts until all are there or `rest` is called.
+    fn help()
+    fn rest()
+    /// The last fault in words. `IoError` has no room for them.
+    fn fault() -> Option<str>
+}
+
+/// Descriptors from this number on are files on servers. The kernel never gives out such numbers: a process can have
+/// at most 2^20 open files unless the machine is set up for more, and never 2^30.
+priv const FIRST: i32 = 1_073_741_824
+priv const MOST_FILES: u64 = 1_000_000
+/// Small reads bring this much.
+priv const NEAR: u64 = 16_384
+/// How many small parts of one file are read. A film in very many fragments would need a question for each.
+priv const NEAR_MOST: u64 = 10_000
+/// Parts are loaded in blocks between these sizes, as many at a time as there are helpers.
+priv const BLOCK_LEAST: u64 = 1_048_576
+priv const BLOCK_MOST: u64 = 10_485_760
+/// How long a thread sleeps between two looks at the plan.
+priv const NAP: i64 = 300_000
+
+struct Known {
+    name: str
+    remote: Remote
+    /// The last small part that was read.
+    near_at: u64 = 0
+    near: Vec<u8> = []
+    near_count: u64 = 0
+}
+
+/// Parts that are loaded before they are read.
+struct Plan {
+    /// Whether there is a plan at all.
+    on: bool = false
+    file: u64 = 0
+    blocks: Vec<(u64, u64)> = []
+    ready: Vec<Option<Vec<u8>>> = []
+    /// The next block to load, and the first one that was not read to its end.
+    next: u64 = 0
+    first: u64 = 0
+    helpers: u64 = 0
+    stop: bool = false
+    fault: Option<str> = .None
+}
+
+struct Desk {
+    known: Vec<Known> = []
+    /// Which file each descriptor stands for.
+    open: Vec<u64> = []
+    plan: Plan = Plan {}
+    fault: Option<str> = .None
+}
+
+priv fn denied(name: str) -> std.sys.IoError { std.sys.IoError { kind: .NotPermitted, path: name.clone() } }
+
+/// Finds a name and gives out a descriptor for it.
+priv fn Desk.start(mut d: Desk, name: str) -> Option<i32> {
+    for i in 0..d.known.len() {
+        if d.known[i].name == name {
+            if d.open.len() >= MOST_FILES { return .None }
+            d.open.push(i)
+            return .Some(FIRST + (d.open.len() - 1).to_i32())
+        }
+    }
+    .None
+}
+
+priv fn Desk.knows(d: Desk, name: str) -> Option<u64> {
+    for i in 0..d.known.len() { if d.known[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Desk.file(d: Desk, fd: i32) -> Option<u64> {
+    if fd < FIRST { return .None }
+    d.open.get_cloned((fd - FIRST).to_u64())
+}
+
+/// Remembers an opened file under a name of its own.
+priv fn Desk.keep(mut d: Desk, move r: Remote) -> str {
+    let base = r.place.shown()
+    let name = base.clone()
+    let n: u64 = 2
+    while d.knows(name) is .Some(_) {
+        name = "$base ($n)"
+        n += 1
+    }
+    d.known.push(Known { name: name.clone(), remote: move r })
+    name
+}
+
+/// What a read got at once.
+priv struct Served { done: u64, remote: Remote, planned: bool }
+
+/// Serves the start of a read from memory as far as possible.
+priv fn Desk.serve(mut d: Desk, i: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> Served {
+    let k = d.known[i]
+    let done: u64 = 0
+    if at < k.remote.front.len() {
+        done = std.num.min(len, k.remote.front.len() - at)
+        into.push_bytes(k.remote.front.view_of()[at..at + done])
+    } else if at >= k.near_at && at < k.near_at + k.near.len() {
+        done = std.num.min(len, k.near_at + k.near.len() - at)
+        into.push_bytes(k.near.view_of()[at - k.near_at..at - k.near_at + done])
+    }
+    Served { done, remote: k.remote.bare(), planned: d.plan.on && d.plan.file == i && d.plan.helpers > 0 }
+}
+
+/// How a planned read went on.
+enum Turn { Took { n: u64 }, Wait, Outside, Failed { why: str } }
+
+/// Takes bytes at `at` from a loaded block. A block that was read to its end is given up.
+fn Desk.take(mut d: Desk, at: u64, len: u64, mut into: std.bytes.Bytes) -> Turn {
+    let p = d.plan
+    if !p.on { return .Outside }
+    // The blocks are in rising order.
+    let (lo, hi): (u64, u64) = (0, p.blocks.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.blocks[mid].0 + p.blocks[mid].1 <= at { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == p.blocks.len() || at < p.blocks[lo].0 || lo < p.first { return .Outside }
+    if p.fault is .Some(why) { return .Failed { why: why.clone() } }
+    if p.stop { return .Outside }
+    let (from, size) = p.blocks[lo]
+    // Reading goes forward only. Whoever is here needs no block before this one, also when the end of one was never read because nothing that is wanted lies there.
+    if lo > p.first {
+        for i in p.first..lo { d.plan.ready[i] = .None }
+        d.plan.first = lo
+        d.plan.next = std.num.max(d.plan.next, lo)
+    }
+    let n: u64 = 0
+    if d.plan.ready[lo] is .Some(b) {
+        let skip = at - from
+        n = std.num.min(len, size - skip)
+        into.push_bytes(b.view_of()[skip..skip + n])
+    } else { return .Wait }
+    if at + n == from + size {
+        // Blocks before this one are not waited for any more.
+        for i in d.plan.first..lo + 1 { d.plan.ready[i] = .None }
+        d.plan.first = lo + 1
+    }
+    .Took { n }
+}
+
+/// What a helper does next.
+enum Job { Load { block: u64, at: u64, len: u64, remote: Remote }, Later, Finished }
+
+fn Desk.job(mut d: Desk) -> Job {
+    if !d.plan.on || d.plan.stop || d.plan.fault.is_some() || d.plan.next == d.plan.blocks.len() { return .Finished }
+    if d.plan.next > d.plan.first + d.plan.helpers { return .Later }
+    let i = d.plan.next
+    d.plan.next += 1
+    let (at, len) = d.plan.blocks[i]
+    .Load { block: i, at, len, remote: d.known[d.plan.file].remote.bare() }
+}
+
+/// Remote files over the file system below.
+pub layer Far: std.sys.Fs, Web needs { std.sys.Fs, Online } {
+    let desk: std.sync.Shared<std.sync.Mutex<Desk>> = std.sync.Shared.new_mutex(Desk {})
+    defer clear_desk(move desk)
+
+    fn name(url: str) -> str fails { Bad } {
+        let r = Remote.open(Place.parse(url)?, false)?
+        std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.keep(move r) })
+    }
+    fn expect(name: str, parts: Vec<(u64, u64)>, helpers: u64) {
+        std.sync.Shared.with_mutex(desk, |mut d: Desk| {
+            if d.knows(name) is .Some(file) {
+                let blocks = cut_blocks(parts, helpers)
+                let p = Plan { on: true, file, blocks: move blocks, helpers }
+                for _ in 0..p.blocks.len() { p.ready.push(.None) }
+                d.plan = move p
+            }
+        })
+    }
+    fn help() {
+        loop {
+            match move std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.job() }) {
+                .Finished => break
+                .Later => std.sys.Clock.sleep(std.time.Duration { ns: NAP })
+                .Load { block, at, len, remote } => {
+                    let b = std.bytes.Bytes.new()
+                    let r = try remote.read(at, len, mut b)
+                    std.sync.Shared.with_mutex(desk, |mut d: Desk| {
+                        if r is .Err(Bad { why }) { d.plan.fault = .Some(why.clone()) } else if block >= d.plan.first { d.plan.ready[block] = .Some(b.into_vec()) }
+                    })
+                }
+            }
+        }
+    }
+    fn rest() { std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.plan.stop = true }) }
+    fn fault() -> Option<str> { std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.fault.clone() }) }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if is_address(path) {
+            let known = std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.start(path) })
+            if known is .Some(fd) {
+                if how != .Read { fail denied(path) }
+                return std.os.from_raw(fd)
+            }
+        }
+        std.sys.Fs.open(path, how)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() >= FIRST {
+            let _ = std.os.into_raw(move fd)
+            return
+        }
+        std.sys.Fs.close(move fd)?
+    }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() < FIRST { return std.sys.Fs.size(fd)? }
+        stat_of(desk, fd)?.len
+    }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        if fd.borrow().raw_fd() < FIRST { return std.sys.Fs.stat_fd(fd)? }
+        stat_of(desk, fd)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if is_address(path) {
+            let i = std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.knows(path) })
+            if i is .Some(n) { return std.sync.Shared.with_mutex(desk, |mut d: Desk| { stat_for(n, d.known[n].remote.size) }) }
+        }
+        std.sys.Fs.stat(path)?
+    }
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        if is_address(path) && std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.knows(path) }).is_some() { return true }
+        std.sys.Fs.exists(path)?
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        if raw < FIRST { return std.sys.Fs.read_at(fd, at, len, mut into)? }
+        let .Some(i) = std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.file(raw) }) else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+        read_far(desk, i, at, len, mut into) catch {
+            Bad { why } => {
+                std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.fault = .Some(why.clone()) })
+                fail std.sys.IoError { kind: .UnexpectedEof, path: why }
+            }
+        }
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeFileFd> {
+        if fd.borrow().raw_fd() >= FIRST { return .None }
+        std.sys.Fs.native_fd(fd)
+    }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+
+    // Everything else is about local files. The kernel refuses descriptors that are none of its own.
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } { std.sys.Fs.list_lossless(dir)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { std.sys.Fs.write_all(fd, bytes)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { std.sys.Fs.symlink(target, link)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn read_some_max(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some_max(fd, mut into, max_bytes)? }
+    fn exchange(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.exchange(from, to)? }
+    fn set_times(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times(path, atime, mtime)? }
+    fn set_times_nofollow(path: str, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_nofollow(path, atime, mtime)? }
+    fn set_times_fd(fd: std.os.Fd, atime: std.sys.FileTime, mtime: std.sys.FileTime) fails { std.sys.IoError } { std.sys.Fs.set_times_fd(fd, atime, mtime)? }
+}
+
+priv fn clear_desk(move desk: std.sync.Shared<std.sync.Mutex<Desk>>) { std.sync.Shared.release_mutex(move desk) }
+
+/// The device number stands for "on a server"; the kernel has none like it.
+priv fn stat_for(i: u64, len: u64) -> std.sys.Stat {
+    std.sys.Stat { kind: .File, len, modified: std.time.Timestamp { ns: 0 }, inode: i, dev: std.u64.MAX }
+}
+
+priv fn stat_of(desk: std.sync.Shared<std.sync.Mutex<Desk>>, fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+    let raw = fd.borrow().raw_fd()
+    let found = std.sync.Shared.with_mutex(desk, |mut d: Desk| {
+        let i = d.file(raw)
+        if i is .Some(n) { Option.Some(stat_for(n, d.known[n].remote.size)) } else { Option<std.sys.Stat>.None }
+    })
+    let .Some(s) = found else { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    s
+}
+
+/// Cuts parts into blocks that are loaded with one question each.
+priv fn cut_blocks(parts: Vec<(u64, u64)>, helpers: u64) -> Vec<(u64, u64)> {
+    let total: u64 = 0
+    for p in parts { total = total.saturating_add(p.1) }
+    let size: u64 = std.num.clamp(total / std.num.max(helpers, 1) + 1, BLOCK_LEAST, BLOCK_MOST)
+    let out: Vec<(u64, u64)> = []
+    for p in parts {
+        let at: u64 = 0
+        while at < p.1 {
+            let n: u64 = std.num.min(size, p.1 - at)
+            out.push((p.0 + at, n))
+            at += n
+        }
+    }
+    out
+}
+
+/// Reads from file `i`, up to its end, and returns how much there was.
+priv fn read_far(desk: std.sync.Shared<std.sync.Mutex<Desk>>, i: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { Online } fails { Bad } {
+    let start = into.len()
+    let s = std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.serve(i, at, len, mut into) })
+    if at >= s.remote.size { return 0 }
+    let want: u64 = std.num.min(len, s.remote.size - at)
+    let done = s.done
+    while s.planned && done < want {
+        match move std.sync.Shared.with_mutex(desk, |mut d: Desk| { d.take(at + done, want - done, mut into) }) {
+            .Took { n } => done += n
+            .Wait => std.sys.Clock.sleep(std.time.Duration { ns: NAP })
+            .Outside => break
+            .Failed { why } => fail Bad { why }
+        }
+    }
+    if done < want && want - done < NEAR {
+        // More than was asked for, because the next small read is often close by.
+        let b = std.bytes.Bytes.new()
+        let count = std.sync.Shared.with_mutex(desk, |mut d: Desk| {
+            d.known[i].near_count += 1
+            d.known[i].near_count
+        })
+        if count > NEAR_MOST { fail Bad { why: "${s.remote.place.shown()} is in too many pieces to be read from a server; load it with \"bbnet get\" first" } }
+        s.remote.read(at + done, std.num.min(NEAR, s.remote.size - at - done), mut b)?
+        into.push_bytes(b.view_range(0, want - done))
+        std.sync.Shared.with_mutex(desk, |mut d: Desk| {
+            d.known[i].near_at = at + done
+            d.known[i].near = b.into_vec()
+        })
+    } else if done < want { s.remote.read(at + done, want - done, mut into)? }
+    into.len() - start
+}

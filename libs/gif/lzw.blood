@@ -1,0 +1,121 @@
+/// The variable-width LZW of GIF89a, appendix F.
+namespace gif
+
+const SLOTS: u64 = 8192
+const EMPTY: u32 = 4294967295
+
+/// Reused between frames. `table` maps (code, next index) to a longer code: key in the upper 20 bits, code in the lower 12.
+pub struct Lzw { table: Vec<u32>, raw: Vec<u8> }
+
+pub fn Lzw.new() -> Lzw { Lzw { table: Vec.filled(SLOTS, EMPTY), raw: [] } }
+
+/// Codes going out, lowest bit first.
+priv struct Bits { acc: u64, held: u64, at: u64 }
+
+@inline(always) @overflow(wrap)
+priv fn put(mut raw: Vec<u8>, mut b: Bits, code: u64, width: u64) {
+    b.acc |= code << b.held
+    b.held += width
+    if b.held >= 32 {
+        raw.put_u32_le(b.at, b.acc.to_u32())
+        b.at += 4
+        b.acc >>= 32
+        b.held -= 32
+    }
+}
+
+/// The code for `code` followed by `index`, or the free slot where it would go, plus 4096.
+@inline(always) @overflow(wrap)
+priv fn find(table: [u32], code: u32, index: u32) -> u32 {
+    let key = (code << 8) | index
+    let at = ((key * 2654435761) >> 19).to_u64()
+    loop {
+        let v = table[at & 8191]
+        if v == EMPTY { return 4096 + (at & 8191).to_u32() }
+        if v >> 12 == key { return v & 4095 }
+        at += 1
+    }
+}
+
+/// What a pixel may be coded as.
+pub const MUST_INDEX: u8 = 0
+pub const EITHER: u8 = 1
+pub const MUST_KEEP: u8 = 2
+
+/// The rectangle of a frame that is written.
+@derive(Copy)
+pub struct Rect { x: u64, y: u64, w: u64, h: u64 }
+
+/// Appends the image data of one frame to `out`: the first code size, the sub-blocks and the end mark.
+/// `keep` is the index that means "unchanged"; a pixel marked EITHER takes it or its own index, whichever makes the
+/// current match longer.
+@overflow(wrap)
+pub fn compress(mut z: Lzw, index: [u8], rule: [u8], stride: u64, r: Rect, keep: u32, code_size: u64, mut out: Vec<u8>) {
+    // At most 12 bits per pixel, a clear code per 3837 pixels, and the ends.
+    let need = r.w * r.h * 3 / 2 + r.w * r.h / 1024 + 64
+    if z.raw.len() < need { z.raw.resize_u8(need, 0) }
+    for i in 0..SLOTS { z.table[i] = EMPTY }
+    let clear = 1u32 << code_size.to_u32()
+    let first = clear + 2
+    let next = first
+    let width = code_size + 1
+    let b = Bits { acc: 0, held: 0, at: 0 }
+    let table: [u32] = z.table.view_of_mut()
+    put(mut z.raw, mut b, clear.to_u64(), width)
+    let code: u32 = EMPTY
+    for y in r.y..r.y + r.h {
+        let line = index[y * stride + r.x..y * stride + r.x + r.w]
+        let rules = rule[y * stride + r.x..y * stride + r.x + r.w]
+        for x in 0..line.len() {
+            let how = rules[x]
+            let s = if how == MUST_INDEX { line[x].to_u32() } else { keep }
+            if code == EMPTY {
+                code = s
+                continue
+            }
+            let f = find(table, code, s)
+            if f < 4096 {
+                code = f
+                continue
+            }
+            if how == EITHER {
+                let other = find(table, code, line[x].to_u32())
+                if other < 4096 {
+                    code = other
+                    continue
+                }
+            }
+            put(mut z.raw, mut b, code.to_u64(), width)
+            if next < 4096 {
+                table[(f - 4096).to_u64()] = (((code << 8) | s) << 12) | next
+                if next == 1u32 << width.to_u32() { width += 1 }
+                next += 1
+            } else {
+                put(mut z.raw, mut b, clear.to_u64(), width)
+                for i in 0..table.len() { table[i] = EMPTY }
+                next = first
+                width = code_size + 1
+            }
+            code = s
+        }
+    }
+    put(mut z.raw, mut b, code.to_u64(), width)
+    // The reader adds an entry for that code too, so the width can still grow before the end code.
+    if next < 4096 && next == 1u32 << width.to_u32() { width += 1 }
+    put(mut z.raw, mut b, (clear + 1).to_u64(), width)
+    while b.held > 0 {
+        z.raw[b.at] = b.acc.to_u8()
+        b.at += 1
+        b.acc >>= 8
+        b.held = if b.held > 8 { b.held - 8 } else { 0 }
+    }
+    out.push(code_size.to_u8())
+    let at: u64 = 0
+    while at < b.at {
+        let n = if b.at - at > 255 { 255 } else { b.at - at }
+        out.push(n.to_u8())
+        out.push_bytes(z.raw.view_of()[at..at + n])
+        at += n
+    }
+    out.push(0)
+}

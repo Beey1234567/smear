@@ -1,0 +1,250 @@
+/// Feeds damaged files to the tool. Every input depends only on its number, so a failure can be
+/// repeated: `fuzz SEEDS_DIR FIRST COUNT`.
+namespace mp4.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that upset size and time arithmetic.
+priv const EDGES: [u64; 22] = [
+    0, 1, 2, 7, 8, 15, 16, 255, 256, 65535, 65536, 0x10000, 0x7FFF_FFFF, 0x8000_0000, 0x8000_0001,
+    0xFFFF_FFF0, 0xFFFF_FFFE, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF, 0x8000_0000_0000_0000,
+    0xFFFF_FFFF_FFFF_FFFF,
+]
+
+priv const KINDS: [str; 34] = [
+    "moov", "moof", "mdat", "trak", "mdia", "minf", "stbl", "stsd", "stts", "ctts", "stss", "stsc", "stsz",
+    "stz2", "stco", "co64", "edts", "elst", "mvex", "trex", "traf", "tfhd", "tfdt", "trun", "mvhd", "tkhd",
+    "mdhd", "hdlr", "dinf", "dref", "esds", "wave", "mp4a", "free",
+]
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Where boxes start, at every depth.
+    boxes: Vec<u64>
+}
+
+priv fn find_boxes(d: [u8], from: u64, end: u64, mut out: Vec<u64>) {
+    let at = from
+    while end - at >= 8 {
+        let size: u64 = std.bytes.load_u32_be(d, at).to_u64()
+        let kind = mp4.tag_text(std.bytes.load_u32_be(d, at + 4))
+        if size == 1 && end - at >= 16 { size = std.bytes.load_u64_be(d, at + 8) }
+        if size < 8 || size > end - at { return }
+        if kind != "mdat" { out.push(at) }
+        for inner in ["moov", "trak", "mdia", "minf", "stbl", "edts", "mvex", "moof", "traf", "dinf"] {
+            if kind == inner { find_boxes(d, at + 8, at + size, mut out) }
+        }
+        // The metadata items, among them iTunSMPB.
+        for inner in ["udta", "ilst", "----"] {
+            if kind == inner { find_boxes(d, at + 8, at + size, mut out) }
+        }
+        if kind == "meta" && size > 12 { find_boxes(d, at + 12, at + size, mut out) }
+        if kind == "stsd" && size > 16 { find_boxes(d, at + 16, at + size, mut out) }
+        if (kind == "mp4a") && size > 36 { find_boxes(d, at + 36, at + size, mut out) }
+        at += size
+    }
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, width: u64) {
+    for i in 0..width {
+        let place = at + i
+        if place < b.len() { std.bytes.set_byte(mut b, place, (value >> (8 * (width - 1 - i))).to_u8()) }
+    }
+}
+
+/// Damages a copy of the seed in one to six places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(6) {
+        // Mostly the first 40 bytes of a box: sizes, types, counts, flags and first entries.
+        let at = if s.boxes.len() > 0 && r.below(10) < 9 {
+            s.boxes[r.below(s.boxes.len())] + (if r.below(3) == 0 { r.below(600) } else { r.below(10) * 4 })
+        } else {
+            r.below(b.len())
+        }
+        if at >= b.len() { continue }
+        let what = r.below(16)
+        if what < 5 {
+            put(mut b, at, EDGES[r.below(22)], 4)
+        } else if what < 7 {
+            put(mut b, at, EDGES[r.below(22)], 8)
+        } else if what < 9 {
+            let old = b[at]
+            put(mut b, at, (old ^ (1u8 << r.below(8).to_u8())).to_u64(), 1)
+        } else if what < 10 {
+            // Any number, or a small one, which codes and versions are.
+            let x = if r.below(2) == 0 { r.next() } else { r.below(70) }
+            put(mut b, at + r.below(4), x, 1 + r.below(8))
+        } else if what < 11 {
+            // A number near the one that is there.
+            if at + 4 <= b.len() {
+                let old: u64 = std.bytes.load_u32_be(b, at).to_u64()
+                put(mut b, at, (old + 0x1_0000_0000 + r.below(9) - 4) & 0xFFFF_FFFF, 4)
+            }
+        } else if what < 12 {
+            put(mut b, at, mp4.tag(KINDS[r.below(34)]).to_u64(), 4)
+        } else if what < 13 {
+            // Bytes from elsewhere in the headers.
+            let n = 4 + r.below(64)
+            let from = s.boxes.get_cloned(r.below(s.boxes.len())) ?? 0
+            for i in 0..n {
+                if from + i < b.len() && at + i < b.len() {
+                    let x = b[from + i]
+                    std.bytes.set_byte(mut b, at + i, x)
+                }
+            }
+        } else if what < 14 {
+            b.truncate(at)
+            if b.is_empty() { return b }
+        } else if what < 15 {
+            // Four bytes less in the middle.
+            let tail = b.view_of()[std.num.min(at + 4, b.len())..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+            if b.is_empty() { return b }
+        } else {
+            let tail = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            for _ in 0..4 { b.push(r.below(256).to_u8()) }
+            b.push_bytes(tail)
+        }
+    }
+    b
+}
+
+/// A file system in memory that can insert room, for `pack --in-place`.
+priv layer Roomy: mp4.Blocks needs { std.sys.Fs } {
+    fn share(_from: std.os.Fd, _at: u64, _to: std.os.Fd, _place: u64, _len: u64) -> bool { false }
+    fn insert(fd: std.os.Fd, at: u64, len: u64) -> bool {
+        try {
+            let size = std.sys.Fs.size(fd)?
+            let b = std.bytes.Bytes.new()
+            let _ = std.sys.Fs.read_at(fd, at, size - at, mut b)?
+            mp4.write_whole(fd, at, Vec.filled<u8>(len, 0))?
+            mp4.write_whole(fd, at + len, b)?
+            true
+        } catch { _ => false }
+    }
+    fn collapse(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { false }
+    fn reserve(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { true }
+    fn punch(_fd: std.os.Fd, _at: u64, _len: u64) -> bool { true }
+    fn next_hole(fd: std.os.Fd, _from: u64) -> Option<u64> { try { .Some(std.sys.Fs.size(fd)?) } catch { _ => .None } }
+    fn next_data(_fd: std.os.Fd, _from: u64) -> Option<u64> { .None }
+}
+
+/// Runs all commands on one input; returns how many accepted it. A file that a command wrote must
+/// itself be readable to the last packet. `whole` is the file before it was damaged.
+priv fn try_input(data: Vec<u8>, whole: Vec<u8>, mut r: Dice) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mp4.Blocks } fails { mp4.Bad, std.sys.IoError } {
+    let accepted: u64 = 0
+    std.sys.Fs.write("in", data)?
+    if mp4.tool.run(["probe", "in", "--packets"]) == 0 { accepted += 1 }
+    let times = ["0", "0.5", "1.9", "2.5", "4", "100"]
+    let from = r.below(5)
+    let to = from + 1 + r.below(5 - from)
+    if mp4.tool.run(["cut", "in", "--from", times[from].clone(), "--to", times[to].clone(), "-o", "cut"]) == 0 {
+        accepted += 1
+        read_again("cut")?
+    }
+    if mp4.tool.run(["audio", "in", "-o", "audio"]) == 0 {
+        accepted += 1
+        read_again("audio")?
+    }
+    if mp4.tool.run(["pack", "in", "-o", "pack"]) == 0 {
+        accepted += 1
+        read_again("pack")?
+    }
+    // The same file changes, so a copy of it is used.
+    std.sys.Fs.write("place", data)?
+    if mp4.tool.run(["pack", "place", "--in-place"]) == 0 {
+        accepted += 1
+        read_again("place")?
+        // The headers are in front now, and nothing is left to do.
+        if mp4.pack_in_place("place")? != .Already { fail mp4.Bad { why: "pack --in-place is not finished after one run" } }
+    }
+    // With itself, or before or behind the file that it was made from.
+    std.sys.Fs.write("whole", whole)?
+    let order = r.below(4)
+    let first = if order == 0 { "whole" } else { "in" }
+    let second = if order == 1 { "whole" } else { "in" }
+    if mp4.tool.run(["join", first.clone(), second.clone(), "in", "-o", "join"]) == 0 {
+        accepted += 1
+        read_again("join")?
+    }
+    accepted
+}
+
+priv fn read_again(path: str) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    if m.incomplete { fail mp4.Bad { why: "$path is incomplete" } }
+    for i in 0..m.tracks.len() { let _ = mp4.plan(m, i)? }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = std.os.args()
+        if args.len() != 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let seeds: Vec<Seed> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let boxes: Vec<u64> = []
+            find_boxes(bytes, 0, bytes.len(), mut boxes)
+            seeds.push(Seed { name: name.clone(), bytes: move bytes, boxes: move boxes })
+        }
+        let slowest: u64 = 0
+        let largest: u64 = 0
+        let accepted: u64 = 0
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input.mp4", data)? }
+            let start = std.perf.now_ns()
+            let heap = std.perf.heap_bytes()
+            try { accepted += provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.Tasks.Deterministic, Roomy } { try_input(data, s.bytes, mut r)? } } catch {
+                mp4.Bad { why } => {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: a written file is not readable: $why")
+                    return 3
+                }
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: $path: $kind")
+                    return 3
+                }
+            }
+            slowest = std.num.max(slowest, std.perf.now_ns() - start)
+            largest = std.num.max(largest, std.perf.heap_bytes() - heap)
+            if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                std.sys.Stdio.write_out("${i + 1} slowest_us=${slowest / 1000} most_allocated=$largest accepted=$accepted\n")?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

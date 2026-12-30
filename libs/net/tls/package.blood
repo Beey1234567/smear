@@ -1,0 +1,7 @@
+/// What needs C: TLS through the system's OpenSSL 3, and the size of a socket's buffer.
+Package {
+    name: "net.tls"
+    deps: [Dep { name: "net", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler] }]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["SSL_*", "BIO_*", "ERR_*", "TLS_client_method", "X509_*", "setsockopt"], linux: Link { libs: ["ssl", "crypto"] } }
+}

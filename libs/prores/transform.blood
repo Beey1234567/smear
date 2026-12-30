@@ -1,0 +1,254 @@
+/// The transform in both directions, for eight blocks at once: every vector holds the same coefficient or sample of eight blocks.
+///
+/// The method is that of Arai, Agui and Nakajima (1988): 5 multiplications for 8 values, and a factor for every coefficient that goes
+/// into the quantization. All numbers are 32 bit floats. The order of all operations is fixed, so results do not depend on threads.
+namespace prores
+
+@inline(always)
+priv fn all(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// The factors of the method: 1 for 0, else sqrt(2) * cos(k * pi / 16).
+priv const FACTOR: [f64; 8] = [
+    1.0, 1.3870398453221475, 1.3065629648763766, 1.1758756024193588, 1.0, 0.7856949583871022, 0.5411961001461971, 0.2758993792829431,
+]
+
+/// What a quantized coefficient at v * 8 + u is multiplied by before [[inverse]]. The result has steps of `bits` bit samples.
+/// F = QF * W * qScale / 8 (7.3); a sample is 2^bits / 512 * f (7.5.1); the method itself needs FACTOR / 8.
+pub fn weights_back(matrix: [u8; 64], scale: u64, bits: u64) -> [f32; 64] {
+    let out: [f32; 64] = [0.0; 64]
+    let unit = (1u64 << bits).to_f64() / 512.0 / 64.0
+    for v in 0..8 {
+        for u in 0..8 {
+            out[v * 8 + u] = ((matrix[v * 8 + u].to_u64() * scale).to_f64() * unit * FACTOR[v] * FACTOR[u]).to_f32()
+        }
+    }
+    out
+}
+
+/// What a coefficient from [[forward]] is multiplied by to get its quantized value.
+pub fn weights_there(matrix: [u8; 64], scale: u64, bits: u64) -> [f32; 64] {
+    let out: [f32; 64] = [0.0; 64]
+    let unit = 512.0 / (1u64 << bits).to_f64()
+    for v in 0..8 {
+        for u in 0..8 {
+            out[v * 8 + u] = (unit / ((matrix[v * 8 + u].to_u64() * scale).to_f64() * FACTOR[v] * FACTOR[u])).to_f32()
+        }
+    }
+    out
+}
+
+/// Eight values back from their coefficients.
+@inline(always)
+pub fn inverse(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let a = x[0] + x[4]
+    let b = x[0] - x[4]
+    let c = x[2] + x[6]
+    let d = (x[2] - x[6]) * all(1.4142135) - c
+    let e0 = a + c
+    let e3 = a - c
+    let e1 = b + d
+    let e2 = b - d
+    let p = x[5] + x[3]
+    let q = x[5] - x[3]
+    let r = x[1] + x[7]
+    let s = x[1] - x[7]
+    let o7 = r + p
+    let z = (q + s) * all(1.847759)
+    let o6 = z - q * all(2.613126) - o7
+    let o5 = (r - p) * all(1.4142135) - o6
+    let o4 = s * all(1.0823922) - z + o5
+    [e0 + o7, e1 + o6, e2 + o5, e3 - o4, e3 + o4, e2 - o5, e1 - o6, e0 - o7]
+}
+
+/// Eight coefficients of eight values.
+@inline(always)
+pub fn forward(x: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let (a0, a7) = (x[0] + x[7], x[0] - x[7])
+    let (a1, a6) = (x[1] + x[6], x[1] - x[6])
+    let (a2, a5) = (x[2] + x[5], x[2] - x[5])
+    let (a3, a4) = (x[3] + x[4], x[3] - x[4])
+    let (b0, b3) = (a0 + a3, a0 - a3)
+    let (b1, b2) = (a1 + a2, a1 - a2)
+    let c = (b2 + b3) * all(0.70710677)
+    let (p, q, r) = (a4 + a5, a5 + a6, a6 + a7)
+    let z = (p - r) * all(0.38268343)
+    let m = p * all(0.5411961) + z
+    let n = r * all(1.306563) + z
+    let k = q * all(0.70710677)
+    let (s, t) = (a7 + k, a7 - k)
+    [b0 + b1, s + n, b3 + c, t - m, b0 - b1, t + m, b3 - c, s - n]
+}
+
+/// Added to a small float it leaves the nearest whole number in the low bits.
+priv const ROUND: f32 = 12582912.0
+
+/// The bits of eight floats.
+@inline(always)
+priv fn bits_of(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn halves(v: simd<i32, 8>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Eight numbers of 16 bits as floats.
+@inline(always)
+priv fn floats(v: simd<i16, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(std.simd.i32x8.widen_i16(v)) }
+
+// Shuffles inside each half of a vector: vpunpckldq and its kin. The compiler finds the instructions.
+
+@inline(always)
+priv fn low_2(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i32x8.from_array([a[0], b[0], a[1], b[1], a[4], b[4], a[5], b[5]])
+}
+
+@inline(always)
+priv fn high_2(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i32x8.from_array([a[2], b[2], a[3], b[3], a[6], b[6], a[7], b[7]])
+}
+
+@inline(always)
+priv fn low_4(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i32x8.from_array([a[0], a[1], b[0], b[1], a[4], a[5], b[4], b[5]])
+}
+
+@inline(always)
+priv fn high_4(p: simd<i32, 8>, q: simd<i32, 8>) -> simd<i32, 8> {
+    let (a, b) = (p.to_array(), q.to_array())
+    std.simd.i32x8.from_array([a[2], a[3], b[2], b[3], a[6], a[7], b[6], b[7]])
+}
+
+/// Two vectors of whole numbers in turn: the first in the low halves of the lanes, the second in the high ones.
+@inline(always)
+@overflow(wrap)
+priv fn together(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i32, 8> {
+    (a & std.simd.i32x8.splat(0xFFFF)) | (b << std.simd.i32x8.splat(16))
+}
+
+/// Where the eight blocks of a group lie: the byte of the first sample of each, and the bytes from one row to the next.
+@derive(Copy)
+pub struct Seats { pub at: [u64; 8], pub stride: u64, pub count: u64 }
+
+/// Writes one row of `count` blocks. `v[u]` has sample u of every block as the bits of [[ROUND]] and a float.
+@inline(always)
+@overflow(wrap)
+priv fn put_row(v: [simd<i32, 8>; 8], s: Seats, y: u64, mut out: [u8]) {
+    let (a, b, c, d) = (together(v[0], v[1]), together(v[2], v[3]), together(v[4], v[5]), together(v[6], v[7]))
+    let (e, f, g, h) = (low_2(a, b), high_2(a, b), low_2(c, d), high_2(c, d))
+    let rows = [low_4(e, g), high_4(e, g), low_4(f, h), high_4(f, h)]
+    let more = y * s.stride
+    for i in 0..4 {
+        let t: [u8; 32] = [0; 32]
+        rows[i].store(mut t, 0)
+        if i < s.count { std.simd.u8x16.load(t, 0).store(mut out, s.at[i] + more) }
+        if i + 4 < s.count { std.simd.u8x16.load(t, 16).store(mut out, s.at[i + 4] + more) }
+    }
+}
+
+/// Eight blocks from their coefficients to samples. Coefficient n in scan order of block k of the group is at n * step + from + k.
+/// `reach` is one more than the highest n that has a coefficient other than zero in any block. Samples stay 4 away from both
+/// ends of the range: of 10 bits these are the levels that video may have, which 7.5.1 allows as well as the full range. ffmpeg's decoder does
+/// the same, also with 12 bits.
+///
+/// Without overflow checks: only places are whole numbers here. They are below 64 * 32 + 32, or offsets of a frame that is in memory, and every
+/// load and store checks them once more.
+@overflow(wrap)
+pub fn group_back(levels: [i16; 4096], step: u64, from: u64, reach: u64, scan: [u8; 64], weights: [f32; 64], bits: u64, s: Seats, mut out: [u8]) {
+    let half = (1u64 << (bits - 1)).to_f32()
+    let edge = 4.0f32
+    let most = all(half * 2.0 - 1.0 - edge + ROUND)
+    let least = all(edge + ROUND)
+    if reach <= 1 {
+        let v = (floats(std.simd.i16x8.load_slice(levels, from)) * all(weights[0]) + all(half + ROUND)).max(least).min(most)
+        let same = bits_of(v)
+        for y in 0..8 { put_row([same; 8], s, y, mut out) }
+        return
+    }
+    // In both scans the first 16 places are the corner of 4x4.
+    let small = reach <= 16
+    let columns: u64 = if small { 4 } else { 8 }
+    let zero = all(0.0)
+    let middle: [[simd<f32, 8>; 8]; 8] = [[zero; 8]; 8]
+    for u in 0..columns {
+        let x: [simd<f32, 8>; 8] = [zero; 8]
+        for v in 0..columns {
+            let n = (scan[v * 8 + u] & 63).to_u64()
+            x[v] = floats(std.simd.i16x8.load_slice(levels, n * step + from)) * all(weights[v * 8 + u])
+        }
+        middle[u] = inverse(x)
+    }
+    for y in 0..8 {
+        let x: [simd<f32, 8>; 8] = [zero; 8]
+        for u in 0..columns { x[u] = middle[u][y] }
+        let r = inverse(x)
+        let b: [simd<i32, 8>; 8] = [std.simd.i32x8.splat(0); 8]
+        for i in 0..8 { b[i] = bits_of((r[i] + all(half + ROUND)).max(least).min(most)) }
+        put_row(b, s, y, mut out)
+    }
+}
+
+/// Reads one row of eight blocks as floats: result u has sample u of every block. Samples above `most` count as `most`.
+@inline(always)
+@overflow(wrap)
+priv fn get_row(d: [u8], s: Seats, y: u64, most: simd<u16, 16>) -> [simd<f32, 8>; 8] {
+    let more = y * s.stride
+    let r: [simd<i32, 8>; 4] = [std.simd.i32x8.splat(0); 4]
+    for i in 0..4 {
+        let t: [u8; 32] = [0; 32]
+        std.simd.u8x16.load(d, s.at[i] + more).store(mut t, 0)
+        std.simd.u8x16.load(d, s.at[i + 4] + more).store(mut t, 16)
+        let v = std.simd.u16x16.load(t, 0)
+        std.simd.u16x16.store(v - v.sat_sub(most), mut t, 0)
+        r[i] = std.simd.i32x8.load(t, 0)
+    }
+    let (a, b, c, d) = (low_2(r[0], r[1]), high_2(r[0], r[1]), low_2(r[2], r[3]), high_2(r[2], r[3]))
+    let pairs = [low_4(a, c), high_4(a, c), low_4(b, d), high_4(b, d)]
+    let out: [simd<f32, 8>; 8] = [all(0.0); 8]
+    for i in 0..4 {
+        out[2 * i] = std.simd.i32x8.to_f32(pairs[i] & std.simd.i32x8.splat(0xFFFF))
+        out[2 * i + 1] = std.simd.i32x8.to_f32(pairs[i] >> std.simd.i32x8.splat(16))
+    }
+    out
+}
+
+/// Eight blocks from samples to quantized coefficients, the way back of [[group_back]]. A value is rounded to the nearest level after it was
+/// moved by `pull` of a level towards zero. The samples of all eight seats are read, also of those behind `count`.
+///
+/// Without overflow checks for the same reasons as there. A level fits into 16 bits: 64 samples of 10 bits, at most
+/// 512 away from the middle, have no coefficient above 8 * 512, and the finest quantization that is used, 4 * 1, has steps of one sample.
+@overflow(wrap)
+pub fn group_there(d: [u8], s: Seats, scan: [u8; 64], weights: [f32; 64], bits: u64, pull: f32, step: u64, from: u64, mut levels: [i16; 4096]) {
+    let zero = all(0.0)
+    let most = std.simd.u16x16.splat(((1u64 << bits) - 1).to_u16())
+    let middle: [[simd<f32, 8>; 8]; 8] = [[zero; 8]; 8]
+    for y in 0..8 { middle[y] = forward(get_row(d, s, y, most)) }
+    // The mean is taken out of the sum of 64 samples.
+    let mean = (32u64 << bits).to_f32()
+    for u in 0..8 {
+        let x: [simd<f32, 8>; 8] = [zero; 8]
+        for y in 0..8 { x[y] = middle[y][u] }
+        let r = forward(x)
+        if u == 0 { r[0] = r[0] - all(mean) }
+        for v in 0..8 {
+            let t = r[v] * all(weights[v * 8 + u])
+            let low = if u + v == 0 { t } else { t - t.max(all(0.0 - pull)).min(all(pull)) }
+            let q = halves(bits_of(low + all(ROUND))).to_array()
+            let h: [i16; 8] = [q[0], q[2], q[4], q[6], q[8], q[10], q[12], q[14]]
+            let at = (scan[v * 8 + u] & 63).to_u64() * step + from
+            if step >= 8 {
+                std.simd.i16x8.store_slice(std.simd.i16x8.from_array(h), mut levels, at)
+            } else {
+                for k in 0..step { levels[(at + k) & (PLANE - 1)] = h[k & 7] }
+            }
+        }
+    }
+}

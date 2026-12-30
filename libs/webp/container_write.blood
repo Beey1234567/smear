@@ -1,0 +1,100 @@
+/// Putting the file around pictures (RFC 9649, section 2).
+namespace webp
+
+/// Begins a chunk; [[end_chunk]] fills in its size. Returns where it begins.
+priv fn begin_chunk(mut out: std.bytes.Bytes, name: [u8]) -> u64 {
+    let at = out.len()
+    out.push_bytes(name)
+    out.push_u32_le(0)
+    at
+}
+
+priv fn set_u32(mut out: std.bytes.Bytes, at: u64, v: u64) {
+    let place: [u8] = out.slice_mut(at, at + 4)
+    std.bytes.store_u32_le_slice(mut place, 0, v.to_u32())
+}
+
+priv fn end_chunk(mut out: std.bytes.Bytes, at: u64) fails { Bad } {
+    let size = out.len() - at - 8
+    if size > 0xffff_fff0 { fail Bad { why: "the file would be larger than WebP allows" } }
+    set_u32(mut out, at + 4, size)
+    if size & 1 == 1 { out.push_byte(0) }
+}
+
+/// A picture ready to be put into a file: its data, and its transparency beside it if it is lossy.
+pub struct Coded { lossless: bool, alpha: bool, data: Vec<u8>, clear: Vec<u8> }
+
+/// The chunks of one picture.
+priv fn push_picture(mut out: std.bytes.Bytes, c: Coded) fails { Bad } {
+    if !c.clear.is_empty() {
+        let at = begin_chunk(mut out, b"ALPH")
+        // Packed with the lossless format, without a filter before.
+        out.push_byte(1)
+        out.push_bytes(c.clear)
+        end_chunk(mut out, at)?
+    }
+    let at = begin_chunk(mut out, if c.lossless { b"VP8L" } else { b"VP8 " })
+    out.push_bytes(c.data)
+    end_chunk(mut out, at)?
+}
+
+priv fn begin_file(mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+}
+
+/// The extended header: which kinds of chunks there are, and the size of the canvas.
+priv fn push_header(mut out: std.bytes.Bytes, flags: u8, w: u64, h: u64) {
+    out.push_bytes(b"VP8X\x0a\x00\x00\x00")
+    out.push_u32_le(flags.to_u32())
+    push_24(mut out, w - 1)
+    push_24(mut out, h - 1)
+}
+
+priv fn push_24(mut out: std.bytes.Bytes, v: u64) { for i in 0..3u64 { out.push_byte((v >> (8 * i)).to_u8()) } }
+
+/// Writes the file for one picture.
+pub fn still(mut out: std.bytes.Bytes, c: Coded, w: u64, h: u64) fails { Bad } {
+    begin_file(mut out)
+    if !c.clear.is_empty() { push_header(mut out, 0x10, w, h) }
+    push_picture(mut out, c)?
+    let size = out.len() - 8
+    if size > 0xffff_fffe { fail Bad { why: "the file would be larger than WebP allows" } }
+    set_u32(mut out, 4, size)
+}
+
+/// The beginning of an animation. Its size and flags are filled in by [[animation_end]].
+pub fn animation_begin(mut out: std.bytes.Bytes, w: u64, h: u64, loops: u64) {
+    begin_file(mut out)
+    push_header(mut out, 0x02, w, h)
+    out.push_bytes(b"ANIM\x06\x00\x00\x00")
+    // A clear background; hardly any program uses it.
+    out.push_u32_le(0)
+    out.push_u16_le(loops.to_u16())
+}
+
+/// Where a picture of an animation goes and how long it is shown, in milliseconds.
+@derive(Copy)
+pub struct Place { x: u64, y: u64, w: u64, h: u64, duration: u64 }
+
+/// One picture of an animation. It replaces what is in its place and stays.
+pub fn animation_picture(mut out: std.bytes.Bytes, c: Coded, p: Place) fails { Bad } {
+    let at = begin_chunk(mut out, b"ANMF")
+    push_24(mut out, p.x / 2)
+    push_24(mut out, p.y / 2)
+    push_24(mut out, p.w - 1)
+    push_24(mut out, p.h - 1)
+    push_24(mut out, std.num.min(p.duration, 0xff_ffff))
+    out.push_byte(2)
+    push_picture(mut out, c)?
+    end_chunk(mut out, at)?
+}
+
+/// The first 21 bytes of a finished animation of `size` bytes, of which some pixels are clear or not.
+pub fn animation_head(size: u64, alpha: bool) -> [u8; 21] fails { Bad } {
+    if size > 0xffff_fffe { fail Bad { why: "the animation is larger than WebP allows" } }
+    let h: [u8; 21] = b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x02"
+    std.bytes.store_u32_le_slice(mut h, 4, (size - 8).to_u32())
+    if alpha { h[20] = 0x12 }
+    h
+}

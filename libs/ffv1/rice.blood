@@ -1,0 +1,171 @@
+/// Golomb-Rice decoding of eight slices side by side, for lanes.blood. The steps are those of [[ffv1.Rice.read]].
+namespace ffv1
+
+/// Eight bit readers. `at` and `end` count bits from the start of the data. `step` is the place in [[ffv1.RUN_BITS]].
+struct BitReaders { at: [u64; 8], end: [u64; 8], step: [u32; 8] }
+
+/// Bytes of a state: the error and the count, then the drift and the bias, 16 bits each.
+const RICE: u64 = 8
+
+/// A new state in these bytes.
+fn new_rice() -> [u8; 8] { [4, 0, 1, 0, 0, 0, 0, 0] }
+
+/// The next 32 bits. Zeros follow the end.
+@inline(always)
+@overflow(wrap)
+priv fn look_ahead(d: [u8], at: u64, end: u64) -> u32 {
+    let i = at >> 3
+    let w = if i + 8 <= end >> 3 { std.bytes.load_u64_be(d, i) } else { last_eight(d, i, end >> 3) }
+    ((w << (at & 7)) >> 32).to_u32()
+}
+
+@cold
+priv fn last_eight(d: [u8], at: u64, end: u64) -> u64 {
+    let w: u64 = 0
+    for i in at..at + 8 { w = (w << 8) | (if i < end { d[i].to_u64() } else { 0 }) }
+    w
+}
+
+@inline(always)
+priv fn as_i32(v: simd<f32, 8>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.f32x8.store(v, mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+@inline(always)
+priv fn unsigned(v: simd<i32, 8>) -> simd<u32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.i32x8.store(v, mut t, 0)
+    std.simd.u32x8.load(t, 0)
+}
+
+/// The place of the highest bit of numbers from 1 to 2^24 - 1. Far below zero for 0.
+@inline(always)
+@overflow(wrap)
+priv fn highest(v: simd<i32, 8>) -> simd<i32, 8> {
+    (as_i32(std.simd.i32x8.to_f32(v)) >> std.simd.i32x8.splat(23)) - std.simd.i32x8.splat(127)
+}
+
+/// Reads the start of a run in the lanes of `ask`: how long it is, and whether a difference ends it.
+@inline(never)
+@overflow(wrap)
+priv fn read_runs(mut b: BitReaders, d: [u8], ask: [i32; 8], left: [u64; 8], mut run: [i32; 8], mut mode: [i32; 8]) {
+    for k in 0..8u64 {
+        if ask[k] == 0 { continue }
+        let n = RUN_BITS[std.num.min<u32>(b.step[k], 40).to_u64()].to_u32()
+        let w = look_ahead(d, b.at[k], b.end[k])
+        if w >> 31 == 1 {
+            run[k] = 1i32 << n.to_i32()
+            if (1u64 << n.to_u64()) <= left[k] && b.step[k] < 40 { b.step[k] += 1 }
+            b.at[k] += 1
+        } else {
+            run[k] = if n == 0 { 0 } else { ((w << 1) >> (32 - n)).to_i32() }
+            if b.step[k] > 0 { b.step[k] -= 1 }
+            mode[k] = 2
+            b.at[k] += 1 + n.to_u64()
+        }
+    }
+}
+
+/// Decodes a row of 8 bit samples. The arguments are as in [[ffv1.weave_row]]; `width` is the width of each lane, `to`
+/// the largest of them.
+@inline(never)
+@overflow(wrap)
+fn rice_rows(mut r: Weave, to: u64, width: [u64; 8], t: Limits, five: bool, d: [u8], on: [u32; 8], home: [u64; 8], mut st: [u8], mut b: BitReaders, mut wrong: [u32; 8]) {
+    assert r.cur.len() >= (to + 3) * 8 && r.up.len() >= (to + 3) * 8 && r.part.len() >= to * 8
+    let zero = std.simd.i32x8.splat(0)
+    let one = std.simd.i32x8.splat(1)
+    let two = std.simd.i32x8.splat(2)
+    let ones = std.simd.i32x8.splat(-1)
+    let end31 = std.simd.i32x8.splat(31)
+    let sixteen = std.simd.i32x8.splat(16)
+    let low16 = std.simd.i32x8.splat(0xFFFF)
+    let byte = std.simd.i32x8.splat(255)
+    let wide_as: [i32; 8] = [0; 8]
+    for k in 0..8u64 { wide_as[k] = if on[k] == 0 { 0 } else { width[k].to_i32() } }
+    let ends = std.simd.i32x8.load_slice(wide_as, 0)
+    let left = wide(r.cur, 8)
+    let before = wide(r.cur, 0)
+    let corner = wide(r.up, 8)
+    let run = zero
+    // 0 outside of a run, 1 inside, 2 when the run ends with a difference.
+    let mode = zero
+    let bad = zero
+    for x in 0..to {
+        let lit = std.simd.i32x8.select(ends > std.simd.i32x8.splat(x.to_i32()), ones, zero)
+        let top = wide(r.up, (x + 2) * 8)
+        let q = wide(r.part, x * 8) + level8(t, 0, left - corner)
+        if five { q = q + level8(t, 3, before - left) }
+        let guess = left.min(top).max(left.max(top).min(left + top - corner))
+        mode = std.simd.i32x8.select((mode | q) == zero, one, mode)
+        let ask = lit & std.simd.i32x8.select(((mode ^ one) | run) == zero, ones, zero)
+        if unsigned(ask).reduce_max() != 0 {
+            let runs = run.to_array()
+            let modes = mode.to_array()
+            let more: [u64; 8] = [0; 8]
+            for k in 0..8u64 { more[k] = width[k] - x }
+            read_runs(mut b, d, ask.to_array(), more, mut runs, mut modes)
+            run = std.simd.i32x8.from_array(runs)
+            mode = std.simd.i32x8.from_array(modes)
+        }
+        let act = lit & std.simd.i32x8.select(run == zero, ones, zero)
+        run = run - std.simd.i32x8.select(run > zero, one, zero)
+        let sample = guess
+        if unsigned(act).reduce_max() != 0 {
+            let flip = q >> end31
+            let place = (((q ^ flip) - flip) << std.simd.i32x8.splat(3)).to_array()
+            let base: [u64; 8] = [0; 8]
+            let ahead: [u32; 8] = [0; 8]
+            for k in 0..8u64 {
+                base[k] = home[k] + place[k].to_u32().to_u64()
+                ahead[k] = look_ahead(d, b.at[k], b.end[k])
+            }
+            let w = std.simd.u32x8.from_array(ahead)
+            let first = signed(take_words(st, base, 0))
+            let second = signed(take_words(st, base, 4))
+            let error = first & low16
+            let count = first >> sixteen
+            let drift = (second << sixteen) >> sixteen
+            let bias = second >> sixteen
+            let k = (highest(error | one) - highest(count)).max(zero)
+            k = k + std.simd.i32x8.select((count << k) < error, one, zero)
+            let zeros = std.simd.i32x8.splat(23) - highest(signed(w >> std.simd.u32x8.splat(8)))
+            let long = zeros > std.simd.i32x8.splat(11)
+            let shift = zeros & end31
+            let rest = signed((((w << unsigned(shift)) << std.simd.u32x8.splat(1)) >> std.simd.u32x8.splat(1)) >> unsigned(end31 - k))
+            let u = std.simd.i32x8.select(long, signed((w << std.simd.u32x8.splat(12)) >> std.simd.u32x8.splat(24)) + std.simd.i32x8.splat(11), (shift << k) | rest)
+            let used = act & std.simd.i32x8.select(long, std.simd.i32x8.splat(20), shift + one + k)
+            bad = bad | (act & std.simd.i32x8.select(u > byte, ones, zero))
+            let v = (u >> one) ^ (zero - (u & one))
+            v = v ^ ((drift + drift + count) >> end31)
+            let out = ((v + bias) << std.simd.i32x8.splat(24)) >> std.simd.i32x8.splat(24)
+            // The state moves on.
+            let half = std.simd.i32x8.select(count == std.simd.i32x8.splat(128), one, zero)
+            let sign = v >> end31
+            error = (error + ((v ^ sign) - sign)) >> half
+            drift = (drift + v) >> half
+            count = (count >> half) + one
+            let low = drift <= zero - count
+            let high = drift > zero
+            bias = (bias + std.simd.i32x8.select(high, one, zero) - std.simd.i32x8.select(low, one, zero)).max(std.simd.i32x8.splat(-128)).min(std.simd.i32x8.splat(127))
+            drift = std.simd.i32x8.select(low, (drift + count).max(one - count), std.simd.i32x8.select(high, (drift - count).min(zero), drift))
+            put_words(mut st, base, 0, unsigned(first ^ (act & (first ^ ((count << sixteen) | (error & low16))))))
+            put_words(mut st, base, 4, unsigned(second ^ (act & (second ^ ((bias << sixteen) | (drift & low16))))))
+            let taken = used.to_array()
+            for k in 0..8u64 { b.at[k] += taken[k].to_u32().to_u64() }
+            // A difference that ends a run is never zero.
+            let last = act & std.simd.i32x8.select(mode == two, ones, zero)
+            out = out + (last & std.simd.i32x8.select(out >= zero, one, zero))
+            mode = mode & (last ^ ones)
+            sample = (guess + (act & ((out ^ flip) - flip))) & byte
+        }
+        let now = sample.to_array()
+        for k in 0..8u64 { r.cur[(x + 2) * 8 + k] = now[k].to_i16() }
+        before = left
+        left = sample
+        corner = top
+    }
+    let z = bad.to_array()
+    for k in 0..8u64 { wrong[k] |= z[k].to_u32() }
+}

@@ -1,0 +1,206 @@
+/// Extension substreams (clause 7.5): which coding components a frame has behind its core, and where they are.
+namespace dts
+
+pub const SUB_SYNC: u32 = 0x64582025
+
+/// What the first asset of an extension substream holds. Places are bytes from the start of the substream.
+@derive(Copy)
+pub struct Asset {
+    /// Bytes of the whole substream.
+    pub size: u64 = 0
+    pub coded_with_core: bool = false
+    /// Bits of table 7-15.
+    pub parts: u64 = 0
+    pub rate: u64 = 0
+    pub bits: u64 = 0
+    pub channels: u64 = 0
+    pub feeds: bool = true
+    /// Samples in the frame at `rate`, or zero.
+    pub samples: u64 = 0
+    pub lossless_at: u64 = 0
+    pub lossless_size: u64 = 0
+    pub more_at: u64 = 0
+    pub more_size: u64 = 0
+    pub double_at: u64 = 0
+    pub double_size: u64 = 0
+}
+
+const PART_XXCH: u64 = 0x040
+const PART_X96: u64 = 0x080
+const PART_XLL: u64 = 0x200
+
+const SOURCE_RATES: [u64; 16] = [8000, 16000, 32000, 64000, 128000, 22050, 44100, 88200, 176400, 352800, 12000, 24000, 48000, 96000, 192000, 384000]
+
+/// The check of Annex B; zero for data with its own check word behind it.
+@overflow(wrap)
+pub fn check_word(b: [u8]) -> u32 {
+    let c: u32 = 0xFFFF
+    for x in b {
+        // Eight steps of the division by x^16 + x^12 + x^5 + 1 at once.
+        let t = (c >> 8) ^ x.to_u32()
+        t ^= t >> 4
+        c = ((c << 8) ^ (t << 12) ^ (t << 5) ^ t) & 0xFFFF
+    }
+    c
+}
+
+/// Bytes of the header and of the whole substream that begins at `at`, or `.None`. Ten bytes must be there.
+pub fn sub_size(b: [u8], at: u64) -> Option<(u64, u64)> {
+    if std.bytes.load_u32_be(b, at) != SUB_SYNC { return .None }
+    let w = std.bytes.load_u64_be(b, at + 5) << 2
+    let long = (w >> 63) == 1
+    let head = if long { (w << 1) >> 52 } else { (w << 1) >> 56 }
+    let size = if long { (w << 13) >> 44 } else { (w << 9) >> 48 }
+    if head + 1 < 12 || size + 1 < head + 1 { return .None }
+    .Some((head + 1, size + 1))
+}
+
+/// Loudspeakers of the pairs in table 7-10.
+priv fn count_speakers(mask: u64) -> u64 {
+    let n: u64 = 0
+    // C, LFE, Cs, Ch, Oh, LFE2, Chr, Cl and so on are one each, all others are two.
+    for i in 0..16u64 { if (mask >> i.to_u32() & 1) == 1 { n += if i == 0 || i == 3 || i == 4 || i == 7 || i == 8 || i == 12 || i == 14 { 1 } else { 2 } } }
+    n
+}
+
+/// Reads the header of the substream in `d`, which is followed by [[SLACK]] bytes. Only the first asset counts.
+pub fn read_asset(d: [u8], size: u64) -> Asset fails { Bad } {
+    let .Some((head, whole)) = sub_size(d, 0) else { fail wrong("no extension substream") }
+    if whole > size { fail wrong("the extension substream is cut off") }
+    if check_word(d[5..head]) != 0 { fail wrong("the header of the extension substream is damaged") }
+    let r = Reader { at: 40, end: (head - 2) * 8 }
+    let a = Asset { size: whole }
+    let index = take(d, mut r, 2)
+    let long = take(d, mut r, 1) == 1
+    let size_bits: u64 = if long { 20 } else { 16 }
+    r.at += if long { 32 } else { 24 }
+    let mixing = false
+    let outs: [u64; 4] = [0; 4]
+    let configs: u64 = 0
+    let assets: u64 = 1
+    let shows: u64 = 1
+    let fixed = take(d, mut r, 1) == 1
+    if fixed {
+        let clock = take(d, mut r, 2)
+        let time = 512 * (take(d, mut r, 3) + 1)
+        a.samples = time
+        // The clock is kept in `rate` until the asset names its own.
+        a.rate = if clock == 0 { 32000 } else if clock == 1 { 44100 } else { 48000 }
+        if take(d, mut r, 1) == 1 { r.at += 36 }
+        shows = take(d, mut r, 3) + 1
+        assets = take(d, mut r, 3) + 1
+        let active: [u64; 8] = [0; 8]
+        for i in 0..shows { active[i] = take(d, mut r, index + 1) }
+        for i in 0..shows { for k in 0..index + 1 { if (active[i] >> k.to_u32() & 1) == 1 { r.at += 8 } } }
+        mixing = take(d, mut r, 1) == 1
+        if mixing {
+            r.at += 2
+            let bits = (take(d, mut r, 2) + 1) * 4
+            configs = take(d, mut r, 2) + 1
+            for i in 0..configs { outs[i] = count_speakers(take(d, mut r, bits)) }
+        }
+    }
+    let first = take(d, mut r, size_bits) + 1
+    r.at += (assets - 1) * size_bits
+    if r.over() { fail wrong("the header of the extension substream ends too early") }
+    a.describe(d, mut r, fixed, mixing, configs, outs, size_bits)?
+    if head + first > whole { fail wrong("an asset is longer than its substream") }
+    // The components of the asset follow one another in the order of their bits.
+    a.lossless_at += head
+    a.more_at += head
+    a.double_at += head
+    if a.lossless_at + a.lossless_size > whole || a.more_at + a.more_size > whole || a.double_at + a.double_size > whole { fail wrong("a component is longer than its asset") }
+    a
+}
+
+/// The descriptor of an asset, clause 7.5.3.
+priv fn Asset.describe(mut a: Asset, d: [u8], mut r: Reader, fixed: bool, mixing: bool, configs: u64, outs: [u64; 4], size_bits: u64) fails { Bad } {
+    let begin = r.at
+    let end = begin + 8 * (take(d, mut r, 9) + 1)
+    if end > r.end { fail wrong("the description of an asset ends too early") }
+    r.at += 3
+    let stereo = false
+    if fixed {
+        let clock = a.rate
+        if take(d, mut r, 1) == 1 { r.at += 4 }
+        if take(d, mut r, 1) == 1 { r.at += 24 }
+        if take(d, mut r, 1) == 1 {
+            let n = take(d, mut r, 10) + 1
+            r.at += 8 * n
+        }
+        if r.at > end { fail wrong("the description of an asset ends too early") }
+        a.bits = take(d, mut r, 5) + 1
+        a.rate = SOURCE_RATES[take(d, mut r, 4)]
+        a.samples = a.samples * a.rate / clock
+        a.channels = take(d, mut r, 8) + 1
+        a.feeds = take(d, mut r, 1) == 1
+        if a.feeds {
+            if a.channels > 2 { stereo = take(d, mut r, 1) == 1 }
+            if a.channels > 6 { r.at += 1 }
+            let bits: u64 = 0
+            if take(d, mut r, 1) == 1 {
+                bits = (take(d, mut r, 2) + 1) * 4
+                r.at += bits
+            }
+            let sets = take(d, mut r, 3)
+            let speakers: [u64; 8] = [0; 8]
+            for i in 0..sets { speakers[i] = count_speakers(take(d, mut r, bits)) }
+            for i in 0..sets {
+                let from = take(d, mut r, 5) + 1
+                for _ in 0..speakers[i] {
+                    let mask = take(d, mut r, from)
+                    r.at += 5 * mask.popcount()
+                    if r.at > end { fail wrong("the description of an asset ends too early") }
+                }
+            }
+        } else { r.at += 3 }
+    }
+    let range = take(d, mut r, 1) == 1
+    if range { r.at += 8 }
+    if take(d, mut r, 1) == 1 { r.at += 5 }
+    if range && stereo { r.at += 8 }
+    if mixing && take(d, mut r, 1) == 1 { fail wrong("an asset with its own rules for mixing, which are not supported") }
+    let mode = take(d, mut r, 2)
+    let at: u64 = 0
+    if mode == 0 {
+        a.coded_with_core = true
+        a.parts = take(d, mut r, 12)
+        if (a.parts & 0x010) != 0 {
+            at += take(d, mut r, 14) + 1
+            if take(d, mut r, 1) == 1 { r.at += 2 }
+        }
+        if (a.parts & 0x020) != 0 { at += take(d, mut r, 14) + 1 }
+        if (a.parts & PART_XXCH) != 0 {
+            a.more_at = at
+            a.more_size = take(d, mut r, 14) + 1
+            at += a.more_size
+        }
+        if (a.parts & PART_X96) != 0 {
+            a.double_at = at
+            a.double_size = take(d, mut r, 12) + 1
+            at += a.double_size
+        }
+        if (a.parts & 0x100) != 0 {
+            at += take(d, mut r, 14) + 1
+            if take(d, mut r, 1) == 1 { r.at += 2 }
+        }
+    } else if mode == 1 { a.parts = PART_XLL } else { fail wrong(if mode == 2 { "low bit rate coding (LBR), which is not supported" } else { "an unknown way of coding" }) }
+    if (a.parts & PART_XLL) != 0 {
+        a.lossless_at = at
+        a.lossless_size = take(d, mut r, size_bits) + 1
+        if take(d, mut r, 1) == 1 {
+            r.at += 4
+            let bits = take(d, mut r, 5) + 1
+            let delay = take(d, mut r, bits)
+            let offset = take(d, mut r, size_bits)
+            if delay != 0 { fail wrong("lossless data that comes some frames ahead, which is not supported") }
+            if offset > a.lossless_size { fail wrong("a component is longer than its asset") }
+            a.lossless_at += offset
+            a.lossless_size -= offset
+        }
+    }
+    if r.at > end { fail wrong("the description of an asset ends too early") }
+    r.at = end
+}
+
+test "the check word is that of CRC-CCITT" { assert check_word(b"123456789") == 0x29B1 }

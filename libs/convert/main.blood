@@ -1,0 +1,191 @@
+/// The bbconvert command.
+namespace convert
+
+priv const USAGE: str = """
+    bbconvert IN.mp4 [--height N | --width N | --size WxH] [--quality Q | --bitrate B | --max-size MB]
+              [--start T] [--end T] [--sound-bitrate B | --no-sound] [--final] [--exact] [--threads N] -o OUT.mp4
+
+        Decodes the H.264 video of an MP4 or MOV file, resizes it, encodes it as H.264 and copies the sound.
+
+        --height, --width: the size as it is seen on the screen; the other side follows. --size sets both.
+        --quality: from 12, very good and large, to 51; 28 if nothing is said, 23 with --final. --bitrate: bits per second for the pictures, such as 5M or 800k.
+        --max-size: the whole file is not larger than this many megabytes (of 1000000 bytes).
+        --start, --end: which part, as seconds or H:M:S.
+        --sound-bitrate: encodes AAC sound again with this many bits per second, from 48k to 256k.
+        --final: for a file that is kept. It takes several times as long and makes a much smaller file of the same quality.
+        --exact: smooths the edges of blocks also in pictures that no other refers to. It takes up to a tenth longer and can hardly be seen.
+        --threads: how many threads encode, and twice as many decode; as many as there are processors if nothing is said. With 1 there is only one
+        thread for everything. The file does not depend on it.
+    """
+
+/// The command line is wrong.
+@derive(Copy)
+priv struct Usage {}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) }
+}
+
+/// Runs one command line and returns the exit status: 0 done, 1 refused, 2 wrong use.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        command(args)?
+        0
+    } catch {
+        Usage {} => {
+            std.sys.Stdio.eprintln(USAGE)
+            2
+        }
+        Bad { why } => {
+            std.sys.Stdio.eprintln("bbconvert: $why")
+            1
+        }
+    }
+}
+
+/// What the command line says.
+pub struct Wish {
+    input: str = ""
+    output: str = ""
+    width: Option<u64> = .None
+    height: Option<u64> = .None
+    quality: Option<u64> = .None
+    bitrate: Option<u64> = .None
+    most: Option<u64> = .None
+    window: Window = Window {}
+    silent: bool = false
+    exact: bool = false
+    final: bool = false
+    sound: Option<u64> = .None
+    threads: u64 = 0
+}
+
+/// A whole number of at most nine digits.
+priv fn number_of(s: str) -> u64 fails { Usage } {
+    if s.len() == 0 || s.len() > 9 { fail Usage {} }
+    std.num.parse_u64(s) catch { _ => fail Usage {} }
+}
+
+/// A number such as 1.5M or 800k, times 1000000 or 1000; without a letter it is multiplied by `plain`.
+priv fn amount(s: str, plain: f64) -> u64 fails { Usage } {
+    if s.len() < 1 || s.len() > 20 { fail Usage {} }
+    let last = s.byte(s.len() - 1)
+    let (digits, by): (str, f64) = if last == 'k' || last == 'K' { (s[..s.len() - 1].clone(), 1e3) } else if last == 'M' { (s[..s.len() - 1].clone(), 1e6) } else { (s.clone(), plain) }
+    let x = std.num.parse_f64(digits) catch { _ => fail Usage {} }
+    // Also not when it is no number at all.
+    if !(x > 0.0 && x < 1e12) { fail Usage {} }
+    (x * by).round().to_u64()
+}
+
+pub fn Wish.read(args: Vec<str>) -> Wish fails { Usage, Bad } {
+    let w = Wish {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--no-sound" {
+            w.silent = true
+            continue
+        }
+        if a == "--final" {
+            w.final = true
+            continue
+        }
+        if a == "--exact" {
+            w.exact = true
+            continue
+        }
+        if !a.starts_with("-") {
+            if w.input != "" { fail Usage {} }
+            w.input = move a
+            continue
+        }
+        if i == args.len() { fail Usage {} }
+        let v = args[i].clone()
+        i += 1
+        if a == "-o" { w.output = move v } else if a == "--height" { w.height = .Some(number_of(v)?) } else if a == "--width" { w.width = .Some(number_of(v)?) }
+        else if a == "--size" {
+            let parts = v.split("x")
+            if parts.len() != 2 { fail Usage {} }
+            w.width = .Some(number_of(parts[0])?)
+            w.height = .Some(number_of(parts[1])?)
+        }
+        else if a == "--quality" { w.quality = .Some(number_of(v)?) } else if a == "--bitrate" { w.bitrate = .Some(amount(v, 1.0)?) }
+        else if a == "--sound-bitrate" { w.sound = .Some(amount(v, 1.0)?) }
+        else if a == "--max-size" { w.most = .Some(amount(v, 1e6)?) } else if a == "--threads" { w.threads = number_of(v)? }
+        else if a == "--start" { w.window.from = time_of(v)? } else if a == "--end" { w.window.to = .Some(time_of(v)?) }
+        else { fail Usage {} }
+    }
+    let ways: u64 = 0
+    if w.quality is .Some(_) { ways += 1 }
+    if w.bitrate is .Some(_) { ways += 1 }
+    if w.most is .Some(_) { ways += 1 }
+    if w.input == "" || w.output == "" || ways > 1 || (w.silent && w.sound is .Some(_)) { fail Usage {} }
+    if w.window.to is .Some(t) { if t <= w.window.from { fail bad("--end must be later than --start") } }
+    w
+}
+
+priv fn time_of(s: str) -> u64 fails { Bad } { mp4.parse_time(s) catch { mp4.Bad { why } => fail Bad { why } } }
+
+priv fn command(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Usage, Bad } {
+    let w = Wish.read(args)?
+    if w.threads == 0 { w.threads = std.tasks.Tasks.width() }
+    w.threads = std.num.clamp(w.threads, 1, MOST_THREADS)
+    let fd = std.sys.Fs.open(w.input, .Read) catch { e => fail told(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let source = mp4.Input.of(w.input, fd) catch { e => fail told(e) }
+    if source.is_at(w.output) || source.is_at("${w.output}.part") { fail bad("writing ${w.output} would destroy the input") }
+    let movie = mp4.Movie.read(fd) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, path } => fail told(std.sys.IoError { kind, path })
+    }
+    let x = Input.of(move movie, w.window, w.silent)?
+    let j = plan(w, x.picture)?
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(w.input)) catch { e => fail told(e) }
+    defer std.ReadMap.close(move map) ?? ()
+    if w.sound is .Some(b) { make_smaller(mut x, map.view_of(), b, w.threads)? }
+    for n in x.notes { std.sys.Stdio.eprintln("bbconvert: $n") }
+    let _ = make(map.view_of(), x, j, w.output)?
+}
+
+/// Works out the size of the new pictures. What the user says is the size on the screen, so it changes places when the video is turned.
+priv fn plan(w: Wish, p: Picture) -> Job fails { Bad } {
+    let (a, b) = if p.turned { (w.height, w.width) } else { (w.width, w.height) }
+    let j = Job { width: p.width, height: p.height, across: p.across, down: p.down, quality: w.quality ?? (if w.final { 23 } else { 28 }), bitrate: w.bitrate, most: w.most, exact: w.exact, final: w.final, threads: w.threads }
+    for x in [a, b] { if x is .Some(n) { if n < 16 || n > 16384 { fail bad("the size is $n, but must be from 16 to 16384") } } }
+    if a is .Some(x) && b is .Some(y) {
+        j.width = x
+        j.height = y
+        // The picture keeps its shape on the screen: pixels that were square no longer are when both sides change by different amounts.
+        let across = std.num.max(p.across, 1) * y * p.width
+        let down = std.num.max(p.down, 1) * x * p.height
+        // Below 2^32 * 2^14 * 2^14 each.
+        let g = mp4.gcd(across, down)
+        across /= g
+        down /= g
+        while across > 65535 || down > 65535 {
+            across = (across + 1) / 2
+            down = (down + 1) / 2
+        }
+        j.across = across
+        j.down = down
+        if across == down && p.across == 0 {
+            j.across = 0
+            j.down = 0
+        }
+    } else if a is .Some(x) {
+        j.width = x
+        j.height = other_side(p.height, x, p.width)
+    } else if b is .Some(y) {
+        j.height = y
+        j.width = other_side(p.width, y, p.height)
+    }
+    if j.width % 2 != 0 || j.height % 2 != 0 { fail bad("the new size is ${j.width}x${j.height}, but H.264 pictures need an even width and height") }
+    if j.width < 16 || j.height < 16 || j.width > 16384 || j.height > 16384 { fail bad("the new size would be ${j.width}x${j.height}, but each side must be from 16 to 16384") }
+    // The encoder leaves out shapes that players do not take; keep it from being wrong in silence.
+    if j.across > 65535 || j.down > 65535 || j.across > 10 * j.down || j.down > 10 * j.across { fail bad("the pictures would be stretched more than ten times") }
+    j
+}
+
+/// `x * new / old`, to the nearest even number.
+priv fn other_side(x: u64, new: u64, old: u64) -> u64 { std.num.max((x * new + old) / (2 * old), 1) * 2 }

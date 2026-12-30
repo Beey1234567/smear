@@ -1,0 +1,269 @@
+{
+ "machine": "Linux-7.0.0-44-generic-x86_64-with-glibc2.39",
+ "cores": 4,
+ "cpus": "",
+ "ffmpeg": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers",
+ "dav1d": "",
+ "runs": 3,
+ "clips": {
+  "uhd-bunny-a": {
+   "ffmpeg": {
+    "command": "ffmpeg -v error -nostdin -c:v libdav1d -i IN.mp4 -map 0:v:0 -an -sn -dn -filter_threads 1 -fps_mode passthrough -f rawvideo -y OUT",
+    "median": 1.5115937310001755,
+    "min": 1.420347025999945,
+    "max": 1.6332439039997553,
+    "cpu": 3.798282,
+    "rss_mb": 355.44140625,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 1.420347025999945,
+      "cpu": 3.5739349999999996,
+      "rss_mb": 355.44140625,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.5115937310001755,
+      "cpu": 3.798282,
+      "rss_mb": 343.8203125,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.6332439039997553,
+      "cpu": 3.9796519999999997,
+      "rss_mb": 343.7578125,
+      "bytes": 1492992000,
+      "steal": 0.0
+     }
+    ]
+   },
+   "ffmpeg 4": {
+    "command": "ffmpeg -v error -nostdin -threads 4 -c:v libdav1d -i IN.mp4 -map 0:v:0 -an -sn -dn -filter_threads 1 -fps_mode passthrough -f rawvideo -y OUT",
+    "median": 1.558282116000555,
+    "min": 1.408578493999812,
+    "max": 1.6811944020009832,
+    "cpu": 4.004882,
+    "rss_mb": 355.40234375,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 1.408578493999812,
+      "cpu": 3.426109,
+      "rss_mb": 343.55078125,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.6811944020009832,
+      "cpu": 4.158287,
+      "rss_mb": 343.64453125,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.558282116000555,
+      "cpu": 4.004882,
+      "rss_mb": 355.40234375,
+      "bytes": 1492992000,
+      "steal": 0.00999999999999801
+     }
+    ]
+   },
+   "ffmpeg 8": {
+    "command": "ffmpeg -v error -nostdin -threads 8 -c:v libdav1d -i IN.mp4 -map 0:v:0 -an -sn -dn -filter_threads 1 -fps_mode passthrough -f rawvideo -y OUT",
+    "median": 1.4242892130005202,
+    "min": 1.3031138179994741,
+    "max": 1.5046789970001555,
+    "cpu": 3.9713,
+    "rss_mb": 461.94921875,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 1.3031138179994741,
+      "cpu": 3.6290109999999998,
+      "rss_mb": 426.22265625,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.5046789970001555,
+      "cpu": 4.227217,
+      "rss_mb": 438.05078125,
+      "bytes": 1492992000,
+      "steal": 0.00999999999999801
+     },
+     {
+      "wall": 1.4242892130005202,
+      "cpu": 3.9713,
+      "rss_mb": 461.94921875,
+      "bytes": 1492992000,
+      "steal": 0.0
+     }
+    ]
+   },
+   "ffmpeg delay 1": {
+    "command": "ffmpeg -v error -nostdin -threads 4 -c:v libdav1d -max_frame_delay 1 -i IN.mp4 -map 0:v:0 -an -sn -dn -filter_threads 1 -fps_mode passthrough -f rawvideo -y OUT",
+    "median": 2.682657449000544,
+    "min": 2.6183568889991875,
+    "max": 2.926617781000459,
+    "cpu": 4.220263,
+    "rss_mb": 288.36328125,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 2.926617781000459,
+      "cpu": 4.629157,
+      "rss_mb": 288.36328125,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 2.6183568889991875,
+      "cpu": 4.106748,
+      "rss_mb": 240.734375,
+      "bytes": 1492992000,
+      "steal": 0.030000000000001137
+     },
+     {
+      "wall": 2.682657449000544,
+      "cpu": 4.220263,
+      "rss_mb": 252.5859375,
+      "bytes": 1492992000,
+      "steal": 0.0
+     }
+    ]
+   },
+   "dav1d": {
+    "command": "dav1d -q -i IN.ivf --muxer yuv -o OUT",
+    "median": 1.885823769000126,
+    "min": 1.6821818420012278,
+    "max": 1.9043039719999797,
+    "cpu": 3.979618,
+    "rss_mb": 202.05859375,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 1.885823769000126,
+      "cpu": 3.979618,
+      "rss_mb": 202.01953125,
+      "bytes": 1492992000,
+      "steal": 0.00999999999999801
+     },
+     {
+      "wall": 1.9043039719999797,
+      "cpu": 4.4934520000000004,
+      "rss_mb": 201.953125,
+      "bytes": 1492992000,
+      "steal": 0.029999999999997584
+     },
+     {
+      "wall": 1.6821818420012278,
+      "cpu": 3.8984170000000002,
+      "rss_mb": 202.05859375,
+      "bytes": 1492992000,
+      "steal": 0.0
+     }
+    ]
+   },
+   "dav1d 4": {
+    "command": "dav1d -q -i IN.ivf --muxer yuv -o OUT --threads 4",
+    "median": 1.6951331469990691,
+    "min": 1.6091364990006696,
+    "max": 1.925869540000349,
+    "cpu": 3.830393,
+    "rss_mb": 202.140625,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 1.6951331469990691,
+      "cpu": 3.830393,
+      "rss_mb": 202.140625,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 1.925869540000349,
+      "cpu": 4.47757,
+      "rss_mb": 202.12890625,
+      "bytes": 1492992000,
+      "steal": 0.010000000000001563
+     },
+     {
+      "wall": 1.6091364990006696,
+      "cpu": 3.72661,
+      "rss_mb": 201.94140625,
+      "bytes": 1492992000,
+      "steal": 0.010000000000001563
+     }
+    ]
+   },
+   "ffmpeg aom": {
+    "command": "ffmpeg -v error -nostdin -threads 4 -c:v libaom-av1 -i IN.mp4 -map 0:v:0 -an -sn -dn -filter_threads 1 -fps_mode passthrough -f rawvideo -y OUT",
+    "median": 5.128952021001169,
+    "min": 4.836168286999964,
+    "max": 5.70467078099864,
+    "cpu": 9.324265,
+    "rss_mb": 974.03515625,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 4.836168286999964,
+      "cpu": 9.002445999999999,
+      "rss_mb": 974.03515625,
+      "bytes": 1492992000,
+      "steal": 0.0
+     },
+     {
+      "wall": 5.70467078099864,
+      "cpu": 10.382280999999999,
+      "rss_mb": 973.71484375,
+      "bytes": 1492992000,
+      "steal": 0.019999999999999574
+     },
+     {
+      "wall": 5.128952021001169,
+      "cpu": 9.324265,
+      "rss_mb": 973.77734375,
+      "bytes": 1492992000,
+      "steal": 0.019999999999999574
+     }
+    ]
+   },
+   "aomdec": {
+    "command": "aomdec --rawvideo --threads=4 -o OUT IN.ivf",
+    "median": 5.106419083000219,
+    "min": 5.0475637079998705,
+    "max": 5.608401523999419,
+    "cpu": 5.105199,
+    "rss_mb": 245.90234375,
+    "bytes": 1492992000,
+    "runs": [
+     {
+      "wall": 5.106419083000219,
+      "cpu": 5.105199,
+      "rss_mb": 245.8984375,
+      "bytes": 1492992000,
+      "steal": 0.020000000000003126
+     },
+     {
+      "wall": 5.608401523999419,
+      "cpu": 5.606966,
+      "rss_mb": 245.90234375,
+      "bytes": 1492992000,
+      "steal": 0.010000000000001563
+     },
+     {
+      "wall": 5.0475637079998705,
+      "cpu": 5.044975,
+      "rss_mb": 245.7734375,
+      "bytes": 1492992000,
+      "steal": 0.019999999999999574
+     }
+    ]
+   }
+  }
+ },
+ "median_ratio": 1.0308868606973431
+}

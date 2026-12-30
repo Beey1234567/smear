@@ -1,0 +1,231 @@
+/// TLS through OpenSSL 3 (libssl and libcrypto of the system, Apache License 2.0), called as its manual pages describe.
+///
+/// Certificates and names are always checked: there is no switch to turn that off. OpenSSL never touches the socket.
+/// It reads and writes memory (BIO_s_mem), so that all waiting and every limit is in `net.Wire`, and a closed
+/// connection cannot raise SIGPIPE.
+namespace net.tls
+
+@repr(transparent)
+@derive(Copy)
+pub struct Context { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Method { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Session { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Memory { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct MemoryKind { priv raw: u64 }
+@repr(transparent)
+@derive(Copy)
+pub struct Rules { priv raw: u64 }
+
+pub shareable extern service OpenSsl {
+    fn client_method() -> Method = "TLS_client_method"
+    fn new_context(m: Method) -> Option<Context> = "SSL_CTX_new"
+    fn context_control(c: Context, what: i32, x: i64, p: u64) -> i64 = "SSL_CTX_ctrl"
+    fn system_roots(c: Context) -> i32 = "SSL_CTX_set_default_verify_paths"
+    fn roots_file(c: Context, path: std.ffi.CStr) -> i32 = "SSL_CTX_load_verify_file"
+    fn set_verify(c: Context, mode: i32, callback: u64) = "SSL_CTX_set_verify"
+    fn new_session(c: Context) -> Option<Session> = "SSL_new"
+    fn free_session(s: Session) = "SSL_free"
+    fn control(s: Session, what: i32, x: i64, name: std.ffi.CStr) -> i64 = "SSL_ctrl"
+    fn set_host(s: Session, name: std.ffi.CStr) -> i32 = "SSL_set1_host"
+    fn set_host_flags(s: Session, flags: u32) = "SSL_set_hostflags"
+    fn rules(s: Session) -> Rules = "SSL_get0_param"
+    fn set_ip(r: Rules, ip: std.ffi.CStr) -> i32 = "X509_VERIFY_PARAM_set1_ip_asc"
+    fn memory_kind() -> MemoryKind = "BIO_s_mem"
+    fn new_memory(k: MemoryKind) -> Option<Memory> = "BIO_new"
+    fn free_memory(m: Memory) -> i32 = "BIO_free"
+    fn set_memory(s: Session, from: Memory, to: Memory) = "SSL_set_bio"
+    fn read_side(s: Session) -> Memory = "SSL_get_rbio"
+    fn write_side(s: Session) -> Memory = "SSL_get_wbio"
+    fn put(m: Memory, @ptr d: [u8], n: i32) -> i32 = "BIO_write"
+    fn get(m: Memory, @ptr mut d: [u8], n: i32) -> i32 = "BIO_read"
+    fn waiting(m: Memory) -> u64 = "BIO_ctrl_pending"
+    fn connect(s: Session) -> i32 = "SSL_connect"
+    fn read(s: Session, @ptr mut d: [u8], n: i32) -> i32 = "SSL_read"
+    fn write(s: Session, @ptr d: [u8], n: i32) -> i32 = "SSL_write"
+    fn shut(s: Session) -> i32 = "SSL_shutdown"
+    fn why(s: Session, r: i32) -> i32 = "SSL_get_error"
+    fn verdict(s: Session) -> i64 = "SSL_get_verify_result"
+    fn verdict_text(x: i64) -> std.ffi.CStr = "X509_verify_cert_error_string"
+    fn next_error() -> u64 = "ERR_get_error"
+    fn clear_errors() = "ERR_clear_error"
+    fn error_text(e: u64, @ptr mut d: [u8], n: u64) = "ERR_error_string_n"
+}
+
+// Numbers from openssl/ssl.h and openssl/tls1.h, which are part of its public interface.
+priv const VERIFY_PEER: i32 = 1
+priv const SET_MIN_VERSION: i32 = 123
+priv const TLS_1_2: i64 = 0x0303
+priv const SET_HOST_NAME: i32 = 55
+priv const NO_PARTIAL_WILDCARDS: u32 = 4
+priv const WANT_READ: i32 = 2
+priv const WANT_WRITE: i32 = 3
+priv const CLOSED: i32 = 6
+/// One record of TLS holds 16 KiB at most.
+priv const RECORD: u64 = 16384
+
+/// OpenSSL's own words for what went wrong last.
+priv fn reason() -> str needs { OpenSsl } {
+    let e = OpenSsl.next_error()
+    if e == 0 { return "no reason given" }
+    let text = [0u8; 256]
+    OpenSsl.error_text(e, mut text, 256)
+    OpenSsl.clear_errors()
+    let end = std.bytes.find_byte(text, 0, 256, 0)
+    std.text.from_utf8_lossy(text[0..end])
+}
+
+/// The settings for all sessions: TLS 1.2 or newer, and the authorities of the system or those in the file `ca`.
+pub fn context(ca: Option<str>) -> Context needs { OpenSsl } fails { net.Bad } {
+    OpenSsl.clear_errors()
+    let .Some(c) = OpenSsl.new_context(OpenSsl.client_method()) else { fail net.Bad { why: "OpenSSL does not start: ${reason()}" } }
+    if OpenSsl.context_control(c, SET_MIN_VERSION, TLS_1_2, 0) != 1 { fail net.Bad { why: "OpenSSL has no TLS 1.2" } }
+    OpenSsl.set_verify(c, VERIFY_PEER, 0)
+    if ca is .Some(path) {
+        let ok = provide { std.mem.Arena } {
+            let name = std.ffi.CStr.from_str(path) catch { _ => fail net.Bad { why: "the name of the file with authorities has a zero byte" } }
+            OpenSsl.roots_file(c, name)
+        }
+        if ok != 1 { fail net.Bad { why: "$path has no certificates that can be read: ${reason()}" } }
+    } else if OpenSsl.system_roots(c) != 1 {
+        fail net.Bad { why: "the certificate authorities of the system cannot be read: ${reason()}" }
+    }
+    c
+}
+
+/// OpenSSL behind [[net.Secure]]. The context lives as long as the program.
+pub layer Live(ca: Option<str>): net.Secure needs { OpenSsl } fails { net.Bad } {
+    let shared: Context = context(ca)?
+
+    fn start(host: str) -> u64 fails { net.Bad } {
+        OpenSsl.clear_errors()
+        let .Some(s) = OpenSsl.new_session(shared) else { fail net.Bad { why: "OpenSSL cannot open a session: ${reason()}" } }
+        let ok = name_session(s, host)
+        if ok {
+            let kind = OpenSsl.memory_kind()
+            let from = OpenSsl.new_memory(kind)
+            let to = OpenSsl.new_memory(kind)
+            if from is .Some(a) {
+                if to is .Some(b) {
+                    // The session owns both from here on.
+                    OpenSsl.set_memory(s, a, b)
+                    return s.raw
+                }
+                let _ = OpenSsl.free_memory(a)
+            } else if to is .Some(b) { let _ = OpenSsl.free_memory(b) }
+        }
+        OpenSsl.free_session(s)
+        fail net.Bad { why: "$host is no name that a certificate can have" }
+    }
+
+    fn feed(session: u64, d: [u8]) fails { net.Broken } {
+        let m = OpenSsl.read_side(Session { raw: session })
+        let at: u64 = 0
+        while at < d.len() {
+            let n = OpenSsl.put(m, d[at..d.len()], std.num.min(d.len() - at, 0x4000_0000).to_i32())
+            if n <= 0 { fail net.Broken { why: "OpenSSL has no memory" } }
+            at += n.to_u64()
+        }
+    }
+
+    fn take(session: u64, mut out: std.bytes.Bytes) {
+        let m = OpenSsl.write_side(Session { raw: session })
+        loop {
+            let n = std.num.min(OpenSsl.waiting(m), 0x4000_0000)
+            if n == 0 { break }
+            let at = out.len()
+            out.resize(at + n, 0)
+            let got = std.num.max(OpenSsl.get(m, mut out.slice_mut(at, at + n), n.to_i32()), 0).to_u64()
+            out.truncate(at + got)
+            if got == 0 { break }
+        }
+    }
+
+    fn shake(session: u64) -> bool fails { net.Bad, net.Broken } {
+        let s = Session { raw: session }
+        OpenSsl.clear_errors()
+        let r = OpenSsl.connect(s)
+        if r == 1 {
+            // SSL_connect fails by itself when the certificate is wrong; this is a second lock on the same door.
+            if OpenSsl.verdict(s) != 0 { fail net.Bad { why: "the certificate is not valid" } }
+            return true
+        }
+        let e = OpenSsl.why(s, r)
+        if e == WANT_READ || e == WANT_WRITE { return false }
+        let v = OpenSsl.verdict(s)
+        if v != 0 {
+            let words = words_of(v)
+            fail net.Bad { why: "the certificate is refused: $words" }
+        }
+        fail net.Broken { why: "TLS could not be set up: ${reason()}" }
+    }
+
+    fn read(session: u64, mut into: std.bytes.Bytes, most: u64) -> net.Got fails { net.Broken } {
+        let s = Session { raw: session }
+        let any = false
+        let left = most
+        while left > 0 {
+            let at = into.len()
+            let want = std.num.min(left, RECORD)
+            into.resize(at + want, 0)
+            OpenSsl.clear_errors()
+            let r = OpenSsl.read(s, mut into.slice_mut(at, at + want), want.to_i32())
+            into.truncate(at + std.num.max(r, 0).to_u64())
+            if r > 0 {
+                any = true
+                left -= r.to_u64()
+                continue
+            }
+            if any { return .Some }
+            let e = OpenSsl.why(s, r)
+            if e == WANT_READ || e == WANT_WRITE { return .Nothing }
+            if e == CLOSED { return .End }
+            fail net.Broken { why: "TLS failed: ${reason()}" }
+        }
+        .Some
+    }
+
+    fn write(session: u64, d: [u8]) fails { net.Broken } {
+        let s = Session { raw: session }
+        let at: u64 = 0
+        while at < d.len() {
+            OpenSsl.clear_errors()
+            // Writing goes to memory, so all of it is taken unless the session is broken.
+            let n = OpenSsl.write(s, d[at..d.len()], std.num.min(d.len() - at, RECORD).to_i32())
+            if n <= 0 { fail net.Broken { why: "TLS failed: ${reason()}" } }
+            at += n.to_u64()
+        }
+    }
+
+    fn stop(session: u64) {
+        let s = Session { raw: session }
+        OpenSsl.clear_errors()
+        let _ = OpenSsl.shut(s)
+        OpenSsl.clear_errors()
+        OpenSsl.free_session(s)
+    }
+}
+
+priv fn words_of(verdict: i64) -> str needs { OpenSsl } {
+    OpenSsl.verdict_text(verdict).to_str() catch { _ => "for a reason without a name" }
+}
+
+/// Says which name or address the certificate must have.
+priv fn name_session(s: Session, host: str) -> bool needs { OpenSsl } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let is_ip = (try std.sys.IpAddr.parse(bare)).is_ok()
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(bare) catch { _ => return false }
+        if is_ip { return OpenSsl.set_ip(OpenSsl.rules(s), name) == 1 }
+        if bare.is_empty() { return false }
+        OpenSsl.set_host_flags(s, NO_PARTIAL_WILDCARDS)
+        OpenSsl.set_host(s, name) == 1 && OpenSsl.control(s, SET_HOST_NAME, 0, name) == 1
+    }
+}

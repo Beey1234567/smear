@@ -1,0 +1,90 @@
+/// Bringing sound from one set of loudspeakers to another.
+///
+/// The gains are those of ITU-R BS.775: a loudspeaker that is missing gives its sound to its neighbours, 3 dB lower. The
+/// low-frequency channel is left out. All gains are then lowered together until no output can go over full scale.
+namespace resample
+
+const FL: u32 = 0x1
+const FR: u32 = 0x2
+const FC: u32 = 0x4
+const LFE: u32 = 0x8
+const BL: u32 = 0x10
+const BR: u32 = 0x20
+const FLC: u32 = 0x40
+const FRC: u32 = 0x80
+const BC: u32 = 0x100
+const SL: u32 = 0x200
+const SR: u32 = 0x400
+/// 3 dB less.
+const LESS: f64 = 0.7071067811865476
+
+/// The loudspeakers when a file does not name them.
+pub fn usual_mask(channels: u64) -> u32 {
+    if channels == 1 { FC }
+    else if channels == 2 { FL | FR }
+    else if channels == 3 { FL | FR | FC }
+    else if channels == 4 { FL | FR | BL | BR }
+    else if channels == 5 { FL | FR | FC | BL | BR }
+    else if channels == 6 { FL | FR | FC | LFE | BL | BR }
+    else if channels == 7 { FL | FR | FC | LFE | BC | SL | SR }
+    else { FL | FR | FC | LFE | BL | BR | SL | SR }
+}
+
+/// The loudspeakers in the order of the channels. A mask that does not fit the number of channels says nothing.
+priv fn places(mask: u32, channels: u64) -> Vec<u32> {
+    let m = if mask.popcount().to_u64() == channels { mask } else { usual_mask(channels) }
+    let out: Vec<u32> = []
+    for i in 0..32u32 { if (m & (1u32 << i)) != 0 { out.push(1u32 << i) } }
+    out
+}
+
+/// Where the sound of `s` goes when only the loudspeakers `to` are there; `from` are all of the input.
+priv fn fold(s: u32, from: u32, to: u32) -> Vec<(u32, f64)> fails { Bad } {
+    let front = (to & (FL | FR)) == (FL | FR)
+    if (to & s) != 0 { return [(s, 1.0)] }
+    if s == LFE { return [] }
+    if s == FC && front { return [(FL, LESS), (FR, LESS)] }
+    if s == FL || s == FR { return [(FC, LESS)] }
+    if s == FLC || s == FRC { return if front { [(if s == FLC { FL } else { FR }, 1.0)] } else { [(FC, LESS)] } }
+    if s == BC {
+        if (to & BL) != 0 { return [(BL, LESS), (BR, LESS)] }
+        if (to & SL) != 0 { return [(SL, LESS), (SR, LESS)] }
+        return if front { [(FL, 0.5), (FR, 0.5)] } else { [(FC, 0.5)] }
+    }
+    if s == BL || s == BR || s == SL || s == SR {
+        let left = s == BL || s == SL
+        let other = if s == BL { SL } else if s == BR { SR } else if s == SL { BL } else { BR }
+        if (to & other) != 0 { return [(other, if (from & other) != 0 { LESS } else { 1.0 })] }
+        if (to & BC) != 0 { return [(BC, LESS)] }
+        return if front { [(if left { FL } else { FR }, LESS)] } else { [(FC, 0.5)] }
+    }
+    fail Bad { why: "the input has a loudspeaker above the listener (bit ${s.trailing_zeros()} of its channel mask), and there is no rule for mixing it; keep the number of channels" }
+}
+
+/// Gains, one row of `from_channels` numbers for each output channel.
+pub fn gains(from_mask: u32, from_channels: u64, to_mask: u32, to_channels: u64) -> Vec<f64> fails { Bad } {
+    let g: Vec<f64> = Vec.filled(from_channels * to_channels, 0.0)
+    if from_channels == to_channels {
+        for c in 0..to_channels { g[c * from_channels + c] = 1.0 }
+        return g
+    }
+    let a = places(from_mask, from_channels)
+    let b = places(to_mask, to_channels)
+    let from: u32 = 0
+    let to: u32 = 0
+    for s in a { from = from | s }
+    for s in b { to = to | s }
+    for c in 0..from_channels {
+        for (s, v) in fold(a[c], from, to)? {
+            for o in 0..to_channels { if b[o] == s { g[o * from_channels + c] = v } }
+        }
+    }
+    let most: f64 = 1.0
+    for o in 0..to_channels {
+        let sum: f64 = 0.0
+        for c in 0..from_channels { sum = sum + g[o * from_channels + c] }
+        most = std.f64.max(most, sum)
+    }
+    for i in 0..g.len() { g[i] = g[i] / most }
+    g
+}

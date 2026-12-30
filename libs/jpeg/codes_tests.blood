@@ -1,0 +1,52 @@
+namespace jpeg
+
+/// Whether the lengths leave room for one more code of the longest length, and no code is longer than 16 bits.
+priv fn check_codes(c: Codes, often: [u32; 256]) -> bool {
+    let room: u64 = 65536
+    for i in 0..16u64 { room -= c.counts[i].to_u64() << (15 - i) }
+    let good = room > 0
+    for s in 0..256u64 {
+        if (often[s] > 0) != (c.bits[s] > 0) { good = false }
+        // Rarer symbols never have shorter codes.
+        for t in 0..256u64 { if often[s] > often[t] && often[t] > 0 && c.bits[s] > c.bits[t] { good = false } }
+        // The code is not all ones.
+        if c.bits[s] > 0 && c.code[s].to_u64() + 1 == 1u64 << c.bits[s].to_u64() { good = false }
+    }
+    good
+}
+
+test "codes fit the counts and keep the rules" {
+    for seed in 0..40u64 {
+        let often: [u32; 256] = [0; 256]
+        let r = noise(256, seed)
+        for s in 0..256u64 { if r[s].to_u64() < seed * 6 + 1 { often[s] = (r[s].to_u32() + 1) * (r[255 - s].to_u32() + 1) } }
+        if seed == 0 { often = [0; 256] }
+        let c = Codes.fitted(often)
+        assert check_codes(c, often)
+    }
+}
+
+test "steep counts would need more than 16 bits and are kept to 16" {
+    let often: [u32; 256] = [0; 256]
+    let (a, b) = (1u32, 1u32)
+    for s in 0..40u64 {
+        often[s * 3] = a
+        let next = a + b
+        a = b
+        b = next
+    }
+    let c = Codes.fitted(often)
+    assert check_codes(c, often)
+    assert c.counts[15] > 0
+}
+
+test "one symbol alone gets one bit" {
+    let often: [u32; 256] = [0; 256]
+    often[7] = 100
+    let c = Codes.fitted(often)
+    assert c.bits[7] == 1 && c.code[7] == 0 && c.symbols.len() == 1
+}
+
+test "the zigzag order is that of figure 5" {
+    assert ZIGZAG[1] == 1 && ZIGZAG[2] == 8 && ZIGZAG[3] == 16 && ZIGZAG[9] == 24 && ZIGZAG[35] == 56 && ZIGZAG[63] == 63 && ZIGZAG[62] == 62 && ZIGZAG[60] == 47
+}

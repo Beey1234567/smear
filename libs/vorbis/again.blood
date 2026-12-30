@@ -1,0 +1,81 @@
+/// From Vorbis to AAC, for MP4 files, which have no published place for Vorbis. The encoder is that of the package `aac`; its parts of
+/// 256 frames are independent of one another, and each one decodes just the packets that it needs. So the sound never lies in
+/// memory as a whole.
+namespace vorbis
+
+/// The longest sound that is encoded: 47 hours at 48 kHz.
+const MOST_FRAMES: u64 = 8000000
+
+priv struct Seat { ear: Worker, worker: aac.Worker, fault: Option<str> = .None }
+
+/// Puts the sound of some frames, and a little around it, into the place where the encoder looks for it; see [[aac.encode_part]].
+priv fn gather(p: aac.Plan, t: Track, fd: std.os.Fd, first: u64, frames: u64, mut x: Seat) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let len = (frames + aac.BEFORE + aac.AFTER) * aac.FRAME
+    let apart = (aac.PART + aac.BEFORE + aac.AFTER) * aac.FRAME
+    for c in 0..p.channels { for i in 0..len { x.worker.sound[c * apart + i] = 0.0 } }
+    // The first place there is so many samples before the first of these frames; both numbers are shifted by that to stay above zero.
+    let lead = aac.BEFORE * aac.FRAME
+    let low = first * aac.FRAME
+    let (a, b) = (std.num.max(lead, low), std.num.min(p.samples + lead, low + len))
+    if b <= a { return }
+    x.ear.listen(t, fd, a - lead, b - lead, mut x.worker.sound[a - low..], apart)?
+    for v in mut x.worker.sound { v = std.f32.clamp(v, -4.0, 4.0) * 32768.0 }
+}
+
+priv fn try_gather(p: aac.Plan, t: Track, fd: std.os.Fd, first: u64, frames: u64, mut x: Seat) -> bool needs { std.sys.Fs } {
+    try { gather(p, t, fd, first, frames, mut x)? } catch {
+        Bad { why } => { x.fault = .Some(why) }
+        std.sys.IoError { .. } => { x.fault = .Some("cannot read the sound") }
+    }
+    x.fault is .None
+}
+
+/// Encodes the sound of a track with `bitrate` bits per second. The result does not depend on `threads`.
+pub fn to_aac(t: Track, fd: std.os.Fd, bitrate: u64, threads: u64) -> aac.Smaller needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    if t.head.rate != 44100 && t.head.rate != 48000 { fail Bad { why: "the Vorbis sound has ${t.head.rate} samples per second; AAC can be made from 44100 or 48000" } }
+    if t.head.channels > 2 { fail Bad { why: "the Vorbis sound has ${t.head.channels} channels; AAC can be made from one or two" } }
+    if bitrate < 48000 || bitrate > 256000 { fail Bad { why: "the bit rate for the sound must be from 48k to 256k" } }
+    if t.samples == 0 { fail Bad { why: "there is no sound in the Vorbis track" } }
+    if t.samples > MOST_FRAMES * aac.FRAME { fail Bad { why: "the sound is longer than ${MOST_FRAMES * aac.FRAME} samples" } }
+    let p = aac.Plan.new(t.head.rate, t.head.channels, t.samples, bitrate, aac.Knobs.new(bitrate / t.head.channels))
+    let count = (p.frames + aac.PART - 1) / aac.PART
+    let seats: Vec<Seat> = []
+    for _ in 0..std.num.clamp(threads, 1, count) { seats.push(Seat { ear: Worker.new(t.head.channels), worker: aac.Worker.new(p) }) }
+    let levels: Vec<f64> = Vec.filled(count + 1, p.usual_level())
+    let next = std.sync.Atomic.new(0u64)
+    // First the places where parts meet, then the parts, as for a WAV file.
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, x =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i + 1 >= count { break }
+            let first = (i + 1) * aac.PART - aac.WING
+            let frames = std.num.min(p.frames - first, 2 * aac.WING)
+            if !try_gather(p, t, fd, first, frames, mut x[0]) { break }
+            x[0].worker.levels.push((i, aac.joint_level(p, frames, mut x[0].worker)))
+        }
+    }
+    for x in seats { for (i, level) in x.worker.levels { levels[i + 1] = level } }
+    next.store(0, .Relaxed)
+    std.tasks.par_for_chunks_mut(mut seats, 1) { _, x =>
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count || x[0].fault is .Some(_) { break }
+            let frames = std.num.min(p.frames - i * aac.PART, aac.PART)
+            if !try_gather(p, t, fd, i * aac.PART, frames, mut x[0]) { break }
+            x[0].worker.parts.push(i)
+            x[0].worker.made.push(aac.encode_part(p, frames, i == 0, levels[i], levels[i + 1], mut x[0].worker))
+        }
+    }
+    let places: Vec<(u64, u64)> = Vec.filled(count, (0, 0))
+    for a in 0..seats.len() {
+        if seats[a].fault is .Some(why) { fail Bad { why: why.clone() } }
+        for b in 0..seats[a].worker.parts.len() { places[seats[a].worker.parts[b]] = (a, b) }
+    }
+    let code = (2u64 << 11) | (p.rate_index << 7) | (p.channels << 3)
+    let out = aac.Smaller { bytes: [], sizes: [], samples: t.samples, rate: p.rate, channels: p.channels, setup: [(code >> 8).to_u8(), (code & 255).to_u8()] }
+    for (a, b) in places {
+        out.bytes.append_copy(seats[a].worker.made[b].bytes)
+        out.sizes.append_copy(seats[a].worker.made[b].sizes)
+    }
+    out
+}

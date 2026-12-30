@@ -1,0 +1,150 @@
+/// Pictures and sound that come one by one, as RTMP brings them or as an MP4 file has them, become a transport stream.
+namespace net
+
+/// One picture in the form of MP4 (each NAL unit behind its length), or one raw AAC frame. Times count in 90 kHz.
+pub struct Frame {
+    pub video: bool
+    pub key: bool = false
+    pub pts: i64
+    pub dts: i64
+    pub body: std.bytes.Bytes
+}
+
+pub struct Weave {
+    mux: Option<hls.Mux> = .None
+    /// The settings of the picture with start codes, and the size of a length in front of a NAL unit.
+    sets: Vec<u8> = []
+    width: u64 = 0
+    voice: Option<hls.Voice> = .None
+    /// Frames that wait until it is known whether there are both picture and sound.
+    held: Vec<Frame> = []
+    held_bytes: u64 = 0
+    /// When the tables were written last.
+    tables: i64 = 0
+    pub left_out: u64 = 0
+    pub pictures: u64 = 0
+    pub sounds: u64 = 0
+}
+
+/// So much is held back at most: two seconds, or this many bytes.
+priv const HOLD: i64 = 180_000
+priv const HOLD_BYTES: u64 = 16_777_216
+/// The tables come at least this often.
+priv const TABLES: i64 = 9000
+/// The stream begins one second after zero, to leave room for the clock, which runs ahead.
+priv const LEAD: i64 = 90_000
+
+/// Takes the settings of the picture (the content of an avcC box).
+pub fn Weave.picture_setup(mut w: Weave, d: [u8]) fails { Bad } {
+    let r = hls.read_setup(d, false) catch { mp4.Bad { .. } => fail Bad { why: "the settings of the picture are damaged" } }
+    if r.0.is_empty() { fail Bad { why: "the picture has no settings" } }
+    w.sets = r.0.clone()
+    w.width = r.1
+}
+
+/// Takes the settings of the sound (an AudioSpecificConfig).
+pub fn Weave.sound_setup(mut w: Weave, d: [u8]) fails { Bad } {
+    w.voice = .Some(hls.voice_of(d) catch { mp4.Bad { why } => fail Bad { why } })
+}
+
+/// Takes a frame and appends what is ready of the stream.
+pub fn Weave.put(mut w: Weave, move f: Frame, mut out: std.bytes.Bytes) fails { Bad } {
+    // Without settings nobody could decode it.
+    if (f.video && w.width == 0) || (!f.video && w.voice.is_none()) {
+        w.left_out += 1
+        return
+    }
+    if w.mux is .None {
+        w.held_bytes += f.body.len()
+        let first = if w.held.is_empty() { f.dts } else { w.held[0].dts }
+        let long = f.dts - first > HOLD || w.held_bytes > HOLD_BYTES
+        w.held.push(move f)
+        if (w.width > 0 && w.voice.is_some()) || long { w.release(mut out)? }
+        return
+    }
+    w.write(f, mut out)?
+}
+
+/// Writes what is held back. Also needed at the end of the stream.
+pub fn Weave.release(mut w: Weave, mut out: std.bytes.Bytes) fails { Bad } {
+    if w.mux is .None {
+        if w.held.is_empty() { return }
+        w.mux = .Some(hls.Mux { out: std.bytes.Bytes.new(), has_video: w.width > 0, has_audio: w.voice.is_some() })
+        w.tables = std.i64.MIN / 2
+    }
+    let list = std.mem.replace(mut w.held, [])
+    for f in list { w.write(f, mut out)? }
+}
+
+fn Weave.write(mut w: Weave, f: Frame, mut out: std.bytes.Bytes) fails { Bad } {
+    let .Some(x) = std.mem.replace(mut w.mux, .None) else { return }
+    if (f.video && !x.has_video) || (!f.video && !x.has_audio) {
+        // It began after the tables were written, which say that it is not there.
+        w.left_out += 1
+        w.mux = .Some(move x)
+        return
+    }
+    let r = try { w.render(f, mut x)? }
+    out.push_bytes(x.out)
+    x.out.clear()
+    w.mux = .Some(move x)
+    if r is .Err(Bad { why }) { fail Bad { why: why.clone() } }
+}
+
+fn Weave.render(mut w: Weave, f: Frame, mut x: hls.Mux) fails { Bad } {
+    // Times stay far away from the limits of 64 bits: they come from 32 bits of milliseconds or from checked tables.
+    let dts = std.num.max(f.dts + LEAD, 0)
+    let pts = std.num.max(f.pts + LEAD, dts)
+    if (f.video && f.key) || f.dts - w.tables >= TABLES || f.dts < w.tables {
+        x.tables()
+        w.tables = f.dts
+    }
+    let head = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let clock: Option<u64> = if f.video || !x.has_video { .Some(std.num.max(dts - hls.EARLY.to_i64(), 0).to_u64()) } else { .None }
+    if f.video {
+        let has_sets = open_units(f.body, w.width, mut body)?
+        // A stream needs a delimiter in front of every picture (H.222.0, 2.14.1).
+        let own = body.len() >= 6 && body.byte(4) & 31 == 9
+        hls.put_pes_header(mut head, 0xE0, 0, pts.to_u64(), dts.to_u64())
+        if !own { head.push_bytes(b"\x00\x00\x00\x01\x09\xF0") }
+        if f.key && !has_sets {
+            if own {
+                // The settings go behind the delimiter.
+                let end = std.bytes.find(body, 6, body.len(), b"\x00\x00\x00\x01")
+                head.push_bytes(body.view_range(0, end))
+                body.consume(end)
+            }
+            head.push_bytes(w.sets)
+        }
+        x.pes(true, head, body, clock, f.key)
+        w.pictures += 1
+        return
+    }
+    let .Some(v) = w.voice else { return }
+    if f.body.len() + 7 > hls.ADTS_LIMIT { fail Bad { why: "a sound frame has ${f.body.len()} bytes, more than a transport stream can hold" } }
+    hls.put_adts(mut body, v, f.body.len())
+    body.push_bytes(f.body)
+    hls.put_pes_header(mut head, 0xC0, body.len(), pts.to_u64(), pts.to_u64())
+    x.pes(false, head, body, clock, true)
+    w.sounds += 1
+}
+
+/// Puts start codes in place of the lengths. Returns whether the picture brings its settings itself.
+priv fn open_units(d: std.bytes.Bytes, width: u64, mut out: std.bytes.Bytes) -> bool fails { Bad } {
+    let at: u64 = 0
+    let has = false
+    while at < d.len() {
+        if d.len() - at < width { fail Bad { why: "a picture is damaged" } }
+        let len: u64 = 0
+        for i in 0..width { len = len << 8 | d.byte(at + i).to_u64() }
+        at += width
+        if len > d.len() - at { fail Bad { why: "a picture is damaged" } }
+        if len == 0 { continue }
+        if d.byte(at) & 31 == 7 { has = true }
+        out.push_u32_be(1)
+        out.push_bytes(d.view_range(at, at + len))
+        at += len
+    }
+    has
+}

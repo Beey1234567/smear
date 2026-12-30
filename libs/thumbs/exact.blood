@@ -1,0 +1,94 @@
+/// The pictures at the very times: each is decoded from the key frame before it.
+namespace thumbs
+
+/// A decoded picture on its way to a thread that makes it small.
+priv struct Found { place: u64, frame: h264.Frame }
+
+/// Makes the pictures for those of the times whose places are in `which`.
+priv fn run_exact(move film: Film, fd: std.os.Fd, all: Vec<i64>, which: Vec<u64>, task: Task, tray: std.sync.Mutex<Tray>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let times: Vec<i64> = [all[i] for i in which]
+    let picks = film.picks(fd, times)?
+    // One entry for each different picture, in the order of the film, with all its places.
+    let order: Vec<u64> = [i for i in 0..times.len()]
+    order.sort_by { a, b => picks[a].time.cmp(picks[b].time).then(a.cmp(b)) }
+    let wanted: Vec<Pick> = []
+    let places: Vec<Vec<u64>> = []
+    for i in order {
+        let n = wanted.len()
+        if n > 0 && wanted[n - 1].time == picks[i].time {
+            places[n - 1].push(which[i])
+        } else {
+            wanted.push(picks[i])
+            places.push([which[i]])
+        }
+    }
+    let parts: Vec<mp4.Part> = [mp4.Part { first: p.key, last: p.packet + 1, shift: p.shift, from: p.pts, to: p.pts + 1 } for p in wanted]
+    let Film { movie, track, .. } = move film
+    let units = h264.Units.of_parts(move movie, track, move parts)
+    let map = std.sys.Fs.mmap_ro_fd(fd) catch { std.sys.IoError { kind, .. } => fail Bad { why: "the file cannot be read: ${kind.message()}" } }
+    defer std.ReadMap.close(move map) ?? ()
+    let data = map.view_of()
+    // As in `bbh264`: twice as many, because pictures wait for each other.
+    let threads = if task.o.threads == 1 { 1 } else { 2 * task.o.threads }
+    let crew = h264.Crew.new()
+    let v = h264.Video.new(move units, h264.Options { threads })
+    let ready: std.sync.Channel<Found> = std.sync.Channel.new(task.o.threads)
+    let why: Option<str> = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(data) }) } }
+        let makers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..std.num.min(task.o.threads, wanted.len()) { makers.push_linear(fork { finish_found(ready, crew, wanted, places, task, tray) }) }
+        let why = find_all(mut v, crew, data, wanted, ready)
+        ready.close()
+        makers.drain_with { move t => t.join_ok() }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        why
+    }
+    ready.close_drain { move x =>
+        let Found { frame, .. } = move x
+        crew.give_back(move frame)
+    }
+    v.close(crew)
+    crew.close()
+    if why is .Some(w) { fail Bad { why: w.clone() } }
+}
+
+/// Decodes and passes on the wanted pictures. Returns what is wrong with the film.
+priv fn find_all(mut v: h264.Video, crew: h264.Crew, data: [u8], wanted: Vec<Pick>, ready: std.sync.Channel<Found>) -> Option<str> {
+    let n: u64 = 0
+    while n < wanted.len() {
+        match try v.next(crew, data) {
+            .Ok(.Some(f)) => {
+                // Pictures that last longer than the file says are not hidden by the part, so the time decides.
+                if f.time is .Some(t) && t == wanted[n].begin() {
+                    match ready.send(Found { place: n, frame: move f }) {
+                        .Ok(_) => ()
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            let Found { frame, .. } = move item
+                            crew.give_back(move frame)
+                        }
+                    }
+                    n += 1
+                } else {
+                    crew.give_back(move f)
+                }
+            }
+            .Ok(.None) => return .Some("picture ${n + 1} in the order of the film cannot be decoded from the key frame before it")
+            .Err(h264.Bad { why }) => return .Some(why.clone())
+        }
+    }
+    .None
+}
+
+/// Makes found pictures small until there are no more; for a thread of its own.
+priv fn finish_found(ready: std.sync.Channel<Found>, crew: h264.Crew, wanted: Vec<Pick>, places: Vec<Vec<u64>>, task: Task, tray: std.sync.Mutex<Tray>) needs { std.sys.Fs } {
+    let b = Bench.new()
+    while (try ready.recv()).ok() is .Some(x) {
+        let Found { place, frame } = move x
+        let made = b.make(task, frame)
+        crew.give_back(move frame)
+        deliver(task, tray, places[place], Told { time: wanted[place].time, passed: 0 }, move made)
+    }
+    b.close()
+}

@@ -1,0 +1,30 @@
+{
+"commands": {
+"sox": "sox -D --buffer 262144 /dev/shm/m/hour.wav /dev/shm/m/o.wav silence 1 0 -50d -1 0.5 -50d",
+"ffmpeg": "ffmpeg -v error -nostdin -y -max_size 262144 -i /dev/shm/m/hour.wav -af silenceremove=start_periods=1:start_threshold=-50dB:detection=peak:stop_periods=-1:stop_threshold=-50dB:stop_duration=0.5 /dev/shm/m/o.wav",
+"sox, 1 MB": "sox -D --buffer 1048576 /dev/shm/m/hour.wav /dev/shm/m/o.wav silence 1 0 -50d -1 0.5 -50d"
+},
+"runs": [
+{
+"name": "sox",
+"run": 1,
+"wall": 9.4464,
+"cpu": 9.4451,
+"mb": 12.8
+},
+{
+"name": "ffmpeg",
+"run": 1,
+"wall": 7.7863,
+"cpu": 8.3886,
+"mb": 56.6
+},
+{
+"name": "sox, 1 MB",
+"run": 1,
+"wall": 9.3899,
+"cpu": 9.3881,
+"mb": 14.0
+}
+]
+}

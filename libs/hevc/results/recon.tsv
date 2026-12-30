@@ -1,0 +1,56 @@
+setting	bits	bbhevc	ffmpeg	libde265
+ctu=16	8	=	DIFFERS	=
+ctu=16	10	=	=	=
+ctu=16 bframes=0	8	=	DIFFERS	=
+ctu=16 bframes=0	10	=	=	=
+ctu=16 no-sao=1	8	=	=	=
+ctu=16 no-sao=1	10	=	=	=
+ctu=16 no-deblock=1	8	=	=	=
+ctu=16 no-deblock=1	10	=	=	=
+ctu=16 qp=30 tskip=1	8	=	DIFFERS	=
+ctu=16 qp=30 tskip=1	10	=	=	=
+ctu=16 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	8	not encoded: x265 hangs
+ctu=16 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	10	not encoded: x265 hangs
+ctu=16 weightb=1 ref=5	8	=	=	=
+ctu=16 weightb=1 ref=5	10	=	=	=
+ctu=16 cu-lossless=1 qp=8	8	=	DIFFERS	=
+ctu=16 cu-lossless=1 qp=8	10	=	DIFFERS	=
+ctu=16 scaling-list=default	8	=	=	=
+ctu=16 scaling-list=default	10	=	=	=
+ctu=32	8	=	=	=
+ctu=32	10	=	=	=
+ctu=32 bframes=0	8	=	=	=
+ctu=32 bframes=0	10	=	=	=
+ctu=32 no-sao=1	8	=	=	=
+ctu=32 no-sao=1	10	=	=	=
+ctu=32 no-deblock=1	8	=	=	=
+ctu=32 no-deblock=1	10	=	=	=
+ctu=32 qp=30 tskip=1	8	=	=	=
+ctu=32 qp=30 tskip=1	10	=	=	=
+ctu=32 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	8	=	=	=
+ctu=32 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	10	=	=	=
+ctu=32 weightb=1 ref=5	8	=	=	=
+ctu=32 weightb=1 ref=5	10	=	=	=
+ctu=32 cu-lossless=1 qp=8	8	=	=	=
+ctu=32 cu-lossless=1 qp=8	10	=	DIFFERS	=
+ctu=32 scaling-list=default	8	=	=	=
+ctu=32 scaling-list=default	10	=	=	=
+ctu=64	8	=	=	=
+ctu=64	10	=	=	=
+ctu=64 bframes=0	8	=	=	=
+ctu=64 bframes=0	10	=	=	=
+ctu=64 no-sao=1	8	=	=	=
+ctu=64 no-sao=1	10	=	=	=
+ctu=64 no-deblock=1	8	=	=	=
+ctu=64 no-deblock=1	10	=	=	=
+ctu=64 qp=30 tskip=1	8	=	=	=
+ctu=64 qp=30 tskip=1	10	=	=	=
+ctu=64 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	8	=	=	=
+ctu=64 amp=1 rect=1 tu-inter-depth=4 tu-intra-depth=4	10	=	=	=
+ctu=64 weightb=1 ref=5	8	=	=	=
+ctu=64 weightb=1 ref=5	10	=	=	=
+ctu=64 cu-lossless=1 qp=8	8	=	DIFFERS	=
+ctu=64 cu-lossless=1 qp=8	10	=	DIFFERS	=
+ctu=64 scaling-list=default	8	=	=	=
+ctu=64 scaling-list=default	10	=	=	=
+different from the encoder: bbhevc 0, ffmpeg 8, libde265 0

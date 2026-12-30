@@ -1,0 +1,129 @@
+/// Tests of the parts that need no ffprobe and no files. Whole commands are compared with ffprobe by tools/compare.py.
+namespace probe
+
+priv fn refused(words: str) -> str {
+    match try Ask.read([w.clone() for w in words.split(" ")]) {
+        .Ok(_) => ""
+        .Err(h) => h.why.clone()
+    }
+}
+
+test "seconds are rounded as printf does it" {
+    assert six(0.0) == "0.000000"
+    assert six(8.0) == "8.000000"
+    // Exactly between two numbers: the even one.
+    assert six(0.0078125) == "0.007812"
+    assert six(0.0234375) == "0.023438"
+    assert six(-0.08) == "-0.080000"
+    assert six(634.6) == "634.600000"
+    assert six(0.9999999) == "1.000000"
+    assert six(1e-30) == "0.000000"
+    assert six(seconds(1001, 1, 30000)) == "0.033367"
+}
+
+test "values with units, prefixes and as a clock" {
+    let all = Look { unit: true, prefix: true, binary: true, clock: true }
+    assert all.whole(352546, "byte") == "344.283203 Kibyte"
+    assert all.whole(352546, "bit/s") == "352.546000 Kbit/s"
+    assert all.whole(48000, "Hz") == "48 KHz"
+    assert all.whole(500, "byte") == "500 byte"
+    assert all.time(8.0) == "0:00:08.000000"
+    assert all.time(3725.5) == "1:02:05.500000"
+    assert all.time(-0.08) == "0:00:-0.080000"
+    assert Look { prefix: true }.time(4000.0) == "4.000000 K"
+    assert Look {}.whole(5, "byte") == "5"
+}
+
+test "the nearest fraction with small numbers" {
+    let a = nearest(1_000_000_000, 41_708_333, 30000)
+    assert a.n == 24000 && a.per == 1001
+    let b = nearest(1_000_000_000, 40_000_000, 30000)
+    assert b.n == 25 && b.per == 1
+    let c = nearest(1_000_000_000, 33_366_667, 30000)
+    assert c.n == 30000 && c.per == 1001
+    let d = nearest(1_000_000, 1_000_000_000, 1 << 31)
+    assert d.n == 1 && d.per == 1000
+}
+
+test "entries are read from their small language" {
+    let w = Wants {}
+    w.read("stream=index, Width,,:format:stream_tags=language")?
+    assert w.stream.has("index") && w.stream.has("width") && w.stream.has("WIDTH") && !w.stream.has("height")
+    assert w.format.all && w.format_tags.all && w.stream_tags.has("LANGUAGE")
+    assert w.programs && !w.packets() && w.streams() && !w.chapters()
+    let empty = Wants {}
+    empty.read("stream=")?
+    assert !empty.streams() && !empty.programs
+    assert (try w.read("frame=pts")) is .Err(_)
+    assert (try w.read("side_data")) is .Err(_)
+}
+
+test "a command that is not known in every word is refused" {
+    assert refused("-v error -show_format a.mp4") == ""
+    assert refused("a.mp4 -show_streams -of json=c=1 -select_streams v:0") == ""
+    assert refused("-show_format file:a.mp4") == ""
+    for x in ["", "-show_format", "-show_frames a.mp4", "-show_format a.mp4 b.mp4", "-v debug a.mp4", "-of yaml a.mp4", "-of csv=s=ab a.mp4", "-of json=nk=1 a.mp4", "-show_format http://x/a.mp4", "-show_format -", "-show_format pipe:0", "-probesize 32 a.mp4", "-noshow_format a.mp4", "a.mp4 -of", "-f mp4 a.mp4"] {
+        assert refused(x) != ""
+    }
+}
+
+/// A small report: one stream with a tag and side data, and an empty list of chapters.
+priv fn sample(form: str, entries: str) -> str fails { Hand } {
+    let s = Stream { codec: "h264", tags: [("language", "und"), ("title", "a,\"b\"")], sides: [("Display Matrix", [Field { key: "side_data_type", value: "Display Matrix" }, Field { key: "rotation", value: "90", number: true }])] }
+    let r = Report { name: "x.mp4", format: "mov", format_long: "QuickTime / MOV", size: 7, streams: [move s] }
+    let w = Wants {}
+    w.read(entries)?
+    r.check(w, [0], false, Look {})?
+    let out = ""
+    let writer = Writer.new(Style.read(form)?)
+    let _ = r.write(mut writer, w, [0], Look {}, { mut b =>
+        out.push(b.to_str() ?? "")
+        b.clear()
+        true
+    })
+    out
+}
+
+test "the forms of the output" {
+    let e = "stream=index,codec_name:stream_tags:stream_side_data=rotation"
+    assert sample("csv", e)? == "stream,0,h264,und,\"a,\"\"b\"\"\",90\n"
+    assert sample("compact", e)? == "stream|index=0|codec_name=h264|tag:language=und|tag:title=a,\"b\"|side_datum/display_matrix:rotation=90\n"
+    assert sample("default=nw=1", e)? == "index=0\ncodec_name=h264\nTAG:language=und\nTAG:title=a,\"b\"\nrotation=90\n"
+    assert sample("flat", "stream_tags=title")? == "streams.stream.0.tags.title=\"a,\\\"b\\\"\"\n"
+    assert sample("ini", "stream=index")? == "# ffprobe output\n\n\n[streams.stream.0]\nindex=0\n\n[streams.stream.0.side_data_list.side_data.0]\n"
+    assert sample("json=c=1", "stream=index")? == "{\n    \"programs\": [\n\n    ],\n    \"streams\": [\n        { \"index\": 0,\n            \"side_data_list\": [\n                {  }\n            ] }\n    ]\n}\n"
+    assert sample("xml", "format=size:chapter")? == "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<ffprobe>\n    <chapters>\n    </chapters>\n\n    <format size=\"7\"/>\n</ffprobe>\n"
+}
+
+test "an entry that is not certain is only refused when it is wanted" {
+    let s = Stream { codec: "h264", doubts: [("r_frame_rate", "uneven")] }
+    let r = Report { name: "x", format: "mov", format_long: "", size: 7, streams: [move s] }
+    let w = Wants {}
+    w.read("stream=width,height")?
+    r.check(w, [0], false, Look {})?
+    w.read("stream=r_frame_rate")?
+    assert (try r.check(w, [0], false, Look {})) is .Err(_)
+    // Nor when the stream is not picked.
+    r.check(w, [], false, Look {})?
+}
+
+test "samples in a packet of Opus" {
+    assert opus_samples(b"\xFC") == 960
+    assert opus_samples(b"\x4F\x03") == 3 * 960
+    assert opus_samples(b"\x19") == 2 * 2880
+    assert opus_samples(b"\xE0") == 120
+    assert opus_samples(b"\x03") == 0
+}
+
+test "of a picture only the size is told" {
+    let s = Stream { codec: "png", width: 3, height: 2, known: ["width", "height"] }
+    let r = Report { name: "x.png", format: "", format_long: "", size: 9, bare: true, streams: [move s] }
+    let w = Wants {}
+    w.read("stream=width,height")?
+    r.check(w, [0], false, Look {})?
+    w.read("stream=pix_fmt")?
+    assert (try r.check(w, [0], false, Look {})) is .Err(_)
+    let f = Wants {}
+    f.read("format=duration")?
+    assert (try r.check(f, [0], false, Look {})) is .Err(_)
+}

@@ -1,0 +1,20 @@
+/// `smear`: scale, overlay and HDR to SDR for video files on Apple silicon.
+Package {
+    name: "smear"
+    version: "0.1.0"
+    src: "src"
+    entry: "smear.main"
+    caps: [.Fs, .Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["bbm_*"]
+        macos: Link {
+            c_sources: ["native/bbm_gpu.m", "native/bbm_media.m", "native/bbm_image.m", "native/bbm_rate.m"]
+            include_dirs: ["native"]
+            c_flags: ["-O2", "-fobjc-arc", "-Wall"]
+            frameworks: [
+                "Foundation", "Metal", "AVFoundation", "CoreMedia", "CoreVideo", "VideoToolbox",
+                "CoreGraphics", "CoreText", "ImageIO",
+            ]
+        }
+    }
+}

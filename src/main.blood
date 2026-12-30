@@ -1,0 +1,156 @@
+/// `smear`: decode, scale, convert, overlay and encode on Apple silicon.
+namespace smear
+
+/// Frames between decoder and encoder. More only costs memory.
+priv const IN_FLIGHT: i32 = 6
+
+priv bundle Host = { Native, std.mem.Arena }
+
+pub fn probe(path: str) -> SourceInfo needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    let info = SourceInfo {}
+    check(Native.probe(std.ffi.CStr.from_str(path)?, mut info))?
+    info
+}
+
+priv fn overlay_image(o: Options, width: u64, height: u64) -> Option<Image> needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    if o.logo.is_empty() && o.text.is_empty() { return .None }
+    let canvas = Image.blank(width, height)
+    if !o.logo.is_empty() { canvas.draw(Image.from_png(o.logo)?, o.logo_at.x, o.logo_at.y)? }
+    if !o.text.is_empty() {
+        canvas.draw(Image.from_text(o.text, o.font, o.font_size, o.text_color)?, o.text_at.x, o.text_at.y)?
+    }
+    .Some(canvas)
+}
+
+/// Moves every frame through the chain. Returns how many.
+priv fn pump(media: MediaHandle) -> u64 needs { Native } fails { Error } {
+    let frames = 0u64
+    while true {
+        let state = Native.media_next(media)
+        if state == 0 { break }
+        check(state)?
+        check(Native.media_process(media))?
+        frames += 1
+    }
+    if frames == 0 { fail Error { message: "the input has no video frames" } }
+    check(Native.media_finish(media))?
+    frames
+}
+
+priv fn run_rate(media: MediaHandle, gpu: GpuHandle, config: RateConfig, plan: RatePlan, source: Rate, mut look: CutFinder) -> u64 needs { Native } fails { Error } {
+    let .Some(rate) = Native.rate_open(config, media, .Some(gpu)) else { fail native_error() }
+    defer Native.rate_free(rate)
+    let r = pump_rate(media, rate, plan, source, mut look)?
+    check(Native.media_finish(media))?
+    r.written
+}
+
+/// Writes to `target` under a temporary name first, so that a failed run leaves no output.
+priv fn convert(o: Options) -> u64 needs { Native, std.mem.Arena, std.sys.Fs } fails { Error, std.Malformed, std.sys.IoError } {
+    if std.sys.Fs.exists(o.output)? && !o.overwrite {
+        fail Error { message: "${o.output} exists; use -y to replace it" }
+    }
+    let info = probe(o.input)?
+    let (width, height) = o.size ?? (info.width.to_u64(), info.height.to_u64())
+    let picture = Picture { source: info, width, height, kernel: o.kernel, to_sdr: o.to_sdr, peak: o.peak }
+    let engine = Engine.open(picture, overlay_image(o, width, height)?)?
+    defer engine.close()
+
+    let part = if o.output.ends_with(".mov") { "${o.output}.part.mov" } else { "${o.output}.part.mp4" }
+    if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+    let source = rate_near(info.fps)
+    let faster: Option<RatePlan> = if o.changes_rate() { .Some(plan_rate(source, o.fps, o.slow)?) } else { .None }
+    if faster is .Some(_) { check(Native.rate_supported(width.to_i32(), height.to_i32()))? }
+    let encode = EncodeConfig {
+        bitrate: o.bitrate.to_i32()
+        gop: o.gop.to_i32()
+        b_frames: if o.b_frames { 1 } else { 0 }
+        in_flight: IN_FLIGHT
+        drop_audio: if o.slow > 1 { 1 } else { 0 }
+        timescale: if faster is .Some(f) { f.timescale.to_i32() } else { 0 }
+    }
+    let opened = Native.media_open(std.ffi.CStr.from_str(o.input)?, std.ffi.CStr.from_str(part)?, engine.config, encode, .Some(engine.gpu))
+    let .Some(media) = opened else { fail native_error() }
+    let result = if faster is .Some(f) {
+        let look = CutFinder.new(width, height)
+        let config = rate_config(picture, is_direct(picture, engine.plan.mode), f, look)
+        try run_rate(media, engine.gpu, config, f, source, mut look)
+    } else { try pump(media) }
+    Native.media_free(media)
+    match result {
+        .Ok(frames) => {
+            std.sys.Fs.rename(part, o.output)?
+            frames
+        }
+        .Err(e) => {
+            if std.sys.Fs.exists(part)? { std.sys.Fs.remove(part)? }
+            fail e
+        }
+    }
+}
+
+priv fn show_probe(path: str) -> str needs { Native, std.mem.Arena } fails { Error, std.Malformed } {
+    let s = probe(path)?
+    "video ${s.width}x${s.height}, ${s.bit_depth} bit, ${s.fps} fps, ${s.duration} s\ncolour matrix ${s.matrix}, transfer ${s.transfer}, primaries ${s.primaries}, full range ${s.full_range}\nMaxCLL ${s.max_cll}, mastering peak ${s.mastering_peak} cd/m2\naudio tracks ${s.audio_tracks}\n"
+}
+
+/// The jobs of the benchmark document, on a blank frame: the kernels have no early exit.
+priv fn time_kernels() -> str needs { Native } fails { Error } {
+    let out = "GPU ms per frame, 3840x2160 to 1920x1080, median of 200\ncase                 chain  across    down  chroma\n"
+    let sdr = SourceInfo { width: 3840, height: 2160, bit_depth: 8, matrix: 1, transfer: 1, primaries: 1 }
+    let hdr = SourceInfo { width: 3840, height: 2160, bit_depth: 10, matrix: 9, transfer: PQ, primaries: 9, max_cll: 1000.0 }
+    for case in 0u64..4 {
+        let is_hdr = case >= 2
+        let logo: Option<Image> = if case % 2 == 1 { .Some(Image.blank(1920, 1080)) } else { .None }
+        let label = if case == 0 { "scale               " } else if case == 1 { "scale+overlay       " }
+            else if case == 2 { "scale+hdr           " } else { "scale+hdr+overlay   " }
+        let engine = Engine.open(Picture { source: if is_hdr { hdr } else { sdr }, width: 1920, height: 1080, to_sdr: is_hdr }, logo)?
+        defer engine.close()
+        let ms: Vec<f64> = [0.0, 0.0, 0.0, 0.0]
+        check(Native.gpu_time(engine.gpu, 200, mut ms))?
+        out.push(label)
+        for m in ms { out.push(" ${std.f64.round(m * 1000.0) / 1000.0}  ") }
+        out.push("\n")
+    }
+    out
+}
+
+priv fn run(words: [str]) -> () needs { Native, std.mem.Arena, std.sys.Fs, std.sys.Stdio } fails { Error, std.Malformed, std.sys.IoError } {
+    if words.len() == 0 || words[0] == "-h" || words[0] == "--help" {
+        std.sys.Stdio.write_out(USAGE)?
+        return
+    }
+    if words[0] == "kernels" { std.sys.Stdio.write_out(time_kernels()?)?; return }
+    if words[0] == "probe" {
+        if words.len() != 2 { fail Error { message: "probe wants one file" } }
+        std.sys.Stdio.write_out(show_probe(words[1])?)?
+        return
+    }
+    if words[0] == "cuts" {
+        let scores = words.len() == 3 && words[1] == "--scores"
+        if words.len() != 2 && !scores { fail Error { message: "cuts wants one file" } }
+        let path = words[words.len() - 1].clone()
+        std.sys.Stdio.write_out(list_cuts(path, probe(path)?, scores)?)?
+        return
+    }
+    let o = parse_options(words)?
+    let before = std.perf.now_ns()
+    let frames = convert(o)?
+    let seconds = (std.perf.now_ns() - before).to_f64() / 1.0e9
+    if !o.quiet {
+        let fps = std.f64.round(frames.to_f64() / seconds)
+        let short = std.f64.round(seconds * 100.0) / 100.0
+        std.sys.Stdio.eprintln("$frames frames in $short s, $fps fps")
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Native, std.mem.Arena } {
+        let words = std.os.args()
+        try { run(words)?; 0 } catch {
+            Error { message } => { std.sys.Stdio.eprintln("smear: $message"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("smear: $path: $kind"); 1 }
+            std.Malformed { at } => { std.sys.Stdio.eprintln("smear: text with an invalid byte at $at"); 1 }
+        }
+    }
+}

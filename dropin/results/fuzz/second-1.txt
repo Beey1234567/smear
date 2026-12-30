@@ -1,0 +1,34 @@
+FAULT 2714 6.5 s | -y -i http://127.0.0.1:38495/x.mp4 -vf fps=3,scale=64:-2 -f rawvideo -pix_fmt gray o.raw | 'smear: ffmpeg does it (/bin/true): http://127.0.0.1:38495/x.mp4: the file ends inside its moov box, so the list of its packets is lost'
+63 s: 3704 inputs, 479 done by smear, 1 faults, slowest 6.51 s, most memory 46 MB
+123 s: 5196 inputs, 661 done by smear, 1 faults, slowest 6.51 s, most memory 46 MB
+185 s: 8373 inputs, 1046 done by smear, 1 faults, slowest 6.51 s, most memory 46 MB
+253 s: 9660 inputs, 1223 done by smear, 1 faults, slowest 5.00 s, most memory 46 MB
+FAULT 12053 6.5 s | -y -i http://127.0.0.1:38495/x.mp4 -vf fps=1,scale=64:-2 o%d.png | 'frame=    0 fps=0 q=-0.0 size=N/A time=00:00:00.00 bitrate=N/A speed=   0x    \rsmear: ffmpeg does it (/bin/true): picture 1 is damaged: macroblocks are missing at the end'
+313 s: 12287 inputs, 1539 done by smear, 2 faults, slowest 6.53 s, most memory 48 MB
+373 s: 14797 inputs, 1833 done by smear, 2 faults, slowest 6.53 s, most memory 48 MB
+433 s: 17631 inputs, 2145 done by smear, 2 faults, slowest 6.53 s, most memory 48 MB
+FAULT 18105 5.1 s | -y -i http://127.0.0.1:38495/x.m4a o.wav | '      vendor_id       : [0][0][0][0]\n      encoder         : smear pcm_s16le\n[out#0/wav @ 0x0] video:0kB audio:470kB subtitle:0kB other streams:0kB global headers:0kB muxing overhead: 0.009142%\nsize=     470kB time=00:00:05.01 bitrate= 768.1kbits/s speed= 171x    \nsmear: done by smear: AAC to WAV'
+494 s: 19984 inputs, 2451 done by smear, 3 faults, slowest 6.53 s, most memory 48 MB
+566 s: 22906 inputs, 2834 done by smear, 3 faults, slowest 5.00 s, most memory 48 MB
+626 s: 25643 inputs, 3180 done by smear, 3 faults, slowest 5.00 s, most memory 48 MB
+687 s: 27908 inputs, 3464 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+750 s: 31421 inputs, 3878 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+810 s: 35603 inputs, 4394 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+870 s: 38049 inputs, 4681 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+930 s: 40840 inputs, 5030 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+991 s: 43795 inputs, 5409 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1053 s: 46797 inputs, 5809 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1115 s: 49685 inputs, 6171 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1176 s: 51979 inputs, 6458 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1238 s: 55704 inputs, 6906 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1299 s: 59193 inputs, 7358 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1360 s: 62989 inputs, 7822 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1420 s: 66731 inputs, 8329 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1481 s: 69738 inputs, 8715 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1541 s: 73365 inputs, 9166 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1601 s: 77890 inputs, 9730 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1661 s: 82102 inputs, 10241 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+1721 s: 85491 inputs, 10662 done by smear, 3 faults, slowest 5.00 s, most memory 86 MB
+FAULT 88986 6.5 s | -y -ss 1 -i http://127.0.0.1:38495/x.mp4 -frames:v 1 o.jpg | 'smear: ffmpeg does it (/bin/true): the input is cut off or holds more than a film'
+1786 s: 88986 inputs, 11090 done by smear, 4 faults, slowest 6.52 s, most memory 86 MB
+end after 1802 s: 89893 inputs, 11187 done by smear, 4 faults, slowest 6.52 s, most memory 86 MB

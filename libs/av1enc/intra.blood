@@ -1,0 +1,274 @@
+/// Prediction from samples of the same picture (7.11.2), into a buffer with rows of 64.
+///
+/// Calculated without overflow checks: samples have 8 bits, weights at most 9, and at most 128 samples are added up.
+namespace av1enc
+
+/// Where index 0 lies in the arrays of edges; the corner is before it.
+pub const E0: u64 = 16
+
+/// The samples above a block and those on its left, each from the corner (-1) on.
+pub struct Edges {
+    pub up: [u8; 176] = [0; 176]
+    pub side: [u8; 176] = [0; 176]
+    pub has_up: bool = false
+    pub has_left: bool = false
+}
+
+/// Predicts a block of `1 << wl` x `1 << hl` samples. `turned` is only room to work in.
+@inline(never)
+@overflow(wrap)
+pub fn Edges.predict(e: Edges, mode: u8, angle: i8, wl: u64, hl: u64, mut turned: Sheet, mut out: Sheet) {
+    let (w, h) = (1u64 << wl, 1u64 << hl)
+    match mode {
+        FLAT => e.flat(wl, hl, mut out),
+        SMOOTH_BOTH | SMOOTH_DOWN | SMOOTH_ACROSS => e.smooth(mode, w, h, mut out),
+        PAETH => e.paeth(w, h, mut out),
+        _ => {
+            let a = av1.MODE_ANGLE[mode.to_u64()].to_i64() + angle.to_i64() * 3
+            if a == 90 { e.upright(w, h, mut out) } else if a == 180 { e.level(w, h, mut out) } else if a < 90 { e.from_above(a, w, h, mut out) } else if a > 180 { e.from_left(a, w, h, mut turned, mut out) } else { e.direction(a, w, h, mut turned, mut out) }
+        }
+    }
+}
+
+/// The DC intra prediction process.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.flat(e: Edges, wl: u64, hl: u64, mut out: Sheet) {
+    let (w, h) = (1u64 << wl, 1u64 << hl)
+    let sum: u64 = 0
+    if e.has_up { for i in 0..w { sum += e.up[E0 + i].to_u64() } }
+    if e.has_left { for i in 0..h { sum += e.side[E0 + i].to_u64() } }
+    let v = if e.has_up && e.has_left {
+        (sum + ((w + h) >> 1)) / (w + h)
+    } else if e.has_up {
+        (sum + (w >> 1)) >> wl
+    } else if e.has_left {
+        (sum + (h >> 1)) >> hl
+    } else {
+        128
+    }
+    let x = std.simd.u8x32.splat(v.to_u8())
+    for y in 0..h {
+        x.store(mut out.d, y * 64)
+        if w > 32 { x.store(mut out.d, y * 64 + 32) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Edges.upright(e: Edges, w: u64, h: u64, mut out: Sheet) {
+    let (a, b) = (std.simd.u8x32.load(e.up, E0), std.simd.u8x32.load(e.up, E0 + 32))
+    for y in 0..h {
+        a.store(mut out.d, y * 64)
+        if w > 32 { b.store(mut out.d, y * 64 + 32) }
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Edges.level(e: Edges, w: u64, h: u64, mut out: Sheet) {
+    for y in 0..h {
+        let x = std.simd.u8x32.splat(e.side[E0 + y])
+        x.store(mut out.d, y * 64)
+        if w > 32 { x.store(mut out.d, y * 64 + 32) }
+    }
+}
+
+/// The absolute value of numbers above -32768.
+@inline(always)
+@overflow(wrap)
+pub fn size_of(v: simd<i16, 16>) -> simd<i16, 16> { v.max(all(0) - v) }
+
+/// The basic intra prediction process.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.paeth(e: Edges, w: u64, h: u64, mut out: Sheet) {
+    let corner = all(e.up[E0 - 1].to_i16())
+    let x: u64 = 0
+    while x < w {
+        let u = wide(std.simd.u8x16.load(e.up, E0 + x))
+        // The sum is as far from the left sample as the upper one is from the corner, and the other way round.
+        let by_l = size_of(u - corner)
+        for y in 0..h {
+            let l = all(e.side[E0 + y].to_i16())
+            let by_u = size_of(l - corner)
+            let by_c = size_of(u + l - corner - corner)
+            let other = std.simd.i16x16.select(by_u <= by_c, u, corner)
+            pack_16(std.simd.i16x16.select(by_l <= by_u.min(by_c), l, other)).store(mut out.d, y * 64 + x)
+        }
+        x += 16
+    }
+}
+
+/// The smooth intra prediction process.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.smooth(e: Edges, mode: u8, w: u64, h: u64, mut out: Sheet) {
+    let (right, bottom) = (e.up[E0 + w - 1].to_i16(), e.side[E0 + h - 1].to_i16())
+    let weights: [i16; 80] = [0; 80]
+    for x in 0..w { weights[x] = av1.SMOOTH[w + x] }
+    let x: u64 = 0
+    while x < w {
+        let u = wide(std.simd.u8x16.load(e.up, E0 + x))
+        let a = std.simd.i16x16.load_slice(weights, x)
+        // The parts of the right and of the lower samples do not change from row to row and from column to column. Each sum is below 2^16.
+        let far = (all(256) - a) * all(right)
+        for y in 0..h {
+            let b = av1.SMOOTH[h + y]
+            let down = u * all(b) + all((256 - b) * bottom)
+            let across = a * all(e.side[E0 + y].to_i16()) + far
+            let v = if mode == SMOOTH_DOWN {
+                signed(unsigned(down + all(128)) >> std.simd.u16x16.splat(8))
+            } else if mode == SMOOTH_ACROSS {
+                signed(unsigned(across + all(128)) >> std.simd.u16x16.splat(8))
+            } else {
+                // (p + q + 256) >> 9 without leaving 16 bits.
+                let (p, q) = (unsigned(down), unsigned(across))
+                let (one, k) = (std.simd.u16x16.splat(1), std.simd.u16x16.splat(8))
+                let half = (p >> one) + (q >> one) + (p & q & one)
+                signed((half + std.simd.u16x16.splat(128)) >> k)
+            }
+            pack_16(v).store(mut out.d, y * 64 + x)
+        }
+        x += 16
+    }
+}
+
+/// `n` samples between those of an edge from place `i` on, all at the same distance.
+@inline(always)
+@overflow(wrap)
+priv fn along(e: [u8; 176], i: u64, shift: u64, n: u64, mut out: [u8], to: u64) {
+    let (a, b) = (all(32 - shift.to_i16()), all(shift.to_i16()))
+    let x: u64 = 0
+    while x < n {
+        let k = std.num.min(i + x, 159)
+        pack_16((wide(std.simd.u8x16.load(e, k)) * a + wide(std.simd.u8x16.load(e, std.num.min(k + 1, 160))) * b + all(16)) >> all(5)).store(mut out, to + x)
+        x += 16
+    }
+}
+
+/// The directional intra prediction process for angles below 90 degrees, without filters for the edges: only samples from above are used.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.from_above(e: Edges, angle: i64, w: u64, h: u64, mut out: Sheet) {
+    let dx = av1.SLOPE[angle.to_u64()].to_u64()
+    let last = w + h - 1
+    // Behind the last sample it is repeated, so that nothing has to be asked for each place.
+    let d = e.up
+    let v = d[E0 + last]
+    for i in E0 + last..176u64 { d[i] = v }
+    for y in 0..h {
+        let k = (y + 1) * dx
+        along(d, E0 + std.num.min(k >> 6, last), (k >> 1) & 31, w, mut out.d, y * 64)
+    }
+}
+
+/// The same for angles above 180 degrees, from samples on the left.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.from_left(e: Edges, angle: i64, w: u64, h: u64, mut turned: Sheet, mut out: Sheet) {
+    let dy = av1.SLOPE[(270 - angle).to_u64()].to_u64()
+    let last = w + h - 1
+    let d = e.side
+    let v = d[E0 + last]
+    for i in E0 + last..176u64 { d[i] = v }
+    // Columns first, and then they are turned.
+    for x in 0..w {
+        let k = (x + 1) * dy
+        along(d, E0 + std.num.min(k >> 6, last), (k >> 1) & 31, h, mut turned.d, x * 64)
+    }
+    if w < 8 || h < 8 {
+        for y in 0..h { for x in 0..w { out.d[y * 64 + x] = turned.d[x * 64 + y] } }
+        return
+    }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let r = [all(0); 8]
+            for i in 0..8u64 { r[i] = wide(std.simd.u8x16.load(turned.d, (x + i) * 64 + y)) }
+            let q = turn_8(r)
+            for i in 0..8u64 {
+                let s: [u8; 16] = [0; 16]
+                pack_16(q[i]).store(mut s, 0)
+                std.bytes.store_u64_le_slice(mut out.d, (y + i) * 64 + x, std.bytes.load_u64_le(s, 0))
+            }
+            x += 8
+        }
+        y += 8
+    }
+}
+
+/// The directional intra prediction process for angles between 90 and 180 degrees, without filters for the edges.
+///
+/// Each row is a part of the edge above, moved; each column is one of the left edge. Both are made for the whole block, and then each row takes its beginning from the one and
+/// the rest from the other.
+@inline(never)
+@overflow(wrap)
+priv fn Edges.direction(e: Edges, angle: i64, w: u64, h: u64, mut turned: Sheet, mut out: Sheet) {
+    let dx = av1.SLOPE[(180 - angle).to_u64()].to_i64()
+    let dy = av1.SLOPE[(angle - 90).to_u64()].to_i64()
+    // With room for places that lie before the corner, whose values nobody uses.
+    let (up, side): ([u8; 240], [u8; 240]) = ([0; 240], [0; 240])
+    let i: u64 = 0
+    while i < 96 {
+        std.simd.u8x16.load(e.up, i).store(mut up, 64 + i)
+        std.simd.u8x16.load(e.side, i).store(mut side, 64 + i)
+        i += 16
+    }
+    let zero = 64 + E0.to_i64()
+    for y in 0..h {
+        let k = 0 - (y.to_i64() + 1) * dx
+        along_240(up, std.num.max(zero + (k >> 6), 0).to_u64(), ((k >> 1) & 31).to_u64(), w, mut out.d, y * 64)
+    }
+    // How many places at the beginning of the last row, the most of all, come from the left.
+    let most = std.num.clamp((h.to_i64() * dx - 1) >> 6, 0, w.to_i64()).to_u64()
+    if most == 0 { return }
+    for x in 0..most {
+        let k = 0 - (x.to_i64() + 1) * dy
+        along_240(side, std.num.max(zero + (k >> 6), 0).to_u64(), ((k >> 1) & 31).to_u64(), h, mut turned.d, x * 64)
+    }
+    if h < 8 || w < 8 {
+        for y in 0..h {
+            let n = std.num.clamp(((y.to_i64() + 1) * dx - 1) >> 6, 0, w.to_i64()).to_u64()
+            for x in 0..n { out.d[y * 64 + x] = turned.d[x * 64 + y] }
+        }
+        return
+    }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < most {
+            let r = [all(0); 8]
+            for i in 0..8u64 { r[i] = wide(std.simd.u8x16.load(turned.d, (x + i) * 64 + y)) }
+            let q = turn_8(r)
+            for i in 0..8u64 {
+                let n = std.num.clamp(((y + i + 1).to_i64() * dx - 1) >> 6, 0, w.to_i64()).to_u64()
+                if n <= x { continue }
+                let s: [u8; 16] = [0; 16]
+                pack_16(q[i]).store(mut s, 0)
+                let (at, v) = ((y + i) * 64 + x, std.bytes.load_u64_le(s, 0))
+                if n < x + 8 {
+                    // The lower bytes only.
+                    let keep = (1u64 << (8 * (n - x))) - 1
+                    v = (v & keep) | (std.bytes.load_u64_le(out.d, at) & ~keep)
+                }
+                std.bytes.store_u64_le_slice(mut out.d, at, v)
+            }
+            x += 8
+        }
+        y += 8
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn along_240(e: [u8; 240], i: u64, shift: u64, n: u64, mut out: [u8; 4160], to: u64) {
+    let (a, b) = (all(32 - shift.to_i16()), all(shift.to_i16()))
+    let x: u64 = 0
+    while x < n {
+        let k = std.num.min(i + x, 223)
+        pack_16((wide(std.simd.u8x16.load(e, k)) * a + wide(std.simd.u8x16.load(e, k + 1)) * b + all(16)) >> all(5)).store(mut out, (to + x) & 4095)
+        x += 16
+    }
+}

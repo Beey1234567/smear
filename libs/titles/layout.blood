@@ -1,0 +1,220 @@
+/// From letters to places of glyphs: fonts, pair distances, lines.
+namespace titles
+
+/// The fonts of a text. A letter is taken from the first of `plain` that has it. `bold` and `italic` are used for such
+/// letters if they are there; without them the letters of `plain` are thickened and leaned.
+pub struct Fonts { plain: Vec<Font>, bold: Option<Font> = .None, italic: Option<Font> = .None }
+
+/// How text looks. Lengths are in pixels.
+pub struct Look {
+    /// Pixels of one em.
+    size: f64
+    colour: u32 = 0xFFFFFF
+    /// 0 (not to be seen) to 255.
+    opacity: u8 = 255
+    outline: f64 = 0.0
+    edge: u32 = 0
+    /// Whether a box lies behind the text, its colour and opacity, and how far it reaches out.
+    boxed: bool = false
+    back: u32 = 0
+    back_opacity: u8 = 128
+    pad: f64 = 0.0
+    /// Distance from the borders of the picture to the sides and above and below.
+    side: f64 = 0.0
+    level: f64 = 0.0
+    /// Where text stands that does not say so itself, as on a number pad.
+    place: u8 = 2
+    /// Whether pairs of letters such as "AV" stand closer together, as the font asks. Lines are broken as without it.
+    kern: bool = true
+    /// The upper left corner of the text instead of a place.
+    at: Option<(i64, i64)> = .None
+}
+
+/// A glyph with its origin in pixels from the left end of its line; `wide` is the way of the pen. `free` and `free_end` say
+/// where it would begin and end without distances for pairs, `ink` and `ink_end` the same for what is seen of it.
+@derive(Copy)
+priv struct Set { font: u8, glyph: u32, x: f64, wide: f64, free: f64, free_end: f64, ink: f64, ink_end: f64, style: u8, colour: u32, thick: f64, lean: f64 }
+
+priv struct Row { sets: Vec<Set>, wide: f64 }
+
+/// A title with its lines broken.
+pub struct Block {
+    priv rows: Vec<Row>
+    /// The widest line, the height of all, of one line, and from the top of a line to its base.
+    wide: f64
+    high: f64
+    priv step: f64
+    priv base: f64
+    place: u8
+}
+
+/// Whether some letters are thickened.
+pub fn Block.is_thick(b: Block) -> bool {
+    for r in b.rows { for s in r.sets { if s.thick > 0.0 { return true } } }
+    false
+}
+
+/// The slope of made italics, as usual about 12 degrees.
+const LEAN: f64 = 0.2126
+
+priv fn font_of(f: Fonts, n: u8) -> view Font {
+    if n == 254 { if f.bold is .Some(x) { return x } }
+    if n == 255 { if f.italic is .Some(x) { return x } }
+    f.plain[n.to_u64()]
+}
+
+/// The font and the glyph for a letter; glyph 0, a box in most fonts, if none has it.
+pub fn Fonts.pick(f: Fonts, c: u32, style: u8) -> (u8, u64) {
+    if style & BOLD != 0 { if f.bold is .Some(x) {
+        let g = x.glyph(c)
+        if g != 0 { return (254, g) }
+    } }
+    if style & ITALIC != 0 { if f.italic is .Some(x) {
+        let g = x.glyph(c)
+        if g != 0 { return (255, g) }
+    } }
+    for i in 0..f.plain.len() {
+        let g = f.plain[i].glyph(c)
+        if g != 0 { return (i.to_u8(), g) }
+    }
+    (0, 0)
+}
+
+/// The characters that no font has, at most ten of them.
+pub fn Fonts.missing(f: Fonts, letters: Vec<Letter>, mut known: Vec<u32>) {
+    for l in letters {
+        if l.c == LINE_END || l.c == HARD_SPACE || known.len() >= 10 || known.contains(l.c) { continue }
+        if f.pick(l.c, l.style).1 == 0 { known.push(l.c) }
+    }
+}
+
+/// Breaks a title into lines no wider than `room` pixels and places its glyphs.
+pub fn lay_out(m: Marked, f: Fonts, look: Look, room: f64) -> Block {
+    let first = font_of(f, 0)
+    let unit = look.size / first.em.to_f64()
+    let step = (first.ascent + first.descent).to_f64() * unit
+    let rows: Vec<Row> = []
+    let from: u64 = 0
+    let n = m.letters.len()
+    for i in 0..=n {
+        if i == n || m.letters[i].c == LINE_END {
+            // How far a forced line end reaches for the balance of lines, see `break_lines`.
+            let tail = if i < n { first.ink(0).1.to_f64() * unit } else { -1.0 }
+            add_rows(m.letters.view_of()[from..i], f, look, room, tail, mut rows)
+            from = i + 1
+        }
+    }
+    let wide = 0.0
+    for r in rows { wide = high(wide, r.wide) }
+    Block { high: step * rows.len().to_f64(), rows: move rows, wide, step, base: first.ascent.to_f64() * unit, place: if m.place != 0 { m.place } else { look.place } }
+}
+
+priv fn is_space(c: u32) -> bool { c == 32 || c == 0x3000 || c >= 0x2000 && c <= 0x200A && c != 0x2007 }
+
+/// Whether a line may end after the letter `i`.
+priv fn may_break(l: [Letter], i: u64) -> bool {
+    if i + 1 >= l.len() { return false }
+    let (a, b) = (l[i].c, l[i + 1].c)
+    if is_space(b) { return false }
+    if is_space(a) { return true }
+    (is_square(a) || is_square(b)) && !never_first(b) && !never_last(a) && b != HARD_SPACE && a != HARD_SPACE
+}
+
+priv fn add_rows(all: [Letter], f: Fonts, look: Look, room: f64, tail: f64, mut rows: Vec<Row>) {
+    let (from, to) = (0u64, all.len())
+    while from < to && is_space(all[from].c) { from += 1 }
+    while to > from && is_space(all[to - 1].c) { to -= 1 }
+    if from == to { return }
+    let l = all[from..to]
+    let n = l.len()
+    let sets: Vec<Set> = Vec.with_capacity(n)
+    let x = 0.0
+    let free = 0.0
+    for i in 0..n {
+        let (font, glyph) = f.pick(if l[i].c == HARD_SPACE { 32 } else { l[i].c }, l[i].style)
+        let t = font_of(f, font)
+        let unit = look.size / t.em.to_f64()
+        // The distance to the next letter belongs to this one, unless a line ends in between.
+        if look.kern && i > 0 && sets[i - 1].font == font {
+            let k = t.pair(sets[i - 1].glyph.to_u64(), glyph).to_f64() * unit
+            sets[i - 1].wide += k
+            x += k
+        }
+        let thick = if l[i].style & BOLD != 0 && font != 254 { look.size / 48.0 } else { 0.0 }
+        let wide = t.advance(glyph).to_f64() * unit + 2.0 * thick
+        let (ink, ink_end) = t.ink(glyph)
+        sets.push(Set { font, glyph: glyph.to_u32(), x: x + thick, wide, free, free_end: free + wide, ink: free + ink.to_f64() * unit, ink_end: free + ink_end.to_f64() * unit, style: l[i].style, colour: l[i].colour, thick, lean: if l[i].style & ITALIC != 0 && font != 255 { LEAN } else { 0.0 } })
+        x += wide
+        free += wide
+    }
+    let starts = break_lines(l, sets, room, tail)
+    for k in 0..starts.len() {
+        let a = starts[k]
+        let b = if k + 1 < starts.len() { starts[k + 1] } else { n }
+        while b > a && is_space(l[b - 1].c) { b -= 1 }
+        if b == a { continue }
+        let row: Vec<Set> = []
+        let zero = sets[a].x - sets[a].thick
+        for i in a..b {
+            let s = sets[i]
+            s.x -= zero
+            row.push(s)
+        }
+        rows.push(Row { sets: move row, wide: sets[b - 1].x - sets[b - 1].thick + sets[b - 1].wide - zero })
+    }
+}
+
+/// The width of the letters from `a` to `b` from the first ink to the last, without spaces at the end and without distances
+/// for pairs. ffmpeg does not use those for subtitles, and this way lines end at the same words; with them, lines are hardly
+/// ever wider. `tail` is added if the text goes to its end and a forced line end follows.
+priv fn ink_width(l: [Letter], s: Vec<Set>, a: u64, b: u64, tail: f64) -> f64 {
+    let e = b
+    while e > a && is_space(l[e - 1].c) { e -= 1 }
+    if e == a { return 0.0 }
+    (if b == l.len() && tail >= 0.0 { s[b - 1].free_end + tail } else { s[e - 1].ink_end }) - s[a].ink
+}
+
+/// Chooses where lines begin: as few lines as fit, and then lines of about the same length.
+///
+/// The rule is that of ffmpeg's filter subtitles, found by letting it break 1,200 texts (bench/wrap.py): the last word of a
+/// line goes down if the difference between the two lines gets smaller. Lines are measured between the outer borders of
+/// their ink, and a forced line end counts as if the font's glyph for missing letters stood there.
+priv fn break_lines(l: [Letter], s: Vec<Set>, room: f64, tail: f64) -> Vec<u64> {
+    let n = l.len()
+    let starts: Vec<u64> = [0]
+    let last: u64 = 0
+    let cut: Option<u64> = .None
+    for i in 0..n {
+        if !is_space(l[i].c) && ink_width(l, s, last, i + 1, -1.0) > room && i > last {
+            // A word that is wider than the room is cut where it reaches the border.
+            last = cut ?? i
+            starts.push(last)
+            cut = .None
+            for k in last..i { if may_break(l, k) { cut = .Some(k + 1) } }
+        }
+        if may_break(l, i) { cut = .Some(i + 1) }
+    }
+    if starts.len() < 2 { return starts }
+    // Words move down from a line to the next as long as that makes the two more alike.
+    for _ in 0..100 {
+        let moved = false
+        for k in 1..starts.len() {
+            let a = starts[k - 1]
+            let b = starts[k]
+            let c = if k + 1 < starts.len() { starts[k + 1] } else { n }
+            let p = b - 1
+            while p > a && !may_break(l, p - 1) { p -= 1 }
+            if p == a { continue }
+            let up = ink_width(l, s, a, b, tail)
+            let down = ink_width(l, s, b, c, tail)
+            let up2 = ink_width(l, s, a, p, tail)
+            let down2 = ink_width(l, s, p, c, tail)
+            if ink_width(l, s, p, c, -1.0) <= room && std.f64.abs(up2 - down2) < std.f64.abs(up - down) {
+                starts[k] = p
+                moved = true
+            }
+        }
+        if !moved { break }
+    }
+    starts
+}

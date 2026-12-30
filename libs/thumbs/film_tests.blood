@@ -1,0 +1,355 @@
+/// Whole films, written here bit by bit: pictures of plain samples (I_PCM) in an MP4 file, from which bbthumbs has to take the right ones.
+namespace thumbs
+
+/// Writes the bits of units, as in the tests of `libs/h264/`.
+priv struct Pen { out: Vec<u8> = [], held: u64 = 0, count: u64 = 0 }
+
+priv fn Pen.bits(mut p: Pen, n: u64, x: u64) {
+    for i in 0..n {
+        p.held = p.held * 2 + ((x >> (n - 1 - i)) & 1)
+        p.count += 1
+        if p.count == 8 {
+            p.out.push(p.held.to_u8())
+            p.held = 0
+            p.count = 0
+        }
+    }
+}
+
+priv fn Pen.ue(mut p: Pen, x: u64) {
+    let n = 64 - std.u64.leading_zeros(x + 1)
+    p.bits(n - 1, 0)
+    p.bits(n, x + 1)
+}
+
+/// Closes the unit and adds emulation prevention bytes.
+priv fn Pen.close(mut p: Pen) -> Vec<u8> {
+    p.bits(1, 1)
+    while p.count != 0 { p.bits(1, 0) }
+    let out: Vec<u8> = []
+    let zeros: u64 = 0
+    for b in p.out {
+        if zeros >= 2 && b <= 3 {
+            out.push(3)
+            zeros = 0
+        }
+        out.push(b)
+        zeros = if b == 0 { zeros + 1 } else { 0 }
+    }
+    out
+}
+
+/// The size of the test films in macroblocks.
+priv const WIDE: u64 = 4
+priv const HIGH: u64 = 2
+
+priv fn sequence_set() -> Vec<u8> {
+    let p = Pen {}
+    p.bits(8, 0x67)
+    p.bits(8, 77)
+    p.bits(8, 0)
+    p.bits(8, 10)
+    // Four bits for frame_num; pictures are shown in the order of the file (pic_order_cnt_type 2).
+    for x in [0u64, 0, 2, 1] { p.ue(x) }
+    p.bits(1, 0)
+    p.ue(WIDE - 1)
+    p.ue(HIGH - 1)
+    // Frames only, direct_8x8_inference, no cropping, nothing about usage.
+    p.bits(4, 0b1100)
+    p.close()
+}
+
+priv fn picture_set() -> Vec<u8> {
+    let p = Pen {}
+    p.bits(8, 0x68)
+    p.ue(0)
+    p.ue(0)
+    p.bits(2, 0)
+    for _ in 0..3 { p.ue(0) }
+    p.bits(3, 0)
+    for _ in 0..3 { p.ue(0) }
+    p.bits(3, 4)
+    p.close()
+}
+
+/// The luma of picture `n`: a slope whose start says which picture it is, or black.
+@overflow(wrap)
+priv fn luma(n: u64, dark: bool, x: u64, y: u64) -> u8 { if dark { 16 } else { (40 + n * 9 % 120 + x + y).to_u8() } }
+
+/// One picture of plain samples; `key` makes it an instant one.
+priv fn picture(n: u64, key: bool, num: u64, dark: bool) -> Vec<u8> {
+    let p = Pen {}
+    p.bits(8, if key { 0x65 } else { 0x61 })
+    p.ue(0)
+    p.ue(7)
+    p.ue(0)
+    p.bits(4, num)
+    if key { p.ue(n % 8) }
+    p.bits(if key { 2 } else { 1 }, 0)
+    p.ue(0)
+    p.ue(1)
+    for mb in 0..WIDE * HIGH {
+        p.ue(25)
+        while p.count != 0 { p.bits(1, 0) }
+        for y in 0..16 { for x in 0..16 { p.out.push(luma(n, dark, mb % WIDE * 16 + x, mb / WIDE * 16 + y)) } }
+        for _ in 0..128 { p.out.push(128) }
+    }
+    p.close()
+}
+
+priv struct Script {
+    pictures: u64 = 12
+    /// Every so many pictures a key frame.
+    group: u64 = 4
+    /// Pictures from the first up to the second are black.
+    dark: (u64, u64)
+    /// The edit list: lengths in thousandths and starts in units of ten for a picture.
+    edits: Vec<(u32, i32)> = []
+    /// The first byte of each packet's length is spoiled for these pictures.
+    broken: Vec<u64> = []
+}
+
+priv fn plain_script() -> Script { Script { dark: (0, 0) } }
+
+priv fn atom(kind: str, body: Vec<u8>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be((body.len() + 8).to_u32())
+    b.push_str(kind)
+    b.push_bytes(body)
+    b.view_of().to_vec()
+}
+
+priv fn numbers(xs: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for x in xs { b.push_u32_be(x) }
+    b.view_of().to_vec()
+}
+
+priv fn together(parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for p in parts { out.push_bytes(p) }
+    out
+}
+
+/// The film as an MP4 file: 25 pictures in a second, time scale 250, so that a picture lasts ten units.
+priv fn film_of(s: Script) -> Vec<u8> {
+    let head = atom("ftyp", together([[105, 115, 111, 109], numbers([0])]))
+    let media: Vec<u8> = []
+    let (sizes, places, keys): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    for n in 0..s.pictures {
+        let key = n % s.group == 0
+        let unit = picture(n, key, n % s.group, n >= s.dark.0 && n < s.dark.1)
+        places.push((head.len() + 8 + media.len()).to_u32())
+        sizes.push((unit.len() + 4).to_u32())
+        if key { keys.push((n + 1).to_u32()) }
+        media.push_bytes(numbers([if s.broken.contains(n) { 0x7FFF_FFFFu32 } else { unit.len().to_u32() }]))
+        media.push_bytes(unit)
+    }
+    let count = s.pictures.to_u32()
+    let (a, b) = (sequence_set(), picture_set())
+    let settings = atom("avcC", together([[1, 77, 0, 10, 0xFF, 0xE1, 0, a.len().to_u8()], a, [1, 0, b.len().to_u8()], b]))
+    let entry = atom("avc1", together([Vec.filled(24, 0u8), [0, 64, 0, 32], Vec.filled(50, 0u8), settings]))
+    let table = atom("stbl", together([
+        atom("stsd", together([numbers([0, 1]), entry])), atom("stts", numbers([0, 1, count, 10])),
+        atom("stsc", numbers([0, 1, 1, 1, 1])), atom("stsz", together([numbers([0, 0, count]), numbers(sizes)])),
+        atom("stco", together([numbers([0, count]), numbers(places)])), atom("stss", together([numbers([0, keys.len().to_u32()]), numbers(keys)])),
+    ]))
+    let mdia = atom("mdia", together([
+        atom("mdhd", numbers([0, 0, 0, 250, count * 10, 0])), atom("hdlr", together([numbers([0, 0]), [118, 105, 100, 101], numbers([0, 0, 0, 0])])),
+        atom("minf", table),
+    ]))
+    let edits: Vec<u8> = []
+    if !s.edits.is_empty() {
+        let list = numbers([0, s.edits.len().to_u32()])
+        for (n, from) in s.edits { list.push_bytes(numbers([n, from.to_u32(), 65536])) }
+        edits = atom("edts", atom("elst", list))
+    }
+    let trak = atom("trak", together([atom("tkhd", numbers([0, 0, 0, 1, 0, count * 40, 0, 0, 0, 0, 65536, 0, 0, 0, 65536, 0, 0, 0, 0x4000_0000, 64 * 65536, 32 * 65536])), edits, mdia]))
+    let moov = atom("moov", together([atom("mvhd", numbers([0, 0, 0, 1000, count * 40])), trak]))
+    together([head, atom("mdat", media), moov])
+}
+
+/// What came out: the times, how many key frames were passed over, and the files.
+priv struct Got { told: Vec<Told> = [], files: Vec<Vec<u8>> = [], why: str = "" }
+
+priv fn take(d: Vec<u8>, w: Wish, goal: Goal, o: Options) -> Got needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("film", d)?
+    let fd = std.sys.Fs.open("film", .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let g = Got {}
+    try {
+        let film = Film.open(fd)?
+        let times = film.times(w)?
+        let n = times.len()
+        g.told = make(move film, fd, times, goal, o)?
+        match goal {
+            .Files { name } | .Raw { name } => { for i in 0..n { g.files.push(std.sys.Fs.read(name.at(i + 1)) catch { _ => fail Bad { why: "no file" } }) } }
+            .Sheet { path, .. } => g.files.push(std.sys.Fs.read(path) catch { _ => fail Bad { why: "no file" } })
+        }
+    } catch { Bad { why } => { g.why = why.clone() } }
+    g
+}
+
+/// The numbers of the pictures that come out, found by their first sample, after making sure that one thread and three give the same.
+priv fn chosen(s: Script, w: Wish, o: Options) -> (Vec<u64>, Vec<i64>, str) needs { std.tasks.Tasks } {
+    let out: Vec<u64> = []
+    let times: Vec<i64> = []
+    let said = ""
+    provide { std.sys.MemFs } {
+        let d = film_of(s)
+        let name = frames.Name { before: "p", digits: 1, after: ".yuv" }
+        let one = o
+        one.threads = 1
+        let three = o
+        three.threads = 3
+        let a = take(d, w, .Raw { name: name.clone() }, one) catch { _ => Got { why: "the test could not write" } }
+        let b = take(d, w, .Raw { name }, three) catch { _ => Got { why: "the test could not write" } }
+        assert a.why == b.why
+        assert a.files == b.files
+        for f in a.files {
+            assert f.len() == 64 * 32 * 3 / 2
+            let n: u64 = 99
+            for i in 0..s.pictures { if luma(i, i >= s.dark.0 && i < s.dark.1, 0, 0) == f[0] { n = i } }
+            assert n != 99
+            for y in 0..32 { for x in 0..64 { assert f[y * 64 + x] == luma(n, f[0] == 16, x, y) } }
+            out.push(n)
+        }
+        for t in a.told { times.push(t.time) }
+        said = a.why.clone()
+    }
+    (out, times, said)
+}
+
+test "pictures come from the nearest key frames" {
+    provide { std.tasks.PoolTasks } {
+        // Key frames 0, 4 and 8 at 0, 0.16 and 0.32 seconds.
+        let (n, t, why) = chosen(plain_script(), .Count { n: 3 }, Options {})
+        assert why == ""
+        // Asked for at 0.08, 0.24 and 0.4 s; of two equally near ones the earlier.
+        assert n == [0, 4, 8]
+        assert t == [0, 40, 80]
+        let (n, _, _) = chosen(plain_script(), .At { times: [90_000, 300_000, 0, 90_000] }, Options {})
+        assert n == [4, 8, 0, 4]
+        let (n, _, _) = chosen(plain_script(), .Every { step: 100_000 }, Options {})
+        assert n == [0, 4, 4, 8, 8]
+    }
+}
+
+test "the picture at the very time" {
+    provide { std.tasks.PoolTasks } {
+        let (n, t, why) = chosen(plain_script(), .At { times: [0, 39_999, 40_000, 119_000, 200_000, 479_000, 120_000] }, Options { exact: true })
+        assert why == ""
+        assert n == [0, 0, 1, 2, 5, 11, 3]
+        assert t == [0, 0, 10, 20, 50, 110, 30]
+    }
+}
+
+test "a film with one key frame that an edit hides" {
+    provide { std.tasks.PoolTasks } {
+        let s = plain_script()
+        s.group = 12
+        // Shown are the pictures from number 5 on, for 0.2 seconds.
+        s.edits = [(200, 50)]
+        let (n, t, why) = chosen(s, .Count { n: 5 }, Options {})
+        assert why == ""
+        assert n == [5, 6, 7, 8, 9]
+        assert t == [0, 10, 20, 30, 40]
+    }
+}
+
+test "a pause and two pieces in another order" {
+    provide { std.tasks.PoolTasks } {
+        let s = plain_script()
+        // 0.2 s nothing, then pictures 8 to 11, then 0 to 3.
+        s.edits = [(200, -1), (160, 80), (160, 0)]
+        let (n, t, why) = chosen(s, .At { times: [0, 230_000, 350_000, 400_000, 519_000] }, Options {})
+        assert why == ""
+        assert n == [8, 8, 0, 0, 0]
+        assert t == [50, 50, 90, 90, 90]
+        let (n, _, _) = chosen(s, .At { times: [0, 230_000, 359_000, 400_000, 519_000] }, Options { exact: true })
+        assert n == [8, 8, 11, 1, 3]
+    }
+}
+
+test "black key frames are passed over, damaged ones too" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let s = plain_script()
+            s.pictures = 24
+            s.dark = (8, 13)
+            let name = frames.Name { before: "p", digits: 1, after: ".png" }
+            // Key frames 8 and 12 are black. One time only, so that neighbours may be far away.
+            let at = Wish.At { times: [320_000] }
+            let g = take(film_of(s), at, .Files { name: name.clone() }, Options { width: 32, threads: 2 }) ?? Got { why: "?" }
+            assert g.why == ""
+            assert g.told[0].time == 40
+            assert g.told[0].passed == 2
+            let g = take(film_of(s), at, .Files { name: name.clone() }, Options { width: 32, plain: true }) ?? Got { why: "?" }
+            assert g.told[0].time == 80 && g.told[0].passed == 0
+            // All are black: the nearest one is better than none.
+            s.dark = (0, 24)
+            let g = take(film_of(s), at, .Files { name: name.clone() }, Options { width: 32 }) ?? Got { why: "?" }
+            assert g.told[0].time == 80 && g.told[0].passed == 0
+            // A damaged key frame, and one that cannot be replaced.
+            s.dark = (0, 0)
+            s.broken = [8]
+            let g = take(film_of(s), at, .Files { name: name.clone() }, Options { width: 32 }) ?? Got { why: "?" }
+            assert g.told[0].time == 120 && g.told[0].passed == 1
+            s.broken = [0]
+            s.group = 24
+            let g = take(film_of(s), at, .Files { name: name.clone() }, Options { width: 32 }) ?? Got { why: "?" }
+            assert g.why.starts_with("picture 1: the key frame at 0.000000 s cannot be used")
+        }
+    }
+}
+
+test "a sheet has the pictures side by side" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let sheet = Goal.Sheet { path: "sheet.png", cols: 2, rows: 2 }
+            let g = take(film_of(plain_script()), .Count { n: 3 }, sheet, Options { width: 32, threads: 3 }) ?? Got { why: "?" }
+            assert g.why == ""
+            assert g.told.len() == 3
+            // The size in the header of the PNG file.
+            assert std.bytes.load_u32_be(g.files[0], 16) == 64
+            assert std.bytes.load_u32_be(g.files[0], 20) == 32
+            let wide = Goal.Sheet { path: "sheet.png", cols: 1000, rows: 1000 }
+            let g = take(film_of(plain_script()), .Count { n: 3 }, wide, Options { width: 64 }) ?? Got { why: "?" }
+            assert g.why.contains("the sheet is too large")
+        }
+    }
+}
+
+test "times outside the film and films that end early are refused" {
+    provide { std.tasks.PoolTasks } {
+        let (_, _, why) = chosen(plain_script(), .At { times: [480_000] }, Options {})
+        assert why == "the film ends at 0.480000 s, there is no picture at 0.480000 s"
+        provide { std.sys.MemFs } {
+            let d = film_of(plain_script())
+            let name = frames.Name { before: "p", digits: 1, after: ".png" }
+            for cut in [0u64, 7, 40, 1000, d.len() - 1] {
+                let g = take(d.view_of()[0..cut].to_vec(), .Count { n: 2 }, .Files { name: name.clone() }, Options {}) ?? Got { why: "?" }
+                assert !g.why.is_empty() && g.why != "?"
+            }
+        }
+    }
+}
+
+test "JPEG files hold the same picture" {
+    provide { std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            let name = frames.Name { before: "p", digits: 1, after: ".jpg" }
+            let o = Options { width: 32, threads: 2, jpeg: .Some(95) }
+            let g = take(film_of(plain_script()), .Count { n: 3 }, .Files { name: name.clone() }, o) ?? Got { why: "?" }
+            assert g.why == ""
+            // The marks at the start and the end of the file.
+            for f in g.files { assert f[0] == 0xFF && f[1] == 0xD8 && f[f.len() - 2] == 0xFF && f[f.len() - 1] == 0xD9 }
+            o.jpeg = .Some(20)
+            let less = take(film_of(plain_script()), .Count { n: 3 }, .Files { name }, o) ?? Got { why: "?" }
+            assert less.files[0].len() < g.files[0].len()
+            let sheet = Goal.Sheet { path: "sheet.jpg", cols: 1500, rows: 1 }
+            let g = take(film_of(plain_script()), .Count { n: 3 }, sheet, Options { width: 64, jpeg: .Some(85) }) ?? Got { why: "?" }
+            assert g.why == "a JPEG picture has at most 65535 pixels on each side"
+        }
+    }
+}

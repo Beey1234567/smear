@@ -1,0 +1,243 @@
+/// Damaged and hostile input: `fuzz SEEDS_DIR FIRST COUNT SECONDS`. Every input depends only on its number, so a failure can be repeated with
+/// COUNT 1. A crash ends the program with its message; so does an input that takes longer than five seconds, a divided picture that gives other
+/// pixels than an undivided one, and a file of the writer that the reader does not read. Every ten seconds a line says how far it is.
+namespace jpeg.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv struct Seed { name: str, bytes: Vec<u8>, marks: Vec<u64> }
+
+/// Where markers with a length begin, before the coded data and between scans.
+priv fn marks_of(d: Vec<u8>) -> Vec<u64> {
+    let marks: Vec<u64> = []
+    let i: u64 = 2
+    while i + 4 < d.len() {
+        if d[i] == 255 && d[i + 1] >= 0xC0 && d[i + 1] < 0xFF && (d[i + 1] < 0xD0 || d[i + 1] > 0xD9) {
+            marks.push(i)
+            let n = d[i + 2].to_u64() * 256 + d[i + 3].to_u64()
+            i += 2 + n
+            continue
+        }
+        i += 1
+    }
+    if marks.is_empty() { marks.push(0) }
+    marks
+}
+
+/// Damages a copy of a seed in one to five places, mostly in what stands before the coded data.
+priv fn damage(s: Seed, others: Vec<Seed>, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(5) {
+        if b.len() < 16 { return b }
+        let mark = s.marks[r.below(s.marks.len())]
+        let at = if r.below(3) < 2 { mark + r.below(24) } else { r.below(b.len()) }
+        if at >= b.len() { continue }
+        let what = r.below(16)
+        if what < 5 { b[at] = r.next().to_u8() }
+        else if what < 8 { b[at] = b[at] ^ (1u8 << r.below(8).to_u8()) }
+        else if what == 8 { b[at] = 255 }
+        else if what == 9 { b[at] = 0 }
+        else if what == 10 { b.truncate(at) }
+        else if what == 11 {
+            // A part is lost.
+            let n = std.num.min(1 + r.below(300), b.len() - at)
+            let c: Vec<u8> = []
+            c.push_bytes(b.view_of()[0..at])
+            c.push_bytes(b.view_of()[at + n..b.len()])
+            b = move c
+        }
+        else if what < 14 {
+            // A part of this file or of another one is put in.
+            let o = if what == 12 { b.clone() } else { others[r.below(others.len())].bytes.clone() }
+            let from = r.below(o.len())
+            let n = std.num.min(1 + r.below(300), o.len() - from)
+            let c: Vec<u8> = []
+            c.push_bytes(b.view_of()[0..at])
+            c.push_bytes(o.view_of()[from..from + n])
+            c.push_bytes(b.view_of()[at..b.len()])
+            b = move c
+        }
+        else if what == 14 {
+            // Another size of the picture, up to the largest.
+            for i in 0..b.len() - 9 {
+                if b[i] == 255 && b[i + 1] >= 0xC0 && b[i + 1] <= 0xC2 {
+                    for k in 5..9u64 { if r.below(2) == 0 { b[i + k] = if r.below(3) == 0 { 255 } else { r.next().to_u8() } } }
+                    break
+                }
+            }
+        }
+        else { for i in 0..std.num.min(r.below(40), b.len() - at) { b[at + i] = r.next().to_u8() } }
+    }
+    b
+}
+
+/// A number made of all bytes.
+@overflow(wrap)
+priv fn mixed(sum: u64, b: [u8]) -> u64 {
+    let s = sum
+    for x in b { s = (s ^ x.to_u64()) * 0x100_0000_01B3 }
+    s
+}
+
+priv struct Result_of { sum: u64, bytes: u64 }
+
+/// Reads a picture as the tool does.
+priv fn read(d: [u8], planes: bool) -> Result_of fails { jpeg.Bad } {
+    let p = jpeg.Picture.open(d, planes)?
+    let out = jpeg.Output.new()
+    let r = Result_of { sum: 7, bytes: 0 }
+    if planes {
+        for k in 0..p.h.parts.len() {
+            p.plane(k, 0, p.h.parts[k].down, mut out)
+            r.bytes += out.used
+            r.sum = mixed(r.sum, out.view())
+            out.used = 0
+        }
+        return r
+    }
+    while p.rows(d, mut out)? {
+        r.bytes += out.used
+        r.sum = mixed(r.sum, out.view())
+        out.used = 0
+    }
+    r
+}
+
+/// The same in `parts` parts, one after the other.
+priv fn read_divided(d: [u8], parts: u64) -> Result_of fails { jpeg.Bad } {
+    let first = jpeg.Picture.open(d, false)?
+    let starts = first.intervals(d)?
+    let r = Result_of { sum: 7, bytes: 0 }
+    for i in 0..parts {
+        let p = jpeg.Picture.open(d, false)?
+        p.go(d, starts, p.h.units_down * i / parts)
+        let end = p.edge(p.h.units_down * (i + 1) / parts)
+        let out = jpeg.Output.new()
+        while p.y < end { let _ = p.rows(d, mut out)? }
+        r.bytes += out.used
+        r.sum = mixed(r.sum, out.view())
+    }
+    r
+}
+
+/// Writes a random picture and reads it back.
+priv fn write_and_read(mut r: Dice) -> str {
+    let formats: [jpeg.Format; 5] = [.Rgb24, .Yuv420, .Yuv422, .Yuv444, .Gray]
+    let factors: [jpeg.Subsampling; 3] = [.S420, .S422, .S444]
+    let format = formats[r.below(5)]
+    let most = if r.below(20) == 0 { 700 } else { 80 }
+    let shape = jpeg.Shape { w: 1 + r.below(most), h: 1 + r.below(most), format }
+    let own: jpeg.Subsampling = match format { .Yuv422 => .S422, .Yuv444 => .S444, .Rgb24 => factors[r.below(3)], _ => .S420 }
+    let o = jpeg.Options { shape, quality: 1 + r.below(100), subsampling: own, restart: if r.below(3) == 0 { 1 + r.below(4) } else { 0 } }
+    let px: Vec<u8> = Vec.filled(shape.bytes(), 0)
+    let kind = r.below(5)
+    let v = r.next().to_u8()
+    for i in 0..px.len() {
+        px[i] = if kind == 0 { r.next().to_u8() } else if kind == 1 { v } else if kind == 2 { if r.below(2) == 0 { 0 } else { 255 } } else if kind == 3 { (i / 7).to_u8() } else { if i / 8 % 2 == 0 { 0 } else { 255 } }
+    }
+    let m = jpeg.Maker.new(o)
+    let file = m.make(px)
+    try {
+        let got = read(file, false)?
+        let want = shape.w * shape.h * (if format == .Gray { 1 } else { 3 })
+        if got.bytes == want { "" } else { "${shape.w}x${shape.h}: ${got.bytes} bytes instead of $want" }
+    } catch { jpeg.Bad { why } => "${shape.w}x${shape.h} quality ${o.quality}: $why" }
+}
+
+priv fn memory() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") ?? ""
+    for line in text.lines() {
+        if line.starts_with("VmHWM:") { return std.num.parse_u64(line[6..line.len() - 3].trim()) ?? 0 }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run(std.os.args())? } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("$path: ${kind.message()}")
+                2
+            }
+        }
+    }
+}
+
+priv fn run(a: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let seeds: Vec<Seed> = []
+    let names = [e.name.clone() for e in std.sys.Fs.list(a[0])?]
+    names.sort()
+    for n in names {
+        let b = std.sys.Fs.read("${a[0]}/$n")?
+        let marks = marks_of(b)
+        seeds.push(Seed { name: n.clone(), bytes: move b, marks: move marks })
+    }
+    let numbers = [std.num.parse_u64(x) ?? 0 for x in a.view_of()[1..4]]
+    let begun = std.perf.now_ns()
+    let shown = begun
+    let (read_whole, refused, divided, written, pixels, slowest, slow_one) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    let i = numbers[0]
+    while i < numbers[0] + numbers[1] {
+        let r = Dice { state: i.wrapping_mul(0x5851_F42D_4C95_7F2D) }
+        let from = std.perf.now_ns()
+        if (from - begun) / 1000000000 >= numbers[2] { break }
+        if r.below(8) == 0 {
+            let why = write_and_read(mut r)
+            written += 1
+            if !why.is_empty() {
+                std.sys.Stdio.eprintln("input $i: a written file is not read: $why")
+                return 1
+            }
+        } else {
+            let d = damage(seeds[r.below(seeds.len())], seeds, mut r)
+            let planes = r.below(4) == 0
+            let one: Result<Result_of, str> = try { .Ok(read(d, planes)?) } catch { jpeg.Bad { why } => .Err(why) }
+            match one {
+                .Ok(x) => {
+                    read_whole += 1
+                    pixels += x.bytes
+                }
+                .Err(_) => refused += 1
+            }
+            let can = if planes { false } else { try { jpeg.Picture.open(d, false)?.divides() } catch { _ => false } }
+            if can {
+                divided += 1
+                let two: Result<Result_of, str> = try { .Ok(read_divided(d, 1 + r.below(5))?) } catch { jpeg.Bad { why } => .Err(why) }
+                let same = match one { .Ok(x) => if two is .Ok(y) { x.sum == y.sum && x.bytes == y.bytes } else { false }, .Err(_) => two is .Err(_) }
+                if !same {
+                    std.sys.Stdio.eprintln("input $i: a divided picture is not the same: ${if one is .Err(w) { w.clone() } else { "read" }}; ${if two is .Err(w) { w.clone() } else { "read" }}")
+                    return 1
+                }
+            }
+        }
+        let now = std.perf.now_ns()
+        if now - from > slowest {
+            slowest = now - from
+            slow_one = i
+        }
+        if now - from > 5000000000 {
+            std.sys.Stdio.eprintln("input $i took ${(now - from) / 1000000} ms")
+            return 1
+        }
+        i += 1
+        if now - shown > 10000000000 {
+            shown = now
+            std.sys.Stdio.eprintln("next $i, read $read_whole, refused $refused, also divided $divided, written $written, ${pixels / 1000000} MB of samples, slowest ${slowest / 1000000} ms ($slow_one), memory ${memory() / 1024} MB")
+        }
+    }
+    std.sys.Stdio.eprintln("END next $i, read $read_whole, refused $refused, also divided $divided, written $written, ${pixels / 1000000} MB of samples, slowest ${slowest / 1000000} ms ($slow_one), memory ${memory() / 1024} MB")
+    0
+}

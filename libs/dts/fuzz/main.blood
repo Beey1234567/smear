@@ -1,0 +1,215 @@
+/// Feeds damaged files to the tool. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT`. With COUNT 1 the input is written to fuzz-input.
+///
+/// Half of the inputs are only damaged. In the other half the check words of extension substreams and of lossless frames are made right
+/// again, so that the decoder believes them. Each input is decoded twice, in one piece with one thread and in small blocks with more.
+/// Both must say and give the same.
+namespace dts.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+/// Numbers that upset size arithmetic.
+priv const EDGES: [u64; 18] = [
+    0, 1, 2, 7, 8, 255, 256, 1023, 1024, 65535, 65536, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFF0, 0xFFFF_FFFF, 0x1_0000_0000, 0x7FFF_FFFF_FFFF_FFFF,
+    0xFFFF_FFFF_FFFF_FFFF,
+]
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Places that matter: beginnings of frames and of extensions.
+    marks: Vec<u64>
+    /// Extension substreams, and lossless frames and headers of further channels.
+    subs: Vec<u64>
+    exact: Vec<u64>
+    more: Vec<u64>
+}
+
+priv fn put(mut b: Vec<u8>, at: u64, value: u64, width: u64, little: bool) {
+    for i in 0..width {
+        let place = at + i
+        let shift = 8 * (if little { i } else { width - 1 - i })
+        if place < b.len() { std.bytes.set_byte(mut b, place, ((value >> shift) & 255).to_u8()) }
+    }
+}
+
+/// Damages a copy of the seed in one to six places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    let heads = r.below(4) > 0
+    for _ in 0..1 + r.below(6) {
+        let near = if r.below(3) == 0 { 400 } else { 40 }
+        let at = if heads && s.marks.len() > 0 { s.marks[r.below(s.marks.len())] + r.below(near) } else { r.below(b.len()) }
+        if at >= b.len() { continue }
+        let what = r.below(24)
+        if what < 5 {
+            put(mut b, at, EDGES[r.below(18)], [1u64, 2, 3, 4, 8][r.below(5)], r.below(4) == 0)
+        } else if what < 14 {
+            let old = b[at]
+            put(mut b, at, (old ^ (1u8 << r.below(8).to_u8())).to_u64(), 1, false)
+        } else if what < 22 {
+            put(mut b, at, r.next(), 1 + r.below(8), false)
+        } else if what < 23 {
+            b.truncate(at)
+            if b.is_empty() { return b }
+        } else {
+            let tail = b.view_of()[at..].to_vec()
+            b.truncate(at)
+            for _ in 0..r.below(9) { b.push(r.below(256).to_u8()) }
+            b.push_bytes(tail.view_of()[std.num.min(r.below(9), tail.len())..])
+            if b.is_empty() { return b }
+        }
+    }
+    b
+}
+
+/// Writes the check word for the bytes from `from` on behind them, to end at `to`.
+priv fn seal(mut b: Vec<u8>, from: u64, to: u64) {
+    if to > b.len() || to < from + 3 { return }
+    put(mut b, to - 2, dts.check_word(b.view_of()[from..to - 2]).to_u64(), 2, false)
+}
+
+/// Some bits, highest first.
+priv fn bits(b: Vec<u8>, at: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in at..at + n { v = v << 1 | (if i / 8 < b.len() { (b[i / 8] >> (7 - i % 8).to_u8()) & 1 } else { 0 }).to_u64() }
+    v
+}
+
+/// Makes the check words right that stand at the places of the good file.
+priv fn repair(s: Seed, mut b: Vec<u8>) {
+    for at in s.subs {
+        if at + 12 > b.len() { continue }
+        let long = bits(b, 8 * at + 42, 1) == 1
+        let head = bits(b, 8 * at + 43, if long { 12 } else { 8 }) + 1
+        seal(mut b, at + 5, at + head)
+    }
+    for at in s.more {
+        if at + 12 > b.len() { continue }
+        let head = bits(b, 8 * at + 32, 6) + 1
+        seal(mut b, at + 4, at + head)
+        seal(mut b, at + head, at + head + bits(b, 8 * (at + head), 7) + 1)
+    }
+    for at in s.exact {
+        if at + 20 > b.len() { continue }
+        let p = 8 * at + 36
+        let head = bits(b, p, 8) + 1
+        let size = bits(b, p + 8, 5) + 1
+        let sets = bits(b, p + 13 + size, 4) + 1
+        let segments = 1u64 << bits(b, p + 17 + size, 4)
+        let each = bits(b, p + 25 + size, 5) + 1
+        seal(mut b, at + 4, at + head)
+        let next = at + head
+        for _ in 0..sets {
+            let n = bits(b, 8 * next, 10) + 1
+            seal(mut b, next, next + n)
+            next += n
+        }
+        seal(mut b, next, next + (sets * segments * each + 7) / 8 + 2)
+    }
+}
+
+priv struct Outcome { said: str, made: Vec<u8> }
+
+priv fn try_file(data: Vec<u8>, extensions: bool, stereo: bool, kind: resample.Kind, threads: u64, cut: Option<u64>) -> Outcome needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("in", data)?
+        let q = dts.Asked { input: "in", output: "out", kind, threads, stereo, extensions, cut }
+        let good = false
+        let said = try {
+            let line = dts.decode(q)?
+            good = true
+            // How it was cut into blocks does not matter.
+            line[0..line.find(",\"blocks\"") ?? line.len()].clone()
+        } catch {
+            dts.Bad { why } => "refused: $why"
+            std.sys.IoError { .. } => "refused: io"
+        }
+        let there = std.sys.Fs.exists("out")?
+        if there != good { said = "WRONG: a file is ${if there { "left" } else { "missing" }} after '$said'" }
+        Outcome { said, made: if there { std.sys.Fs.read("out")? } else { [] } }
+    }
+}
+
+priv fn load(dir: str, name: str) -> Seed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+    let s = Seed { name: name.clone(), bytes: move bytes, marks: [0, 0, 8, 40], subs: [], exact: [], more: [] }
+    let i: u64 = 0
+    while i + 8 <= s.bytes.len() {
+        let w = std.bytes.load_u32_be(s.bytes, i)
+        if dts.packing_at(s.bytes, i) is .Some(_) { s.marks.push(i) }
+        if w == dts.SUB_SYNC { s.subs.push(i) }
+        if w == 0x41A29547 { s.exact.push(i) }
+        if w == 0x47004A03 { s.more.push(i) }
+        if w == dts.SUB_SYNC || w == 0x41A29547 || w == 0x47004A03 || w == 0x5A5A5A5A || w == 0x1D95F262 { for _ in 0..3 { s.marks.push(i) } }
+        i += 1
+    }
+    s
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let args = std.os.args()
+            if args.len() != 3 {
+                std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT")
+                return 2
+            }
+            let first = std.num.parse_u64(args[1])?
+            let count = std.num.parse_u64(args[2])?
+            let seeds: Vec<Seed> = []
+            let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+            names.sort()
+            for name in names { seeds.push(load(args[0], name)?) }
+            let slowest: u64 = 0
+            let (accepted, clean): (u64, u64) = (0, 0)
+            for i in first..first + count {
+                let r = Dice { state: i }
+                let s = seeds[r.below(seeds.len())]
+                let start = std.perf.now_ns()
+                let data = damage(s, mut r)
+                if r.below(2) == 0 { repair(s, mut data) }
+                if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+                let extensions = r.below(8) > 0
+                let stereo = r.below(4) == 0
+                let kind: resample.Kind = [resample.Kind.S16, .S24, .F32][r.below(3)]
+                let a = try_file(data, extensions, stereo, kind, 1, .Some(1000000000))?
+                let b = try_file(data, extensions, stereo, kind, if r.below(4) == 0 { 3 } else { 1 }, .Some(8 + r.below(200)))?
+                if a.said != b.said || a.made != b.made {
+                    std.sys.Stdio.eprintln("input $i (${s.name}): '${a.said}' and '${b.said}', ${a.made.len()} and ${b.made.len()} bytes")
+                    return 3
+                }
+                if a.said.contains("WRONG") {
+                    std.sys.Stdio.eprintln("input $i (${s.name}): ${a.said}")
+                    return 3
+                }
+                if !a.said.starts_with("refused") { accepted += 1 }
+                if a.said.contains("\"bad_frames\":0,\"bad_extensions\":0") { clean += 1 }
+                slowest = std.num.max(slowest, std.perf.now_ns() - start)
+                if (i + 1) % 1000 == 0 || i + 1 == first + count {
+                    std.sys.Stdio.write_out("${i + 1} accepted=$accepted without_a_bad_frame=$clean slowest_us=${slowest / 1000}\n")?
+                }
+            }
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("$path: $kind")
+                1
+            }
+            std.Malformed { .. } | std.Overflow {} => 2,
+        }
+    }
+}

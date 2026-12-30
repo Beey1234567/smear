@@ -1,0 +1,510 @@
+/// The fast decoder: eight slices with planes of the same width side by side, sample by sample in step.
+///
+/// Every binary value is decoded in all eight range coders at once. A slice that has nothing to decode at some step takes
+/// part with a state of zero, which changes nothing.
+namespace ffv1
+
+/// The order of states inside a context here: words of four that are used together. 0 and exponents 0 to 6, exponents 7
+/// to 9 and sign 10, mantissa 0 to 7, mantissa 8 and 9 with signs 8 and 9, signs 0 to 7.
+fn seat(s: u64) -> u64 {
+    if s < 11 { s } else if s < 19 { s + 13 } else if s < 21 { s + 3 } else if s == 21 { 11 } else { s - 10 }
+}
+
+/// Quantization tables as limits: a difference has as many levels as limits it is above, each worth `scale`.
+@derive(Copy)
+struct Limits { above: [i32; 25], scale: [i32; 5], count: [u64; 5] }
+
+/// Nothing when a table has more than five limits or levels of uneven worth.
+fn limits_of(q: Quant) -> Option<Limits> {
+    let t = Limits { above: [255; 25], scale: [0; 5], count: [0; 5] }
+    for j in 0..5u64 {
+        for i in 1..128u64 {
+            let rise = q.level[j * 256 + i] - q.level[j * 256 + i - 1]
+            if rise == 0 { continue }
+            if t.count[j] == 5 || (t.count[j] > 0 && rise != t.scale[j]) { return .None }
+            t.scale[j] = rise
+            t.above[j * 5 + t.count[j]] = i.to_i32() - 1
+            t.count[j] += 1
+        }
+    }
+    .Some(t)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn level16(t: Limits, j: u64, g: simd<i16, 16>) -> simd<i16, 16> {
+    let eight = std.simd.i16x16.splat(8)
+    let d = (g << eight) >> eight
+    let sign = d >> std.simd.i16x16.splat(15)
+    let a = (d ^ sign) - sign
+    let scale = std.simd.i16x16.splat(t.scale[j].to_i16())
+    let zero = std.simd.i16x16.splat(0)
+    let n = zero
+    for k in 0..5u64 { n = n + std.simd.i16x16.select(a > std.simd.i16x16.splat(t.above[j * 5 + k].to_i16()), scale, zero) }
+    (n ^ sign) - sign
+}
+
+@inline(always)
+@overflow(wrap)
+fn level8(t: Limits, j: u64, g: simd<i32, 8>) -> simd<i32, 8> {
+    let up = std.simd.i32x8.splat(24)
+    let d = (g << up) >> up
+    let sign = d >> std.simd.i32x8.splat(31)
+    let a = (d ^ sign) - sign
+    let scale = std.simd.i32x8.splat(t.scale[j])
+    let zero = std.simd.i32x8.splat(0)
+    let n = zero
+    for k in 0..5u64 { n = n + std.simd.i32x8.select(a > std.simd.i32x8.splat(t.above[j * 5 + k]), scale, zero) }
+    (n ^ sign) - sign
+}
+
+/// Eight range decoders. `low` has the 16 bits that are compared on top and the next two bytes below, `next` the four
+/// bytes after those, the first of which is at `at`.
+struct Readers { range: [u32; 8], low: [u32; 8], next: [u32; 8], at: [u64; 8], end: [u64; 8] }
+
+priv struct Live { range: simd<u32, 8>, low: simd<u32, 8>, next: simd<u32, 8>, pair: simd<u32, 8>, used: simd<u32, 8> }
+
+/// Bytes `at..at + 4`, zeros behind `end`.
+@cold
+priv fn last_bytes(d: [u8], at: u64, end: u64) -> u32 {
+    let w: u32 = 0
+    for i in at..at + 4 { w = (w << 8) | (if i < end { d[i].to_u32() } else { 0 }) }
+    w
+}
+
+@inline(always)
+priv fn bytes_at(d: [u8], at: u64, end: u64) -> u32 {
+    if at + 4 <= end { std.bytes.load_u32_be(d, at) } else { last_bytes(d, at, end) }
+}
+
+/// Decodes one value in each lane. Gives all ones where it is 1 and puts the following state into its place in `word`.
+@inline(always)
+@overflow(wrap)
+priv fn Live.bin(mut l: Live, next: [u8], mut word: simd<u32, 8>, state: simd<u32, 8>, shift: u32) -> simd<u32, 8> {
+    let eight = std.simd.u32x8.splat(8)
+    let zero = std.simd.u32x8.splat(0)
+    let part = (l.range * state) >> eight
+    let rest = l.range - part
+    let line = rest << std.simd.u32x8.splat(16)
+    let one = std.simd.u32x8.select(l.low >= line, std.simd.u32x8.splat(0xFFFF_FFFF), zero)
+    l.low = l.low - (line & one)
+    l.range = rest ^ ((rest ^ part) & one)
+    let small = std.simd.u32x8.select(l.range < std.simd.u32x8.splat(256), eight, zero)
+    l.range = l.range << small
+    l.low = l.low << small
+    l.pair = l.pair + small
+    let i = (state | (one & std.simd.u32x8.splat(256))).to_array()
+    let n = std.simd.u32x8.from_array([
+        next[(i[0] & 511).to_u64()].to_u32(), next[(i[1] & 511).to_u64()].to_u32(), next[(i[2] & 511).to_u64()].to_u32(), next[(i[3] & 511).to_u64()].to_u32(),
+        next[(i[4] & 511).to_u64()].to_u32(), next[(i[5] & 511).to_u64()].to_u32(), next[(i[6] & 511).to_u64()].to_u32(), next[(i[7] & 511).to_u64()].to_u32(),
+    ])
+    word = word ^ ((state ^ n) << std.simd.u32x8.splat(shift))
+    one
+}
+
+/// After at most two values: fills the lower half of `low` again.
+@inline(always)
+@overflow(wrap)
+priv fn Live.settle(mut l: Live) {
+    let sixteen = std.simd.u32x8.splat(16)
+    l.low = l.low | ((l.next >> sixteen) >> (sixteen - l.pair))
+    l.next = l.next << l.pair
+    l.used = l.used + l.pair
+    l.pair = std.simd.u32x8.splat(0)
+}
+
+/// After at most four values: fills `next` again.
+@inline(always)
+@overflow(wrap)
+priv fn Live.refill(mut l: Live, d: [u8], mut at: [u64; 8], end: [u64; 8]) {
+    let u = l.used.to_array()
+    let n: [u32; 8] = [0; 8]
+    for k in 0..8u64 {
+        at[k] += (u[k] >> 3).to_u64()
+        n[k] = bytes_at(d, at[k], end[k])
+    }
+    l.next = std.simd.u32x8.from_array(n)
+    l.used = std.simd.u32x8.splat(0)
+}
+
+/// Word `w` of the context of each lane.
+@inline(always)
+@overflow(wrap)
+fn take_words(st: [u8], base: [u64; 8], w: u64) -> simd<u32, 8> {
+    std.simd.u32x8.from_array([
+        std.bytes.load_u32_le(st, base[0] + w), std.bytes.load_u32_le(st, base[1] + w),
+        std.bytes.load_u32_le(st, base[2] + w), std.bytes.load_u32_le(st, base[3] + w),
+        std.bytes.load_u32_le(st, base[4] + w), std.bytes.load_u32_le(st, base[5] + w),
+        std.bytes.load_u32_le(st, base[6] + w), std.bytes.load_u32_le(st, base[7] + w),
+    ])
+}
+
+@inline(always)
+@overflow(wrap)
+fn put_words(mut st: [u8], base: [u64; 8], w: u64, v: simd<u32, 8>) {
+    let a = v.to_array()
+    for k in 0..8u64 { std.bytes.store_u32_le_slice(mut st, base[k] + w, a[k]) }
+}
+
+@inline(always)
+fn signed(v: simd<u32, 8>) -> simd<i32, 8> {
+    let t: [u8; 32] = [0; 32]
+    std.simd.u32x8.store(v, mut t, 0)
+    std.simd.i32x8.load(t, 0)
+}
+
+/// Eight planes of width `w` with rows side by side: sample `x` of lane `k` is at `(x + 2) * 8 + k`.
+struct Weave { cur: Vec<i16>, up: Vec<i16>, far: Vec<i16>, part: Vec<i16> }
+
+fn Weave.new(width: u64) -> Weave {
+    let n = (width + 5) * 8
+    Weave { cur: Vec.filled(n, 0), up: Vec.filled(n, 0), far: Vec.filled(n, 0), part: Vec.filled(n, 0) }
+}
+
+fn Weave.clear(mut r: Weave) {
+    std.slice.fill(mut r.cur, 0)
+    std.slice.fill(mut r.up, 0)
+    std.slice.fill(mut r.far, 0)
+}
+
+/// Goes on to the next row, sets the samples left of it and finds the part of all contexts that needs earlier rows only.
+@inline(never)
+@overflow(wrap)
+fn Weave.turn(mut r: Weave, areas: [Area; 8], count: u64, w: u64, t: Limits, five: bool) {
+    std.mem.swap(mut r.far, mut r.up)
+    std.mem.swap(mut r.up, mut r.cur)
+    let to = (w + 1) / 2 * 16
+    assert r.cur.len() >= to + 24 && r.up.len() >= to + 24 && r.far.len() >= to + 24 && r.part.len() >= to
+    for k in 0..count {
+        r.cur[k] = 0
+        r.cur[8 + k] = r.up[16 + k]
+        r.up[(areas[k].w + 2) * 8 + k] = r.up[(areas[k].w + 1) * 8 + k]
+    }
+    let i: u64 = 0
+    while i < to {
+        let tl = std.simd.i16x16.load_slice(r.up, i + 8)
+        let top = std.simd.i16x16.load_slice(r.up, i + 16)
+        let tr = std.simd.i16x16.load_slice(r.up, i + 24)
+        let c = level16(t, 1, tl - top) + level16(t, 2, top - tr)
+        if five { c = c + level16(t, 4, std.simd.i16x16.load_slice(r.far, i + 16) - top) }
+        std.simd.i16x16.store_slice(c, mut r.part, i)
+        i += 16
+    }
+}
+
+/// Decodes the next one of the lower bits of the sizes: bit `i`, in the lanes whose exponent `e` is above it.
+@inline(always)
+@overflow(wrap)
+priv fn Live.digit(mut l: Live, next: [u8], mut word: simd<u32, 8>, mut size: simd<u32, 8>, e: simd<u32, 8>, i: u32, shift: u32) {
+    let ones = std.simd.u32x8.splat(0xFFFF_FFFF)
+    let act = std.simd.u32x8.select(e > std.simd.u32x8.splat(i), ones, std.simd.u32x8.splat(0))
+    let state = (word >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(255) & act
+    let one = l.bin(next, mut word, state, shift)
+    // Twice the size and the bit, or the size as it was.
+    size = size + (size & act) - (one & act)
+}
+
+/// Decodes the next step of the exponents that still grow (`act`).
+@inline(always)
+@overflow(wrap)
+priv fn Live.grow(mut l: Live, next: [u8], mut word: simd<u32, 8>, mut act: simd<u32, 8>, mut e: simd<u32, 8>, shift: u32) {
+    let state = (word >> std.simd.u32x8.splat(shift)) & std.simd.u32x8.splat(255) & act
+    act = l.bin(next, mut word, state, shift)
+    e = e - act
+}
+
+@inline(always)
+fn wide(xs: [i16], at: u64) -> simd<i32, 8> { std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(xs, at)) }
+
+/// The seat of the sign for each exponent, see [[ffv1.seat]].
+priv const SIGN: [u8; 16] = [24, 25, 26, 27, 28, 29, 30, 31, 22, 23, 11, 11, 11, 11, 11, 11]
+
+/// Decodes the samples `from..to` of a row in the lanes that are on: `on` is all ones there and zero elsewhere, and the
+/// other lanes stay as they are. `st` holds the states of all lanes, those of lane `k` from `home[k]` on. A lane with
+/// an impossible value is set in `wrong`.
+@inline(never)
+@overflow(wrap)
+fn weave_row(mut r: Weave, from: u64, to: u64, t: Limits, five: bool, bits: u64, d: [u8], next: [u8], on: [u32; 8], home: [u64; 8], mut st: [u8], mut c: Readers, mut wrong: [u32; 8]) {
+    assert next.len() == 512 && r.cur.len() >= (to + 3) * 8 && r.up.len() >= (to + 3) * 8 && r.part.len() >= to * 8
+    let zero = std.simd.u32x8.splat(0)
+    let byte = std.simd.u32x8.splat(255)
+    let lit = std.simd.u32x8.load_slice(on, 0)
+    let mask = std.simd.i32x8.splat((1i32 << bits.to_i32()) - 1)
+    let end31 = std.simd.i32x8.splat(31)
+    let l = Live {
+        range: std.simd.u32x8.load_slice(c.range, 0), low: std.simd.u32x8.load_slice(c.low, 0),
+        next: std.simd.u32x8.load_slice(c.next, 0), pair: zero, used: zero,
+    }
+    let at = c.at
+    let end = c.end
+    let bad = zero
+    let left = wide(r.cur, (from + 1) * 8)
+    let before = wide(r.cur, from * 8)
+    let corner = wide(r.up, (from + 1) * 8)
+    for x in from..to {
+        let top = wide(r.up, (x + 2) * 8)
+        let q = wide(r.part, x * 8) + level8(t, 0, left - corner)
+        if five { q = q + level8(t, 3, before - left) }
+        let guess = left.min(top).max(left.max(top).min(left + top - corner))
+        let flip = q >> end31
+        let place = (((q ^ flip) - flip) << std.simd.i32x8.splat(5)).to_array()
+        let base: [u64; 8] = [0; 8]
+        for k in 0..8u64 { base[k] = home[k] + place[k].to_u64() }
+
+        // Is it zero? If not, the exponent follows, one value for each step.
+        let word = take_words(st, base, 0)
+        let act = lit & ~l.bin(next, mut word, word & byte & lit, 0)
+        let v = std.simd.i32x8.splat(0)
+        if act.reduce_max() == 0 {
+            l.settle()
+            put_words(mut st, base, 0, word)
+            l.refill(d, mut at, end)
+        } else {
+            let some = act
+            let e = zero
+            l.grow(next, mut word, mut act, mut e, 8)
+            l.settle()
+            l.grow(next, mut word, mut act, mut e, 16)
+            l.grow(next, mut word, mut act, mut e, 24)
+            l.settle()
+            put_words(mut st, base, 0, word)
+            l.refill(d, mut at, end)
+            if act.reduce_max() != 0 {
+                word = take_words(st, base, 4)
+                l.grow(next, mut word, mut act, mut e, 0)
+                l.grow(next, mut word, mut act, mut e, 8)
+                l.settle()
+                l.grow(next, mut word, mut act, mut e, 16)
+                l.grow(next, mut word, mut act, mut e, 24)
+                l.settle()
+                put_words(mut st, base, 4, word)
+                l.refill(d, mut at, end)
+                if act.reduce_max() != 0 {
+                    word = take_words(st, base, 8)
+                    l.grow(next, mut word, mut act, mut e, 0)
+                    l.grow(next, mut word, mut act, mut e, 8)
+                    l.settle()
+                    l.grow(next, mut word, mut act, mut e, 16)
+                    l.settle()
+                    put_words(mut st, base, 8, word)
+                    l.refill(d, mut at, end)
+                    // Ten more bits below the first are more than a sample here can have.
+                    bad = bad | act
+                    e = e + act
+                }
+            }
+            // The bits below the highest one, the upper ones first.
+            let size = std.simd.u32x8.splat(1) & some
+            let most = e.reduce_max()
+            if most > 8 {
+                word = take_words(st, base, 20)
+                l.digit(next, mut word, mut size, e, 8, 0)
+                l.settle()
+                put_words(mut st, base, 20, word)
+                l.refill(d, mut at, end)
+            }
+            if most > 4 {
+                word = take_words(st, base, 16)
+                l.digit(next, mut word, mut size, e, 7, 24)
+                l.digit(next, mut word, mut size, e, 6, 16)
+                l.settle()
+                l.digit(next, mut word, mut size, e, 5, 8)
+                l.digit(next, mut word, mut size, e, 4, 0)
+                l.settle()
+                put_words(mut st, base, 16, word)
+                l.refill(d, mut at, end)
+            }
+            if most > 0 {
+                word = take_words(st, base, 12)
+                if most > 2 {
+                    l.digit(next, mut word, mut size, e, 3, 24)
+                    l.digit(next, mut word, mut size, e, 2, 16)
+                    l.settle()
+                }
+                l.digit(next, mut word, mut size, e, 1, 8)
+                l.digit(next, mut word, mut size, e, 0, 0)
+                l.settle()
+                put_words(mut st, base, 12, word)
+                l.refill(d, mut at, end)
+            }
+            // The sign.
+            let where = e.to_array()
+            let s: [u32; 8] = [0; 8]
+            for k in 0..8u64 { s[k] = st[base[k] + SIGN[(where[k] & 15).to_u64()].to_u64()].to_u32() }
+            word = std.simd.u32x8.from_array(s)
+            let minus = l.bin(next, mut word, word & some, 0)
+            l.settle()
+            l.refill(d, mut at, end)
+            s = word.to_array()
+            for k in 0..8u64 { st[base[k] + SIGN[(where[k] & 15).to_u64()].to_u64()] = s[k].to_u8() }
+            v = signed((size ^ minus) - minus)
+        }
+        let sample = (guess + ((v ^ flip) - flip)) & mask
+        let out = sample.to_array()
+        for k in 0..8u64 { r.cur[(x + 2) * 8 + k] = out[k].to_i16() }
+        before = left
+        left = sample
+        corner = top
+    }
+    std.simd.u32x8.store_slice(l.range, mut c.range, 0)
+    std.simd.u32x8.store_slice(l.low, mut c.low, 0)
+    std.simd.u32x8.store_slice(l.next, mut c.next, 0)
+    c.at = at
+    let b = bad.to_array()
+    for k in 0..8u64 { wrong[k] |= b[k] }
+}
+
+/// One slice to decode, and the frame it belongs to. With `fresh` the states start anew, otherwise they go on from the
+/// last slice in the same lane. A lane with `rest` has nothing to do.
+@derive(Copy)
+struct Job { slice: Slice, frame: u64, fresh: bool, rest: bool }
+
+/// The memory of one thread for decoding eight slices side by side.
+struct Lanes {
+    weave: Weave
+    st: Vec<u8>
+    /// The starting states of each set in the order of [[ffv1.seat]].
+    start: Vec<Vec<u8>>
+    /// Bytes of `st` for a lane, and for luma alone.
+    room: u64
+    half: u64
+}
+
+/// Whether the fast decoder can do this stream.
+fn Lanes.fits(rec: Record) -> bool {
+    if rec.sets.len() == 0 { return false }
+    for q in rec.sets { if limits_of(q) is .None { return false } }
+    true
+}
+
+fn Lanes.new(rec: Record) -> Lanes {
+    let contexts: u64 = 0
+    for q in rec.sets { contexts = std.num.max<u64>(contexts, q.contexts) }
+    let start: Vec<Vec<u8>> = []
+    for i in 0..rec.sets.len() {
+        if rec.coder == .Rice {
+            let one: Vec<u8> = []
+            for _ in 0..rec.sets[i].contexts { one.push_bytes(new_rice()) }
+            start.push(move one)
+            continue
+        }
+        let one: Vec<u8> = Vec.filled(rec.sets[i].contexts * CONTEXT, 128)
+        for j in 0..rec.initial[i].len() { one[j / CONTEXT * CONTEXT + seat(j % CONTEXT)] = rec.initial[i][j] }
+        start.push(move one)
+    }
+    let room = contexts * CONTEXT * 2 + 2112
+    Lanes { start: move start, weave: Weave.new(rec.picture.width), st: Vec.zeroed_u8(8 * room), room, half: contexts * CONTEXT + 1024 }
+}
+
+/// Decodes up to eight slices. All must use the same quantization tables. `d` holds their packets, `px` the raw frames
+/// one after the other. Gives the lanes whose data cannot be right as bits.
+@overflow(wrap)
+fn Lanes.decode(mut n: Lanes, rec: Record, d: [u8], jobs: [Job], mut px: [u8]) -> u32 {
+    let count = std.num.min<u64>(jobs.len(), 8)
+    if count == 0 { return 0 }
+    let rice = rec.coder == .Rice
+    let c = Readers { range: [256; 8], low: [0; 8], next: [0; 8], at: [0; 8], end: [0; 8] }
+    let b = BitReaders { at: [0; 8], end: [0; 8], step: [0; 8] }
+    // Lanes that rest or are bad are out.
+    let out: u32 = 0
+    for k in 0..count {
+        if jobs[k].rest {
+            out |= 1u32 << k.to_u32()
+            continue
+        }
+        let s = jobs[k].slice
+        if jobs[k].fresh {
+            for plane in 0..2u64 {
+                let set = if plane == 0 { s.luma } else { s.chroma }
+                n.st.copy_from_slice(k * n.room + plane * n.half, n.start[set], 0, n.start[set].len())
+            }
+        }
+        if rice {
+            b.at[k] = (s.from + s.first_bits(d, rec.next)) * 8
+            b.end[k] = s.to * 8
+            continue
+        }
+        c.range[k] = s.reader.range
+        c.end[k] = s.to
+        let at = s.from + s.reader.at
+        c.low[k] = (s.reader.low << 16) | (bytes_at(d, at, s.to) >> 16)
+        c.at[k] = at + 2
+        c.next[k] = bytes_at(d, at + 2, s.to)
+    }
+    let resting = out
+    let all = (1u32 << count.to_u32()) - 1
+    let wrong: [u32; 8] = [0; 8]
+    let p = rec.picture
+    for plane in 0..3u64 {
+        let set = if plane == 0 { jobs[0].slice.luma } else { jobs[0].slice.chroma }
+        let q = rec.sets[set]
+        let t = limits_of(q) ?? Limits { above: [255; 25], scale: [0; 5], count: [0; 5] }
+        let areas: [Area; 8] = [Area { at: 0, stride: 0, w: 0, h: 0 }; 8]
+        let home: [u64; 8] = [0; 8]
+        let width: [u64; 8] = [0; 8]
+        let least = std.u64.MAX
+        let most: u64 = 0
+        let high: u64 = 0
+        for k in 0..8u64 { home[k] = k * n.room + (if plane == 0 { 0 } else { n.half }) }
+        for k in 0..count {
+            let a = area(p, rec.columns, rec.rows, jobs[k].slice.cell, plane)
+            areas[k] = a
+            width[k] = a.w
+            least = std.num.min<u64>(least, a.w)
+            most = std.num.max<u64>(most, a.w)
+            high = std.num.max<u64>(high, a.h)
+        }
+        n.weave.clear()
+        b.step = [0; 8]
+        for y in 0..high {
+            let on: [u32; 8] = [0; 8]
+            for k in 0..count { if y < areas[k].h && (out >> k.to_u32()) & 1 == 0 { on[k] = 0xFFFF_FFFF } }
+            n.weave.turn(areas, count, most, t, q.five)
+            if rice {
+                rice_rows(mut n.weave, most, width, t, q.five, d, on, home, mut n.st, mut b, mut wrong)
+            } else {
+                weave_row(mut n.weave, 0, least, t, q.five, p.bits, d, rec.next, on, home, mut n.st, mut c, mut wrong)
+                // Slices of a frame can differ in width by a sample.
+                for x in least..most {
+                    let some = on
+                    for k in 0..count { if x >= areas[k].w { some[k] = 0 } }
+                    weave_row(mut n.weave, x, x + 1, t, q.five, p.bits, d, rec.next, some, home, mut n.st, mut c, mut wrong)
+                }
+            }
+            for k in 0..count {
+                if on[k] == 0 { continue }
+                unweave(n.weave.cur, k, areas[k], y, p.bits, mut px[jobs[k].frame * p.bytes()..(jobs[k].frame + 1) * p.bytes()])
+                // Past its end a slice reads as zeros, which must not go on for long. A bad slice rests, the others go on.
+                if wrong[k] != 0 || c.at[k] > c.end[k] + 4 || b.at[k] > b.end[k] { out |= 1u32 << k.to_u32() }
+            }
+            if out == all { return out ^ resting }
+        }
+    }
+    for k in 0..count {
+        if (out >> k.to_u32()) & 1 == 1 { continue }
+        let s = jobs[k].slice
+        // `low` and `at` are two bytes ahead here.
+        let r = RangeReader { low: c.low[k] >> 16, range: c.range[k], at: c.at[k] - 2 - s.from }
+        let good = if rice { (b.at[k] + 7) / 8 + 2 >= s.to } else { r.at_end(s.to - s.from) }
+        if !good { out |= 1u32 << k.to_u32() }
+    }
+    out ^ resting
+}
+
+/// Writes row `y` of lane `k` into its frame.
+priv fn unweave(row: [i16], k: u64, a: Area, y: u64, bits: u64, mut px: [u8]) {
+    let at = a.at + y * a.stride
+    if bits == 8 { unweave_bytes(row, k, a.w, mut px[at..at + a.w]) } else { unweave_words(row, k, a.w, mut px[at..at + 2 * a.w]) }
+}
+
+@inline(never)
+priv fn unweave_bytes(row: [i16], k: u64, w: u64, mut to: [u8]) {
+    assert row.len() >= (w + 3) * 8 && k < 8 && to.len() == w
+    for x in 0..w { to[x] = row[(x + 2) * 8 + k].to_u8() }
+}
+
+@inline(never)
+priv fn unweave_words(row: [i16], k: u64, w: u64, mut to: [u8]) {
+    assert row.len() >= (w + 3) * 8 && k < 8 && to.len() == 2 * w
+    for x in 0..w { std.bytes.store_u16_le_slice(mut to, 2 * x, row[(x + 2) * 8 + k].to_u16()) }
+}

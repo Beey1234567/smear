@@ -1,0 +1,180 @@
+/// Takes the markup out of titles: what it says about letters is followed or dropped, and never shown.
+namespace titles
+
+/// The most letters of one title.
+pub const MOST_LETTERS: u64 = 4096
+
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const UNDER: u8 = 4
+pub const STRUCK: u8 = 8
+
+/// A letter and how it is to look. A colour is 0xRRGGBB; `PLAIN` stands for that of the whole.
+@derive(Copy, Eq)
+pub struct Letter { c: u32, style: u8 = 0, colour: u32 = PLAIN }
+
+pub const PLAIN: u32 = 0xFFFF_FFFF
+pub const LINE_END: u32 = 10
+const HARD_SPACE: u32 = 0xA0
+
+/// A title without markup. `place` is where it stands as the digits of a number pad show it (2 is below in the middle),
+/// or 0 if the title does not say.
+pub struct Marked { letters: Vec<Letter>, place: u8 }
+
+/// Lower case for the letters of ASCII.
+priv fn lower(c: u8) -> u8 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+priv fn named(b: [u8], from: u64, to: u64, name: str) -> bool {
+    let n: [u8] = name
+    if to - from != n.len() { return false }
+    for i in 0..n.len() { if lower(b[from + i]) != n[i] { return false } }
+    true
+}
+
+priv fn style_of(b: [u8], from: u64, to: u64) -> u8 {
+    if named(b, from, to, "b") { BOLD } else if named(b, from, to, "i") { ITALIC } else if named(b, from, to, "u") { UNDER } else if named(b, from, to, "s") { STRUCK } else { 0 }
+}
+
+/// Finds the next of one character in the same line. What was found last is kept, so that a line with very many beginnings
+/// and no end is not searched again for each of them.
+priv struct Finder { c: u8, upto: u64 = 0, there: bool = false }
+
+priv fn Finder.next(mut f: Finder, b: [u8], from: u64) -> Option<u64> {
+    // The last search began before `from` and looked at everything up to `upto`.
+    if f.upto <= from {
+        f.upto = from
+        while f.upto < b.len() && b[f.upto] != f.c && b[f.upto] != 10 { f.upto += 1 }
+        f.there = f.upto < b.len() && b[f.upto] == f.c
+    }
+    if f.there { .Some(f.upto) } else { .None }
+}
+
+/// The value of the attribute color in a tag.
+priv fn colour_in(tag: str) -> Option<u32> {
+    let b: [u8] = tag
+    let i: u64 = 0
+    while i + 6 < b.len() {
+        if named(b, i, i + 5, "color") {
+            let k = i + 5
+            while k < b.len() && (b[k] == 32 || b[k] == 61 || b[k] == 34 || b[k] == 39) { k += 1 }
+            let e = k
+            while e < b.len() && b[e] != 32 && b[e] != 34 && b[e] != 39 && b[e] != 62 { e += 1 }
+            return parse_colour(tag[k..e])
+        }
+        i += 1
+    }
+    .None
+}
+
+const NAMES: [(str, u32); 24] = [
+    ("white", 0xFFFFFF), ("black", 0x000000), ("red", 0xFF0000), ("lime", 0x00FF00), ("blue", 0x0000FF), ("yellow", 0xFFFF00),
+    ("cyan", 0x00FFFF), ("aqua", 0x00FFFF), ("magenta", 0xFF00FF), ("fuchsia", 0xFF00FF), ("green", 0x008000), ("gray", 0x808080),
+    ("grey", 0x808080), ("silver", 0xC0C0C0), ("maroon", 0x800000), ("olive", 0x808000), ("navy", 0x000080), ("purple", 0x800080),
+    ("teal", 0x008080), ("orange", 0xFFA500), ("pink", 0xFFC0CB), ("gold", 0xFFD700), ("brown", 0xA52A2A), ("violet", 0xEE82EE),
+]
+
+/// A colour as HTML writes it: one of the common names, or RRGGBB in hexadecimal digits with or without #.
+pub fn parse_colour(s: str) -> Option<u32> {
+    let b: [u8] = s
+    for (name, v) in NAMES { if named(b, 0, b.len(), name) { return .Some(v) } }
+    let from: u64 = if b.len() > 0 && b[0] == 35 { 1 } else { 0 }
+    if b.len() - from != 6 { return .None }
+    let v: u32 = 0
+    for i in from..b.len() {
+        let c = lower(b[i])
+        v = v * 16 + if c >= 48 && c <= 57 { (c - 48).to_u32() } else if c >= 97 && c <= 102 { (c - 87).to_u32() } else { return .None }
+    }
+    .Some(v)
+}
+
+/// The characters that WebVTT writes with names.
+priv fn entity(s: str) -> Option<u32> {
+    if s == "amp" { .Some(38) } else if s == "lt" { .Some(60) } else if s == "gt" { .Some(62) } else if s == "quot" { .Some(34) } else if s == "nbsp" { .Some(HARD_SPACE) } else if s == "lrm" || s == "rlm" { .Some(0x200E) } else { .None }
+}
+
+/// Reads the text of a title.
+pub fn read_markup(text: str, web: bool) -> Marked fails { Bad } {
+    let b: [u8] = text
+    let out: Vec<Letter> = []
+    let place: u8 = 0
+    let style: u8 = 0
+    let colours: Vec<u32> = []
+    // How deep inside <rt>, the small text above others, which is left out.
+    let above = false
+    let (closing, brace, semicolon, colon) = (Finder { c: 62 }, Finder { c: 125 }, Finder { c: 59 }, Finder { c: 58 })
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == 60 {
+            if closing.next(b, i) is .Some(e) {
+                let shut = b[i + 1] == 47
+                let from = if shut { i + 2 } else { i + 1 }
+                let to = from
+                while to < e && (lower(b[to]) >= 97 && lower(b[to]) <= 122) { to += 1 }
+                // "<3" and "a < b" are no tags. WebVTT also has tags that are times.
+                let clock = web && from < e && b[from] >= 48 && b[from] <= 57 && colon.next(b, from) is .Some(_)
+                if to > from || clock || shut || b[i + 1] == 33 {
+                    let s = style_of(b, from, to)
+                    if s != 0 { style = if shut { style & ~s } else { style | s } }
+                    if named(b, from, to, "font") {
+                        if shut { let _ = colours.pop() ?? PLAIN } else if colours.len() < 64 {
+                            let outer = if colours.is_empty() { PLAIN } else { colours[colours.len() - 1] }
+                            colours.push(colour_in(text[i..e]) ?? outer)
+                        }
+                    }
+                    if named(b, from, to, "br") { add(mut out, Letter { c: LINE_END })? }
+                    if web && named(b, from, to, "rt") { above = !shut }
+                    i = e + 1
+                    continue
+                }
+            }
+        }
+        if c == 123 && !web && i + 1 < b.len() && b[i + 1] == 92 {
+            // {\...} belongs to another format. Only the place, \an1 to \an9, is followed.
+            if brace.next(b, i) is .Some(e) {
+                let k = i
+                while k + 3 < e {
+                    if b[k] == 92 && b[k + 1] == 97 && b[k + 2] == 110 && b[k + 3] >= 49 && b[k + 3] <= 57 && place == 0 { place = b[k + 3] - 48 }
+                    k += 1
+                }
+                i = e + 1
+                continue
+            }
+        }
+        let colour = if colours.is_empty() { PLAIN } else { colours[colours.len() - 1] }
+        if c == 92 && !web && i + 1 < b.len() && (b[i + 1] == 78 || b[i + 1] == 104) {
+            add(mut out, Letter { c: if b[i + 1] == 78 { LINE_END } else { HARD_SPACE }, style, colour })?
+            i += 2
+            continue
+        }
+        if c == 38 && web {
+            if semicolon.next(b, i) is .Some(e) {
+                if e - i <= 5 {
+                    if entity(text[i + 1..e]) is .Some(x) {
+                        if !above { add(mut out, Letter { c: x, style, colour })? }
+                        i = e + 1
+                        continue
+                    }
+                }
+            }
+        }
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        if !above { add(mut out, Letter { c: if d.c == 9 { 32 } else { d.c }, style, colour })? }
+    }
+    Marked { letters: move out, place }
+}
+
+/// Adds a letter; a mark is joined with the letter before it where Unicode has one character for both.
+priv fn add(mut out: Vec<Letter>, l: Letter) fails { Bad } {
+    if is_silent(l.c) && l.c != LINE_END { return }
+    if refused_script(l.c) is .Some(name) { fail Bad { why: "the text has letters in $name, which cannot be drawn: scripts that join or reorder letters or run from right to left are not supported" } }
+    if out.len() > 0 {
+        if compose(out[out.len() - 1].c, l.c) is .Some(one) {
+            out[out.len() - 1].c = one
+            return
+        }
+    }
+    if out.len() >= MOST_LETTERS { fail Bad { why: "a title has more than $MOST_LETTERS letters" } }
+    out.push(l)
+}

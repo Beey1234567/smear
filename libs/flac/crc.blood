@@ -1,0 +1,50 @@
+/// The two checksums of a frame (RFC 9639, 9.1.8 and 9.3).
+namespace flac
+
+/// What one byte does to a checksum with polynomial `poly` in the upper bits of 16, followed by `zeros` zero bytes.
+priv fn effect(byte: u64, poly: u32, zeros: u64) -> u16 {
+    let c: u32 = byte.to_u32() << 8
+    for _ in 0..8 * (zeros + 1) {
+        c = if c & 0x8000 != 0 { ((c << 1) ^ poly) & 0xFFFF } else { c << 1 }
+    }
+    c.to_u16()
+}
+
+/// Tables: 256 entries for the checksum of a header, then 16 times 256 for that of a frame, sixteen bytes at a time.
+pub struct Crc { priv head: Vec<u16>, priv body: Vec<u16> }
+
+pub fn Crc.new() -> Crc {
+    let head: Vec<u16> = []
+    let body: Vec<u16> = []
+    // The 8-bit checksum is kept in the upper half of 16 bits, so that both are made alike.
+    for x in 0u64..256 { head.push(effect(x, 0x0700, 0)) }
+    for k in 0u64..16 { for x in 0u64..256 { body.push(effect(x, 0x8005, k)) } }
+    Crc { head, body }
+}
+
+/// x^8 + x^2 + x + 1 over a frame header.
+pub fn Crc.of_header(t: Crc, b: [u8]) -> u8 {
+    let c: u16 = 0
+    for x in b { c = t.head[(c >> 8).to_u64() ^ x.to_u64()] }
+    (c >> 8).to_u8()
+}
+
+/// x^16 + x^15 + x^2 + 1 over a whole frame. No sum here can overflow: all indices are bytes plus a multiple of 256.
+@overflow(wrap)
+pub fn Crc.of_frame(t: Crc, b: [u8]) -> u16 {
+    let v = t.body.view_of()[0..4096]
+    let c: u64 = 0
+    let n = b.len() / 16
+    for i in 0..n {
+        let p = b[i * 16..i * 16 + 16]
+        let x = std.bytes.load_u64_le(p, 0) ^ (c >> 8) ^ ((c & 255) << 8)
+        let y = std.bytes.load_u64_le(p, 8)
+        let p0 = v[(x & 255) + 3840] ^ v[((x >> 8) & 255) + 3584] ^ v[((x >> 16) & 255) + 3328] ^ v[((x >> 24) & 255) + 3072]
+        let p1 = v[((x >> 32) & 255) + 2816] ^ v[((x >> 40) & 255) + 2560] ^ v[((x >> 48) & 255) + 2304] ^ v[(x >> 56) + 2048]
+        let p2 = v[(y & 255) + 1792] ^ v[((y >> 8) & 255) + 1536] ^ v[((y >> 16) & 255) + 1280] ^ v[((y >> 24) & 255) + 1024]
+        let p3 = v[((y >> 32) & 255) + 768] ^ v[((y >> 40) & 255) + 512] ^ v[((y >> 48) & 255) + 256] ^ v[y >> 56]
+        c = (p0 ^ p1 ^ p2 ^ p3).to_u64()
+    }
+    for x in b[n * 16..] { c = ((c << 8) & 0xFFFF) ^ v[(c >> 8) ^ x.to_u64()].to_u64() }
+    c.to_u16()
+}

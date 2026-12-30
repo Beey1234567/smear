@@ -1,0 +1,78 @@
+{
+"file": "hour.mp3",
+"processors": 1,
+"commands": {
+"bbmp3": [
+"/home/user/work/bbmp3e decode /dev/shm/m/hour.mp3 -o /dev/shm/m/speed_out.wav"
+],
+"ffmpeg": [
+"ffmpeg -v error -nostdin -y -i /dev/shm/m/hour.mp3 /dev/shm/m/speed_out.wav"
+],
+"ffmpeg -threads 1": [
+"ffmpeg -v error -nostdin -y -threads 1 -i /dev/shm/m/hour.mp3 /dev/shm/m/speed_out.wav"
+],
+"mpg123": [
+"mpg123 -q -w /dev/shm/m/speed_out.wav /dev/shm/m/hour.mp3"
+]
+},
+"against_bbmp3": {
+"bbmp3": {
+"bytes": 635040044,
+"samples_off_by_more_than_1": 0
+},
+"ffmpeg": {
+"bytes": 635040078,
+"samples_off_by_more_than_1": 0
+},
+"ffmpeg -threads 1": {
+"bytes": 635040078,
+"samples_off_by_more_than_1": 0
+},
+"mpg123": {
+"bytes": 635040044,
+"samples_off_by_more_than_1": 0
+}
+},
+"runs": [
+{"name": "bbmp3", "wall": 1.0373, "cpu": 1.036, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.1802, "cpu": 4.178, "megabytes": 52.1},
+{"name": "ffmpeg -threads 1", "wall": 4.1704, "cpu": 4.168, "megabytes": 52.1},
+{"name": "mpg123", "wall": 2.0649, "cpu": 2.063, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.0981, "cpu": 1.097, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 3.9374, "cpu": 3.935, "megabytes": 52.0},
+{"name": "ffmpeg -threads 1", "wall": 3.9352, "cpu": 3.933, "megabytes": 51.9},
+{"name": "mpg123", "wall": 2.0824, "cpu": 2.08, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.1271, "cpu": 1.126, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.4113, "cpu": 4.404, "megabytes": 51.9},
+{"name": "ffmpeg -threads 1", "wall": 4.3474, "cpu": 4.344, "megabytes": 51.9},
+{"name": "mpg123", "wall": 2.1814, "cpu": 2.179, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.1668, "cpu": 1.165, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.2116, "cpu": 4.209, "megabytes": 51.7},
+{"name": "ffmpeg -threads 1", "wall": 4.0934, "cpu": 4.091, "megabytes": 51.9},
+{"name": "mpg123", "wall": 2.1606, "cpu": 2.159, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.1819, "cpu": 1.18, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.3458, "cpu": 4.342, "megabytes": 51.8},
+{"name": "ffmpeg -threads 1", "wall": 4.1573, "cpu": 4.155, "megabytes": 51.8},
+{"name": "mpg123", "wall": 2.0284, "cpu": 2.027, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.2405, "cpu": 1.239, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.3445, "cpu": 4.341, "megabytes": 51.9},
+{"name": "ffmpeg -threads 1", "wall": 4.7358, "cpu": 4.732, "megabytes": 52.0},
+{"name": "mpg123", "wall": 2.3483, "cpu": 2.346, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.3073, "cpu": 1.306, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.8984, "cpu": 4.895, "megabytes": 52.0},
+{"name": "ffmpeg -threads 1", "wall": 4.5388, "cpu": 4.536, "megabytes": 51.9},
+{"name": "mpg123", "wall": 2.299, "cpu": 2.297, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.1185, "cpu": 1.11, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.3872, "cpu": 4.384, "megabytes": 51.8},
+{"name": "ffmpeg -threads 1", "wall": 4.2505, "cpu": 4.249, "megabytes": 51.9},
+{"name": "mpg123", "wall": 2.0345, "cpu": 2.033, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.1737, "cpu": 1.173, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 4.5011, "cpu": 4.499, "megabytes": 51.8},
+{"name": "ffmpeg -threads 1", "wall": 4.1569, "cpu": 4.155, "megabytes": 52.0},
+{"name": "mpg123", "wall": 2.102, "cpu": 2.1, "megabytes": 13.3},
+{"name": "bbmp3", "wall": 1.0275, "cpu": 1.026, "megabytes": 13.3},
+{"name": "ffmpeg", "wall": 3.9547, "cpu": 3.953, "megabytes": 52.1},
+{"name": "ffmpeg -threads 1", "wall": 3.8585, "cpu": 3.857, "megabytes": 51.6},
+{"name": "mpg123", "wall": 1.9947, "cpu": 1.993, "megabytes": 13.3}
+]
+}

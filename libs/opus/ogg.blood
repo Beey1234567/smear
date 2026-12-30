@@ -1,0 +1,323 @@
+/// Ogg files: finding the packets, and writing them (RFC 3533 and RFC 7845).
+///
+/// Every page is checked with its checksum before a number in it is used. A page that fails is left out, and the samples that
+/// are missing according to the next page become a gap.
+namespace opus
+
+/// A gap longer than ten seconds is not filled: the numbers in the file are wrong, or it was cut.
+const MOST_GAP: u64 = 480000
+/// The longest page: 27 bytes, 255 lengths, 255 times 255 bytes.
+pub const MOST_PAGE: u64 = 65307
+
+/// Tables for the checksum, eight bytes at a time: the remainder for the polynomial 0x04C11DB7 without any inversion.
+pub fn checksum_tables() -> Vec<u32> {
+    let t: Vec<u32> = Vec.filled(2048, 0)
+    for i in 0..256u64 {
+        let c = i.to_u32() << 24
+        for _ in 0..8 { c = if c & 0x8000_0000 != 0 { (c << 1) ^ 0x04C1_1DB7 } else { c << 1 } }
+        t[i] = c
+    }
+    for k in 1..8u64 { for i in 0..256u64 { t[256 * k + i] = (t[256 * (k - 1) + i] << 8) ^ t[(t[256 * (k - 1) + i] >> 24).to_u64()] } }
+    t
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn low_byte(x: u32) -> u64 { (x & 255).to_u64() }
+
+/// The checksum of `b`, going on from `c`.
+@inline(never)
+@overflow(wrap)
+pub fn checksum(t: [u32], c: u32, b: [u8]) -> u32 {
+    assert t.len() == 2048
+    let r = c
+    let i: u64 = 0
+    while b.len() - i >= 8 {
+        let x = r ^ std.bytes.load_u32_be(b, i)
+        let y = std.bytes.load_u32_be(b, i + 4)
+        r = t[1792 + low_byte(x >> 24)] ^ t[1536 + low_byte(x >> 16)] ^ t[1280 + low_byte(x >> 8)] ^ t[1024 + low_byte(x)]
+            ^ t[768 + low_byte(y >> 24)] ^ t[512 + low_byte(y >> 16)] ^ t[256 + low_byte(y >> 8)] ^ t[low_byte(y)]
+        i += 8
+    }
+    while i < b.len() {
+        r = (r << 8) ^ t[low_byte((r >> 24) ^ b[i].to_u32())]
+        i += 1
+    }
+    r
+}
+
+/// A page whose checksum is right.
+@derive(Copy)
+pub struct Page { pub goes_on: bool, pub first: bool, pub last: bool, pub granule: u64, pub serial: u32, pub number: u32, pub count: u64, pub body: u64, pub size: u64 }
+
+/// The page at the start of `b`, if there is one. `wasted` counts the bytes that were looked at for nothing.
+@overflow(wrap)
+pub fn read_page(t: [u32], b: [u8], mut wasted: u64) -> Option<Page> {
+    if b.len() < 27 || std.bytes.load_u32_be(b, 0) != 0x4F67_6753 || b[4] != 0 { return .None }
+    let count: u64 = b[26].to_u64()
+    if b.len() < 27 + count { return .None }
+    let body: u64 = 0
+    for i in 27..27 + count { body += b[i].to_u64() }
+    let size = 27 + count + body
+    if b.len() < size { return .None }
+    let c = checksum(t, 0, b[0..22])
+    c = checksum(t, c, b"\0\0\0\0")
+    c = checksum(t, c, b[26..size])
+    if c != std.bytes.load_u32_le(b, 22) {
+        wasted += size
+        return .None
+    }
+    .Some(Page {
+        goes_on: b[5] & 1 != 0, first: b[5] & 2 != 0, last: b[5] & 4 != 0, granule: std.bytes.load_u64_le(b, 6), serial: std.bytes.load_u32_le(b, 14),
+        number: std.bytes.load_u32_le(b, 18), count, body: 27 + count, size,
+    })
+}
+
+/// What is known of the stream that is being read.
+struct Pages {
+    serial: u32
+    /// Header packets that are still to come: 1 before the comments are through.
+    comments: bool = true
+    number: u32 = 0
+    /// Pages are missing before the next one.
+    hole: bool = false
+    /// The last piece belongs to a packet that is not complete.
+    open: bool = false
+    open_len: u64 = 0
+    /// The packet at hand has a SILK layer.
+    silk: bool = false
+    celt: bool = false
+    /// The granule position at the end of the last page that has one, and where the sound starts.
+    granule: Option<u64> = .None
+    begin: u64 = 0
+    done: bool = false
+    /// Samples of the last page, if it says where it ends.
+    page_samples: u64 = 0
+}
+
+pub fn read_ogg(fd: std.os.Fd) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let t = checksum_tables()
+    let s = Source { kind: "ogg", links: [], pieces: [], packets: 0, missing: 0, bad: 0, junk: 0, front: [] }
+    let now: Option<Pages> = .None
+    let refused: Option<Bad> = .None
+    let window = std.bytes.Bytes.new()
+    let base: u64 = 0
+    let at: u64 = 0
+    let wasted: u64 = 0
+    while at < size {
+        if at + MOST_PAGE > base + window.len() && base + window.len() < size {
+            window.clear()
+            base = at
+            read_more(fd, base, 1048576, mut window)?
+        }
+        let b: [u8] = window.view_of()[at - base..]
+        if b.is_empty() { break }
+        let .Some(p) = read_page(t, b, mut wasted) else {
+            // A damaged page costs its length once. Only a file made for it has false pages inside of false pages all the way.
+            if wasted > 8 * at + 16777216 { fail Bad { why: "too many damaged pages" } }
+            // Look for the next page. A page that is damaged counts as junk with everything up to there.
+            let next = std.bytes.find(b, 1, b.len(), b"OggS")
+            let step = if next >= b.len() { if at + b.len() >= size { b.len() } else { std.num.max(b.len(), 4) - 3 } } else { next }
+            s.junk += step
+            at += step
+            if now is .Some(_) { set_hole(mut now) }
+            continue
+        }
+        if p.first && p.count > 0 {
+            let body = b[p.body..p.size]
+            if std.bytes.starts_with(body, b"OpusHead") {
+                let free = match now {
+                    .Some(r) => r.done || r.serial == p.serial
+                    .None => true
+                }
+                if free {
+                    finish_link(mut s, now)
+                    let setup = read_setup(body) catch { e => {
+                        // Another stream of the file may be of a kind that is supported.
+                        if refused is .None { refused = .Some(e) }
+                        at += p.size
+                        now = .None
+                        continue
+                    } }
+                    if s.links.len() == 100000 { fail Bad { why: "more than 100000 streams in a file" } }
+                    s.links.push(Link { setup, first: s.pieces.len(), end: s.pieces.len(), made: 0, skip: setup.skip, heard: 0 })
+                    now = .Some(Pages { serial: p.serial, number: p.number })
+                }
+            }
+        } else if now is .Some(r) && r.serial == p.serial && !r.done {
+            let next = add_page(mut s, r, p, b, at)?
+            now = .Some(next)
+        }
+        at += p.size
+    }
+    finish_link(mut s, now)
+    if s.links.is_empty() {
+        if refused is .Some(e) { fail Bad { why: e.why.clone() } }
+        fail Bad { why: "no Opus stream in this Ogg file" }
+    }
+    s
+}
+
+priv fn set_hole(mut now: Option<Pages>) {
+    if now is .Some(r) {
+        let x = r
+        x.hole = true
+        now = .Some(x)
+    }
+}
+
+/// Forgets a packet whose rest is missing.
+priv fn drop_open(mut s: Source) {
+    while s.pieces.len() > 0 && s.pieces[s.pieces.len() - 1].more { s.pieces.truncate(s.pieces.len() - 1) }
+}
+
+/// Adds the packets of a page.
+priv fn add_page(mut s: Source, old: Pages, p: Page, b: [u8], at: u64) -> Pages fails { Bad } {
+    let r = old
+    let hole = r.hole || p.number != r.number.wrapping_add(1)
+    r.number = p.number
+    r.hole = false
+    if hole && r.open {
+        drop_open(mut s)
+        r.open = false
+    }
+    let place = p.body
+    let k: u64 = 0
+    if r.comments {
+        // The comments end with a page. They are not read.
+        if p.count > 0 && b[27 + p.count - 1] == 255 { return r }
+        r.comments = false
+        return r
+    }
+    if p.goes_on && !r.open {
+        // The start of this packet is missing.
+        while k < p.count {
+            let n: u64 = b[27 + k].to_u64()
+            place += n
+            k += 1
+            if n < 255 { break }
+        }
+    } else if !p.goes_on && r.open {
+        drop_open(mut s)
+        r.open = false
+    }
+    // How many samples the page brings, to see whether some are missing before it.
+    let link = s.links.len() - 1
+    let from = s.pieces.len()
+    let samples: u64 = 0
+    let ended = false
+    while k < p.count {
+        let len: u64 = 0
+        let whole = false
+        while k < p.count && !whole {
+            let n: u64 = b[27 + k].to_u64()
+            len += n
+            whole = n < 255
+            k += 1
+        }
+        let count: u64 = 0
+        let rests = false
+        if !r.open {
+            r.open_len = 0
+            r.silk = len > 0 && has_silk(b[place])
+            r.celt = len > 0 && has_celt(b[place])
+            rests = len == 0 || has_rest(b[place..place + len], if whole { len } else { len + 1 })
+            count = samples_of(if len > 0 { b[place] } else { 0 }, if len > 1 { b[place + 1] } else { 0 }, len)
+        }
+        if s.pieces.len() >= MOST_PACKETS { fail Bad { why: "more than $MOST_PACKETS packets" } }
+        s.pieces.push(Piece { at: at + place, len: len.to_u32(), samples: count.to_u16(), more: !whole, rests })
+        r.open_len += len
+        r.open = !whole
+        place += len
+        if whole {
+            ended = true
+            let start = s.pieces.len() - 1
+            while start > 0 && s.pieces[start - 1].more { start -= 1 }
+            if r.open_len > MOST_PACKET || s.pieces[start].samples == 0 {
+                // Nothing can be made of it, not even its length.
+                s.pieces.truncate(start)
+                from = std.num.min(from, start)
+                s.bad += 1
+                continue
+            }
+            s.packets += 1
+            if r.silk { s.links[link].silk = true }
+            if r.celt { s.links[link].celt = true }
+            samples += s.pieces[start].samples.to_u64()
+        }
+    }
+    if ended && p.granule != 0xFFFF_FFFF_FFFF_FFFF {
+        if r.granule is .Some(g) {
+            if hole && p.granule > g && p.granule - g > samples {
+                let lost = p.granule - g - samples
+                if lost <= MOST_GAP {
+                    // The gap belongs before the packets of this page.
+                    let kept: Vec<Piece> = []
+                    while s.pieces.len() > from { kept.push(s.pieces.pop() ?? Piece { at: 0, len: 0, samples: 0 }) }
+                    s.add_gap(lost)
+                    while kept.len() > 0 { s.pieces.push(kept.pop() ?? Piece { at: 0, len: 0, samples: 0 }) }
+                    s.links[link].made += lost / SHORT * SHORT
+                }
+            }
+        } else {
+            // The first page may end earlier than its packets only if it is the last one, too.
+            r.begin = if p.granule >= samples { p.granule - samples } else { 0 }
+        }
+        r.granule = .Some(p.granule)
+    }
+    if ended { r.page_samples = if p.granule != 0xFFFF_FFFF_FFFF_FFFF { samples } else { 0 } }
+    s.links[link].made += samples
+    r.done = p.last
+    r
+}
+
+/// Closes a stream: how much of it is to be heard.
+priv fn finish_link(mut s: Source, now: Option<Pages>) {
+    if s.links.is_empty() { return }
+    let .Some(r) = now else { return }
+    if r.open { drop_open(mut s) }
+    let n = s.links.len() - 1
+    s.links[n].end = s.pieces.len()
+    let made = s.links[n].made
+    let end = made
+    if r.granule is .Some(g) && g >= r.begin {
+        // The last page can say that its last samples are not meant (section 4.4). More than that page has is a wrong number.
+        let wanted = g - r.begin
+        if wanted < made && made - wanted <= r.page_samples { end = wanted }
+    }
+    s.links[n].heard = if end > s.links[n].skip { end - s.links[n].skip } else { 0 }
+}
+
+/// Appends a page that holds whole packets, whose lengths are given and whose bytes are in `body`.
+pub fn push_page(t: [u32], mut out: std.bytes.Bytes, flags: u8, granule: u64, serial: u32, number: u32, lengths: [u32], body: [u8]) {
+    let head = std.bytes.Bytes.new()
+    head.push_str("OggS")
+    head.push_byte(0)
+    head.push_byte(flags)
+    head.push_u64_le(granule)
+    head.push_u32_le(serial)
+    head.push_u32_le(number)
+    let count: u64 = 0
+    for n in lengths { count += n.to_u64() / 255 + 1 }
+    assert count <= 255
+    let table = std.bytes.Bytes.new()
+    table.push_byte(count.to_u8())
+    for n in lengths {
+        for _ in 0..n / 255 { table.push_byte(255) }
+        table.push_byte((n % 255).to_u8())
+    }
+    let c = checksum(t, 0, head.view_of())
+    c = checksum(t, c, b"\0\0\0\0")
+    c = checksum(t, c, table.view_of())
+    c = checksum(t, c, body)
+    out.push_bytes(head.view_of())
+    out.push_u32_le(c)
+    out.push_bytes(table.view_of())
+    out.push_bytes(body)
+}
+
+test "the checksum is that of a known page" {
+    // The remainder of nine digits, a usual check value for this polynomial without inversion.
+    assert checksum(checksum_tables(), 0, b"123456789") == 0x89A1_897F
+}

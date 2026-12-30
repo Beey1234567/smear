@@ -1,0 +1,513 @@
+/// Several edits in one pass over the picture.
+///
+/// The edits are put together before the first picture comes. Whatever order they have, the result is this: every sample of
+/// the output comes from one place of the input, found by one crop, turn and shift for the whole chain; then samples are
+/// worked on in the order of the edits: borders are filled, logos laid over, fades applied. Where a crop, a turn or a border
+/// follows a logo or a fade, the logo or the area of the fade is cropped, turned or shifted once, here, instead of every
+/// picture. A few lines of the output can be made on their own, so workers share a picture without waiting for each other,
+/// and the lines stay in the cache from the first step to the last.
+///
+/// Each of the three planes has its own chain. A picture with an odd width or height has its colour planes rounded up.
+namespace edit
+
+/// When something is to be seen: from the first time up to, not including, the second, in seconds.
+@derive(Copy)
+pub struct Window { from: f64, to: f64 }
+
+pub enum Edit {
+    Crop { w: u64, h: u64, x: u64, y: u64 }
+    /// Quarter turns clockwise.
+    Rotate { quarters: u64 }
+    FlipAcross
+    FlipDown
+    /// `at` is where the picture goes; without it, it is centred. The colour is R, G, B.
+    Pad { w: u64, h: u64, at: Option<(u64, u64)>, colour: (u8, u8, u8) }
+    /// The place may lie outside of the picture in part or altogether.
+    Logo { image: Image, x: i64, y: i64, opacity: f64, window: Window }
+    /// From black, or to black. Before a fade in and after a fade out the picture is black.
+    Fade { out: bool, start: f64, length: f64 }
+}
+
+/// An area, empty if an end is not after its beginning.
+@derive(Copy, Eq)
+priv struct Area { x0: u64, y0: u64, x1: u64, y1: u64 }
+
+priv enum Step {
+    /// Everything in `outer` that is not in `inner` gets one value.
+    Fill { outer: Area, inner: Area, value: u8 }
+    /// Row by row for the area, how much of the picture stays and what is added; see [[blend]].
+    Lay { area: Area, keep: Vec<u16>, add: Vec<u16>, window: Window }
+    Fade { area: Area, out: bool, start: f64, length: f64, black: u8 }
+}
+
+/// One plane: its size after the edits, and where its samples come from. The sample at x, y is the one of the source at
+/// ax + bx * x and ay + by * y, or if `turned` at ax + bx * y and ay + by * x; bx and by are 1 or -1.
+priv struct Plane {
+    w: u64, h: u64, base: u64, stride: u64, turned: bool, ax: i64, bx: i64, ay: i64, by: i64,
+    /// Where samples of the source are to be seen.
+    seen: Area,
+    steps: Vec<Step>,
+}
+
+/// The edits for pictures of one size.
+pub struct Plan { w: u64, h: u64, priv size_in: u64, priv planes: Vec<Plane>, priv rate: u64, priv per: u64, priv laid: u64 = 0 }
+
+/// The largest width or height, and the most bytes of a picture.
+pub const MOST_SIDE: u64 = 16384
+pub const MOST_BYTES: u64 = 268435456
+
+/// Bytes of a picture in 4:2:0; the sides are at most [[MOST_SIDE]].
+pub fn picture_bytes(w: u64, h: u64) -> u64 { w * h + (w + 1) / 2 * ((h + 1) / 2) * 2 }
+
+pub fn check_size(what: str, w: u64, h: u64) fails { Bad } {
+    if w == 0 || h == 0 || w > MOST_SIDE || h > MOST_SIDE { fail Bad { why: "$what must be from 1x1 to ${MOST_SIDE}x$MOST_SIDE, not ${w}x$h" } }
+    if picture_bytes(w, h) > MOST_BYTES { fail Bad { why: "$what of ${w}x$h is too large: a picture can have $MOST_BYTES bytes at most" } }
+}
+
+/// `rate` pictures come in `per` seconds. Fails if an edit does not fit the picture it gets.
+pub fn Plan.new(w: u64, h: u64, rate: u64, per: u64, m: Matrix, edits: Vec<Edit>) -> Plan fails { Bad } {
+    check_size("a picture", w, h)?
+    let half = ((w + 1) / 2, (h + 1) / 2)
+    let p = Plan { w, h, size_in: picture_bytes(w, h), planes: [Plane.new(w, h, 0), Plane.new(half.0, half.1, w * h), Plane.new(half.0, half.1, w * h + half.0 * half.1)], rate: std.num.max(rate, 1), per }
+    for e in edits { p.add(e, m)? }
+    p
+}
+
+/// Bytes of a picture that goes in, and of one that comes out.
+pub fn Plan.bytes_in(p: Plan) -> u64 { p.size_in }
+
+pub fn Plan.bytes_out(p: Plan) -> u64 { picture_bytes(p.w, p.h) }
+
+/// Lines of all three planes together: first luma, then Cb, then Cr.
+pub fn Plan.lines(p: Plan) -> u64 { p.h + (p.h + 1) / 2 * 2 }
+
+/// The time of picture `n` in seconds, the nearest to the exact one.
+pub fn Plan.time_of(p: Plan, n: u64) -> f64 { n.to_f64() * p.per.to_f64() / p.rate.to_f64() }
+
+/// The lines in parts of about `size` bytes, each within one plane; luma parts have a multiple of 16 lines, except the last.
+pub fn Plan.parts(p: Plan, size: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    for l in p.planes {
+        let n = l.w * l.h / std.num.max(size, 1)
+        // Never 0, however small the parts are asked to be.
+        let step = std.num.max((l.h / std.num.max(n, 1) + 15) / 16, 1) * 16
+        let y: u64 = 0
+        while y < l.h {
+            let end = std.num.min(y + step, l.h)
+            out.push((first + y, first + end))
+            y = end
+        }
+        first += l.h
+    }
+    out
+}
+
+/// Whether line `n` is the first of a plane.
+pub fn Plan.begins_plane(p: Plan, n: u64) -> bool { n == 0 || n == p.h || n == p.h + (p.h + 1) / 2 }
+
+/// Where line `n` begins in the output.
+pub fn Plan.line_at(p: Plan, n: u64) -> u64 { if n <= p.h { n * p.w } else { p.h * p.w + (n - p.h) * ((p.w + 1) / 2) } }
+
+priv fn Plan.add(mut p: Plan, e: Edit, m: Matrix) fails { Bad } {
+    let (w, h) = (p.w, p.h)
+    match e {
+        .Crop { w: cw, h: ch, x, y } => {
+            check_size("the crop", cw, ch)?
+            // Both sums are safe only after the first comparisons.
+            if cw > w || ch > h || x > w - cw || y > h - ch { fail Bad { why: "a crop of ${cw}x$ch at $x, $y does not fit into a picture of ${w}x$h" } }
+            if x & 1 != 0 || y & 1 != 0 { fail Bad { why: "the place of a crop must be even, not $x, $y: two columns and two lines share their colour in 4:2:0" } }
+            for i in 0..3 { if i == 0 { p.planes[i].crop(cw, ch, x, y) } else { p.planes[i].crop((cw + 1) / 2, (ch + 1) / 2, x / 2, y / 2) } }
+            p.w = cw
+            p.h = ch
+        }
+        .Rotate { quarters } => {
+            let q = quarters % 4
+            for i in 0..3 {
+                if q & 1 == 1 { p.planes[i].turn() }
+                if q == 1 || q == 2 { p.planes[i].flip_across() }
+                if q == 3 || q == 2 { p.planes[i].flip_down() }
+            }
+            if q & 1 == 1 {
+                p.w = h
+                p.h = w
+            }
+        }
+        .FlipAcross => { for i in 0..3 { p.planes[i].flip_across() } }
+        .FlipDown => { for i in 0..3 { p.planes[i].flip_down() } }
+        .Pad { w: pw, h: ph, at, colour } => {
+            check_size("the padded picture", pw, ph)?
+            if pw < w || ph < h { fail Bad { why: "a picture of ${w}x$h does not fit into the ${pw}x$ph of --pad" } }
+            if (w | h | pw | ph) & 1 != 0 { fail Bad { why: "--pad needs an even width and height, before and after, not ${w}x$h and ${pw}x$ph" } }
+            let (x, y) = at ?? ((pw - w) / 4 * 2, (ph - h) / 4 * 2)
+            if x > pw - w || y > ph - h { fail Bad { why: "a picture of ${w}x$h at $x, $y does not fit into the ${pw}x$ph of --pad" } }
+            if (x | y) & 1 != 0 { fail Bad { why: "the place in --pad must be even, not $x, $y: two columns and two lines share their colour in 4:2:0" } }
+            let c = m.samples(colour)
+            for i in 0..3 { if i == 0 { p.planes[i].pad(pw, ph, x, y, c[i]) } else { p.planes[i].pad(pw / 2, ph / 2, x / 2, y / 2, c[i]) } }
+            p.w = pw
+            p.h = ph
+        }
+        .Logo { image, x, y, opacity, window } => {
+            if !(opacity >= 0.0 && opacity <= 1.0) { fail Bad { why: "the opacity of a logo is from 0 to 1" } }
+            p.add_logo(image, x, y, opacity, window, m)?
+        }
+        .Fade { out, start, length } => {
+            if !(length > 0.0) { fail Bad { why: "a fade needs a length above 0" } }
+            for i in 0..3 {
+                let area = Area { x0: 0, y0: 0, x1: p.planes[i].w, y1: p.planes[i].h }
+                p.planes[i].steps.push(.Fade { area, out, start, length, black: if i == 0 { m.black() } else { 128 } })
+            }
+        }
+    }
+}
+
+/// Turns a logo into what [[blend]] needs. A colour sample stands for four pixels (at an odd edge two or one): it gets the
+/// mean of what the four would get at full resolution.
+priv fn Plan.add_logo(mut p: Plan, g: Image, x: i64, y: i64, opacity: f64, window: Window, m: Matrix) fails { Bad } {
+    let (w, h) = (p.w.to_i64(), p.h.to_i64())
+    // Images and pictures have at most MOST_SIDE pixels a side, and x and y are kept near them, so nothing overflows.
+    let left = std.num.clamp(x, -1000000, 1000000)
+    let top = std.num.clamp(y, -1000000, 1000000)
+    let x0 = std.num.max(left, 0)
+    let y0 = std.num.max(top, 0)
+    let x1 = std.num.min(left + g.w.to_i64(), w)
+    let y1 = std.num.min(top + g.h.to_i64(), h)
+    if x0 >= x1 || y0 >= y1 { return }
+    let area = Area { x0: x0.to_u64(), y0: y0.to_u64(), x1: x1.to_u64(), y1: y1.to_u64() }
+    // Each keeps six bytes a pixel for the whole run.
+    p.laid += (area.x1 - area.x0) * (area.y1 - area.y0)
+    if p.laid > LOGO_PIXELS { fail Bad { why: "the logos are too large: all together can cover $LOGO_PIXELS pixels at most" } }
+    let small = Area { x0: area.x0 / 2, y0: area.y0 / 2, x1: (area.x1 + 1) / 2, y1: (area.y1 + 1) / 2 }
+    let sw = small.x1 - small.x0
+    let count = sw * (small.y1 - small.y0)
+    let keep: Vec<u16> = Vec.with_capacity((area.x1 - area.x0) * (area.y1 - area.y0))
+    let add: Vec<u16> = Vec.with_capacity((area.x1 - area.x0) * (area.y1 - area.y0))
+    // Sums for each colour sample: opacity, opacity times Cb, opacity times Cr.
+    let sums: Vec<f64> = Vec.filled(count * 3, 0.0)
+    for py in area.y0..area.y1 {
+        let row = (py.to_i64() - top).to_u64() * g.w
+        for px in area.x0..area.x1 {
+            let at = (row + (px.to_i64() - left).to_u64()) * 4
+            let a = g.rgba[at + 3].to_f64() / 255.0 * opacity
+            let (l, u, v) = m.convert(g.rgba[at].to_f64(), g.rgba[at + 1].to_f64(), g.rgba[at + 2].to_f64())
+            keep.push(part_that_stays(a))
+            add.push((a * l * 256.0 + 0.5).to_u16())
+            let k = ((py / 2 - small.y0) * sw + px / 2 - small.x0) * 3
+            sums[k] += a
+            sums[k + 1] += a * u
+            sums[k + 2] += a * v
+        }
+    }
+    p.planes[0].steps.push(.Lay { area, keep: move keep, add: move add, window })
+    for i in 1..3 {
+        let keep: Vec<u16> = Vec.with_capacity(count)
+        let add: Vec<u16> = Vec.with_capacity(count)
+        for cy in small.y0..small.y1 {
+            let high: u64 = if cy * 2 + 1 < p.h { 2 } else { 1 }
+            for cx in small.x0..small.x1 {
+                let n = (high * (if cx * 2 + 1 < p.w { 2 } else { 1 })).to_f64()
+                let k = ((cy - small.y0) * sw + cx - small.x0) * 3
+                keep.push(part_that_stays(sums[k] / n))
+                add.push((sums[k + i] / n * 256.0 + 0.5).to_u16())
+            }
+        }
+        p.planes[i].steps.push(.Lay { area: small, keep: move keep, add: move add, window })
+    }
+}
+
+/// 1 - a in units of 1/65536. The largest number stands for 1: with it a sample comes out of [[blend]] unchanged.
+priv fn part_that_stays(a: f64) -> u16 {
+    let k = (1.0 - a) * 65536.0 + 0.5
+    if k >= 65535.0 { 65535 } else if k <= 0.0 { 0 } else { k.to_u16() }
+}
+
+priv fn Plane.new(w: u64, h: u64, base: u64) -> Plane {
+    Plane { w, h, base, stride: w, turned: false, ax: 0, bx: 1, ay: 0, by: 1, seen: Area { x0: 0, y0: 0, x1: w, y1: h }, steps: Vec.new() }
+}
+
+/// The five ways an area can move.
+@derive(Copy)
+priv enum Move { Crop { w: u64, h: u64, x: u64, y: u64 }, Turn, Across { w: u64 }, Down { h: u64 }, Shift { x: u64, y: u64 } }
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+priv fn Area.moved(a: Area, how: Move) -> Area {
+    match how {
+        .Crop { w, h, x, y } => Area { x0: std.num.min(less(a.x0, x), w), y0: std.num.min(less(a.y0, y), h), x1: std.num.min(less(a.x1, x), w), y1: std.num.min(less(a.y1, y), h) }
+        .Turn => Area { x0: a.y0, y0: a.x0, x1: a.y1, y1: a.x1 }
+        .Across { w } => Area { x0: w - a.x1, y0: a.y0, x1: w - a.x0, y1: a.y1 }
+        .Down { h } => Area { x0: a.x0, y0: h - a.y1, x1: a.x1, y1: h - a.y0 }
+        .Shift { x, y } => Area { x0: a.x0 + x, y0: a.y0 + y, x1: a.x1 + x, y1: a.y1 + y }
+    }
+}
+
+priv fn Area.empty(a: Area) -> bool { a.x0 >= a.x1 || a.y0 >= a.y1 }
+
+/// The values of an area after its move; `to` is the area then.
+priv fn moved_values(v: Vec<u16>, a: Area, how: Move, to: Area) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if to.empty() { return out }
+    let w = a.x1 - a.x0
+    let (nw, nh) = (to.x1 - to.x0, to.y1 - to.y0)
+    out = Vec.with_capacity(nw * nh)
+    let (dx, dy): (u64, u64) = match how { .Crop { x, y, .. } => (less(x, a.x0), less(y, a.y0)), _ => (0, 0) }
+    for y in 0..nh {
+        for x in 0..nw {
+            out.push(match how {
+                .Crop { .. } => v[(y + dy) * w + x + dx]
+                .Turn => v[x * w + y]
+                .Across { .. } => v[y * w + nw - 1 - x]
+                .Down { .. } => v[(nh - 1 - y) * w + x]
+                .Shift { .. } => v[y * w + x]
+            })
+        }
+    }
+    out
+}
+
+priv fn Plane.move_steps(mut p: Plane, how: Move) {
+    p.seen = p.seen.moved(how)
+    let steps: Vec<Step> = []
+    for s in p.steps {
+        match s {
+            .Fill { outer, inner, value } => {
+                let o = outer.moved(how)
+                if !o.empty() { steps.push(.Fill { outer: o, inner: inner.moved(how), value }) }
+            }
+            .Lay { area, keep, add, window } => {
+                let to = area.moved(how)
+                if !to.empty() { steps.push(.Lay { area: to, keep: moved_values(keep, area, how, to), add: moved_values(add, area, how, to), window }) }
+            }
+            .Fade { area, out, start, length, black } => {
+                let to = area.moved(how)
+                if !to.empty() { steps.push(.Fade { area: to, out, start, length, black }) }
+            }
+        }
+    }
+    p.steps = move steps
+}
+
+priv fn Plane.crop(mut p: Plane, w: u64, h: u64, x: u64, y: u64) {
+    p.move_steps(.Crop { w, h, x, y })
+    p.shift_source(x.to_i64(), y.to_i64())
+    p.w = w
+    p.h = h
+}
+
+/// The sample at 0, 0 is from now on the one that was at x, y.
+priv fn Plane.shift_source(mut p: Plane, x: i64, y: i64) {
+    p.ax += p.bx * (if p.turned { y } else { x })
+    p.ay += p.by * (if p.turned { x } else { y })
+}
+
+/// Swaps lines and columns.
+priv fn Plane.turn(mut p: Plane) {
+    p.move_steps(.Turn)
+    p.turned = !p.turned
+    let w = p.w
+    p.w = p.h
+    p.h = w
+}
+
+priv fn Plane.flip_across(mut p: Plane) {
+    p.move_steps(.Across { w: p.w })
+    p.shift_source(p.w.to_i64() - 1, 0)
+    if p.turned { p.by = -p.by } else { p.bx = -p.bx }
+}
+
+priv fn Plane.flip_down(mut p: Plane) {
+    p.move_steps(.Down { h: p.h })
+    p.shift_source(0, p.h.to_i64() - 1)
+    if p.turned { p.bx = -p.bx } else { p.by = -p.by }
+}
+
+priv fn Plane.pad(mut p: Plane, w: u64, h: u64, x: u64, y: u64, value: u8) {
+    p.move_steps(.Shift { x, y })
+    p.shift_source(-x.to_i64(), -y.to_i64())
+    p.steps.push(.Fill { outer: Area { x0: 0, y0: 0, x1: w, y1: h }, inner: Area { x0: x, y0: y, x1: x + p.w, y1: y + p.h }, value })
+    p.w = w
+    p.h = h
+}
+
+/// Makes picture number `n`, counted from 0, of the video.
+pub fn Plan.picture(p: Plan, n: u64, source: [u8], mut out: [u8]) fails { Bad } {
+    if source.len() != p.bytes_in() || out.len() != p.bytes_out() { fail Bad { why: "the memory for a picture has the wrong size" } }
+    p.make_lines(n, source, 0, 0, p.lines(), mut out)
+}
+
+/// Makes the lines `from` to `to` (see [[Plan.lines]]) of picture `n`; `out` holds just these, as [[Plan.line_at]] says.
+/// `source` is the picture from its byte `begin` on, at least as far as [[Plan.needs]] says. Other sizes trap.
+pub fn Plan.make_lines(p: Plan, n: u64, source: [u8], begin: u64, from: u64, to: u64, mut out: [u8]) {
+    let first: u64 = 0
+    let at: u64 = 0
+    for l in p.planes {
+        let a = std.num.max(from, first)
+        let b = std.num.min(to, first + l.h)
+        if a < b {
+            let size = (b - a) * l.w
+            l.fetch(source, begin, a - first, b - first, mut out[at..at + size])
+            l.work(p.time_of(n), a - first, b - first, mut out[at..at + size])
+            at += size
+        }
+        first += l.h
+    }
+}
+
+/// If the lines `from` to `to` are lines of the source as they stand, apart from borders, logos and fades, tells where they
+/// are in it. They can be read to their place and given to [[Plan.finish_lines]].
+pub fn Plan.stands(p: Plan, from: u64, to: u64) -> Option<(u64, u64)> {
+    let first: u64 = 0
+    for l in p.planes {
+        if from >= first && from < to && to <= first + l.h {
+            let (y0, y1) = (from - first, to - first)
+            if l.turned || l.bx != 1 || l.by != 1 || l.ax != 0 || l.w != l.stride { return .None }
+            if l.seen.x0 != 0 || l.seen.x1 != l.w || l.seen.y0 > y0 || l.seen.y1 < y1 { return .None }
+            let at = l.base + (l.ay + y0.to_i64()).to_u64() * l.stride
+            return .Some((at, at + (to - from) * l.w))
+        }
+        first += l.h
+    }
+    .None
+}
+
+/// Does the rest for lines that [[Plan.stands]] has found: `out` holds them already.
+pub fn Plan.finish_lines(p: Plan, n: u64, from: u64, to: u64, mut out: [u8]) {
+    let first: u64 = 0
+    for l in p.planes {
+        if from >= first && to <= first + l.h { l.work(p.time_of(n), from - first, to - first, mut out) }
+        first += l.h
+    }
+}
+
+/// Which bytes of a picture the lines `from` to `to` are made of.
+pub fn Plan.needs(p: Plan, from: u64, to: u64) -> (u64, u64) {
+    let first: u64 = 0
+    let (low, high): (u64, u64) = (p.size_in, 0)
+    for l in p.planes {
+        let a = std.num.max(std.num.max(from, first) - first, l.seen.y0)
+        let b = std.num.min(less(std.num.min(to, first + l.h), first), l.seen.y1)
+        if a < b && l.seen.x0 < l.seen.x1 {
+            // The first and the last line of the source, in whichever order.
+            let (s, e) = if l.turned { (l.ay + l.by * l.seen.x0.to_i64(), l.ay + l.by * (l.seen.x1.to_i64() - 1)) } else { (l.ay + l.by * a.to_i64(), l.ay + l.by * (b.to_i64() - 1)) }
+            low = std.num.min(low, l.base + std.num.min(s, e).to_u64() * l.stride)
+            high = std.num.max(high, l.base + (std.num.max(s, e).to_u64() + 1) * l.stride)
+        }
+        first += l.h
+    }
+    if low < high { (low, high) } else { (0, 0) }
+}
+
+/// Whether lines are made of columns, so that a few lines need nearly the whole plane.
+pub fn Plan.is_turned(p: Plan) -> bool { p.planes[0].turned }
+
+/// How much of the picture is left by a fade at a time, from 0 to 1.
+pub fn strength(out: bool, start: f64, length: f64, time: f64) -> f64 {
+    let t = std.num.clamp((time - start) / length, 0.0, 1.0)
+    if out { 1.0 - t } else { t }
+}
+
+/// Whether a step does anything to the lines y0 to y1.
+priv fn Step.changes(s: Step, time: f64, y0: u64, y1: u64) -> bool {
+    match s {
+        .Fill { outer, inner, .. } => outer.y0 < y1 && outer.y1 > y0 && (inner.empty() || inner.x0 > outer.x0 || inner.x1 < outer.x1 || inner.y0 > std.num.max(y0, outer.y0) || inner.y1 < std.num.min(y1, outer.y1))
+        .Lay { area, window, .. } => area.y0 < y1 && area.y1 > y0 && time >= window.from && time < window.to
+        .Fade { area, out, start, length, .. } => area.y0 < y1 && area.y1 > y0 && strength(out, start, length, time) < 1.0
+    }
+}
+
+/// Borders, logos and fades for the lines y0 to y1, in the order of the edits.
+priv fn Plane.work(p: Plane, time: f64, y0: u64, y1: u64, mut out: [u8]) {
+    let w = p.w
+    for s in p.steps {
+        if !s.changes(time, y0, y1) { continue }
+        match s {
+            .Fill { outer, inner, value } => {
+                for y in std.num.max(outer.y0, y0)..std.num.min(outer.y1, y1) {
+                    let line = (y - y0) * w
+                    if inner.empty() || y < inner.y0 || y >= inner.y1 {
+                        std.slice.fill(mut out[line + outer.x0..line + outer.x1], value)
+                    } else {
+                        std.slice.fill(mut out[line + outer.x0..line + inner.x0], value)
+                        std.slice.fill(mut out[line + inner.x1..line + outer.x1], value)
+                    }
+                }
+            }
+            .Lay { area, keep, add, .. } => {
+                let n = area.x1 - area.x0
+                for y in std.num.max(area.y0, y0)..std.num.min(area.y1, y1) {
+                    let at = (y - area.y0) * n
+                    blend(mut out[(y - y0) * w + area.x0..(y - y0) * w + area.x1], keep.view_of()[at..at + n], add.view_of()[at..at + n])
+                }
+            }
+            .Fade { area, out: away, start, length, black } => {
+                let f = strength(away, start, length, time)
+                let keep = part_that_stays(1.0 - f)
+                let add = ((1.0 - f) * black.to_f64() * 256.0 + 0.5).to_u16()
+                for y in std.num.max(area.y0, y0)..std.num.min(area.y1, y1) {
+                    weaken(mut out[(y - y0) * w + area.x0..(y - y0) * w + area.x1], keep, add)
+                }
+            }
+        }
+    }
+}
+
+/// Brings the samples of the source to their places.
+priv fn Plane.fetch(p: Plane, source: [u8], begin: u64, y0: u64, y1: u64, mut out: [u8]) {
+    let a = p.seen
+    let (top, end) = (std.num.max(a.y0, y0), std.num.min(a.y1, y1))
+    if a.x0 >= a.x1 || top >= end { return }
+    let n = a.x1 - a.x0
+    if p.turned {
+        p.fetch_turned(source, begin, y0, top, end, mut out)
+        return
+    }
+    for y in top..end {
+        // The chain of edits keeps every place that is seen inside the source; if it did not, the slice would trap.
+        let row = p.base + (p.ay + p.by * y.to_i64()).to_u64() * p.stride - begin
+        let to = (y - y0) * p.w + a.x0
+        let left = p.ax + p.bx * a.x0.to_i64()
+        if p.bx == 1 {
+            let _ = std.slice.copy_bytes(mut out[to..to + n], source[row + left.to_u64()..row + left.to_u64() + n])
+        } else {
+            let at = row + left.to_u64() + 1 - n
+            mirror(source[at..at + n], mut out[to..to + n])
+        }
+    }
+}
+
+/// The place in the source of the sample at x, y of a turned plane.
+priv fn Plane.place(p: Plane, x: u64, y: u64) -> u64 {
+    p.base + (p.ay + p.by * x.to_i64()).to_u64() * p.stride + (p.ax + p.bx * y.to_i64()).to_u64()
+}
+
+/// Lines of the output are columns of the source: they are made in blocks of 16x16. What is left at the right and below is
+/// covered by blocks that lie over their neighbours; only areas narrower or lower than 16 go sample by sample.
+priv fn Plane.fetch_turned(p: Plane, source: [u8], begin: u64, y0: u64, top: u64, end: u64, mut out: [u8]) {
+    let a = p.seen
+    let step = p.by * p.stride.to_i64()
+    if a.x1 - a.x0 < 16 || end - top < 16 {
+        for y in top..end {
+            let to = (y - y0) * p.w
+            for x in a.x0..a.x1 { out[to + x] = source[p.place(x, y) - begin] }
+        }
+        return
+    }
+    // Four blocks side by side in the source share its cache lines, so they are done together: 64 lines at a time.
+    let group = top
+    while group < end {
+        let x = a.x0
+        while x < a.x1 {
+            let col = std.num.min(x, a.x1 - 16)
+            let y = group
+            while y < std.num.min(group + 64, end) {
+                let line = std.num.min(y, end - 16)
+                // With bx = -1 a block begins at the column of its last line.
+                let edge = if p.bx == 1 { line } else { line + 15 }
+                turn_block(source, p.place(col, edge) - begin, step, mut out, (line - y0) * p.w + col, p.w, p.bx != 1)
+                y += 16
+            }
+            x += 16
+        }
+        group += 64
+    }
+}

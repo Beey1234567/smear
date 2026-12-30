@@ -1,0 +1,172 @@
+/// Levels as lists of bools (RFC 6386, section 13), and the lists with their probabilities as bytes.
+namespace webp
+
+/// Bools whose probability never changes: their numbers begin here. A token is the number of a probability * 2 + the bool.
+priv const FIXED: u64 = 1056
+/// The probabilities of even chances and of large values (section 13.2).
+priv const FIXED_PROBS: [u8; 32] = [
+    128, 159, 165, 145, 173, 148, 140, 176, 155, 140, 135, 180, 157, 141, 134, 130, 254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129, 0, 0, 0, 0, 0,
+]
+
+/// Tables for making tokens. A token is a number of 16 bits, and those of a level are written all at once.
+priv struct Moulds {
+    /// Twice the place of the probabilities for each kind of block and place in it, for a neighbour of 0; those for 1 and 2 follow
+    /// 22 and 44 further.
+    starts: [u16; 128]
+    /// The tokens of zeros behind another zero, by kind and place, eight more than there are places.
+    zeros: [u8; 256]
+    /// For sizes 1 to 10, twice, positive and negative: up to eight tokens, which of them count from the probabilities of the
+    /// place, and how many there are.
+    tokens: [i16; 192]
+    local: [i16; 192]
+    many: [u8; 24]
+    /// Where the levels of a block lie in four blocks side by side, in zigzag order.
+    places: [u8; 16]
+}
+
+pub fn Moulds.new() -> Moulds {
+    let m = Moulds { starts: [0; 128], zeros: [0; 256], tokens: [0; 192], local: [0; 192], many: [0; 24], places: [0; 16] }
+    for kind in 0..4u64 {
+        for n in 0..32u64 {
+            let p = kind * 264 + BANDS[std.num.min(n, 16)].to_u64() * 33
+            m.starts[kind * 32 + n] = (p * 2).to_u16()
+            std.bytes.store_u16_le_slice(mut m.zeros, (kind * 32 + n) * 2, (p * 2 + 2).to_u16())
+        }
+    }
+    for i in 0..16u64 { m.places[i] = (ZIGZAG[i] >> 2) * 16 + (ZIGZAG[i] & 3) }
+    for v in 1..11u64 {
+        for sign in 0..2u64 {
+            let at = (v * 2 + sign) * 8
+            let n: u64 = 0
+            // Pairs of place in the tree and bool (section 13.2); places from 100 on are fixed probabilities.
+            let way: [(u64, u64); 8] = if v == 1 { [(1, 1), (2, 0), (100, sign), (0, 9), (0, 9), (0, 9), (0, 9), (0, 9)] } else if v == 2 {
+                [(1, 1), (2, 1), (3, 0), (4, 0), (100, sign), (0, 9), (0, 9), (0, 9)]
+            } else if v <= 4 {
+                [(1, 1), (2, 1), (3, 0), (4, 1), (5, v - 3), (100, sign), (0, 9), (0, 9)]
+            } else if v <= 6 {
+                [(1, 1), (2, 1), (3, 1), (6, 0), (7, 0), (101, v - 5), (100, sign), (0, 9)]
+            } else {
+                [(1, 1), (2, 1), (3, 1), (6, 0), (7, 1), (102, (v - 7) >> 1), (103, (v - 7) & 1), (100, sign)]
+            }
+            for (place, bit) in way {
+                if bit > 1 { break }
+                let far = place >= 100
+                m.tokens[at + n] = (2 * (if far { FIXED + place - 100 } else { place }) + bit).to_i16()
+                m.local[at + n] = if far { 0 } else { -1 }
+                n += 1
+            }
+            m.many[v * 2 + sign] = n.to_u8()
+        }
+    }
+    m
+}
+
+/// Puts a block on the list, see [[put_levels_of]]. Most have no level at all.
+@inline(always)
+@overflow(wrap)
+priv fn put_block(mut list: [u8], mut count: u64, t: Moulds, levels: [i16; 448], at: u64, kind: u64, context: u64, first: u64, mark: u32) -> u8 {
+    if mark != 0 { return put_levels_of(mut list, mut count, t, levels, at, kind, context, first, mark) }
+    std.bytes.store_u16_le_slice(mut list, count * 2, (t.starts[(kind * 32 + first) & 127].to_u64() + context * 22).to_u16())
+    count += 1
+    0
+}
+
+/// Puts the levels of a block on the list (section 13.2). `at` is the place of its first row in the levels, `mark` the places
+/// that are not 0. It is not 0. Returns 1. The list needs room for 320 tokens, which is more than a block can take.
+@inline(never)
+@overflow(wrap)
+priv fn put_levels_of(mut list: [u8], mut count: u64, t: Moulds, levels: [i16; 448], at: u64, kind: u64, context: u64, first: u64, mark: u32) -> u8 {
+    let c = count
+    let base = (kind & 3) * 32
+    let p = t.starts[base + first].to_u64() + context * 22
+    std.bytes.store_u16_le_slice(mut list, c * 2, (p + 1).to_u16())
+    c += 1
+    let n = first
+    let m = mark >> first.to_u32()
+    loop {
+        // Zeros up to the next level: the first with the probabilities at hand, the others from the table. More is written than
+        // counts.
+        let z = std.u32.trailing_zeros(m).to_u64()
+        std.bytes.store_u16_le_slice(mut list, c * 2, (p + 2).to_u16())
+        // At most 15 more; the table goes on for as long behind each kind.
+        std.simd.u8x32.load(t.zeros, (base + n + 1) * 2).store(mut list, c * 2 + 2)
+        c += z
+        n += z
+        m >>= z.to_u32()
+        p = if z == 0 { p } else { t.starts[(base + n) & 127].to_u64() }
+        let x = levels[(at + t.places[n & 15].to_u64()) & 511].to_i32()
+        let sign = (x.to_u32() >> 31).to_u64()
+        let v = (if x < 0 { 0 - x } else { x }).to_u64()
+        if v <= 10 {
+            let k = v * 2 + sign
+            let of = std.simd.i16x8.load_slice(t.local, k * 8) & std.simd.i16x8.splat(p.to_i16())
+            (std.simd.i16x8.load_slice(t.tokens, k * 8) + of).store(mut list, c * 2)
+            c += t.many[k].to_u64()
+        } else { put_large(mut list, mut c, p, v, sign) }
+        n += 1
+        m >>= 1
+        p = t.starts[(base + n) & 127].to_u64() + (if v == 1 { 22 } else { 44 })
+        // Whether more follows, unless this was the last place.
+        std.bytes.store_u16_le_slice(mut list, c * 2, (p + (if m != 0 { 1 } else { 0 })).to_u16())
+        c += if n < 16 { 1 } else { 0 }
+        if m == 0 { break }
+    }
+    count = c
+    1
+}
+
+/// A level of more than 10. Levels are at most 2048 in size, for steps are at least 4 and coefficients of luma below 2^11, those of
+/// Y2 with steps of at least 8 below 2^14.
+@inline(never)
+@overflow(wrap)
+priv fn put_large(mut list: [u8], mut c: u64, p: u64, v: u64, sign: u64) {
+    let (kind, base, bits, at) = if v < 19 { (0u64, 11u64, 3u64, 4u64) } else if v < 35 { (1u64, 19u64, 4u64, 7u64) } else if v < 67 { (2u64, 35u64, 5u64, 11u64) } else { (3u64, 67u64, 11u64, 16u64) }
+    for x in [p + 3, p + 5, p + 7, p + 13, p + 16 + (kind >> 1), p + 18 + (kind >> 1) * 2 + (kind & 1)] {
+        std.bytes.store_u16_le_slice(mut list, c * 2, x.to_u16())
+        c += 1
+    }
+    for i in 0..bits {
+        std.bytes.store_u16_le_slice(mut list, c * 2, ((FIXED + at + i) * 2 + (((v - base) >> (bits - 1 - i)) & 1)).to_u16())
+        c += 1
+    }
+    std.bytes.store_u16_le_slice(mut list, c * 2, (FIXED * 2 + sign).to_u16())
+    c += 1
+}
+
+@overflow(wrap)
+priv fn count_tokens(list: [u8], n: u64, mut counts: [u32; 4096]) {
+    for i in 0..n { counts[(std.bytes.load_u32_le(list, i * 2) & 4095).to_u64()] += 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn put_token(list: [u8], i: u64, probs: [u8; 2048], mut w: BoolWriter, mut out: [u8]) {
+    // There is room behind every list.
+    let t = std.bytes.load_u32_le(list, i * 2).to_u64()
+    w.put(mut out, t & 1, probs[(t >> 1) & 2047].to_u64())
+}
+
+/// Writes two lists at once. Every bool has to wait for the one before in its list, but not for the other list. A function of its
+/// own, so that all of its state stays in registers.
+@inline(never)
+@overflow(wrap)
+priv fn write_two(a: [u8], na: u64, b: [u8], nb: u64, probs: [u8; 2048], mut wa: BoolWriter, mut wb: BoolWriter, mut out: [u8]) {
+    let (x, y) = (wa, wb)
+    // Four tokens of each list with one load.
+    let n = std.num.min(na, nb) & ~3u64
+    let i: u64 = 0
+    while i < n {
+        let (s, t) = (std.bytes.load_u64_le(a, i * 2), std.bytes.load_u64_le(b, i * 2))
+        for k in 0..4u64 {
+            x.put(mut out, (s >> (k * 16)) & 1, probs[(s >> (k * 16 + 1)) & 2047].to_u64())
+            y.put(mut out, (t >> (k * 16)) & 1, probs[(t >> (k * 16 + 1)) & 2047].to_u64())
+        }
+        i += 4
+    }
+    for i in n..na { put_token(a, i, probs, mut x, mut out) }
+    for i in n..nb { put_token(b, i, probs, mut y, mut out) }
+    x.finish(mut out)
+    y.finish(mut out)
+    wa = x
+    wb = y
+}

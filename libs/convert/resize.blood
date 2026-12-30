@@ -1,0 +1,535 @@
+/// Resizing pictures of 8 bit samples a few rows at a time, out of the rows of another picture.
+///
+/// Each new sample is a weighted sum of samples of the old picture, first across and then down, with the cubic filter of Keys
+/// ("Cubic convolution interpolation for digital image processing", 1981), made wider when the picture gets smaller, so that no
+/// pattern appears that was not there. Rows of chroma have Cb and Cr in turn, as the decoder has them and the encoder wants them.
+namespace convert
+
+/// The free number of the cubic filter. With -0.5 it is exact for parabolas.
+priv const SHARP: f64 = -0.5
+/// Weights are whole numbers that add up to this.
+priv const ONE: i64 = 16384
+/// A picture may become this many times smaller in one direction. It limits the rows that are held.
+pub const MOST_SHRINK: u64 = 32
+
+/// How samples in one direction are made.
+pub struct Axis {
+    pub from: u64
+    pub to: u64
+    /// How many old samples make a new one. An even number, at most 4 * [[MOST_SHRINK]].
+    pub taps: u64
+    /// For each new sample the first old one; it can lie outside, where the outermost sample counts.
+    pub first: Vec<i64>
+    /// `taps` weights for each new sample. Each is at most 1.2 * [[ONE]] in size.
+    pub weights: Vec<i16>
+}
+
+priv fn cubic(x: f64) -> f64 {
+    let t = std.f64.abs(x)
+    let a = SHARP
+    if t < 1.0 { ((a + 2.0) * t - (a + 3.0)) * t * t + 1.0 } else if t < 2.0 { ((a * t - 5.0 * a) * t + 8.0 * a) * t - 4.0 * a } else { 0.0 }
+}
+
+/// New sample x lies where the old samples have the place (x + old_shift) * from / to - new_shift, in units of old samples: with
+/// 0.5 and 0.5 the outer edges of both pictures lie on each other.
+pub fn Axis.new(from: u64, to: u64, old_shift: f64, new_shift: f64) -> Axis {
+    let step = from.to_f64() / to.to_f64()
+    let wide = std.num.max(step, 1.0)
+    let taps = (std.f64.ceil(2.0 * wide - 0.000001).to_u64()) * 2
+    let first: Vec<i64> = Vec.with_capacity(to)
+    let weights: Vec<i16> = Vec.with_capacity(to * taps)
+    let raw: Vec<f64> = Vec.filled(taps, 0.0)
+    for x in 0..to {
+        let middle = (x.to_f64() + new_shift) * step - old_shift
+        let start = std.f64.floor(middle).to_i64() - (taps / 2).to_i64() + 1
+        let sum = 0.0
+        for i in 0..taps {
+            raw[i] = cubic(((start + i.to_i64()).to_f64() - middle) / wide)
+            sum += raw[i]
+        }
+        // Rounded so that the sum is exact: what was rounded away goes on to the next weight.
+        let left = 0.0
+        let total: i64 = 0
+        for i in 0..taps {
+            let want = raw[i] / sum * ONE.to_f64() + left
+            let w = want.round()
+            left = want - w
+            total += w.to_i64()
+            weights.push(w.to_i64().to_i16())
+        }
+        let k = weights.len() - taps / 2
+        weights[k] = (weights[k].to_i64() + ONE - total).to_i16()
+        first.push(start)
+    }
+    Axis { from, to, taps, first: move first, weights: move weights }
+}
+
+/// Weights that add up to 64 are exact enough across for filters with few taps, and four times as many of them fit into a vector. On noise of the
+/// whole range the error is about one step of a sample, on real pictures much less. With more taps each weight becomes smaller and its
+/// rounding counts more, so those filters work with [[ONE]].
+priv const FEW: u64 = 12
+
+/// Weights that add up to 64, each rounded so that no error piles up.
+priv fn small_weights(a: Axis) -> Vec<i8> {
+    let out: Vec<i8> = Vec.with_capacity(a.weights.len())
+    for x in 0..a.to {
+        let left: i64 = 0
+        let total: i64 = 0
+        for i in 0..a.taps {
+            let want = a.weights[x * a.taps + i].to_i64() + left
+            let w = (want + 128) >> 8
+            left = want - (w << 8)
+            total += w
+            out.push(w.to_i8())
+        }
+        // Nothing is left over: the last remainder is a multiple of 256 below 128 in size.
+        let k = out.len() - a.taps / 2
+        out[k] = (out[k].to_i64() + 64 - total).to_i8()
+    }
+    out
+}
+
+/// The same work ordered for vectors: eight sums at a time. The bytes for the sums of one step lie within sixteen, or within two pieces of
+/// sixteen, one for each half.
+priv struct Lanes {
+    /// How many pieces a step has: 1 or 2; 0 when the picture shrinks so much that even two do not reach.
+    pieces: u64
+    /// Where the pieces of each step begin, two numbers for each step, in bytes from the start of the padded row.
+    at: Vec<u32>
+    /// Which bytes of the pieces are used: 16 for each piece of each step; 128 gives zero.
+    pick: Vec<u8>
+    /// Sixteen weights for each pair of taps of each step.
+    weights: Vec<i16>
+    /// The small weights in the same order, but for two steps at a time: 32 for each pair of taps. Empty when there are more than [[FEW]] taps.
+    small: Vec<i8>
+    /// With small weights: the bytes that are used, for two steps at a time. 32 for the first pieces and, if there are two, 32 for the second ones.
+    pick_small: Vec<u8>
+    pairs: u64
+    steps: u64
+    /// How many bytes further the next pair of taps lies.
+    apart: u64
+}
+
+/// How many bytes a row needs on either side, so that filters need not look where it ends: [[MARGIN]] for up to [[FEW]] taps, and more for others.
+priv fn Axis.pad(a: Axis, group: u64) -> u64 {
+    // The first sample can begin half of the taps before the row, and more when chroma is shifted.
+    std.num.max(((a.taps / 2 + 2) * group + 31) / 16 * 16, MARGIN)
+}
+
+/// `group` is 1 for luma and 2 for chroma, whose neighbours of the same kind are two bytes apart.
+priv fn Lanes.new(a: Axis, group: u64) -> Lanes {
+    let each = 8 / group
+    let steps = (a.to + each - 1) / each
+    let pad = a.pad(group).to_i64()
+    let pieces: u64 = 1
+    // The last sample of a step, or of half a step, must have both bytes of a pair within sixteen.
+    for part in 1..4 {
+        pieces = part
+        let n = each / part
+        let fits = true
+        for s in 0..steps * part {
+            let (i, j) = (std.num.min(s * n, a.to - 1), std.num.min(s * n + n - 1, a.to - 1))
+            if (a.first[j] - a.first[i]).to_u64() * group + 2 * group > 16 { fits = false }
+        }
+        if fits { break }
+        if part == 2 {
+            pieces = 0
+            break
+        }
+    }
+    let l = Lanes { pieces, at: [], pick: [], weights: [], small: [], pick_small: [], pairs: a.taps / 2, steps, apart: 2 * group }
+    if pieces == 0 { return l }
+    for s in 0..steps {
+        for p in 0..2 {
+            let i = std.num.min(s * each + (if pieces == 2 { p * each / 2 } else { 0 }), a.to - 1)
+            l.at.push((a.first[i] * group.to_i64() + pad).to_u32())
+        }
+        for p in 0..pieces {
+            for lane in 0..8 {
+                let x = std.num.min(s * each + lane / group, a.to - 1)
+                let base = std.num.min(s * each + (if pieces == 2 { p * each / 2 } else { 0 }), a.to - 1)
+                let mine = pieces == 1 || lane / 4 == p
+                let k = if mine { (a.first[x] - a.first[base]).to_u64() * group + lane % group } else { 0 }
+                l.pick.push(if mine { k.to_u8() } else { 128 })
+                l.pick.push(if mine { (k + group).to_u8() } else { 128 })
+            }
+        }
+        for t in 0..a.taps / 2 {
+            for lane in 0..8 {
+                let x = std.num.min(s * each + lane / group, a.to - 1)
+                l.weights.push(a.weights[x * a.taps + 2 * t])
+                l.weights.push(a.weights[x * a.taps + 2 * t + 1])
+            }
+        }
+    }
+    if a.taps > FEW { return l }
+    let small = small_weights(a)
+    let half = (steps + 1) / 2
+    for s in 0..half {
+        for t in 0..a.taps / 2 {
+            for lane in 0..16 {
+                let x = std.num.min(s * 2 * each + lane / group, a.to - 1)
+                l.small.push(small[x * a.taps + 2 * t])
+                l.small.push(small[x * a.taps + 2 * t + 1])
+            }
+        }
+        for p in 0..pieces { for k in 0..2 { for i in 0..16 { l.pick_small.push(l.pick[(std.num.min(2 * s + k, steps - 1) * pieces + p) * 16 + i]) } } }
+    }
+    // A step that is only there to fill the vector looks where the last one does.
+    if steps % 2 == 1 { for p in 0..2 { l.at.push(l.at[2 * (steps - 1) + p]) } }
+    l
+}
+
+/// Everything about resizing pictures of one size to another. It never changes, so all threads use the same.
+pub struct Resizer {
+    pub from: (u64, u64)
+    pub to: (u64, u64)
+    priv across: [Axis; 2]
+    priv down: [Axis; 2]
+    priv lanes: [Lanes; 2]
+}
+
+/// The place of chroma samples: how far they lie to the right of and below the luma sample in the corner, in luma samples (figure E-1).
+@derive(Copy)
+pub struct Siting { pub right: f64 = 0.0, pub below: f64 = 0.5 }
+
+/// The new pictures have their chroma where most videos have it: on the left, halfway between two rows. All sizes are even and not 0, and
+/// neither direction shrinks more than [[MOST_SHRINK]] times.
+pub fn Resizer.new(from: (u64, u64), to: (u64, u64), chroma: Siting) -> Resizer {
+    // A chroma sample at i has its middle at 2 i + place luma samples from the corner sample, whose middle is 0.5 from the edge. In
+    // units of chroma that is i + (place + 0.5) / 2 from the edge.
+    let x = Axis.new(from.0, to.0, 0.5, 0.5)
+    let y = Axis.new(from.1, to.1, 0.5, 0.5)
+    let u = Axis.new(from.0 / 2, to.0 / 2, (chroma.right + 0.5) / 2.0, 0.25)
+    let v = Axis.new(from.1 / 2, to.1 / 2, (chroma.below + 0.5) / 2.0, 0.5)
+    let lanes = [Lanes.new(x, 1), Lanes.new(u, 2)]
+    Resizer { from, to, across: [move x, move u], down: [move y, move v], lanes: move lanes }
+}
+
+/// The memory for one picture that is being resized. Its rows are made from top to bottom, and every old row is scaled across only once: rows that
+/// have their new width stay for as long as new rows need them. So few rows are held that they stay in the innermost cache.
+pub struct Table {
+    /// Rows of luma and of chroma that have their new width, in 1/64 of a sample; the number of the first one, and that of the one after the last.
+    priv rows: [Vec<i16>; 2] = [[], []]
+    priv top: [i64; 2] = [0, 0]
+    priv end: [i64; 2] = [0, 0]
+}
+
+/// The distance from row to row for rows of `n` numbers of 16 bits. For the usual widths it is one of a few that the code below is compiled for. All
+/// are odd multiples of 64 bytes, so that rows do not fight for the same places in the cache.
+priv fn line_for(n: u64) -> u64 {
+    for x in LINES { if n + 32 <= x { return x } }
+    ((n + 32 + 31) / 32 | 1) * 32
+}
+
+priv const LINES: [u64; 4] = [928, 1312, 1952, 3872]
+
+/// Which old rows are wanted next so that row `y` of luma, or of chroma with `tint`, can be made; the caller gives them to [[Resizer.take]] in turn. The
+/// numbers can lie outside of the picture, whose outermost rows repeat. More are asked for at once if rows up to `to` will be made, as far as
+/// there is room. The rows of a picture are made in order, beginning with 0.
+pub fn Resizer.wants(z: Resizer, mut t: Table, tint: bool, y: u64, to: u64) -> (i64, i64) {
+    let k: u64 = if tint { 1 } else { 0 }
+    let d: view Axis = z.down[k]
+    let line = line_for(z.across[k].to * (k + 1))
+    // Room for the rows of one new row, and as many again, so that they are moved up only now and then.
+    let room = (2 * d.taps + 2).to_i64()
+    if y == 0 {
+        if t.rows[k].len() != room.to_u64() * line + 32 { t.rows[k] = Vec.filled(room.to_u64() * line + 32, 0) }
+        t.top[k] = d.first[0]
+        t.end[k] = d.first[0]
+    }
+    let last = d.first[y] + d.taps.to_i64()
+    if t.end[k] >= last { return (last, last) }
+    if last > t.top[k] + room {
+        // Rows between those of the last new row and those of this one are never needed; that happens only when the picture shrinks a lot.
+        let keep = std.num.max(t.end[k] - d.first[y], 0).to_u64()
+        move_up(mut t.rows[k], (d.first[y] - t.top[k]).to_u64() * line, keep * line)
+        t.top[k] = d.first[y]
+        t.end[k] = d.first[y] + keep.to_i64()
+    }
+    (t.end[k], std.num.min(d.first[to - 1] + d.taps.to_i64(), t.top[k] + room))
+}
+
+/// Takes the next old row, with [[MARGIN]] more bytes on both sides that repeat its outermost samples, and gives it its new width.
+pub fn Resizer.take(z: Resizer, mut t: Table, tint: bool, row: [u8]) {
+    let k: u64 = if tint { 1 } else { 0 }
+    let n = z.across[k].to * (k + 1)
+    let at = (t.end[k] - t.top[k]).to_u64() * line_for(n)
+    t.end[k] += 1
+    let l: view Lanes = z.lanes[k]
+    if l.small.is_empty() { z.take_wide(k, row, mut t.rows[k][at..at + n]) } else { weigh_across_small(l, row, mut t.rows[k][at..at + n]) }
+}
+
+/// The same for filters that reach farther than the margin, which get a longer one.
+priv fn Resizer.take_wide(z: Resizer, k: u64, row: [u8], mut out: [i16]) {
+    let a: view Axis = z.across[k]
+    let l: view Lanes = z.lanes[k]
+    let group = k + 1
+    let pad = a.pad(group)
+    let long: Vec<u8> = Vec.with_capacity(row.len() + 2 * pad + 64)
+    for i in 0..pad - MARGIN { long.push(row[i % group]) }
+    for x in row { long.push(x) }
+    while long.len() < pad + a.from * group + pad + 64 { long.push(long[long.len() - group]) }
+    if l.pieces == 0 { weigh_few(a, group, long, pad, mut out) } else { weigh_across(l, long, mut out) }
+}
+
+/// Makes row `y`, which is as long as `out`, from the old rows that [[Resizer.wants]] asked for.
+pub fn Resizer.make(z: Resizer, t: Table, tint: bool, y: u64, mut out: [u8]) {
+    let k: u64 = if tint { 1 } else { 0 }
+    let d: view Axis = z.down[k]
+    let line = line_for(z.across[k].to * (k + 1))
+    weigh_rows(t.rows[k].view_of()[(d.first[y] - t.top[k]).to_u64() * line..], line, d.weights.view_of()[y * d.taps..(y + 1) * d.taps], mut out)
+}
+
+/// How many bytes a row has in front of its first sample and behind its last one. Filters begin at most half of their taps before a row, twice as many
+/// bytes for chroma, and whole vectors are read.
+pub const MARGIN: u64 = 32
+
+/// Moves `n` numbers from place `from` to the start, which they do not overlap with or lie behind.
+@overflow(wrap)
+priv fn move_up(mut d: [i16], from: u64, n: u64) {
+    let x: u64 = 0
+    while x < n {
+        std.simd.i16x16.load_slice(d, from + x).store_slice(mut d, x)
+        x += 16
+    }
+}
+
+/// Stores a vector at `x`, or as much of it as there is room for.
+@inline(always)
+@overflow(wrap)
+priv fn put(v: simd<u8, 32>, mut out: [u8], x: u64) {
+    if x + 32 <= out.len() {
+        v.store(mut out, x)
+        return
+    }
+    let last: [u8; 32] = [0; 32]
+    v.store(mut last, 0)
+    for i in x..out.len() { out[i] = last[i - x] }
+}
+
+/// The high half of a product: vpmulhw.
+@inline(always)
+@overflow(wrap)
+priv fn high_half(p: simd<i16, 16>, q: simd<i16, 16>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), q.to_array())
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = ((a[i].to_i32() * b[i].to_i32()) >> 16).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// One new row of samples out of `weights.len()` rows, each `line` numbers after the one before, with up to 31 more numbers behind the last one.
+priv fn weigh_rows(d: [i16], line: u64, weights: [i16], mut out: [u8]) {
+    if line == LINES[0] { rows_by_taps(d, LINES[0], weights, mut out) }
+    else if line == LINES[1] { rows_by_taps(d, LINES[1], weights, mut out) }
+    else if line == LINES[2] { rows_by_taps(d, LINES[2], weights, mut out) }
+    else if line == LINES[3] { rows_by_taps(d, LINES[3], weights, mut out) }
+    else { rows_by_taps(d, line, weights, mut out) }
+}
+
+/// The compiler makes a version for each number of taps, in which places are checked once for all rows.
+@inline(always)
+priv fn rows_by_taps(d: [i16], line: u64, weights: [i16], mut out: [u8]) {
+    match weights.len() {
+        4 => rows_few(d, line, weights, mut out, 4),
+        6 => rows_few(d, line, weights, mut out, 6),
+        8 => rows_few(d, line, weights, mut out, 8),
+        10 => rows_few(d, line, weights, mut out, 10),
+        12 => rows_few(d, line, weights, mut out, 12),
+        _ => rows_exact(d, line, weights, mut out),
+    }
+}
+
+/// For up to [[FEW]] taps, with sums of 16 bits in 1/32 of a sample. A number is at most 255 * 64 * 1.6 = 26112 in size, a weight is doubled to
+/// a share of 2^15, and what is cut off each product is made up for on average; at worst the sum is off by 6/32.
+///
+/// Without overflow checks: products are cut to 16 bits by themselves, and the sizes of the weights of a cubic filter add up to less than 1.5 times
+/// their sum, so all partial sums stay below 26112 / 2 * 1.5 = 19584 and some for the rounding.
+@inline(always)
+@overflow(wrap)
+priv fn rows_few(d: [i16], line: u64, weights: [i16], mut out: [u8], taps: u64) {
+    let w: [simd<i16, 16>; 12] = [h264enc.all(0); 12]
+    // Twice 2^14 does not fit; the error of one less is nothing.
+    for k in 0..taps { w[k] = h264enc.all(std.num.min(weights[k].to_i32() * 2, 32767).to_i16()) }
+    let more = h264enc.all((16 + taps / 2).to_i16())
+    let x: u64 = 0
+    while x < out.len() {
+        let v = d[x..x + (taps - 1) * line + 32]
+        let (a, b) = (more, more)
+        for k in 0..taps {
+            a += high_half(std.simd.i16x16.load_slice(v, k * line), w[k])
+            b += high_half(std.simd.i16x16.load_slice(v, k * line + 16), w[k])
+        }
+        put(h264enc.pack(a >> h264enc.all(5), b >> h264enc.all(5)), mut out, x)
+        x += 32
+    }
+}
+
+/// For any number of taps, with sums of 32 bits.
+///
+/// Without overflow checks: the sizes of the weights add up to less than 1.5 * 2^14, so all partial sums stay below 26112 * 1.5 * 2^14 < 2^30.
+@overflow(wrap)
+priv fn rows_exact(d: [i16], line: u64, weights: [i16], mut out: [u8]) {
+    let x: u64 = 0
+    while x < out.len() {
+        let r: [i16; 32] = [0; 32]
+        for half in 0..2 {
+            let (a, b) = (std.simd.i32x8.splat(1 << 19), std.simd.i32x8.splat(1 << 19))
+            let at = x + 16 * half
+            for k in 0..weights.len() / 2 {
+                let (g, h) = (weights[2 * k], weights[2 * k + 1])
+                let w = std.simd.i16x16.from_array([g, h, g, h, g, h, g, h, g, h, g, h, g, h, g, h])
+                let (p, q) = (std.simd.i16x16.load_slice(d, at), std.simd.i16x16.load_slice(d, at + line))
+                a += h264enc.low_1(p, q).madd(w)
+                b += h264enc.high_1(p, q).madd(w)
+                at += 2 * line
+            }
+            // Four of each in turn, because the halves of the vectors were mixed each for itself.
+            let (e, f) = (a.to_array(), b.to_array())
+            for i in 0..4 {
+                r[16 * half + i] = kept(e[i] >> 20, 0, 255).to_i16()
+                r[16 * half + i + 4] = kept(f[i] >> 20, 0, 255).to_i16()
+                r[16 * half + i + 8] = kept(e[i + 4] >> 20, 0, 255).to_i16()
+                r[16 * half + i + 12] = kept(f[i + 4] >> 20, 0, 255).to_i16()
+            }
+        }
+        put(h264enc.pack(std.simd.i16x16.load_slice(r, 0), std.simd.i16x16.load_slice(r, 16)), mut out, x)
+        x += 32
+    }
+}
+
+/// Gives an old row its new width, in 1/64 of a sample.
+///
+/// Without overflow checks: a sum has at most 128 terms of 255 times a weight, and the sizes of the weights add up to less than 1.5 * 2^14, so
+/// partial sums stay below 2^23.
+@overflow(wrap)
+priv fn weigh_across(l: Lanes, d: [u8], mut out: [i16]) {
+    let n = out.len()
+    for s in 0..l.steps {
+        let a = step_sum(l, d, s).to_array()
+        for i in 0..8 { if s * 8 + i < n { out[s * 8 + i] = ((a[i] + 128) >> 8).to_i16() } }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn step_sum(l: Lanes, d: [u8], s: u64) -> simd<i32, 8> {
+    let sum = std.simd.i32x8.splat(0)
+    let w = s * l.pairs * 16
+    if l.pieces == 1 {
+        let at = l.at[2 * s].to_u64()
+        let pick = std.simd.u8x16.load(l.pick, s * 16)
+        for k in 0..l.pairs {
+            sum += std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, at + k * l.apart).swizzle(pick)).madd(std.simd.i16x16.load_slice(l.weights, w + k * 16))
+        }
+        return sum
+    }
+    let (at, bt) = (l.at[2 * s].to_u64(), l.at[2 * s + 1].to_u64())
+    let (p, q) = (std.simd.u8x16.load(l.pick, s * 32), std.simd.u8x16.load(l.pick, s * 32 + 16))
+    for k in 0..l.pairs {
+        let v = std.simd.u8x16.load(d, at + k * l.apart).swizzle(p) | std.simd.u8x16.load(d, bt + k * l.apart).swizzle(q)
+        sum += std.simd.i16x16.widen_u8(v).madd(std.simd.i16x16.load_slice(l.weights, w + k * 16))
+    }
+    sum
+}
+
+/// The same one sample at a time, for pictures that shrink a lot. Tests compare the others with it.
+priv fn weigh_few(a: Axis, group: u64, d: [u8], pad: u64, mut out: [i16]) {
+    for x in 0..a.to {
+        for g in 0..group {
+            let sum: i64 = 128
+            let at = (pad.to_i64() + a.first[x] * group.to_i64()).to_u64() + g
+            for i in 0..a.taps { sum += d[at + i * group].to_i64() * a.weights[x * a.taps + i].to_i64() }
+            out[x * group + g] = (sum >> 8).to_i16()
+        }
+    }
+}
+
+/// A number kept within limits. `std.num.clamp` does the same, but whether the compiler puts it into the loop depends on where else a program uses it; when
+/// it did not, the vectors were gone and resizing took ten times as long. tools/instructions.sh looks whether they are there.
+@inline(always)
+priv fn kept(x: i32, low: i32, high: i32) -> i32 { if x < low { low } else if x > high { high } else { x } }
+
+/// Products of bytes and weights, added in pairs: vpmaddubsw. The limits are never reached here, see [[weigh_across_small]]; they are what the
+/// instruction does, and the compiler wants to see them.
+@inline(always)
+@overflow(wrap)
+priv fn pair_sums(p: simd<u8, 32>, w: simd<i8, 32>) -> simd<i16, 16> {
+    let (a, b) = (p.to_array(), w.to_array())
+    let r: [i16; 16] = [0; 16]
+    for i in 0..16 { r[i] = kept(a[2 * i].to_i32() * b[2 * i].to_i32() + a[2 * i + 1].to_i32() * b[2 * i + 1].to_i32(), -32768, 32767).to_i16() }
+    std.simd.i16x16.from_array(r)
+}
+
+/// The sums of [[pair_sums]] over 2 to 6 pairs. Callers fetch all bytes before the first sum, and the sums are written out: with a loop, or with
+/// both in turn, the compiler loses sight of the instruction, and everything takes three times as long.
+@inline(always)
+@overflow(wrap)
+priv fn all_pair_sums(a: [simd<u8, 32>; 6], w: [simd<i8, 32>; 6], pairs: u64) -> simd<i16, 16> {
+    let sum = pair_sums(a[0], w[0]) + pair_sums(a[1], w[1])
+    if pairs > 2 { sum += pair_sums(a[2], w[2]) }
+    if pairs > 3 { sum += pair_sums(a[3], w[3]) }
+    if pairs > 4 { sum += pair_sums(a[4], w[4]) }
+    if pairs > 5 { sum += pair_sums(a[5], w[5]) }
+    sum
+}
+
+/// [[weigh_across]] with weights that add up to 64.
+///
+/// Without overflow checks: the sizes of the weights of a cubic filter add up to less than 1.5 * 64, and rounding adds at most 6, so all partial sums
+/// stay below 255 * 102 = 26010.
+priv fn weigh_across_small(l: Lanes, d: [u8], mut out: [i16]) {
+    if l.pieces == 1 && l.apart == 2 { across_by_taps(l, d, mut out, 1, 2) }
+    else if l.pieces == 1 { across_by_taps(l, d, mut out, 1, 4) }
+    else if l.apart == 2 { across_by_taps(l, d, mut out, 2, 2) }
+    else { across_by_taps(l, d, mut out, 2, 4) }
+}
+
+@inline(always)
+priv fn across_by_taps(l: Lanes, d: [u8], mut out: [i16], pieces: u64, apart: u64) {
+    match l.pairs {
+        2 => across_small(l, d, mut out, pieces, apart, 2),
+        3 => across_small(l, d, mut out, pieces, apart, 3),
+        4 => across_small(l, d, mut out, pieces, apart, 4),
+        5 => across_small(l, d, mut out, pieces, apart, 5),
+        _ => across_small(l, d, mut out, pieces, apart, 6),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn across_small(l: Lanes, d: [u8], mut out: [i16], pieces: u64, apart: u64, pairs: u64) {
+    let (at, weights, pick) = (l.at.view_of(), l.small.view_of(), l.pick_small.view_of())
+    for s in 0..(l.steps + 1) / 2 {
+        let v = sixteen(d, at, weights, pick, s, pieces, apart, pairs)
+        if s * 16 + 16 <= out.len() {
+            v.store_slice(mut out, s * 16)
+        } else {
+            let last = v.to_array()
+            for i in s * 16..out.len() { out[i] = last[i - s * 16] }
+        }
+    }
+}
+
+/// Sixteen sums across, from step pair `s`.
+@inline(always)
+@overflow(wrap)
+priv fn sixteen(d: [u8], at: [u32], weights: [i8], pick: [u8], s: u64, pieces: u64, apart: u64, pairs: u64) -> simd<i16, 16> {
+    let w = weights[s * pairs * 32..(s + 1) * pairs * 32]
+    let four = at[4 * s..4 * s + 4]
+    let long = (pairs - 1) * apart + 16
+    let a: [simd<u8, 32>; 6] = [std.simd.u8x32.splat(0); 6]
+    let b: [simd<i8, 32>; 6] = [std.simd.i8x32.splat(0); 6]
+    let (p, q) = (d[four[0].to_u64()..four[0].to_u64() + long], d[four[2].to_u64()..four[2].to_u64() + long])
+    let first = std.simd.u8x32.load(pick, s * pieces * 32)
+    for k in 0..pairs {
+        a[k] = h264enc.both(std.simd.u8x16.load(p, k * apart), std.simd.u8x16.load(q, k * apart)).swizzle(first)
+        b[k] = std.simd.i8x32.load_slice(w, k * 32)
+    }
+    if pieces == 2 {
+        let (e, f) = (d[four[1].to_u64()..four[1].to_u64() + long], d[four[3].to_u64()..four[3].to_u64() + long])
+        let second = std.simd.u8x32.load(pick, s * pieces * 32 + 32)
+        for k in 0..pairs { a[k] = a[k] | h264enc.both(std.simd.u8x16.load(e, k * apart), std.simd.u8x16.load(f, k * apart)).swizzle(second) }
+    }
+    all_pair_sums(a, b, pairs)
+}

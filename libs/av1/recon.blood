@@ -1,0 +1,442 @@
+/// The second pass: makes samples of the blocks of a [[Plan]], one row of superblocks after the other, filters them and hands them over.
+///
+/// Calculated without overflow checks: places have at most 14 bits in each direction, a window has at most 148 rows of less than 17,000 samples, and
+/// samples have at most 10 bits. Every access to memory is checked all the same.
+namespace av1
+
+/// Samples on the left of the picture in the window and in the rows above it.
+priv const PAD: u64 = 32
+/// How many rows of luma above the superblocks the window keeps, and half as many of chroma: those that filters still need.
+priv const TOP: u64 = 16
+
+priv fn shorts(n: u64) -> Vec<i16> { Vec.filled(n, 0) }
+priv fn longs(n: u64) -> Vec<i32> { Vec.filled(n, 0) }
+
+pub struct Worker {
+    priv parser: Parser = Parser {}
+    priv plan: Plan = Plan {}
+    priv depth: u64 = 8
+    priv edge_filter: bool = false
+    priv shape: Shape = Shape { wide: 0, high: 0, deep: false, grey: false }
+    /// The size of each plane in units of 4 samples.
+    priv wide4: [u64; 3] = [0; 3]
+    priv high4: [u64; 3] = [0; 3]
+    // The window for each plane: how long its rows are, and which row of the plane is the first of the superblocks.
+    priv image: [Vec<i16>; 3] = [[], [], []]
+    priv line: [u64; 3] = [0; 3]
+    priv base: [u64; 3] = [0; 3]
+    /// How high superblocks are.
+    priv side: u64 = 64
+    /// The last row above the superblocks as it was before the filters.
+    priv above: [Vec<i16>; 3] = [[], [], []]
+    /// The whole picture, only for frames that copy from themselves.
+    priv whole: [Vec<i16>; 3] = [[], [], []]
+    /// The tile.
+    priv top: u64 = 0
+    priv left: u64 = 0
+    /// BlockDecoded: for each plane the rows from -1 on, in which bit x + 1 says whether 4 x 4 samples are there.
+    priv done: [[u64; 34]; 3] = [[0; 34]; 3]
+    priv edges: Edges = Edges {}
+    priv luma: Vec<i16> = shorts(1040)
+    // Prediction from other pictures.
+    priv shapes: [Shape; 8] = [Shape { wide: 0, high: 0, deep: false, grey: false }; 8]
+    priv scaled: [bool; 8] = [false; 8]
+    priv globals: [Warp; 8] = [Warp {}; 8]
+    priv near_bands: Vec<Option<std.sync.Shared<Band>>> = Vec.new_linear()
+    priv fetched: Vec<i16> = shorts(21_760)
+    priv between: Vec<i16> = shorts(34_816)
+    priv wide_row: Vec<i16> = shorts(320)
+    priv pairs: [Vec<i16>; 2] = [shorts(16_384), shorts(16_384)]
+    priv blend: Vec<i16> = shorts(16_384)
+    priv mask: Vec<u8> = Vec.zeroed_u8(16_384)
+    priv wedges: Vec<u8> = []
+    priv wedges_at: [u64; 22] = [0; 22]
+    // Transforms.
+    priv levels: Vec<i32> = longs(1024)
+    priv middle: Vec<i32> = longs(4096)
+    // Filters after all superblocks of a row are there.
+    priv strips: Strips = Strips {}
+    priv edging: Edging = Edging {}
+    priv noise: Noise = Noise {}
+    /// The gate that this thread has to pass, if there are others, and which permit it has.
+    priv gate: Option<std.sync.Shared<Gate>> = .None
+    priv last_permit: bool = false
+    pub fault: bool = false
+}
+
+pub fn Worker.new() -> Worker {
+    let w = Worker {}
+    w.wedges_at = make_wedges(mut w.wedges)
+    for _ in 0..8 * MOST_BANDS { w.near_bands.push(.None) }
+    w
+}
+
+/// Gives all shares of bands back.
+pub fn Worker.let_go(mut w: Worker, shelf: Shelf) {
+    for i in 0..w.near_bands.len() {
+        let old = std.mem.replace(mut w.near_bands[i], .None)
+        if move old is .Some(h) { shelf.drop_band(move h) }
+    }
+}
+
+/// Waits for a permit to work on a second pass, and gives it back.
+pub fn Worker.enter(mut w: Worker) { if w.gate is .Some(g) { w.last_permit = g.with { x => x.enter() } } }
+
+pub fn Worker.leave(mut w: Worker) { if w.gate is .Some(g) { g.with { x => x.leave(w.last_permit) } } }
+
+pub fn Worker.close(move w: Worker) {
+    let Worker { near_bands, gate, .. } = move w
+    if move gate is .Some(g) { g.release() }
+    near_bands.drain_with { move b => if move b is .Some(h) { h.release() } }
+}
+
+/// Where a sample of plane `c` lies in the window.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.place(w: Worker, c: u64, x: u64, y: u64) -> u64 { (y + (if c == 0 { TOP } else { TOP / 2 }) - w.base[c]) * w.line[c] + PAD + x }
+
+/// Prepares for the second pass of a frame.
+@overflow(wrap)
+pub fn Worker.start(mut w: Worker, f: Frame) {
+    let h = f.h
+    w.fault = false
+    w.depth = f.s.depth
+    w.edge_filter = f.s.edge_filter
+    w.shape = Shape { wide: h.full, high: h.high, deep: f.s.depth > 8, grey: f.s.grey }
+    let side: u64 = if f.s.big_blocks { 128 } else { 64 }
+    w.side = side
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        w.wide4[c] = h.cols >> less
+        w.high4[c] = h.rows >> less
+        // Blocks can go beyond the picture by nearly their own size, and vectors read a little more. Scaled up, rows are longer.
+        let line = (((std.num.max(h.cols * 4, h.full) >> less) + 31) & ~31u64) + 160 + 2 * PAD
+        // Two rows of chroma more, or four of luma, for what lies below the picture.
+        let size = (side + TOP + 4) * line >> less
+        if w.line[c] != line || w.image[c].len() != size {
+            w.image[c] = Vec.filled(size, 0)
+            w.above[c] = Vec.filled(line, 0)
+        }
+        w.line[c] = line
+        w.base[c] = 0
+        if h.intrabc { reset(mut w.whole[c], line * w.high4[c] * 4, 0) }
+    }
+    if !h.intra {
+        for r in 1..8u64 {
+            w.scaled[r - 1] = h.is_scaled(r - 1)
+            w.shapes[r - 1] = Shape { wide: h.ref_wide[r - 1], high: h.ref_high[r - 1], deep: f.s.depth > 8, grey: f.s.grey }
+            w.globals[r] = if h.gm_kind[r] > 1 { Warp.new(h.gm[r]) } else { Warp {} }
+        }
+    }
+}
+
+/// Makes the picture `own` of a frame whose first pass is done, and `noisy`, the same with film grain. `refs` has the pictures it refers to.
+@overflow(wrap)
+pub fn Worker.paint(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, f: Frame, own: Picture, noisy: Option<std.sync.Shared<Picture>>, shelf: Shelf) {
+    let h = f.h
+    w.start(f)
+    w.strips.start(f)
+    let step: u64 = if f.s.big_blocks { 32 } else { 16 }
+    let row: u64 = 0
+    // The tiles above this row of tiles have this many rows of superblocks, times the tiles beside each other.
+    let before: u64 = 0
+    for i in 0..h.tile_rows {
+        let rows = (h.row_starts[i + 1] - h.row_starts[i] + step - 1) / step
+        w.top = h.row_starts[i]
+        for k in 0..rows {
+            row = h.row_starts[i] + k * step
+            w.enter()
+            for j in 0..h.tile_cols {
+                w.left = h.col_starts[j]
+                let at = before + j * rows + k
+                w.tile_row(refs, f, w.plan.starts[at].to_u64(), w.plan.starts[at + 1].to_u64(), row, h.col_starts[j + 1], h.row_starts[i + 1], step)
+                if w.fault { break }
+            }
+            if !w.fault { w.end_row(f, own, noisy, shelf, row, std.num.min(row + step, h.rows)) }
+            w.leave()
+            if w.fault { return }
+        }
+        before += rows * h.tile_cols
+    }
+}
+
+/// Makes the blocks `from` to `to`: those of one row of superblocks in one tile, which ends at column `right` and row `bottom`.
+@overflow(wrap)
+priv fn Worker.tile_row(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, f: Frame, from: u64, to: u64, row: u64, right: u64, bottom: u64, step: u64) {
+    let sb: u64 = 1_000_000
+    for i in from..to {
+        let b = w.plan.blocks[i]
+        if b.col.to_u64() / step != sb {
+            sb = b.col.to_u64() / step
+            w.clear_done(sb * step, right, row, bottom, step)
+        }
+        w.block(refs, f, mut b, i)
+        if w.fault { return }
+    }
+}
+
+/// clear_block_decoded_flags.
+@overflow(wrap)
+priv fn Worker.clear_done(mut w: Worker, col: u64, right: u64, row: u64, bottom: u64, step: u64) {
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let n = step >> less
+        let (wide, high) = ((right - col) >> less, (bottom - row) >> less)
+        // Bits -1 to min(wide - 1, n).
+        w.done[c][0] = (1u64 << (std.num.min(wide, n + 1) + 1)) - 1
+        for y in 0..n + 1 { w.done[c][y + 1] = if y < high && y < n { 1 } else { 0 } }
+    }
+}
+
+/// Whether the 4 x 4 samples at row `y` and column `x` of this superblock are there; both can be -1.
+@inline(always)
+@overflow(wrap)
+priv fn Worker.is_done(w: Worker, c: u64, y: i64, x: i64) -> bool { w.done[c][(y + 1).to_u64()] >> (x + 1).to_u64() & 1 == 1 }
+
+/// Predicts a part of block `b` from the samples beside it. `(x4, y4)` is its place in the plane in units of 4 samples.
+@overflow(wrap)
+priv fn Worker.ask_intra(mut w: Worker, f: Frame, b: Block, c: u64, x4: u64, y4: u64, wide_log: u64, high_log: u64, mode: u8, angle: i8, filter: u8) -> Ask {
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let mask = (if f.s.big_blocks { 31u64 } else { 15 }) >> less
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let (x0, y0) = (col >> less, row >> less)
+    // A small block that has the chroma of others needs what lies beside all of them.
+    let up = (if c > 0 && HIGH4[b.size.to_u64()] == 1 { row - 1 } else { row }) > w.top
+    let side = (if c > 0 && WIDE4[b.size.to_u64()] == 1 { col - 1 } else { col }) > w.left
+    let (sy, sx) = ((y4 & mask).to_i64(), (x4 & mask).to_i64())
+    let smooth = false
+    if mode >= VERTICAL && mode <= LEAN_67 && w.edge_filter { smooth = (up && w.is_smooth(f.h, b, c, true)) || (side && w.is_smooth(f.h, b, c, false)) }
+    Ask {
+        c, x: x4 * 4, y: y4 * 4, wide_log, high_log, mode, angle, filter,
+        has_left: side || x4 > x0, has_up: up || y4 > y0,
+        has_up_right: w.is_done(c, sy - 1, sx + (1i64 << (wide_log - 2).to_i64())),
+        has_down_left: w.is_done(c, sy + (1i64 << (high_log - 2).to_i64()), sx - 1),
+        smooth,
+    }
+}
+
+/// Whether the block above, or that on the left, is predicted in a smooth way (get_filter_type).
+@overflow(wrap)
+priv fn Worker.is_smooth(w: Worker, h: Header, b: Block, c: u64, up: bool) -> bool {
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let (r, k) = if up { (row - 1, col) } else { (row, col - 1) }
+    if c > 0 {
+        if up {
+            if col & 1 == 0 { k += 1 }
+            if row & 1 == 1 { r -= 1 }
+        } else {
+            if col & 1 == 1 { k -= 1 }
+            if row & 1 == 0 { r += 1 }
+        }
+    }
+    let q = w.plan.blocks[w.plan.grid[r * h.cols + k].to_u64()]
+    if c > 0 && q.ref0 > 0 { return false }
+    let m = if c == 0 { q.mode } else { q.uv_mode }
+    m >= SMOOTH_BOTH && m <= SMOOTH_ACROSS
+}
+
+/// The adaptive filter strength selection process (7.14.5) for the four kinds of edges.
+@overflow(wrap)
+priv fn set_strength(h: Header, mut b: Block) {
+    let g = b.segment.to_u64()
+    for i in 0..4u64 {
+        let change = b.level[i].to_i32()
+        b.level[i] = 0
+        if i >= 2 && h.levels[i] == 0 { continue }
+        let x = std.num.clamp(h.levels[i].to_i32() + change, 0, 63)
+        if h.segments.on && (h.segments.has[g] >> (i + 1).to_u8()) & 1 == 1 { x = std.num.clamp(x + h.segments.value[g * 8 + i + 1].to_i32(), 0, 63) }
+        if h.deltas {
+            let n = x >> 5
+            x += h.ref_deltas[b.ref0.to_u64()] << n
+            if b.ref0 > 0 { x += h.mode_deltas[if b.mode >= NEAREST && b.mode != GLOBAL && b.mode != GLOBAL_GLOBAL { 1u64 } else { 0 }] << n }
+            x = std.num.clamp(x, 0, 63)
+        }
+        b.level[i] = x.to_i8()
+    }
+}
+
+/// Fills in what the filters want to know about block number `me`: how strong its edges are, whether it has coefficients, and the sizes of
+/// its transforms when all are the same.
+@overflow(wrap)
+priv fn Worker.note(mut w: Worker, h: Header, mut b: Block, me: u64) {
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let (to_row, to_col) = (std.num.min(row + HIGH4[b.size.to_u64()].to_u64(), h.rows), std.num.min(col + WIDE4[b.size.to_u64()].to_u64(), h.cols))
+    let half = h.cols >> 1
+    if h.levels[0] | h.levels[1] != 0 {
+        set_strength(h, mut b)
+        w.plan.blocks[me].level = b.level
+        if b.skip {
+            let n = w.plan.tx.len()
+            mark_area(mut w.plan.tx.slice_mut(0, n), h.cols, row, to_row, col, to_col, b.tx)
+            if b.colour { mark_area(mut w.plan.uv_tx.slice_mut(0, n / 4), half, row >> 1, (to_row + 1) >> 1, col >> 1, (to_col + 1) >> 1, b.uv_tx) }
+        }
+    }
+    if h.cdef && !b.skip {
+        let n = w.plan.busy.len()
+        mark_area(mut w.plan.busy.slice_mut(0, n), half, row >> 1, (to_row + 1) >> 1, col >> 1, (to_col + 1) >> 1, 1)
+    }
+}
+
+/// compute_prediction and residual (5.11.33 and 5.11.34) for block number `me`.
+@overflow(wrap)
+priv fn Worker.block(mut w: Worker, refs: Vec<Option<std.sync.Shared<Picture>>>, f: Frame, mut b: Block, me: u64) {
+    let size = b.size.to_u64()
+    let (wide4, high4) = (WIDE4[size].to_u64(), HIGH4[size].to_u64())
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let planes: u64 = if b.colour { 3 } else { 1 }
+    w.note(f.h, mut b, me)
+    if b.inter {
+        for c in 0..planes {
+            let less: u64 = if c == 0 { 0 } else { 1 }
+            let (x4, y4) = (col >> less, row >> less)
+            let (wide, high) = (std.num.max(wide4 * 4 >> less, 4), std.num.max(high4 * 4 >> less, 4))
+            if b.ref1 == 0 {
+                // Predicted from both this picture and another: first the former, which is put aside.
+                let mode: u8 = if b.blend_mode == 3 { SMOOTH_BOTH } else { b.blend_mode }
+                let a = w.ask_intra(f, b, c, x4, y4, floor_log(wide), floor_log(high), mode, 0, NO_FILTER)
+                w.predict_intra(a)
+                let at = w.place(c, x4 * 4, y4 * 4)
+                for y in 0..high { for x in 0..wide { w.blend[y * SIDE + x] = w.image[c][at + y * w.line[c] + x] } }
+            }
+            // Small blocks: the last one has the chroma of all, and each part of it moves with its own block when all are inter blocks.
+            let (narrow, flat) = (c > 0 && wide4 == 1, c > 0 && high4 == 1)
+            let apart = narrow || flat
+            if apart {
+                if narrow { if w.at_grid(f.h, row, col - 1).ref0 <= 0 { apart = false } }
+                if flat { if w.at_grid(f.h, row - 1, col).ref0 <= 0 { apart = false } }
+                if narrow && flat { if w.at_grid(f.h, row - 1, col - 1).ref0 <= 0 { apart = false } }
+                if b.ref0 <= 0 { apart = false }
+            }
+            if apart {
+                let (n, m) = (if narrow { 2u64 } else { wide }, if flat { 2u64 } else { high })
+                for i in 0..if flat { 2u64 } else { 1 } {
+                    for j in 0..if narrow { 2u64 } else { 1 } {
+                        let q = w.at_grid(f.h, row + i - if flat { 1 } else { 0 }, col + j - if narrow { 1 } else { 0 })
+                        w.predict_inter(refs, f, b, q, c, x4 * 4 + j * 2, y4 * 4 + i * 2, n, m)
+                    }
+                }
+            } else {
+                w.predict_inter(refs, f, b, b, c, x4 * 4, y4 * 4, wide, high)
+            }
+            if w.fault { return }
+            if b.ref1 == 0 {
+                if b.blend_wedge && c == 0 { w.mask_by_wedge(b) }
+                w.mix_intra(b, c, x4 * 4, y4 * 4, wide, high)
+            }
+        }
+    }
+    // Palettes: colours, then indexes, then coefficients.
+    let at = b.at.to_u64()
+    let (n, k) = (b.palette.to_u64(), b.uv_palette.to_u64())
+    let map = at + n + 2 * k
+    let uv_map = map + if n > 0 { high4 * 4 * ((wide4 * 4 + 7) >> 3) } else { 0 }
+    let (uv_wide, uv_high) = (std.num.max(wide4 * 2, 4), std.num.max(high4 * 2, 4))
+    at = uv_map + if k > 0 { uv_high * ((uv_wide + 7) >> 3) } else { 0 }
+
+    if !b.skip {
+        let marks = f.h.levels[0] | f.h.levels[1] != 0
+        for _ in 0..b.count {
+            let v = w.plan.words[at].to_u64()
+            at += 1
+            let (c, t, kind) = (v & 3, v >> 2 & 31, v >> 7 & 15)
+            let less: u64 = if c == 0 { 0 } else { 1 }
+            let (x, y) = (v >> 11 & 31, v >> 16 & 31)
+            let (x4, y4) = ((col >> less) + x, (row >> less) + y)
+            if !b.inter { w.predict_part(f, b, c, t, x, y, x4, y4, n, k, map, uv_map) }
+            if c < 2 && marks { w.mark_tx(f.h, c, t, x4, y4) }
+            if v >> 21 & 1 == 1 {
+                let to = w.place(c, x4 * 4, y4 * 4)
+                at = w.add_levels(at, c, to, t, kind, b.lossless)
+            }
+            if !b.inter { w.mark(f, c, x4, y4, WIDE4_OF[t].to_u64(), HIGH4_OF[t].to_u64()) }
+        }
+    } else if !b.inter {
+        let y0: u64 = 0
+        while y0 < high4 {
+            let x0: u64 = 0
+            while x0 < wide4 {
+                for c in 0..planes {
+                    let less: u64 = if c == 0 { 0 } else { 1 }
+                    let t = (if c == 0 { b.tx } else { b.uv_tx }).to_u64()
+                    let (across, down) = ((std.num.min(wide4, 16) + less) >> less, (std.num.min(high4, 16) + less) >> less)
+                    let y: u64 = 0
+                    while y < down {
+                        let x: u64 = 0
+                        while x < across {
+                            let (px, py) = ((x0 >> less) + x, (y0 >> less) + y)
+                            let (x4, y4) = ((col >> less) + px, (row >> less) + py)
+                            if x4 < w.wide4[c] && y4 < w.high4[c] {
+                                w.predict_part(f, b, c, t, px, py, x4, y4, n, k, map, uv_map)
+                                w.mark(f, c, x4, y4, WIDE4_OF[t].to_u64(), HIGH4_OF[t].to_u64())
+                            }
+                            x += WIDE4_OF[t].to_u64()
+                        }
+                        y += HIGH4_OF[t].to_u64()
+                    }
+                }
+                x0 += 16
+            }
+            y0 += 16
+        }
+    }
+    if b.inter {
+        for c in 0..planes {
+            let less: u64 = if c == 0 { 0 } else { 1 }
+            w.mark(f, c, col >> less, row >> less, std.num.max(wide4 >> less, 1), std.num.max(high4 >> less, 1))
+        }
+    }
+}
+
+/// Notes the size of a transform block for the loop filter.
+@inline
+@overflow(wrap)
+priv fn Worker.mark_tx(mut w: Worker, h: Header, c: u64, t: u64, x4: u64, y4: u64) {
+    let cols = w.wide4[c]
+    let (to_row, to_col) = (std.num.min(y4 + HIGH4_OF[t].to_u64(), w.high4[c]), std.num.min(x4 + WIDE4_OF[t].to_u64(), cols))
+    let n = h.rows * h.cols
+    if c == 0 {
+        mark_area(mut w.plan.tx.slice_mut(0, n), cols, y4, to_row, x4, to_col, t.to_u8())
+    } else {
+        mark_area(mut w.plan.uv_tx.slice_mut(0, n / 4), cols, y4, to_row, x4, to_col, t.to_u8())
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Worker.at_grid(w: Worker, h: Header, row: u64, col: u64) -> Block { w.plan.blocks[w.plan.grid[row * h.cols + col].to_u64()] }
+
+/// Notes that samples are there.
+@inline
+@overflow(wrap)
+priv fn Worker.mark(mut w: Worker, f: Frame, c: u64, x4: u64, y4: u64, wide: u64, high: u64) {
+    let mask = (if f.s.big_blocks { 31u64 } else { 15 }) >> (if c == 0 { 0u64 } else { 1 })
+    let bits = ((1u64 << wide) - 1) << ((x4 & mask) + 1)
+    for i in 0..high { w.done[c][(y4 & mask) + 1 + i] |= bits }
+}
+
+/// The prediction of one transform block of an intra block, at (x, y) in it and (x4, y4) in the plane, in units of 4 samples.
+@overflow(wrap)
+priv fn Worker.predict_part(mut w: Worker, f: Frame, b: Block, c: u64, t: u64, x: u64, y: u64, x4: u64, y4: u64, n: u64, k: u64, map: u64, uv_map: u64) {
+    let (wl, hl) = (TX_WIDE_LOG[t].to_u64(), TX_HIGH_LOG[t].to_u64())
+    if c == 0 && n > 0 {
+        w.predict_palette(0, w.place(0, x4 * 4, y4 * 4), b.at.to_u64(), map, (WIDE4[b.size.to_u64()].to_u64() * 4 + 7) >> 3, x * 4, y * 4, 1 << wl, 1 << hl)
+        return
+    }
+    if c > 0 && k > 0 {
+        w.predict_palette(c, w.place(c, x4 * 4, y4 * 4), b.at.to_u64() + n + (c - 1) * k, uv_map, (std.num.max(WIDE4[b.size.to_u64()].to_u64() * 2, 4) + 7) >> 3, x * 4, y * 4, 1 << wl, 1 << hl)
+        return
+    }
+    let from_luma = c > 0 && b.uv_mode == FROM_LUMA
+    let mode = if c == 0 { b.mode } else if from_luma { DC } else { b.uv_mode }
+    let a = w.ask_intra(f, b, c, x4, y4, wl, hl, mode, if c == 0 { b.angle } else { b.uv_angle }, if c == 0 { b.filter_intra } else { NO_FILTER })
+    w.predict_intra(a)
+    if !from_luma { return }
+    let alpha = if c == 1 { b.cfl_u } else { b.cfl_v }
+    if alpha == 0 { return }
+    // Luma of this block is there up to the end of the last transform block that begins inside the picture.
+    let (tw, th) = (WIDE4_OF[b.tx.to_u64()].to_u64(), HIGH4_OF[b.tx.to_u64()].to_u64())
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    let across = std.num.min(WIDE4[b.size.to_u64()].to_u64(), w.wide4[0] - col)
+    let down = std.num.min(HIGH4[b.size.to_u64()].to_u64(), w.high4[0] - row)
+    w.predict_from_luma(a, alpha.to_i32(), (col + (across + tw - 1) / tw * tw) * 4, (row + (down + th - 1) / th * th) * 4)
+}

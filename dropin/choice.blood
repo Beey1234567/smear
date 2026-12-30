@@ -1,0 +1,66 @@
+/// Which streams go into the output.
+namespace dropin
+
+@derive(Copy, Eq)
+pub enum Kind { Video, Audio, Text, Other }
+
+/// A stream of an input, by the numbers of both.
+@derive(Copy, Eq)
+pub struct Stream { pub input: u64, pub number: u64 }
+
+/// The same for a job that has no use for subtitles.
+pub fn choose(mut out: Part, kinds: Vec<Vec<Kind>>) -> Vec<Stream> fails { Hand } {
+    let list = choose_with(mut out, kinds, false)?
+    for x in list { if kinds[x.input][x.number] == .Text { fail hand("subtitles are to come along") } }
+    list
+}
+
+/// Takes -map, -vn, -an, -sn and -dn. `kinds` tells the streams of every input. Without -map ffmpeg takes one stream of each kind that the output can hold,
+/// the best one by rules of its own; where there is more than one to choose from, that is left to it.
+/// MP4 has no subtitles of its own accord: only with `texts`, when a codec for them is asked for.
+pub fn choose_with(mut out: Part, kinds: Vec<Vec<Kind>>, texts: bool) -> Vec<Stream> fails { Hand } {
+    let maps = out.take_all("map")
+    let without = [(Kind.Video, out.is_on("vn")), (Kind.Audio, out.is_on("an")), (Kind.Text, out.is_on("sn")), (Kind.Other, out.is_on("dn"))]
+    let gone = [(Kind.Video, without[0].1), (Kind.Audio, without[1].1), (Kind.Text, without[2].1)]
+    let list: Vec<Stream> = []
+    if maps.is_empty() {
+        for (kind, off) in gone {
+            if off || (kind == .Text && !texts) { continue }
+            let found: Vec<Stream> = []
+            for i in 0..kinds.len() { for k in 0..kinds[i].len() { if kinds[i][k] == kind { found.push(Stream { input: i, number: k }) } } }
+            if found.len() > 1 { fail hand("there are several streams of a kind to choose from") }
+            if found.len() == 1 { list.push(found[0]) }
+        }
+        for i in 0..kinds.len() { for k in kinds[i] { if k == .Other && !without[3].1 { fail hand("an input has streams beside picture, sound and text") } } }
+    }
+    for m in maps {
+        let text = m.clone()
+        let may_lack = text.ends_with("?")
+        if may_lack { text = text[..text.len() - 1].clone() }
+        // With one input, ffmpeg accepts -map a and -map a:0 without the file number.
+        if kinds.len() == 1 && (text == "a" || text.starts_with("a:")) { text = "0:$text" }
+        let words = text.split(":")
+        let input = whole_of(words[0], "the input in -map")?
+        if input >= kinds.len() { fail hand("-map $m names an input that is not there") }
+        let kind: Option<Kind> = if words.len() > 1 { match words[1] { "v" => .Some(.Video), "a" => .Some(.Audio), "s" => .Some(.Text), _ => .None } } else { .None }
+        let place: Option<u64> = if words.len() == 3 && kind is .Some(_) { .Some(whole_of(words[2], "the stream in -map")?) } else if words.len() == 2 && kind is .None { .Some(whole_of(words[1], "the stream in -map")?) } else if words.len() > 2 { fail hand("-map $m is not of a kind that is known here") } else { .None }
+        let at: u64 = 0
+        let hits: u64 = 0
+        for k in 0..kinds[input].len() {
+            let here = kinds[input][k]
+            if kind is .Some(x) { if here != x { continue } }
+            let fits = if place is .Some(p) { at == p } else { true }
+            at += 1
+            if !fits { continue }
+            hits += 1
+            if here == .Other { fail hand("-map $m takes a stream that is neither picture, sound nor text") }
+            // -vn and the like also count for streams that -map names.
+            if (here == .Video && gone[0].1) || (here == .Audio && gone[1].1) || (here == .Text && gone[2].1) { continue }
+            list.push(Stream { input, number: k })
+        }
+        if hits == 0 && !may_lack { fail hand("-map $m fits no stream") }
+    }
+    for i in 0..list.len() { for k in 0..i { if list[k] == list[i] { fail hand("a stream is wanted twice") } } }
+    if list.is_empty() { fail hand("no stream is left for the output") }
+    list
+}

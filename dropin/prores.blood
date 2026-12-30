@@ -1,0 +1,169 @@
+/// Encode progressive H.264 and optional AAC as a QuickTime movie with ProRes 422 HQ and PCM.
+namespace dropin
+
+fn asks_prores(out: Part) -> bool {
+    for g in out.given { if g.name == "c" && g.value == "prores_ks" { return true } }
+    false
+}
+
+fn prores_options(mut out: Part) -> bool fails { Hand } {
+    if out.take_for("c", "v") != .Some("prores_ks") { fail hand("the video encoder is not prores_ks") }
+    let profile = out.take_for("profile", "v") ?? ""
+    if profile != "3" && profile != "hq" { fail hand("only ProRes 422 HQ is supported") }
+    if (out.take("pix_fmt", "") ?? "yuv422p10le") != "yuv422p10le" { fail hand("ProRes HQ needs yuv422p10le") }
+    if out.take_for("c", "a") is .Some(codec) {
+        if codec != "pcm_s16le" { fail hand("sound other than 16-bit PCM in a ProRes movie") }
+        return true
+    }
+    false
+}
+
+fn prores_job(mut c: Command, wish: Wish, place: str, mut what: str, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    ask(wish, "film to prores")?
+    if c.inputs.len() != 1 { fail hand("ProRes takes one input") }
+    let path = c.inputs[0].name.clone()
+    if net.is_address(path) || container_of(path)? != .Movie { fail hand("ProRes needs a local MP4 or MOV input") }
+    let wants_pcm = prores_options(mut c.outputs[0])?
+    let Opened { movie, input, track, number, step, others, .. } = look_at_film(path, false, .None)?
+    let kinds: Vec<Kind> = [kind_of(t) for t in movie.tracks]
+    let picks = choose(mut c.outputs[0], [kinds.clone()])?
+    if picks.is_empty() || picks[0].number != number || picks.len() > 2 || (picks.len() == 2 && kinds[picks[1].number] != .Audio) {
+        fail hand("expected a video stream followed by optional sound")
+    }
+    if c.leftover() is .Some(option) { fail hand("$option is not supported when writing ProRes") }
+    if movie.tracks[track].codec != "h264" { fail hand("only H.264 is converted to ProRes here") }
+    let tags = tags_of_movie(movie)
+    if tags.odd != "" || !tags.list.is_empty() { fail hand("the input has metadata that would be lost") }
+    let f = Film.open(path, move movie, track, step, others)?
+    let (w, h) = (f.sheet.w, f.sheet.h)
+    if f.sheet.rare() || f.looks.fields || f.looks.placed || f.sheet.full || f.sheet.pixel[0] != f.sheet.pixel[1] || w % 2 != 0 || h % 2 != 0 || w < 16 || h < 16 {
+        fail hand("ProRes requires progressive limited-range 8-bit 4:2:0 with square pixels and even dimensions")
+    }
+    let .Some((d, u)) = f.step else { fail hand("ProRes needs a constant frame rate") }
+    if !f.begins_at(0)? { fail hand("the pictures start late") }
+    let g = mp4.gcd(d, u)
+    let rate = Rate { n: u / g, per: d / g }
+    let profile = prores.Profile.Hq
+    let style = prores.Style {
+        width: w, height: h, profile, minimum: 2, aim: .Size(profile.target(((w + 15) / 16) * ((h + 15) / 16))),
+        rate: prores.rate_code(rate.n, rate.per), primaries: f.looks.primaries, transfer: f.looks.transfer, matrix: f.looks.matrix,
+    }
+    style.check(rate.n, rate.per) catch { prores.Bad { why } => fail hand(why) }
+    let sound = "$place.sound"
+    let pcm = Pcm {}
+    if picks.len() == 2 {
+        if !wants_pcm { fail hand("the default MOV sound codec is AAC") }
+        ask(wish, "aac read")?
+        let source = look_at_sound(path, true)?
+        if source.coding != .Aac || source.jumps || source.odd_places || source.rate > 65535 { fail hand("unsupported sound for PCM") }
+        let song = aac.read_track(f.movie, picks[1].number) catch {
+            mp4.Bad { why } => fail hand(why)
+            aac.Refused { why } => fail hand(why)
+        }
+        if song.pieces.len() != 1 || song.rate != source.rate || song.channels != source.channels { fail hand("unexpected AAC edits or layout") }
+        let whole = whole_aac_packet()
+        let goal = Goal { coding: .Wav, rate: song.rate, channels: song.channels, bare: true, whole_end: whole }
+        // Older AAC readers keep the complete final packet.
+        let length = song.pieces[0].1 - song.pieces[0].0
+        let n = make_sound(source, Change {}, goal, sound)?
+        if n < length || n - length > (if whole { 1023 } else { 0 }) { fail hand("incomplete sound") }
+        pcm = Pcm { rate: song.rate, channels: song.channels, samples: n }
+    }
+    let languages = [f.movie.tracks[track].language, if picks.len() == 2 { f.movie.tracks[picks[1].number].language } else { 0x55C4 }]
+    pulse.encoding = .Some(rate)
+    if pulse.m.info {
+        let report = FilmReport { format: "mov", codec: "prores", writer: "prores_ks", w, h, rate, pixel: f.sheet.pixel }
+        if picks.len() == 2 { report.sound = .Some(Goal { coding: .Wav, rate: pcm.rate, channels: pcm.channels }) }
+        pulse.opening = report.speech(c, f, input.size, picks)?.text(pulse.m)
+    }
+    what = "film to prores"
+    let trays = Vec.new_linear<Tray>()
+    trays.push_linear(Tray.new(Chain.new(w, h, f.sheet.pixel)))
+    let done = scope {
+        let encoder = fork { try prores_stream(trays[0], style, rate, pcm, languages, sound, place) }
+        let n = try f.paint(input, Wanted {}, trays, mut pulse)
+        std.sync.Channel.close(trays[0].canvases)
+        (move n, encoder.join_ok())
+    }
+    trays.drain_with { move t => t.close() }
+    let (n, result) = move done
+    let count = n?
+    let told = result?
+    if told.frames != .Some(count) || count == 0 { fail hand("ProRes frame count mismatch") }
+    told.size = size_of_new(place)?
+    told
+}
+
+@derive(Copy)
+priv struct Pcm { rate: u64 = 0, channels: u64 = 0, samples: u64 = 0 }
+
+priv fn no_fd(move fd: Option<std.os.Fd>) needs { std.sys.Fs } { if move fd is .Some(f) { std.sys.Fs.close_quiet(move f) } }
+
+priv fn prores_stream(t: Tray, s: prores.Style, rate: Rate, pcm: Pcm, languages: [u64; 2], sound: str, place: str) -> Told needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    defer std.sync.Channel.close(t.canvases)
+    if pcm.samples == 0 { return prores_encode(t, s, rate, pcm, languages, b"", place)? }
+    let data = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(sound)) catch { _ => fail hand("cannot read PCM data") }
+    defer std.ReadMap.close(move data) ?? ()
+    prores_encode(t, s, rate, pcm, languages, data.view_of(), place)?
+}
+
+priv fn prores_encode(t: Tray, s: prores.Style, rate: Rate, pcm: Pcm, languages: [u64; 2], bytes: [u8], place: str) -> Told needs { std.sys.Fs, std.tasks.Tasks } fails { Hand } {
+    if bytes.len() != pcm.samples * 2 * pcm.channels { fail hand("cannot read PCM data") }
+    let out = prores.Output.open(place, rate.n, rate.per) catch { prores.Bad { why } => fail hand(why) }
+    out.languages = languages
+    let none: Option<std.os.Fd> = .None
+    defer no_fd(move none)
+    let threads = std.num.clamp(std.tasks.Tasks.width(), 1, 16)
+    let crew = prores.Crew.new()
+    let line = prores.Line.new(threads)
+    let run = scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { workers.push_linear(fork { crew.work(none, none) }) } }
+        let result = try prores_frames(t, crew, mut line, none, s, rate, pcm, bytes, mut out)
+        crew.stop()
+        workers.drain_with { move task => task.join_ok() }
+        result
+    }
+    crew.close()
+    let close = try out.close(s, run is .Ok(_))
+    if close is .Err(prores.Bad { why }) { fail hand(why) }
+    match move run { .Ok(told) => move told, .Err(prores.Bad { why }) => fail hand(why) }
+}
+
+priv fn prores_frames(t: Tray, crew: prores.Crew, mut line: prores.Line, none: Option<std.os.Fd>, s: prores.Style, rate: Rate, pcm: Pcm, bytes: [u8], mut out: prores.Output) -> Told needs { std.sys.Fs } fails { prores.Bad } {
+    let feed = Feeder {}
+    let video: u64 = 0
+    let audio: u64 = 0
+    loop {
+        let next = feed.take(t)
+        let last = next is .None
+        if move next is .Some(c) {
+            if c.count != 1 { fail prores.Bad { why: "unexpected repeated picture" } }
+            line.push(crew, .Encode420(s), .Own(move c.px))
+        }
+        while line.pull(crew, last, none, none) is .Some(d) {
+            if d.fault is .Some(why) { fail prores.Bad { why: why.clone() } }
+            out.add(d.bytes.view_of()[0..d.size])?
+            video += d.size
+            t.give_back(d.samples())
+            crew.give_back(move d)
+            let n = out.frames()
+            let frames = mp4.scale(n * rate.per, pcm.rate, rate.n) catch { mp4.Bad { why } => fail prores.Bad { why } }
+            let end = std.num.min(pcm.samples, frames) * 2 * pcm.channels
+            put_pcm(mut out, pcm, bytes, mut audio, end)?
+            t.gauge.with { mut g => g = [n, video + audio] }
+        }
+        if last { break }
+    }
+    put_pcm(mut out, pcm, bytes, mut audio, bytes.len())?
+    let until = mp4.scale(out.frames() * rate.per, 1_000_000, rate.n) catch { mp4.Bad { why } => fail prores.Bad { why } }
+    Told { format: "mov", frames: .Some(out.frames()), video, audio, until: .Some(until) }
+}
+
+priv fn put_pcm(mut out: prores.Output, pcm: Pcm, bytes: [u8], mut at: u64, end: u64) needs { std.sys.Fs } fails { prores.Bad } {
+    while at < end {
+        let next = std.num.min(at + 1048576, end)
+        out.add_pcm(bytes[at..next], pcm.rate, pcm.channels)?
+        at = next
+    }
+}

@@ -1,0 +1,115 @@
+/// The options that this program understands. Any other word that looks like an option sends the whole command to ffmpeg.
+///
+/// Written from the manual, ffmpeg(1), and by trying. An option stands here only when a job knows what it means; knowing how many words it
+/// takes is not enough, because a job must also use it: see [[Command.leftover]].
+namespace dropin
+
+/// How an option is written and what it belongs to.
+@derive(Copy, Eq)
+pub enum Shape {
+    /// Alone, or with `no` in front: -an, -nostats.
+    Switch,
+    /// With one word behind it.
+    Value,
+}
+
+pub struct Word {
+    pub name: str
+    pub shape: Shape
+    /// Holds for the whole command and may stand anywhere.
+    pub everywhere: bool = false
+    /// The name under which jobs ask for it, when that is another one, and the kind of stream that it names.
+    pub means: str = ""
+    pub kind: str = ""
+    /// May be given for some streams only, as in -b:a.
+    pub streams: bool = false
+    /// May be given more than once, and all count.
+    pub many: bool = false
+}
+
+priv fn words() -> Vec<Word> { [
+    // For the whole command.
+    Word { name: "y", shape: .Switch, everywhere: true },
+    Word { name: "n", shape: .Switch, everywhere: true },
+    Word { name: "stdin", shape: .Switch, everywhere: true },
+    Word { name: "ignore_unknown", shape: .Switch, everywhere: true },
+    Word { name: "hide_banner", shape: .Switch, everywhere: true },
+    Word { name: "stats", shape: .Switch, everywhere: true },
+    Word { name: "loglevel", shape: .Value, everywhere: true },
+    Word { name: "v", shape: .Value, everywhere: true, means: "loglevel" },
+    Word { name: "progress", shape: .Value, everywhere: true },
+    Word { name: "filter_complex", shape: .Value, everywhere: true },
+    Word { name: "lavfi", shape: .Value, everywhere: true, means: "filter_complex" },
+    // For one file.
+    Word { name: "f", shape: .Value },
+    Word { name: "ss", shape: .Value },
+    Word { name: "t", shape: .Value },
+    Word { name: "to", shape: .Value },
+    Word { name: "map", shape: .Value, many: true },
+    Word { name: "threads", shape: .Value },
+    Word { name: "vn", shape: .Switch },
+    Word { name: "an", shape: .Switch },
+    Word { name: "sn", shape: .Switch },
+    Word { name: "dn", shape: .Switch },
+    Word { name: "codec", shape: .Value, means: "c", streams: true },
+    Word { name: "c", shape: .Value, streams: true },
+    Word { name: "vcodec", shape: .Value, means: "c", kind: "v" },
+    Word { name: "metadata", shape: .Value, streams: true, many: true },
+    Word { name: "framerate", shape: .Value },
+    Word { name: "video_size", shape: .Value },
+    Word { name: "draw_mouse", shape: .Value },
+    Word { name: "scodec", shape: .Value, means: "c", kind: "s" },
+    Word { name: "acodec", shape: .Value, means: "c", kind: "a" },
+    Word { name: "b", shape: .Value, streams: true },
+    Word { name: "ab", shape: .Value, means: "b", kind: "a" },
+    Word { name: "q", shape: .Value, streams: true },
+    Word { name: "qscale", shape: .Value, means: "q", streams: true },
+    Word { name: "aq", shape: .Value, means: "q", kind: "a" },
+    Word { name: "ar", shape: .Value },
+    Word { name: "ac", shape: .Value },
+    Word { name: "sample_fmt", shape: .Value },
+    Word { name: "filter", shape: .Value, streams: true },
+    Word { name: "vf", shape: .Value, means: "filter", kind: "v" },
+    Word { name: "af", shape: .Value, means: "filter", kind: "a" },
+    Word { name: "frames", shape: .Value, streams: true },
+    Word { name: "vframes", shape: .Value, means: "frames", kind: "v" },
+    Word { name: "r", shape: .Value, streams: true },
+    Word { name: "s", shape: .Value },
+    Word { name: "pix_fmt", shape: .Value },
+    Word { name: "fps_mode", shape: .Value },
+    Word { name: "vsync", shape: .Value, means: "fps_mode" },
+    Word { name: "shortest", shape: .Switch },
+    Word { name: "movflags", shape: .Value },
+    Word { name: "bsf", shape: .Value, streams: true },
+    Word { name: "safe", shape: .Value },
+    Word { name: "loop", shape: .Value },
+    Word { name: "update", shape: .Value },
+    Word { name: "start_number", shape: .Value },
+    Word { name: "compression_level", shape: .Value },
+    Word { name: "lossless", shape: .Value },
+    Word { name: "quality", shape: .Value },
+    Word { name: "profile", shape: .Value, streams: true },
+    Word { name: "preset", shape: .Value },
+    Word { name: "crf", shape: .Value, streams: true },
+    Word { name: "g", shape: .Value, streams: true },
+    Word { name: "bf", shape: .Value, streams: true },
+    Word { name: "level", shape: .Value, streams: true },
+    Word { name: "tag", shape: .Value, streams: true },
+    Word { name: "vtag", shape: .Value, means: "tag", kind: "v" },
+    Word { name: "qp", shape: .Value },
+    Word { name: "hls_time", shape: .Value },
+    Word { name: "hls_list_size", shape: .Value },
+    Word { name: "hls_playlist_type", shape: .Value },
+    Word { name: "hls_segment_filename", shape: .Value },
+    Word { name: "hls_segment_type", shape: .Value },
+] }
+
+/// The word for an option without its dash, and whether it is switched off by a `no` in front.
+pub fn word_for(name: str) -> Option<(Word, bool)> {
+    let all = words()
+    for w in all { if w.name == name { return .Some((w.clone(), false)) } }
+    if name.starts_with("no") {
+        for w in all { if w.shape == .Switch && name[2..] == w.name { return .Some((w.clone(), true)) } }
+    }
+    .None
+}

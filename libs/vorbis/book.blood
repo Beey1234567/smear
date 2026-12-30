@@ -1,0 +1,275 @@
+/// Codebooks: a prefix code, and a list of values for each word of it (Vorbis I, section 3).
+///
+/// Everything in a book comes from the file. A few bytes can announce 16 million words with 65535 values each, so the sizes are
+/// limited before anything is allocated.
+namespace vorbis
+
+/// Codes are looked up by this many bits first.
+const FIRST: u64 = 10
+/// Words of all books of a stream, and values in all of their lists, at most. The encoders seen so far need less than a hundredth.
+pub const MOST_WORDS: u64 = 1048576
+pub const MOST_VALUES: u64 = 4194304
+/// A slot of the first table that no code leads to.
+const NO_WORD: u32 = 0
+/// A slot whose codes are longer than the first table: the length in it is larger than any.
+const LONG: u32 = 63
+
+pub struct Book {
+    pub dims: u64
+    pub words: u64
+    /// Words that have a code.
+    pub used: u64 = 0
+    /// Whether there is a list of values.
+    pub has_values: bool = false
+    /// Bits that `first` is looked up with.
+    bits: u64 = 0
+    /// For the next bits as they stand in the packet: the length of the code in bits 0 to 5 and the word in the others.
+    first: Vec<u32> = []
+    /// Codes longer than that: the code with its first bit on top, sorted, and behind it the word and the length.
+    long: Vec<u32> = []
+    long_to: Vec<u32> = []
+    /// `dims` values for each word.
+    values: Vec<f32> = []
+    /// Some values are larger than any encoder needs.
+    wild: bool = false
+}
+
+/// What is left of the limits.
+struct Room { words: u64 = MOST_WORDS, values: u64 = MOST_VALUES }
+
+/// The numbers of the file (section 9.2.2).
+fn float32_unpack(x: u64) -> f64 {
+    let m = (x & 0x1F_FFFF).to_f64()
+    let e = ((x >> 21) & 0x3FF).to_i64() - 788
+    let v = std.f64.pow(2.0, e.to_f64()) * m
+    if x >> 31 & 1 == 1 { -v } else { v }
+}
+
+/// The largest number whose power to `dims` is at most `words` (section 9.2.3).
+fn lookup1_values(words: u64, dims: u64) -> u64 {
+    let r: u64 = 0
+    loop {
+        let x: u64 = 1
+        let fits = true
+        for _ in 0..dims {
+            x *= r + 1
+            if x > words {
+                fits = false
+                break
+            }
+            // One to any power.
+            if r == 0 { break }
+        }
+        if !fits { return r }
+        r += 1
+    }
+}
+
+test "how many values make up a lattice" {
+    assert lookup1_values(81, 4) == 3 && lookup1_values(80, 4) == 2 && lookup1_values(1, 65535) == 1 && lookup1_values(5, 1) == 5
+    assert lookup1_values(16777215, 2) == 4095 && lookup1_values(65535, 65535) == 1
+}
+
+fn cut_short() -> Bad { Bad { why: "the setup of the Vorbis stream ends too early" } }
+
+/// Reads one book of the setup header (section 3.2.1).
+fn read_book(b: [u8], mut p: Bits, mut room: Room) -> Book fails { Bad } {
+    if p.take(b, 24) != 0x564342 { fail if p.over() { cut_short() } else { Bad { why: "a codebook does not start with its mark" } } }
+    let dims = p.take(b, 16)
+    let words = p.take(b, 24)
+    let ordered = p.take(b, 1) == 1
+    if p.over() { fail cut_short() }
+    if dims == 0 { fail Bad { why: "a codebook without dimensions" } }
+    if words > room.words { fail Bad { why: "the codebooks have more than $MOST_WORDS words" } }
+    room.words -= words
+    let k = Book { dims, words }
+    let len: Vec<u8> = Vec.filled(words, 0)
+    if ordered {
+        let at: u64 = 0
+        let l = p.take(b, 5) + 1
+        while at < words {
+            let n = p.take(b, ilog(words - at))
+            if p.over() { fail cut_short() }
+            if n > words - at || l > 32 { fail Bad { why: "the lengths of a codebook are wrong" } }
+            for i in at..at + n { len[i] = l.to_u8() }
+            at += n
+            l += 1
+        }
+    } else {
+        let sparse = p.take(b, 1) == 1
+        for i in 0..words {
+            if !sparse || p.take(b, 1) == 1 { len[i] = (p.take(b, 5) + 1).to_u8() }
+            if p.over() { fail cut_short() }
+        }
+    }
+    k.make_code(len)?
+    let kind = p.take(b, 4)
+    if kind > 2 { fail Bad { why: "a codebook with values of kind $kind" } }
+    if kind > 0 { k.read_values(b, mut p, mut room, kind)? }
+    if p.over() { fail cut_short() }
+    k
+}
+
+/// Gives each word the lowest code of its length that is free (section 3.2.1, "Huffman decision tree representation").
+fn Book.make_code(mut k: Book, len: [u8]) fails { Bad } {
+    // For each length the lowest free code, with its first bit on top; none when `free` is false.
+    let next: [u64; 33] = [0; 33]
+    let free: [bool; 33] = [false; 33]
+    let longest: u64 = 0
+    for l in len {
+        if l > 0 { k.used += 1 }
+        longest = std.num.max(longest, l.to_u64())
+    }
+    if k.used == 0 { return }
+    k.bits = std.num.min(longest, FIRST)
+    k.first = Vec.filled(1u64 << k.bits, NO_WORD)
+    if k.used == 1 {
+        // One bit is read and does not matter ("Errata 20150226").
+        if longest != 1 { fail Bad { why: "a codebook with a single word whose code is not one bit long" } }
+        for i in 0..len.len() { if len[i] > 0 { k.first = [(i << 6 | 1).to_u32(), (i << 6 | 1).to_u32()] } }
+        return
+    }
+    free[0] = true
+    let long: Vec<(u32, u32)> = []
+    for i in 0..len.len() {
+        let l = len[i].to_u64()
+        if l == 0 { continue }
+        // Codes are given out from the left, so at most one branch is free at each depth. The deepest that is not too deep is split.
+        let d = l
+        while d > 0 && !free[d] { d -= 1 }
+        if !free[d] { fail Bad { why: "a codebook has more codes than there is room for" } }
+        let code = next[d]
+        free[d] = false
+        while d < l {
+            d += 1
+            free[d] = true
+            next[d] = code | 1u64 << (32 - d)
+        }
+        let turned = std.u32.reverse_bits(code.to_u32()).to_u64()
+        if l <= k.bits {
+            let e = (i << 6 | l).to_u32()
+            let at = turned
+            while at < k.first.len() {
+                k.first[at] = e
+                at += 1u64 << l
+            }
+        } else {
+            k.first[turned & ((1u64 << k.bits) - 1)] = LONG
+            long.push((code.to_u32(), (i << 6 | l).to_u32()))
+        }
+    }
+    for d in 0..33u64 { if free[d] { fail Bad { why: "a codebook leaves some codes without a word" } } }
+    long.sort_by({ x, y => std.Ord.cmp(x.0, y.0) })
+    for x in long {
+        k.long.push(x.0)
+        k.long_to.push(x.1)
+    }
+}
+
+/// Reads the values and works out the list for every word.
+fn Book.read_values(mut k: Book, b: [u8], mut p: Bits, mut room: Room, kind: u64) fails { Bad } {
+    let least = float32_unpack(p.take(b, 32))
+    let step = float32_unpack(p.take(b, 32))
+    let bits = p.take(b, 4) + 1
+    let adds = p.take(b, 1) == 1
+    if p.over() { fail cut_short() }
+    // Neither factor has more than 24 bits.
+    let all = k.words * k.dims
+    if all > room.values { fail Bad { why: "the codebooks have more than $MOST_VALUES values" } }
+    room.values -= all
+    let count = if kind == 1 { lookup1_values(k.words, k.dims) } else { all }
+    if count * bits > p.end - p.at { fail cut_short() }
+    let parts: Vec<f64> = []
+    for _ in 0..count { parts.push(p.take(b, bits).to_f64() * step + least) }
+    k.has_values = true
+    k.values = Vec.filled(all, 0.0)
+    for w in 0..k.words {
+        let last: f64 = 0.0
+        let rest = w
+        for i in 0..k.dims {
+            let at = if kind == 1 { rest % count } else { w * k.dims + i }
+            if kind == 1 { rest = rest / count }
+            let v = parts[at] + last
+            if adds { last = v }
+            k.values[w * k.dims + i] = tame(v)
+            if v.abs() > 1000000.0 { k.wild = true }
+        }
+    }
+}
+
+/// Numbers beyond this are cut or left out: 240 dB, where the specification speaks of 140 (section 4.3.6). So all sums stay finite.
+const LOUDEST: f32 = 1000000000000.0
+
+/// A single precision number; what is not one, or too large to calculate with, is 0.
+fn tame(x: f64) -> f32 { if x.abs() < LOUDEST.to_f64() { x.to_f32() } else { 0.0 } }
+
+/// The entry for a code that is longer than the first table: 0 if there is none.
+@inline(never)
+@overflow(wrap)
+fn Book.find_long(k: Book, w: u64) -> u32 {
+    let x = std.u32.reverse_bits((w & 0xFFFF_FFFF).to_u32())
+    // The last code that is not above x.
+    let lo: u64 = 0
+    let hi = k.long.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) >> 1
+        if k.long[mid] <= x { lo = mid } else { hi = mid }
+    }
+    k.long_to[lo]
+}
+
+/// The entry for the next bits `w`: the length in bits 0 to 5, the word in the others.
+@inline(always)
+@overflow(wrap)
+fn Book.entry(k: Book, w: u64) -> u32 {
+    let e = k.first[w & ((1u64 << k.bits) - 1)]
+    if e == LONG { k.find_long(w) } else { e }
+}
+
+/// Reads one word. At the end of the packet the answer is 0 and `p.over()` is true.
+@inline(always)
+@overflow(wrap)
+fn Book.word(k: Book, b: [u8], mut p: Bits) -> u64 {
+    if k.used == 0 || p.over() {
+        p.stop()
+        return 0
+    }
+    let e = k.entry(look(b, p.at)).to_u64()
+    let l = e & 63
+    if l > p.end - p.at {
+        p.stop()
+        return 0
+    }
+    p.at += l
+    e >> 6
+}
+
+test "the codes of the example in the specification" {
+    let k = Book { dims: 1, words: 8 }
+    k.make_code([2, 4, 4, 4, 4, 2, 3, 3])?
+    // 00, 0100, 0101, 0110, 0111, 10, 110, 111, first bit lowest.
+    let want: [(u64, u64); 8] = [(0, 2), (2, 4), (10, 4), (6, 4), (14, 4), (1, 2), (3, 3), (7, 3)]
+    for i in 0..8u64 { assert k.entry(want[i].0).to_u64() == i << 6 | want[i].1 }
+}
+
+test "long codes are found" {
+    // Lengths 1, 2 ... 31, 32, 32.
+    let len: Vec<u8> = []
+    for l in 1..33u8 { len.push(l) }
+    len.push(32)
+    let k = Book { dims: 1, words: 33 }
+    k.make_code(len)?
+    for i in 0..33u64 {
+        // i ones and a zero; the last code has only ones.
+        let w = if i == 32 { 0xFFFF_FFFFu64 } else { (1u64 << i) - 1 }
+        assert k.entry(w).to_u64() == i << 6 | len[i].to_u64()
+    }
+}
+
+test "codes that do not fill the tree, or overfill it" {
+    let ways: [Vec<u8>; 5] = [[1, 2], [1, 1, 1], [2, 2, 2], [1, 2, 3, 3, 32], [3]]
+    for w in ways {
+        let k = Book { dims: 1, words: w.len() }
+        assert (try k.make_code(w)).is_err()
+    }
+}

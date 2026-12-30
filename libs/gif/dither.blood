@@ -1,0 +1,206 @@
+/// From pixels to table entries, one row at a time.
+///
+/// Diffusion passes the error of a pixel on to its neighbours (Floyd and Steinberg, 1976) with the weights of Frankie Sierra's
+/// two-row kernel. Only a part of the error is passed on, and errors that round to nothing are dropped: that
+/// keeps flat areas flat. Ordered adds a fixed 8x8 pattern (Bayer, 1973).
+/// All of them keep the colour that is already on the screen when it is as good as the best entry, or worse by no more
+/// than `hold`: that calms the picture and makes the file smaller.
+namespace gif
+
+/// How rounding errors are hidden.
+@derive(Copy, Eq)
+pub enum Dither { Plain, Ordered, Diffusion }
+
+/// A screen pixel nothing has been drawn on.
+pub const BLANK: u32 = 4294967295
+
+/// Errors for the row being drawn and the one below, in sixteenths: r, g, b and a spare per pixel, with two spare pixels at
+/// each end.
+pub struct Errors { a: Vec<i32>, b: Vec<i32> }
+
+pub fn Errors.new(w: u64) -> Errors { Errors { a: Vec.filled((w + 4) * 4, 0), b: Vec.filled((w + 4) * 4, 0) } }
+
+/// Before the first row of a frame.
+pub fn Errors.reset(mut e: Errors) { for i in 0..e.a.len() { e.a[i] = 0 } }
+
+@inline(always)
+priv fn clamp255(v: i32) -> i32 { if v < 0 { 0 } else if v > 255 { 255 } else { v } }
+
+/// Squared distance between a wanted colour and a packed one, with brightness counted four times on top.
+@inline(always) @overflow(wrap)
+priv fn gap(r: i32, g: i32, b: i32, c: u32) -> i32 {
+    let dr = r - ((c >> 16) & 255).to_i32()
+    let dg = g - ((c >> 8) & 255).to_i32()
+    let db = b - (c & 255).to_i32()
+    let dy = (dr * 77 + dg * 150 + db * 29) >> 4
+    dr * dr + dg * dg + db * db + ((dy * dy) >> 6)
+}
+
+/// The packed colour to show for a wanted one. It equals `before` when the pixel stays as it is.
+@inline(always) @overflow(wrap)
+priv fn pick(packed: [u32], lut: [u8], r: i32, g: i32, b: i32, before: u32, hold: i32) -> u32 {
+    let cell = (((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)).to_u64()
+    let c = packed[lut[cell & 262143].to_u64()]
+    if before == BLANK { return c }
+    if (c ^ before) & 16777215 == 0 { return before }
+    if gap(r, g, b, before) <= gap(r, g, b, c) + hold { before } else { c }
+}
+
+/// Diffusion with weights 4 3 to the right and 1 2 3 2 1 below, of 16.
+@overflow(wrap)
+priv fn row_diffusion(t: Table, px: [u8], now: [i32], mut below: [i32], mut shown: [u32], strength: i32, hold: i32) {
+    let packed: [u32] = t.packed[0..256]
+    let lut: [u8] = t.lut[0..CELLS]
+    let zero = std.simd.i32x4.splat(0)
+    let top = std.simd.i32x4.splat(255)
+    let half = std.simd.i32x4.splat(8)
+    let part = std.simd.i32x4.splat(strength)
+    let low = std.simd.i32x4.splat(63)
+    let four = std.simd.i32x4.splat(4)
+    let six = std.simd.i32x4.splat(6)
+    let sign = std.simd.i32x4.splat(31)
+    // Errors on their way: to the next pixel, the one after, and four pixels of the row below.
+    let n0 = zero
+    let n1 = zero
+    let p0 = zero
+    let p1 = zero
+    let p2 = zero
+    let p3 = zero
+    let i: u64 = 0
+    for x in 0..shown.len() {
+        let want = std.simd.i32x4.from_array([px[i].to_i32(), px[i + 1].to_i32(), px[i + 2].to_i32(), 0])
+        i += 3
+        let v = want + ((std.simd.i32x4.load_slice(now, x * 4 + 8) + n0 + half) >> four)
+        v = std.simd.i32x4.min(std.simd.i32x4.max(v, zero), top)
+        let c = pick(packed, lut, v.lane(0), v.lane(1), v.lane(2), shown[x], hold)
+        shown[x] = c
+        let e = (v - std.simd.i32x4.from_array([((c >> 16) & 255).to_i32(), ((c >> 8) & 255).to_i32(), (c & 255).to_i32(), 0])) * part
+        // Division by 64 towards zero.
+        e = (e + ((e >> sign) & low)) >> six
+        let e2 = e + e
+        let e3 = e2 + e
+        n0 = n1 + e2 + e2
+        n1 = e3
+        std.simd.i32x4.store_slice(p0 + e, mut below, x * 4)
+        p0 = p1 + e2
+        p1 = p2 + e3
+        p2 = p3 + e2
+        p3 = e
+    }
+    let end = shown.len() * 4
+    std.simd.i32x4.store_slice(p0, mut below, end)
+    std.simd.i32x4.store_slice(p1, mut below, end + 4)
+    std.simd.i32x4.store_slice(p2, mut below, end + 8)
+    std.simd.i32x4.store_slice(p3, mut below, end + 12)
+}
+
+/// The 8x8 Bayer pattern, 0 to 63.
+const BAYER: [i32; 64] = [
+    0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26,
+    12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22,
+    3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25,
+    15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21,
+]
+
+/// One row of ordered dithering between two entries: the nearest one, and the one nearest to the point on the other side of
+/// the wanted colour (one step of Knoll's pattern dithering). The pattern decides which of the two is shown, in
+/// proportion to where the wanted colour lies between them. A colour that is in the table is never disturbed.
+@overflow(wrap)
+priv fn row_ordered(t: Table, px: [u8], y: u64, mut shown: [u32], strength: i32, stay: i32) {
+    let packed: [u32] = t.packed[0..256]
+    let lut: [u8] = t.lut[0..CELLS]
+    let line = [0i32; 8]
+    for x in 0..8u64 { line[x] = 64 + ((BAYER[(y & 7) * 8 + x] * 2 - 63) * strength) / 64 }
+    let i: u64 = 0
+    for x in 0..shown.len() {
+        let r = px[i].to_i32()
+        let g = px[i + 1].to_i32()
+        let b = px[i + 2].to_i32()
+        i += 3
+        let c = packed[lut[(((r >> 2) << 12) | ((g >> 2) << 6) | (b >> 2)).to_u64() & 262143].to_u64()]
+        let cr = ((c >> 16) & 255).to_i32()
+        let cg = ((c >> 8) & 255).to_i32()
+        let cb = (c & 255).to_i32()
+        let er = r - cr
+        let eg = g - cg
+        let eb = b - cb
+        let r2 = clamp255(r + er)
+        let g2 = clamp255(g + eg)
+        let b2 = clamp255(b + eb)
+        let d = packed[lut[(((r2 >> 2) << 12) | ((g2 >> 2) << 6) | (b2 >> 2)).to_u64() & 262143].to_u64()]
+        let dr = ((d >> 16) & 255).to_i32() - cr
+        let dg = ((d >> 8) & 255).to_i32() - cg
+        let db = (d & 255).to_i32() - cb
+        // Hysteresis: the entry on the screen gets a head start.
+        let was = shown[x]
+        let is_c = was != BLANK && (was ^ c) & 16777215 == 0
+        let is_d = was != BLANK && (was ^ d) & 16777215 == 0
+        let limit = line[x & 7] + if is_d { -stay } else if is_c { stay } else { 0 }
+        let far = (er * dr + eg * dg + eb * db) * 128 > (dr * dr + dg * dg + db * db) * limit
+        shown[x] = if far { if is_d { was } else { d } } else if is_c { was } else { c }
+    }
+}
+
+/// One row with the nearest entry for every pixel.
+@overflow(wrap)
+priv fn row_plain(t: Table, px: [u8], mut shown: [u32], hold: i32) {
+    let packed: [u32] = t.packed[0..256]
+    let lut: [u8] = t.lut[0..CELLS]
+    let i: u64 = 0
+    for x in 0..shown.len() {
+        shown[x] = pick(packed, lut, px[i].to_i32(), px[i + 1].to_i32(), px[i + 2].to_i32(), shown[x], hold)
+        i += 3
+    }
+}
+
+/// One row of a picture whose colours are all in the table.
+@overflow(wrap)
+priv fn row_exact(t: Table, px: [u8], mut shown: [u32]) {
+    let slots: [u32] = t.exact[0..1024]
+    let c: u32 = 0
+    let entry = BLANK
+    let i: u64 = 0
+    for x in 0..shown.len() {
+        let want = (px[i].to_u32() << 16) | (px[i + 1].to_u32() << 8) | px[i + 2].to_u32()
+        i += 3
+        if entry == BLANK || want != c {
+            c = want
+            entry = exactly(slots, c)
+        }
+        if shown[x] == BLANK || (shown[x] ^ entry) & 16777215 != 0 { shown[x] = entry }
+    }
+}
+
+/// How a clip is drawn.
+@derive(Copy)
+pub struct Style {
+    how: Dither,
+    /// How much is dithered, in 64ths: the part of the error passed on, or the depth of the pattern.
+    strength: i32,
+    /// How readily a pixel keeps the colour on the screen, in percent. Diffusion and plain: that colour may be worse than the
+    /// best entry by this part of the table's mean error. Ordered: its head start in the pattern.
+    hold: i32,
+}
+
+/// The settings used for each kind unless asked otherwise.
+pub fn style_of(how: Dither) -> Style {
+    Style { how, strength: match how { .Diffusion => 52, _ => 48 }, hold: match how { .Plain => 15, .Ordered => 20, .Diffusion => 50 } }
+}
+
+/// Redraws one row: `shown` holds the colours on the screen before and after. Rows must come in order from the top.
+pub fn draw_row(s: Style, t: Table, px: [u8], y: u64, mut e: Errors, mut shown: [u32]) {
+    if !t.exact.is_empty() {
+        row_exact(t, px, mut shown)
+        return
+    }
+    let hold = (t.error * s.hold.to_f32() / 100.0).to_i32()
+    match s.how {
+        .Plain => row_plain(t, px, mut shown, hold)
+        .Ordered => row_ordered(t, px, y, mut shown, s.strength, s.hold * 128 / 100)
+        .Diffusion => if y & 1 == 0 {
+            row_diffusion(t, px, e.a, mut e.b, mut shown, s.strength, hold)
+        } else {
+            row_diffusion(t, px, e.b, mut e.a, mut shown, s.strength, hold)
+        }
+    }
+}

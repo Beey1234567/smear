@@ -1,0 +1,7 @@
+20 ms, 200 Mbit/s: http://media.test:8080/filmA.mp4 1801.3 to 1861.3 s, 5 runs
+| Program | Median s | Range s | MB over the wire | Processor s | Memory MB | Packets |
+|---|---|---|---|---|---|---|
+| bbnet | 1.944 | 1.934 to 1.955 | 39.37 | 0.24 | 29 | [['video', 1525, 60.98], ['audio', 2861, 60.98]] |
+| ffmpeg, small probe | 2.059 | 2.007 to 2.692 | 45.39 | 0.46 | 69 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |
+| ffmpeg, large socket buffer | 2.014 | 2.001 to 2.072 | 44.96 | 0.46 | 70 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |
+| ffmpeg, all of these | 2.194 | 2.038 to 2.587 | 45.29 | 0.46 | 69 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |

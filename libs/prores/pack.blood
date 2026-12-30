@@ -1,0 +1,94 @@
+/// Writing the coefficients of one plane of a slice (RDD 36, sections 5.3.2 and 7.1.1).
+namespace prores
+
+/// Bits that are being written: those that do not fill a byte yet are the lowest `used` of `word`.
+@derive(Copy)
+priv struct Pen { at: u64, word: u64, used: u64 }
+
+/// Writes the lowest `n` bits of `code`, at most 56; higher ones are zero. Always writes 8 bytes, of which later ones are written again.
+@inline(always)
+@overflow(wrap)
+priv fn Pen.put(mut p: Pen, mut out: [u8], code: u64, n: u64) {
+    p.word = (p.word << n) | code
+    p.used += n
+    // Fewer than 8 bits were waiting, so that there are at most 63 now, and the shift is never 64 because `n` is not zero.
+    std.bytes.store_u64_le_slice(mut out, p.at, (p.word << (64 - p.used)).swap_bytes())
+    p.at += p.used >> 3
+    p.used &= 7
+}
+
+/// The most bytes that a plane can take: at most 51 bits for each of 2048 coefficients cannot happen, because a long run needs room, but it is a
+/// bound. And 8 bytes behind the end.
+pub const PLANE_ROOM: u64 = 2048 * 51 / 8 + 72
+
+/// Writes a plane with `blocks` blocks, whose coefficients lie as in [[Reading.plane]], from byte `at` of `out` on. Returns the byte
+/// behind it. The caller has made [[PLANE_ROOM]].
+///
+/// Without overflow checks: levels are 16 bit numbers and runs below 2048, so a pair of code words has at most 22 + 34 bits.
+@overflow(wrap)
+pub fn Writing.plane(t: Writing, levels: [i16; 4096], blocks: u64, at: u64, mut out: [u8]) -> u64 {
+    let p = Pen { at, word: 0, used: 0 }
+    let before = levels[0].to_i64()
+    let (w, n) = FIRST_DC.word(unsigned(before))
+    p.put(mut out, w, n)
+    let last: i64 = 3
+    for b in 1..blocks {
+        let dc = levels[b & (PLANE - 1)].to_i64()
+        let step = dc - before
+        before = dc
+        let code = DC_CODES[std.num.min(if last < 0 { 0 - last } else { last }, 3).to_u64() & 3]
+        let (w, n) = code.word(unsigned(if last < 0 { 0 - step } else { step }))
+        p.put(mut out, w, n)
+        last = step
+    }
+
+    let zero = std.simd.i16x16.splat(0)
+    let run_from: u64 = 2 * RUNS
+    let level_from: u64 = LEVELS
+    // One more than the place of the last level.
+    let next = blocks
+    let base: u64 = 0
+    while base < blocks * 64 {
+        let mask: u64 = 0
+        for i in 0..4 {
+            let zeros = (std.simd.i16x16.load_slice(levels, base + 16 * i) == zero).bitmask().to_u64()
+            mask |= (zeros ^ 0xFFFF) << (16 * i)
+        }
+        // The first coefficients are the DC ones, and are written.
+        if base == 0 { mask = mask >> blocks << blocks }
+        // Slices of few blocks have planes of 128 coefficients or more, always whole words.
+        while mask != 0 {
+            let pos = base + std.u64.trailing_zeros(mask)
+            mask &= mask - 1
+            let run = pos - next
+            next = pos + 1
+            let level = levels[pos & (PLANE - 1)].to_i64()
+            let k = (level + 128).to_u64()
+            if run < RUNS && k < LEVELS {
+                let a = t.runs[(run_from + run) & 511].to_u64()
+                let b = t.levels[(level_from + k) & 2047].to_u64()
+                let n = (b >> 18) & 31
+                p.put(mut out, ((a & 0x3FFFF) << n) | (b & 0x3FFFF), ((a >> 18) & 31) + n)
+                run_from = (a >> 23) * RUNS
+                level_from = (b >> 23) * LEVELS
+            } else {
+                p.pair(mut out, mut run_from, mut level_from, run, level)
+            }
+        }
+        base += 64
+    }
+    if p.used > 0 { p.at + 1 } else { p.at }
+}
+
+/// Writes a run and a level that the tables do not have.
+@inline(never)
+@overflow(wrap)
+priv fn Pen.pair(mut p: Pen, mut out: [u8], mut run_from: u64, mut level_from: u64, run: u64, level: i64) {
+    let size = (if level < 0 { 0 - level } else { level }).to_u64()
+    let (a, m) = RUN_CODES[(run_from / RUNS) % 6].word(run)
+    let (b, n) = LEVEL_CODES[(level_from / LEVELS) % 6].word(size - 1)
+    p.put(mut out, a, m)
+    p.put(mut out, b * 2 + (if level < 0 { 1 } else { 0 }), n + 1)
+    run_from = run_book(run) * RUNS
+    level_from = level_book(size - 1) * LEVELS
+}

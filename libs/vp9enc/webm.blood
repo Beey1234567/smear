@@ -1,0 +1,86 @@
+/// VP9 and optional Ogg Opus track headers for the shared WebM writer.
+namespace vp9enc
+
+/// Sound to go along: packets of Opus from an Ogg file, which stays open and is read as it is needed.
+pub struct Sound {
+    fd: std.os.Fd
+    /// The header "OpusHead".
+    pub head: Vec<u8>
+    pub channels: u64
+    /// Samples to leave out at the start, at 48 kHz.
+    pub skip: u64
+    pub packets: Vec<SoundPacket>
+    pieces: Vec<opus.Piece>
+}
+
+/// A packet: its first piece and how many it has, when it begins, in samples at 48 kHz, and how many samples at its end are not to be heard.
+@derive(Copy)
+pub struct SoundPacket { pub piece: u64, pub count: u64, pub time: u64, pub samples: u64, pub cut: u64 = 0 }
+
+/// What the headers say about the pictures.
+@derive(Copy)
+pub struct Film { pub size: Size, pub rate: u64, pub per: u64, pub across: u64 = 0, pub down: u64 = 0, pub colours: Colours = Colours {},
+    /// Movie language codes for video and audio, defaulting to undetermined.
+    pub languages: [u64; 2] = [0x55C4; 2],
+}
+
+/// The time of picture `n` in milliseconds, rounded.
+@inline
+pub fn Film.time(f: Film, n: u64) -> u64 { (n * 1000 * f.per + f.rate / 2) / f.rate }
+
+pub fn webm_head(f: Film, sound: Option<Sound>, known: bool, mut m: mkv.WebmMarks) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    mkv.put_data(mut t, 0xAE, picture_track(f))
+    if sound is .Some(s) { mkv.put_data(mut t, 0xAE, sound_track(s, f.languages[1])) }
+    mkv.webm_head(t, "bbvp9enc", known, mut m)
+}
+
+priv fn picture_track(f: Film) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    mkv.put_number(mut t, 0xD7, 1)
+    mkv.put_number(mut t, 0x73C5, 1)
+    mkv.put_number(mut t, 0x83, 1)
+    mkv.put_number(mut t, 0x9C, 0)
+    mkv.put_data(mut t, 0x22B59C, mp4.language(f.languages[0]))
+    mkv.put_data(mut t, 0x86, b"V_VP9")
+    mkv.put_number(mut t, 0x23E383, (1_000_000_000 * f.per + f.rate / 2) / f.rate)
+    let v = std.bytes.Bytes.new()
+    mkv.put_number(mut v, 0xB0, f.size.width)
+    mkv.put_number(mut v, 0xBA, f.size.height)
+    if f.across > 0 && f.down > 0 && f.across != f.down {
+        mkv.put_number(mut v, 0x54B0, std.num.max(f.size.width * f.across / f.down, 1))
+        mkv.put_number(mut v, 0x54BA, f.size.height)
+    }
+    let c = std.bytes.Bytes.new()
+    let (matrix, primaries, transfer) = f.colours.numbers()
+    if matrix != 2 {
+        mkv.put_number(mut c, 0x55B1, matrix)
+        mkv.put_number(mut c, 0x55BA, transfer)
+        mkv.put_number(mut c, 0x55BB, primaries)
+    }
+    mkv.put_number(mut c, 0x55B9, if f.colours.full_range { 2 } else { 1 })
+    mkv.put_data(mut v, 0x55B0, c)
+    mkv.put_data(mut t, 0xE0, v)
+    move t
+}
+
+/// Matrix, primaries and transfer as Rec. ITU-T H.273 numbers them.
+pub fn Colours.numbers(c: Colours) -> (u64, u64, u64) { match c.space { 1 => (6, 6, 6), 2 => (1, 1, 1), 5 => (9, 9, 14), _ => (2, 2, 2) } }
+
+priv fn sound_track(s: Sound, language: u64) -> std.bytes.Bytes {
+    let t = std.bytes.Bytes.new()
+    mkv.put_number(mut t, 0xD7, 2)
+    mkv.put_number(mut t, 0x73C5, 2)
+    mkv.put_number(mut t, 0x83, 2)
+    mkv.put_number(mut t, 0x9C, 0)
+    mkv.put_data(mut t, 0x22B59C, mp4.language(language))
+    mkv.put_data(mut t, 0x86, b"A_OPUS")
+    mkv.put_data(mut t, 0x63A2, s.head)
+    mkv.put_number(mut t, 0x56AA, s.skip * 1_000_000_000 / 48_000)
+    mkv.put_number(mut t, 0x56BB, 80_000_000)
+    let a = std.bytes.Bytes.new()
+    mkv.put_real(mut a, 0xB5, 48_000.0)
+    mkv.put_number(mut a, 0x9F, s.channels)
+    mkv.put_data(mut t, 0xE1, a)
+    move t
+}

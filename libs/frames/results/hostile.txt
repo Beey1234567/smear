@@ -1,0 +1,43 @@
+ok    17 sizes from 1x1 to 8K, 3 formats, 2 levels, 3 kinds of content
+ok    no input: exit 1, 0 files, 'bbframes: the input has no picture in it'
+ok    one byte: exit 1, 0 files, 'bbframes: the input ends in the middle of picture 1: 1 of 30000 bytes are there'
+ok    a picture and a half: exit 1, 1 files, 'bbframes: the input ends in the middle of picture 2: 15000 of 30000 bytes are there'
+ok    one byte short: exit 1, 3 files, 'bbframes: the input ends in the middle of picture 4: 29999 of 30000 bytes are there'
+ok    missing folder: exit 1, 'bbframes: cannot write to the folder /dev/shm/frames_hostile/none/: No such file or directory'
+ok    folder is a file: exit 1, 'bbframes: cannot write to the folder /etc/passwd/: Not a directory'
+ok    folder not writable: exit 1, 'bbframes: cannot create /proc/1.png.part: No such file or directory'
+ok    missing video: exit 1, 'bbframes: ffmpeg found no picture in /dev/shm/frames_hostile/none.mp4'
+ok    not a video: exit 1, 'bbframes: ffmpeg found no picture in /etc/passwd'
+ok    missing raw file: exit 1, 'bbframes: cannot read /dev/shm/frames_hostile/none.rgb: No such file or directory'
+ok    too large: exit 1, 'bbframes: pictures of 65535x65535 are too large: at most 1073741824 bytes each'
+ok    no ffmpeg: 'bbframes: ffmpeg was not found; it is needed to decode a video'
+ok    video cut off in the middle: exit 0, 97 whole files, last message '[vist#0:0/h264 @ 0x5b0ae2a0a340] Decoding error: Invalid data found when processing input'
+ok    ffmpeg fails half way: exit 1, 57 files, 'bbframes: ffmpeg failed with exit code 7'
+ok    disk full: exit 1, 6 whole files, 'bbframes: cannot write /dev/shm/frames_hostile_full/7.png: No space left on device'
+ok    endless 1080p from /dev/zero, killed after 20 s: 28 MB at most, all 126 files under their own names are whole
+ok    endless 1080p from /dev/urandom, killed after 20 s: 52 MB at most, all 118 files under their own names are whole
+ok    10 minutes of random pictures: 36216 runs, 108855 pictures, every one read back
+ALL AS EXPECTED
+exit 0
+
+After ffprobe was moved to run beside the first picture (3428da8c...), all again, with 1 minute of random pictures:
+ok    17 sizes from 1x1 to 8K, 3 formats, 2 levels, 3 kinds of content
+ok    no input: exit 1, 0 files, 'bbframes: the input has no picture in it'
+ok    one byte: exit 1, 0 files, 'bbframes: the input ends in the middle of picture 1: 1 of 30000 bytes are there'
+ok    a picture and a half: exit 1, 1 files, 'bbframes: the input ends in the middle of picture 2: 15000 of 30000 bytes are there'
+ok    one byte short: exit 1, 3 files, 'bbframes: the input ends in the middle of picture 4: 29999 of 30000 bytes are there'
+ok    missing folder: exit 1, 'bbframes: cannot write to the folder /dev/shm/frames_hostile/none/: No such file or directory'
+ok    folder is a file: exit 1, 'bbframes: cannot write to the folder /etc/passwd/: Not a directory'
+ok    folder not writable: exit 1, 'bbframes: cannot create /proc/1.png.part: No such file or directory'
+ok    missing video: exit 1, 'bbframes: ffmpeg found no picture in /dev/shm/frames_hostile/none.mp4'
+ok    not a video: exit 1, 'bbframes: ffmpeg found no picture in /etc/passwd'
+ok    missing raw file: exit 1, 'bbframes: cannot read /dev/shm/frames_hostile/none.rgb: No such file or directory'
+ok    too large: exit 1, 'bbframes: pictures of 65535x65535 are too large: at most 1073741824 bytes each'
+ok    no ffmpeg: 'bbframes: ffmpeg was not found; it is needed to decode a video'
+ok    video cut off in the middle: exit 0, 97 whole files, last message '[vist#0:0/h264 @ 0x61c62187f340] Decoding error: Invalid data found when processing input'
+ok    ffmpeg fails half way: exit 1, 57 files, 'bbframes: ffmpeg failed with exit code 7'
+ok    disk full: exit 1, 6 whole files, 'bbframes: cannot write /dev/shm/frames_hostile_full/7.png: No space left on device'
+ok    endless 1080p from /dev/zero, killed after 20 s: 28 MB at most, all 90 files under their own names are whole
+ok    endless 1080p from /dev/urandom, killed after 20 s: 52 MB at most, all 82 files under their own names are whole
+ok    1 minutes of random pictures: 1364 runs, 4176 pictures, every one read back
+ALL AS EXPECTED

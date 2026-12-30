@@ -1,0 +1,9 @@
+/// The bbmkv command.
+namespace mkv.cli
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.PoolTasks, mp4.disk.Kernel, mp4.disk.Linux } {
+        let args = std.os.args()
+        if args.contains("--sound") { run_with_sound(args) } else { mkv.tool.run(args) }
+    }
+}

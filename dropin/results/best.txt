@@ -1,0 +1,43 @@
+copy MP4: smear 0.014 s (0.010 to 0.018)
+    10.28 times as long: 0.142 s (0.135 to 0.171)  6.1.1  -y -i film.mp4 -c copy o.mp4
+    10.27 times as long: 0.142 s (0.118 to 0.152)  6.1.1  -v error -nostdin -y -i film.mp4 -c copy o.mp4
+    10.31 times as long: 0.143 s (0.127 to 0.160)  6.1.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -map 0 -c copy o.mp4
+     6.25 times as long: 0.086 s (0.072 to 0.128)  static 8.1  -y -i film.mp4 -c copy o.mp4
+     7.22 times as long: 0.100 s (0.065 to 0.113)  static 8.1  -v error -nostdin -y -i film.mp4 -c copy o.mp4
+     7.06 times as long: 0.098 s (0.078 to 0.122)  static 8.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -map 0 -c copy o.mp4
+sound to 16 kHz mono: smear 0.029 s (0.027 to 0.034)
+     8.68 times as long: 0.249 s (0.213 to 0.288)  6.1.1  -y -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le o.wav
+     7.94 times as long: 0.228 s (0.211 to 0.283)  6.1.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -vn -ar 16000 -ac 1 o.wav
+     7.97 times as long: 0.229 s (0.208 to 0.262)  6.1.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -vn -af pan=mono|c0=0.5*c0+0.5*c1,aresample=16000 o.wav
+     3.65 times as long: 0.105 s (0.089 to 0.131)  static 8.1  -y -i film.mp4 -ar 16000 -ac 1 -c:a pcm_s16le o.wav
+     4.08 times as long: 0.117 s (0.089 to 0.144)  static 8.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -vn -ar 16000 -ac 1 o.wav
+     3.99 times as long: 0.115 s (0.090 to 0.136)  static 8.1  -v error -nostdin -y -probesize 100k -analyzeduration 0 -i film.mp4 -vn -af pan=mono|c0=0.5*c0+0.5*c1,aresample=16000 o.wav
+WAV to AAC, 128k: smear 0.076 s (0.071 to 0.094)
+    27.50 times as long: 2.103 s (1.948 to 2.173)  6.1.1  -y -i song.wav -c:a aac -b:a 128k o.m4a
+    12.26 times as long: 0.937 s (0.870 to 1.022)  6.1.1  -v error -nostdin -y -i song.wav -c:a aac -aac_coder fast -b:a 128k o.m4a
+    20.07 times as long: 1.534 s (1.460 to 1.606)  static 8.1  -y -i song.wav -c:a aac -b:a 128k o.m4a
+     8.62 times as long: 0.659 s (0.626 to 0.726)  static 8.1  -v error -nostdin -y -i song.wav -c:a aac -aac_coder fast -b:a 128k o.m4a
+one JPEG: smear 0.060 s (0.045 to 0.071)
+     3.61 times as long: 0.215 s (0.198 to 0.238)  6.1.1  -y -ss 5 -i film.mp4 -frames:v 1 -q:v 2 o.jpg
+     3.68 times as long: 0.219 s (0.196 to 0.243)  6.1.1  -v error -nostdin -y -ss 5 -probesize 100k -analyzeduration 0 -i film.mp4 -map 0:v -frames:v 1 -q:v 2 o.jpg
+     4.12 times as long: 0.245 s (0.191 to 0.272)  6.1.1  -v error -nostdin -y -threads 1 -ss 5 -probesize 100k -analyzeduration 0 -i film.mp4 -map 0:v -frames:v 1 -q:v 2 o.jpg
+     2.86 times as long: 0.170 s (0.133 to 0.212)  static 8.1  -y -ss 5 -i film.mp4 -frames:v 1 -q:v 2 o.jpg
+     2.61 times as long: 0.155 s (0.130 to 0.199)  static 8.1  -v error -nostdin -y -ss 5 -probesize 100k -analyzeduration 0 -i film.mp4 -map 0:v -frames:v 1 -q:v 2 o.jpg
+     2.71 times as long: 0.161 s (0.137 to 0.178)  static 8.1  -v error -nostdin -y -threads 1 -ss 5 -probesize 100k -analyzeduration 0 -i film.mp4 -map 0:v -frames:v 1 -q:v 2 o.jpg
+a PNG each second: smear 3.382 s (2.840 to 4.695)
+     1.60 times as long: 5.405 s (4.526 to 6.369)  6.1.1  -y -i film.mp4 -vf fps=1 o%04d.png
+     1.37 times as long: 4.635 s (3.827 to 5.051)  6.1.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -pred none -compression_level 1 o%04d.png
+     1.36 times as long: 4.594 s (3.753 to 4.966)  6.1.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -pred sub -compression_level 1 o%04d.png
+     2.93 times as long: 9.899 s (8.676 to 11.714)  static 8.1  -y -i film.mp4 -vf fps=1 o%04d.png
+     1.34 times as long: 4.539 s (3.796 to 4.869)  static 8.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -pred none -compression_level 1 o%04d.png
+     1.30 times as long: 4.397 s (3.625 to 4.924)  static 8.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -pred sub -compression_level 1 o%04d.png
+a JPEG each second: smear 3.111 s (2.722 to 3.555)
+     1.11 times as long: 3.462 s (3.351 to 4.246)  6.1.1  -y -i film.mp4 -vf fps=1 -q:v 2 o%04d.jpg
+     1.15 times as long: 3.568 s (3.393 to 4.605)  6.1.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -q:v 2 -huffman default o%04d.jpg
+     1.07 times as long: 3.331 s (3.068 to 3.568)  static 8.1  -y -i film.mp4 -vf fps=1 -q:v 2 o%04d.jpg
+     1.08 times as long: 3.356 s (3.182 to 3.745)  static 8.1  -v error -nostdin -y -i film.mp4 -an -vf fps=1 -q:v 2 -huffman default o%04d.jpg
+GIF: smear 0.623 s (0.594 to 0.740)
+     1.02 times as long: 0.635 s (0.599 to 0.766)  6.1.1  -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos o.gif
+     0.92 times as long: 0.576 s (0.559 to 0.781)  6.1.1  -v error -nostdin -y -i short.mp4 -an -vf fps=10,scale=320:-1:flags=fast_bilinear o.gif
+     0.94 times as long: 0.588 s (0.565 to 0.677)  static 8.1  -y -i short.mp4 -vf fps=10,scale=320:-1:flags=lanczos o.gif
+     0.90 times as long: 0.559 s (0.526 to 0.610)  static 8.1  -v error -nostdin -y -i short.mp4 -an -vf fps=10,scale=320:-1:flags=fast_bilinear o.gif

@@ -1,0 +1,251 @@
+/// The symbol decoder (8.2).
+///
+/// `value` keeps SymbolValue in its topmost sixteen bits, and below them bits of the stream that were already read, inverted as the
+/// specification has them. `spare` counts those. Behind the end of the data come zeros, so that nothing here can fail; whether
+/// too many were used is known at the end ([[Arith.finish]]).
+///
+/// Probabilities are kept as 32768 minus the cumulated probability, see cdfs.blood. They stay below 32768 and the range stays from
+/// 32768 to 65535, so no product here leaves 32 bits.
+namespace av1
+
+@derive(Copy)
+pub struct Arith {
+    priv value: u64 = 0
+    priv range: u64 = 32768
+    priv spare: i64 = 0
+    /// The next byte to read, and the end of the data.
+    priv at: u64 = 0
+    priv end: u64 = 0
+    priv adapt: bool = true
+}
+
+/// Starts at byte `at` of `d` (init_symbol).
+@overflow(wrap)
+pub fn Arith.new(d: [u8], at: u64, end: u64, adapt: bool) -> Arith {
+    // Fifteen bits go to the value; the topmost bit is 0.
+    let a = Arith { at, end, adapt, spare: -15 }
+    a.fill(d)
+    a
+}
+
+/// Reads more bits. At least 48 are there afterwards.
+@inline(always)
+@overflow(wrap)
+priv fn Arith.fill(mut a: Arith, d: [u8]) {
+    let n = (48 - a.spare).to_u64() & ~7u64
+    let w = if a.at + 8 <= a.end && a.end <= d.len() { std.bytes.load_u64_be(d, a.at) } else { word_at_end(d, a.at, a.end) }
+    a.value |= ((w ^ 0xFFFF_FFFF_FFFF_FFFF) >> (64 - n)) << ((48 - a.spare).to_u64() - n)
+    a.at += n >> 3
+    a.spare += n.to_i64()
+}
+
+@cold
+@overflow(wrap)
+priv fn word_at_end(d: [u8], at: u64, end: u64) -> u64 {
+    let w: u64 = 0
+    for k in 0..8u64 { w = (w << 8) | (if at + k < end && at + k < d.len() { d[at + k].to_u64() } else { 0 }) }
+    w
+}
+
+/// Takes the part of the range from `low` up to, but not with, `high`.
+@inline(always)
+@overflow(wrap)
+priv fn Arith.take(mut a: Arith, d: [u8], low: u64, high: u64) {
+    let r = high - low
+    let v = a.value - (low << 48)
+    let n = std.u64.leading_zeros(r) - 48
+    a.range = r << n
+    a.value = v << n
+    a.spare -= n.to_i64()
+    if a.spare < 0 { a.fill(d) }
+}
+
+/// A bit of which both values are equally likely (read_bool).
+@inline(always)
+@overflow(wrap)
+pub fn Arith.bool(mut a: Arith, d: [u8]) -> u64 {
+    let c = ((a.range >> 8) << 7) + 4
+    if (a.value >> 48) < c {
+        a.take(d, 0, c)
+        1
+    } else {
+        a.take(d, c, a.range)
+        0
+    }
+}
+
+/// read_literal: `n` such bits, at most 32.
+@inline
+@overflow(wrap)
+pub fn Arith.literal(mut a: Arith, d: [u8], n: u64) -> u64 {
+    let x: u64 = 0
+    for _ in 0..n { x = (x << 1) | a.bool(d) }
+    x
+}
+
+/// A number below `n`, equally distributed: NS(n).
+@overflow(wrap)
+pub fn Arith.below(mut a: Arith, d: [u8], n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let w = floor_log(n) + 1
+    let m = (1u64 << w) - n
+    let v = a.literal(d, w - 1)
+    if v < m { return v }
+    (v << 1) - m + a.bool(d)
+}
+
+/// The probabilities of a tile, see cdfs.blood: P_ALL numbers, and a few more so that whole vectors can be read everywhere. As an array of a
+/// known size it needs no look at its length, and functions that take it can be put into others.
+pub const P_ROOM: u64 = 11_136
+
+/// A symbol with two values, whose probabilities are at `at`.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.two(mut a: Arith, d: [u8], mut cdf: [i16; 11_136], at: u64) -> u64 {
+    let p = cdf[at].to_u64()
+    let c = (((a.range >> 8) * (p >> 6)) >> 1) + 4
+    let one = (a.value >> 48) < c
+    if one { a.take(d, 0, c) } else { a.take(d, c, a.range) }
+    if a.adapt {
+        let n = cdf[at + 2].to_u64()
+        let rate = 4 + (n >> 4)
+        cdf[at + 2] = (n + 1 - (n >> 5)).to_i16()
+        cdf[at] = (if one { p + ((32768 - p) >> rate) } else { p - (p >> rate) }).to_i16()
+    }
+    if one { 1 } else { 0 }
+}
+
+/// Which of the numbers of a table with four values belong to values before the one that was read; one row for each.
+priv const EARLIER: [i16; 32] = [0, 0, 0, 0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, -1, -1, 0, 0, 0, 0, 0, 0, -1, -1, -1, 0, 0, 0, 0, 0]
+/// A count below 32 at place 4 goes up by one; no number is below the others.
+priv const COUNT_TO: [i16; 8] = [-32768, -32768, -32768, -32768, 32, -32768, -32768, -32768]
+/// Without the count at place 4.
+priv const NO_COUNT: [i16; 8] = [-1, -1, -1, -1, 0, 0, 0, 0]
+
+/// A symbol with four values.
+@inline(always)
+@overflow(wrap)
+pub fn Arith.four(mut a: Arith, d: [u8], mut cdf: [i16; 11_136], at: u64) -> u64 {
+    let t = std.simd.i16x8.load_slice(cdf, at)
+    let r = a.range >> 8
+    let v = a.value >> 48
+    let c = ((r * (std.simd.i16x8.lane(t, 0).to_u64() >> 6)) >> 1) + 12
+    let x: u64 = 0
+    if v >= c {
+        a.take(d, c, a.range)
+    } else {
+        let e = ((r * (std.simd.i16x8.lane(t, 1).to_u64() >> 6)) >> 1) + 8
+        if v >= e {
+            a.take(d, e, c)
+            x = 1
+        } else {
+            let f = ((r * (std.simd.i16x8.lane(t, 2).to_u64() >> 6)) >> 1) + 4
+            if v >= f {
+                a.take(d, f, e)
+                x = 2
+            } else {
+                a.take(d, 0, f)
+                x = 3
+            }
+        }
+    }
+    if a.adapt {
+        let rate = 5 + (std.simd.i16x8.lane(t, 4) >> 4)
+        // p - (p >> rate), or p + ((32768 - p) >> rate), which is p - ((p - 32768 + 2^rate - 1) >> rate) with signed numbers.
+        let turned = (t ^ std.simd.i16x8.splat(-32768)) + std.simd.i16x8.splat((1i16 << rate) - 1)
+        let mask = std.simd.i16x8.load_slice(EARLIER, x * 8)
+        let base = ((t & (mask ^ std.simd.i16x8.splat(-1))) | (turned & mask)) & std.simd.i16x8.load_slice(NO_COUNT, 0)
+        let next = t - (base >> std.simd.i16x8.splat(rate))
+        let one = std.simd.i16x8.splat(1)
+        let zero = std.simd.i16x8.splat(0)
+        (next + std.simd.i16x8.select(t < std.simd.i16x8.load_slice(COUNT_TO, 0), one, zero)).store_slice(mut cdf, at)
+    }
+    x
+}
+
+@inline(always)
+priv fn unsigned(v: simd<i16, 16>) -> simd<u16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.u16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn signed(v: simd<u16, 16>) -> simd<i16, 16> {
+    let t: [u8; 32] = [0; 32]
+    v.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+@inline(always)
+priv fn wide(x: u64) -> simd<u16, 16> { std.simd.u16x16.splat(x.to_u16()) }
+
+/// Four times how many values come after each one, for sixteen values and then zeros.
+priv const AFTER: [u16; 32] = [60, 56, 52, 48, 44, 40, 36, 32, 28, 24, 20, 16, 12, 8, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const COUNTING: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// A symbol with `n` values, 3 to 16. All limits are calculated at once: there are always sixteen numbers to read, those of the next table
+/// among them, which stay as they are.
+@inline(never)
+@overflow(wrap)
+pub fn Arith.symbol(mut a: Arith, d: [u8], mut cdf: [i16; 11_136], at: u64, n: u64) -> u64 {
+    let zero = wide(0)
+    let p = unsigned(std.simd.i16x16.load_slice(cdf, at))
+    let after = std.simd.u16x16.load_slice(AFTER, 16 - n)
+    let used = after > zero
+    // (range * (p >> 6)) >> 1 without leaving 16 bits: 255 * 255 + 127 + 60 at most.
+    let r = wide(a.range >> 8)
+    let half = std.simd.u16x16.select((p & wide(64)) > zero, r >> wide(1), zero)
+    let low = std.simd.u16x16.select(used, (p >> wide(7)) * r + half + after, zero)
+    let v = a.value >> 48
+    // The limits fall, so that those above the value come first.
+    let x = std.u32.trailing_zeros(std.simd.boolx16.bitmask(low <= wide(v))).to_u64() & 15
+    let limits: [u16; 17] = [0; 17]
+    low.store_slice(mut limits, 1)
+    a.take(d, limits[x + 1].to_u64(), if x == 0 { a.range } else { limits[x].to_u64() })
+    if a.adapt {
+        let m = cdf[at + n].to_u64()
+        let rate = wide(3 + (m >> 4) + std.num.min(floor_log(n), 2))
+        let more = p + ((wide(32768) - p) >> rate)
+        let less = p - (p >> rate)
+        let place = std.simd.u16x16.load_slice(COUNTING, 0)
+        let next = std.simd.u16x16.select(place < wide(x), more, less)
+        // The count is written with the others, so that all can be read at once again without waiting.
+        let count = std.simd.u16x16.select(place == wide(n), wide(m + 1 - (m >> 5)), p)
+        signed(std.simd.u16x16.select(used, next, count)).store_slice(mut cdf, at)
+        if n == 16 { cdf[at + 16] = (m + 1 - (m >> 5)).to_i16() }
+    }
+    x
+}
+
+/// Whether the data ends as exit_symbol wants it: with a one bit behind the last bit that counts, and zeros after it.
+@overflow(wrap)
+pub fn Arith.finish(a: Arith, d: [u8]) -> bool {
+    // SymbolMaxBits + 15 is how many bits are left if the last fifteen of the value count as not read.
+    let read = a.at.to_i64() * 8 - a.spare - 15
+    let end = a.end.to_i64() * 8
+    if read + 1 > end || read < 0 { return false }
+    let i = (read >> 3).to_u64()
+    if i >= d.len() || a.end > d.len() { return false }
+    let b = (d[i].to_u64() << (read & 7).to_u64()) & 255
+    if b != 128 { return false }
+    for k in i + 1..a.end { if d[k] != 0 { return false } }
+    true
+}
+
+/// A bit that is 1 with the probability `p` / 32768 and does not adapt.
+@overflow(wrap)
+pub fn Arith.odds(mut a: Arith, d: [u8], p: u64) -> u64 {
+    let c = (((a.range >> 8) * (p >> 6)) >> 1) + 4
+    if (a.value >> 48) < c {
+        a.take(d, 0, c)
+        1
+    } else {
+        a.take(d, c, a.range)
+        0
+    }
+}
+
+/// Whether more bits were used than there are.
+@overflow(wrap)
+pub fn Arith.is_over(a: Arith) -> bool { a.at.to_i64() * 8 - a.spare - 15 > a.end.to_i64() * 8 }

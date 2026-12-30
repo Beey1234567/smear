@@ -1,0 +1,12 @@
+namespace dropin
+
+test "the VP9 quality mapping is monotone and rejects unsupported CRFs" {
+    let prev = 0.0f64
+    for q in 1..64u64 {
+        let (quality, speed) = vp9_quality(.Best, q.to_f64())?
+        assert quality > prev && quality >= 1.0 && quality <= 63.0
+        assert speed <= 9
+        prev = quality
+    }
+    for q in [0.0f64, 14.5, 64.0] { assert (try vp9_quality(.Ours, q)).is_err() }
+}

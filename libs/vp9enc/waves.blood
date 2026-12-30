@@ -1,0 +1,354 @@
+/// The one-dimensional forward transforms for sixteen rows or columns at once: the inverse ones of the format from their end to their
+/// beginning. Made by tools/forward.py.
+namespace vp9enc
+
+/// The forward cosine transform of 4 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_4(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = (v[1] + v[2], v[1] - v[2])
+    let (a3, a4) = (v[0] + v[3], v[0] - v[3])
+    let (a5, a6) = turned(a4, a2, 6270, 15137)
+    let (a7, a8) = turned(a3, a1, 11585, 11585)
+    let out = v
+    out[0] = a8
+    out[1] = a6
+    out[2] = a7
+    out[3] = a5
+    out
+}
+
+/// The forward cosine transform of 8 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = (v[3] + v[4], v[3] - v[4])
+    let (a3, a4) = (v[2] + v[5], v[2] - v[5])
+    let (a5, a6) = (v[1] + v[6], v[1] - v[6])
+    let (a7, a8) = (v[0] + v[7], v[0] - v[7])
+    let (a9, a10) = turned(a6, a4, 11585, 11585)
+    let (a11, a12) = (a8 + a10, a8 - a10)
+    let (a13, a14) = (a2 + a9, a2 - a9)
+    let (a15, a16) = turned(a12, a14, 13623, 9102)
+    let (a17, a18) = turned(a11, a13, 3196, 16069)
+    let (a19, a20) = (a5 + a3, a5 - a3)
+    let (a21, a22) = (a7 + a1, a7 - a1)
+    let (a23, a24) = turned(a22, a20, 6270, 15137)
+    let (a25, a26) = turned(a21, a19, 11585, 11585)
+    let out = v
+    out[0] = a26
+    out[1] = a18
+    out[2] = a24
+    out[3] = a15
+    out[4] = a25
+    out[5] = a16
+    out[6] = a23
+    out[7] = a17
+    out
+}
+
+/// The forward cosine transform of 16 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_16(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = (v[7] + v[8], v[7] - v[8])
+    let (a3, a4) = (v[6] + v[9], v[6] - v[9])
+    let (a5, a6) = (v[5] + v[10], v[5] - v[10])
+    let (a7, a8) = (v[4] + v[11], v[4] - v[11])
+    let (a9, a10) = (v[3] + v[12], v[3] - v[12])
+    let (a11, a12) = (v[2] + v[13], v[2] - v[13])
+    let (a13, a14) = (v[1] + v[14], v[1] - v[14])
+    let (a15, a16) = (v[0] + v[15], v[0] - v[15])
+    let (a17, a18) = turned(a10, a8, 11585, 11585)
+    let (a19, a20) = turned(a12, a6, 11585, 11585)
+    let (a21, a22) = (a14 + a20, a14 - a20)
+    let (a23, a24) = (a4 + a19, a4 - a19)
+    let (a25, a26) = (a16 + a18, a16 - a18)
+    let (a27, a28) = (a2 + a17, a2 - a17)
+    let (a29, a30) = turned(a24, a22, -15137, -6270)
+    let (a31, a32) = turned(a21, a23, 6270, 15137)
+    let (a33, a34) = (a25 + a32, a25 - a32)
+    let (a35, a36) = (a26 + a29, a26 - a29)
+    let (a37, a38) = (a28 + a30, a28 - a30)
+    let (a39, a40) = (a27 + a31, a27 - a31)
+    let (a41, a42) = turned(a35, a37, 15679, 4756)
+    let (a43, a44) = turned(a36, a38, 7723, 14449)
+    let (a45, a46) = turned(a34, a40, 12665, 10394)
+    let (a47, a48) = turned(a33, a39, 1606, 16305)
+    let (a49, a50) = (a9 + a7, a9 - a7)
+    let (a51, a52) = (a11 + a5, a11 - a5)
+    let (a53, a54) = (a13 + a3, a13 - a3)
+    let (a55, a56) = (a15 + a1, a15 - a1)
+    let (a57, a58) = turned(a54, a52, 11585, 11585)
+    let (a59, a60) = (a56 + a58, a56 - a58)
+    let (a61, a62) = (a50 + a57, a50 - a57)
+    let (a63, a64) = turned(a60, a62, 13623, 9102)
+    let (a65, a66) = turned(a59, a61, 3196, 16069)
+    let (a67, a68) = (a53 + a51, a53 - a51)
+    let (a69, a70) = (a55 + a49, a55 - a49)
+    let (a71, a72) = turned(a70, a68, 6270, 15137)
+    let (a73, a74) = turned(a69, a67, 11585, 11585)
+    let out = v
+    out[0] = a74
+    out[1] = a48
+    out[2] = a66
+    out[3] = a41
+    out[4] = a72
+    out[5] = a44
+    out[6] = a63
+    out[7] = a45
+    out[8] = a73
+    out[9] = a46
+    out[10] = a64
+    out[11] = a43
+    out[12] = a71
+    out[13] = a42
+    out[14] = a65
+    out[15] = a47
+    out
+}
+
+/// The forward cosine transform of 32 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn dct_32(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let (a1, a2) = (v[15] + v[16], v[15] - v[16])
+    let (a3, a4) = (v[14] + v[17], v[14] - v[17])
+    let (a5, a6) = (v[13] + v[18], v[13] - v[18])
+    let (a7, a8) = (v[12] + v[19], v[12] - v[19])
+    let (a9, a10) = (v[11] + v[20], v[11] - v[20])
+    let (a11, a12) = (v[10] + v[21], v[10] - v[21])
+    let (a13, a14) = (v[9] + v[22], v[9] - v[22])
+    let (a15, a16) = (v[8] + v[23], v[8] - v[23])
+    let (a17, a18) = (v[7] + v[24], v[7] - v[24])
+    let (a19, a20) = (v[6] + v[25], v[6] - v[25])
+    let (a21, a22) = (v[5] + v[26], v[5] - v[26])
+    let (a23, a24) = (v[4] + v[27], v[4] - v[27])
+    let (a25, a26) = (v[3] + v[28], v[3] - v[28])
+    let (a27, a28) = (v[2] + v[29], v[2] - v[29])
+    let (a29, a30) = (v[1] + v[30], v[1] - v[30])
+    let (a31, a32) = (v[0] + v[31], v[0] - v[31])
+    let (a33, a34) = turned(a18, a16, 11585, 11585)
+    let (a35, a36) = turned(a20, a14, 11585, 11585)
+    let (a37, a38) = turned(a22, a12, 11585, 11585)
+    let (a39, a40) = turned(a24, a10, 11585, 11585)
+    let (a41, a42) = (a26 + a40, a26 - a40)
+    let (a43, a44) = (a8 + a39, a8 - a39)
+    let (a45, a46) = (a28 + a38, a28 - a38)
+    let (a47, a48) = (a6 + a37, a6 - a37)
+    let (a49, a50) = (a30 + a36, a30 - a36)
+    let (a51, a52) = (a4 + a35, a4 - a35)
+    let (a53, a54) = (a32 + a34, a32 - a34)
+    let (a55, a56) = (a2 + a33, a2 - a33)
+    let (a57, a58) = turned(a44, a42, -15137, -6270)
+    let (a59, a60) = turned(a41, a43, 6270, 15137)
+    let (a61, a62) = turned(a48, a46, -15137, -6270)
+    let (a63, a64) = turned(a45, a47, 6270, 15137)
+    let (a65, a66) = (a49 + a64, a49 - a64)
+    let (a67, a68) = (a50 + a61, a50 - a61)
+    let (a69, a70) = (a52 + a62, a52 - a62)
+    let (a71, a72) = (a51 + a63, a51 - a63)
+    let (a73, a74) = (a53 + a60, a53 - a60)
+    let (a75, a76) = (a54 + a57, a54 - a57)
+    let (a77, a78) = (a56 + a58, a56 - a58)
+    let (a79, a80) = (a55 + a59, a55 - a59)
+    let (a81, a82) = turned(a72, a66, -16069, -3196)
+    let (a83, a84) = turned(a68, a70, 13623, 9102)
+    let (a85, a86) = turned(a69, a67, -9102, -13623)
+    let (a87, a88) = turned(a65, a71, 3196, 16069)
+    let (a89, a90) = (a73 + a88, a73 - a88)
+    let (a91, a92) = (a74 + a81, a74 - a81)
+    let (a93, a94) = (a76 + a84, a76 - a84)
+    let (a95, a96) = (a75 + a85, a75 - a85)
+    let (a97, a98) = (a77 + a86, a77 - a86)
+    let (a99, a100) = (a78 + a83, a78 - a83)
+    let (a101, a102) = (a80 + a82, a80 - a82)
+    let (a103, a104) = (a79 + a87, a79 - a87)
+    let (a105, a106) = turned(a95, a97, 16207, 2404)
+    let (a107, a108) = turned(a96, a98, 9760, 13160)
+    let (a109, a110) = turned(a94, a100, 14053, 8423)
+    let (a111, a112) = turned(a93, a99, 3981, 15893)
+    let (a113, a114) = turned(a91, a101, 15426, 5520)
+    let (a115, a116) = turned(a92, a102, 7005, 14811)
+    let (a117, a118) = turned(a90, a104, 12140, 11003)
+    let (a119, a120) = turned(a89, a103, 804, 16364)
+    let (a121, a122) = (a17 + a15, a17 - a15)
+    let (a123, a124) = (a19 + a13, a19 - a13)
+    let (a125, a126) = (a21 + a11, a21 - a11)
+    let (a127, a128) = (a23 + a9, a23 - a9)
+    let (a129, a130) = (a25 + a7, a25 - a7)
+    let (a131, a132) = (a27 + a5, a27 - a5)
+    let (a133, a134) = (a29 + a3, a29 - a3)
+    let (a135, a136) = (a31 + a1, a31 - a1)
+    let (a137, a138) = turned(a130, a128, 11585, 11585)
+    let (a139, a140) = turned(a132, a126, 11585, 11585)
+    let (a141, a142) = (a134 + a140, a134 - a140)
+    let (a143, a144) = (a124 + a139, a124 - a139)
+    let (a145, a146) = (a136 + a138, a136 - a138)
+    let (a147, a148) = (a122 + a137, a122 - a137)
+    let (a149, a150) = turned(a144, a142, -15137, -6270)
+    let (a151, a152) = turned(a141, a143, 6270, 15137)
+    let (a153, a154) = (a145 + a152, a145 - a152)
+    let (a155, a156) = (a146 + a149, a146 - a149)
+    let (a157, a158) = (a148 + a150, a148 - a150)
+    let (a159, a160) = (a147 + a151, a147 - a151)
+    let (a161, a162) = turned(a155, a157, 15679, 4756)
+    let (a163, a164) = turned(a156, a158, 7723, 14449)
+    let (a165, a166) = turned(a154, a160, 12665, 10394)
+    let (a167, a168) = turned(a153, a159, 1606, 16305)
+    let (a169, a170) = (a129 + a127, a129 - a127)
+    let (a171, a172) = (a131 + a125, a131 - a125)
+    let (a173, a174) = (a133 + a123, a133 - a123)
+    let (a175, a176) = (a135 + a121, a135 - a121)
+    let (a177, a178) = turned(a174, a172, 11585, 11585)
+    let (a179, a180) = (a176 + a178, a176 - a178)
+    let (a181, a182) = (a170 + a177, a170 - a177)
+    let (a183, a184) = turned(a180, a182, 13623, 9102)
+    let (a185, a186) = turned(a179, a181, 3196, 16069)
+    let (a187, a188) = (a173 + a171, a173 - a171)
+    let (a189, a190) = (a175 + a169, a175 - a169)
+    let (a191, a192) = turned(a190, a188, 6270, 15137)
+    let (a193, a194) = turned(a189, a187, 11585, 11585)
+    let out = v
+    out[0] = a194
+    out[1] = a120
+    out[2] = a168
+    out[3] = a105
+    out[4] = a186
+    out[5] = a112
+    out[6] = a161
+    out[7] = a113
+    out[8] = a192
+    out[9] = a116
+    out[10] = a164
+    out[11] = a109
+    out[12] = a183
+    out[13] = a108
+    out[14] = a165
+    out[15] = a117
+    out[16] = a193
+    out[17] = a118
+    out[18] = a166
+    out[19] = a107
+    out[20] = a184
+    out[21] = a110
+    out[22] = a163
+    out[23] = a115
+    out[24] = a191
+    out[25] = a114
+    out[26] = a162
+    out[27] = a111
+    out[28] = a185
+    out[29] = a106
+    out[30] = a167
+    out[31] = a119
+    out
+}
+
+/// The forward sine transform of 8 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn adst_8(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = minus(v[1])
+    let a2 = minus(v[3])
+    let a3 = minus(v[5])
+    let a4 = minus(v[7])
+    let (a5, a6) = turned(v[2], a3, 11585, 11585)
+    let (a7, a8) = turned(a2, v[4], 11585, 11585)
+    let (a9, a10) = (a4 + a7, a4 - a7)
+    let (a11, a12) = (v[0] + a8, v[0] - a8)
+    let (a13, a14) = (v[6] + a5, v[6] - a5)
+    let (a15, a16) = (a1 + a6, a1 - a6)
+    let (a17, a18) = turned(a14, a16, 15137, 6270)
+    let (a19, a20) = turned(a15, a13, 6270, 15137)
+    let (a21, a22) = (a10 + a18, a10 - a18)
+    let (a23, a24) = (a12 + a17, a12 - a17)
+    let (a25, a26) = (a9 + a19, a9 - a19)
+    let (a27, a28) = (a11 + a20, a11 - a20)
+    let (a29, a30) = turned(a24, a22, 15679, 4756)
+    let (a31, a32) = turned(a28, a26, 12665, 10394)
+    let (a33, a34) = turned(a23, a21, 7723, 14449)
+    let (a35, a36) = turned(a27, a25, 1606, 16305)
+    let out = v
+    out[0] = a35
+    out[1] = a30
+    out[2] = a33
+    out[3] = a32
+    out[4] = a31
+    out[5] = a34
+    out[6] = a29
+    out[7] = a36
+    out
+}
+
+/// The forward sine transform of 16 numbers.
+@inline(always)
+@overflow(wrap)
+priv fn adst_16(v: [simd<i16, 16>; 32]) -> [simd<i16, 16>; 32] {
+    let a1 = minus(v[1])
+    let a2 = minus(v[3])
+    let a3 = minus(v[13])
+    let a4 = minus(v[15])
+    let (a5, a6) = turned(v[10], v[5], -11585, 11585)
+    let (a7, a8) = turned(v[9], v[6], 11585, -11585)
+    let (a9, a10) = turned(v[11], v[4], 11585, -11585)
+    let (a11, a12) = turned(v[8], v[7], -11585, 11585)
+    let (a13, a14) = (v[14] + a7, v[14] - a7)
+    let (a15, a16) = (a4 + a11, a4 - a11)
+    let (a17, a18) = (a1 + a8, a1 - a8)
+    let (a19, a20) = (v[0] + a12, v[0] - a12)
+    let (a21, a22) = (a3 + a5, a3 - a5)
+    let (a23, a24) = (v[12] + a9, v[12] - a9)
+    let (a25, a26) = (v[2] + a6, v[2] - a6)
+    let (a27, a28) = (a2 + a10, a2 - a10)
+    let (a29, a30) = turned(a22, a26, 15137, 6270)
+    let (a31, a32) = turned(a25, a21, 6270, 15137)
+    let (a33, a34) = turned(a24, a28, 15137, 6270)
+    let (a35, a36) = turned(a27, a23, 6270, 15137)
+    let (a37, a38) = (a16 + a34, a16 - a34)
+    let (a39, a40) = (a20 + a33, a20 - a33)
+    let (a41, a42) = (a15 + a35, a15 - a35)
+    let (a43, a44) = (a19 + a36, a19 - a36)
+    let (a45, a46) = (a14 + a30, a14 - a30)
+    let (a47, a48) = (a18 + a29, a18 - a29)
+    let (a49, a50) = (a13 + a31, a13 - a31)
+    let (a51, a52) = (a17 + a32, a17 - a32)
+    let (a53, a54) = turned(a48, a46, 9102, -13623)
+    let (a55, a56) = turned(a52, a50, 16069, -3196)
+    let (a57, a58) = turned(a47, a45, 13623, 9102)
+    let (a59, a60) = turned(a51, a49, 3196, 16069)
+    let (a61, a62) = (a38 + a53, a38 - a53)
+    let (a63, a64) = (a40 + a54, a40 - a54)
+    let (a65, a66) = (a42 + a55, a42 - a55)
+    let (a67, a68) = (a44 + a56, a44 - a56)
+    let (a69, a70) = (a37 + a57, a37 - a57)
+    let (a71, a72) = (a39 + a58, a39 - a58)
+    let (a73, a74) = (a41 + a59, a41 - a59)
+    let (a75, a76) = (a43 + a60, a43 - a60)
+    let (a77, a78) = turned(a64, a62, 16207, 2404)
+    let (a79, a80) = turned(a68, a66, 15426, 5520)
+    let (a81, a82) = turned(a72, a70, 14053, 8423)
+    let (a83, a84) = turned(a76, a74, 12140, 11003)
+    let (a85, a86) = turned(a63, a61, 9760, 13160)
+    let (a87, a88) = turned(a67, a65, 7005, 14811)
+    let (a89, a90) = turned(a71, a69, 3981, 15893)
+    let (a91, a92) = turned(a75, a73, 804, 16364)
+    let out = v
+    out[0] = a91
+    out[1] = a78
+    out[2] = a89
+    out[3] = a80
+    out[4] = a87
+    out[5] = a82
+    out[6] = a85
+    out[7] = a84
+    out[8] = a83
+    out[9] = a86
+    out[10] = a81
+    out[11] = a88
+    out[12] = a79
+    out[13] = a90
+    out[14] = a77
+    out[15] = a92
+    out
+}

@@ -1,0 +1,63 @@
+/// Which writing systems can be drawn letter by letter from left to right, and which cannot.
+///
+/// The blocks are those of the Unicode Standard. Scripts that join or reorder their letters, stack marks on them or run
+/// from right to left need rules that this package does not have. Drawing them anyway would give wrong text.
+namespace titles
+
+/// First and last character of a block and the script.
+const REFUSED: [(u32, u32, str); 53] = [
+    (0x0590, 0x05FF, "Hebrew"), (0x0600, 0x06FF, "Arabic"), (0x0700, 0x074F, "Syriac"), (0x0750, 0x077F, "Arabic"),
+    (0x0780, 0x07BF, "Thaana"), (0x07C0, 0x07FF, "N'Ko"), (0x0800, 0x083F, "Samaritan"), (0x0840, 0x085F, "Mandaic"),
+    (0x0860, 0x086F, "Syriac"), (0x0870, 0x08FF, "Arabic"), (0x0900, 0x097F, "Devanagari"), (0x0980, 0x09FF, "Bengali"),
+    (0x0A00, 0x0A7F, "Gurmukhi"), (0x0A80, 0x0AFF, "Gujarati"), (0x0B00, 0x0B7F, "Oriya"), (0x0B80, 0x0BFF, "Tamil"),
+    (0x0C00, 0x0C7F, "Telugu"), (0x0C80, 0x0CFF, "Kannada"), (0x0D00, 0x0D7F, "Malayalam"), (0x0D80, 0x0DFF, "Sinhala"),
+    (0x0E00, 0x0E7F, "Thai"), (0x0E80, 0x0EFF, "Lao"), (0x0F00, 0x0FFF, "Tibetan"), (0x1000, 0x109F, "Myanmar"),
+    (0x1700, 0x177F, "Philippine scripts"), (0x1780, 0x17FF, "Khmer"), (0x1800, 0x18AF, "Mongolian"), (0x1900, 0x194F, "Limbu"),
+    (0x1950, 0x19DF, "Tai scripts"), (0x19E0, 0x19FF, "Khmer"), (0x1A00, 0x1A1F, "Buginese"), (0x1A20, 0x1AAF, "Tai Tham"),
+    (0x1B00, 0x1B7F, "Balinese"), (0x1B80, 0x1BBF, "Sundanese"), (0x1BC0, 0x1BFF, "Batak"), (0x1C00, 0x1C4F, "Lepcha"),
+    (0x1CD0, 0x1CFF, "Vedic"), (0xA800, 0xA82F, "Syloti Nagri"), (0xA840, 0xA87F, "Phags-pa"), (0xA880, 0xA8DF, "Saurashtra"),
+    (0xA8E0, 0xA8FF, "Devanagari"), (0xA900, 0xA95F, "Kayah Li"), (0xA980, 0xA9DF, "Javanese"), (0xA9E0, 0xA9FF, "Myanmar"),
+    (0xAA00, 0xAA5F, "Cham"), (0xAA60, 0xAA7F, "Myanmar"), (0xAA80, 0xAADF, "Tai Viet"), (0xAAE0, 0xABFF, "Meetei Mayek"),
+    (0xFB1D, 0xFB4F, "Hebrew"), (0xFB50, 0xFDFF, "Arabic"), (0xFE70, 0xFEFC, "Arabic"), (0x11000, 0x11FFF, "an Indic script"),
+    (0x1E900, 0x1EFFF, "a right-to-left script"),
+]
+
+/// The name of the script of a character, if text in it cannot be drawn.
+pub fn refused_script(c: u32) -> Option<str> {
+    if c < 0x0590 { return .None }
+    if c >= 0x10800 && c <= 0x10FFF || c >= 0x1E800 && c <= 0x1E8FF { return .Some("a right-to-left script") }
+    // Ethiopic, Cherokee and Hangul jamo lie between the blocks above; only letters of Hangul in pieces need joining.
+    if c >= 0x1100 && c <= 0x11FF || c >= 0xA960 && c <= 0xA97F || c >= 0xD7B0 && c <= 0xD7FF { return .Some("Hangul in single letters") }
+    for (a, b, name) in REFUSED { if c >= a && c <= b { return .Some(name.clone()) } }
+    .None
+}
+
+/// Characters that tell a program how to order or join text and that show nothing.
+pub fn is_silent(c: u32) -> bool {
+    c < 32 || c >= 0x7F && c < 0xA0 || c == 0xAD || c >= 0x200B && c <= 0x200F || c >= 0x202A && c <= 0x202E || c >= 0x2060 && c <= 0x206F || c == 0xFEFF
+        || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0000 && c <= 0xE0FFF || c == 0x034F
+}
+
+/// Letters that take a full square and between which a line may end: Han, Kana, Hangul, and their marks.
+pub fn is_square(c: u32) -> bool {
+    c >= 0x2E80 && c <= 0x30FF || c >= 0x3105 && c <= 0x4DBF || c >= 0x4E00 && c <= 0x9FFF || c >= 0xF900 && c <= 0xFAFF || c >= 0xFF01 && c <= 0xFF60 || c >= 0x20000 && c <= 0x3FFFF
+}
+
+/// Marks that must not begin a line: closing brackets, points, small Kana (after JIS X 4051 and UAX #14, in short).
+pub fn never_first(c: u32) -> bool {
+    for x in NOT_FIRST { if x == c { return true } }
+    false
+}
+
+/// Opening brackets, which must not end a line.
+pub fn never_last(c: u32) -> bool {
+    for x in NOT_LAST { if x == c { return true } }
+    false
+}
+
+const NOT_FIRST: [u32; 57] = [
+    0x21, 0x25, 0x29, 0x2C, 0x2E, 0x3A, 0x3B, 0x3F, 0x5D, 0x7D, 0x2019, 0x201D, 0x2026, 0x3001, 0x3002, 0x3005, 0x3009, 0x300B, 0x300D, 0x300F,
+    0x3011, 0x3015, 0x3017, 0x301C, 0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E, 0x309D, 0x309E, 0x30A1, 0x30A3, 0x30A5, 0x30A7,
+    0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30FB, 0x30FC, 0xFF01, 0xFF05, 0xFF09, 0xFF0C, 0xFF0E, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF5D,
+]
+const NOT_LAST: [u32; 13] = [0x28, 0x5B, 0x7B, 0x2018, 0x201C, 0x3008, 0x300A, 0x300C, 0x300E, 0x3010, 0x3014, 0xFF08, 0xFF5B]

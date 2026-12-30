@@ -1,0 +1,359 @@
+/// Coding the shapes of the bands: the mirror of bands.blood (RFC 6716, section 5.3.7 and 5.3.8).
+///
+/// What is written depends on the same whole-number steps as in the decoder. The search for the best pulses is our own: it
+/// starts from the lines scaled down to the pulses there are, and then adds the ones that are left where they help most.
+///
+/// The functions run without overflow checks for the reasons given in bands.blood.
+namespace opus
+
+struct Shaper {
+    /// The lines of both channels, each band of length 1.
+    pub x: [f32; 1928]
+    spare: [f32; 184]
+    pulses: [i32; 176]
+    /// The search: sizes of the lines, and the pulses so far, doubled.
+    size: [f32; 184]
+    twice: [f32; 184]
+    left: i32
+    spread: u64
+    band: u64
+    intensity: u64
+    /// The energy of the band at hand in both channels, for one channel with intensity stereo.
+    loud: [f32; 2]
+}
+
+fn Shaper.new() -> Shaper { Shaper { x: [0.0; 1928], spare: [0.0; 184], pulses: [0; 176], size: [0.0; 184], twice: [0.0; 184], left: 0, spread: 2, band: 0, intensity: 0, loud: [0.0; 2] } }
+
+/// Writes the vector in `y` with `k` pulses as one number.
+@inline(never)
+@overflow(wrap)
+fn write_vector(mut w: Writer, u: [u32], n: u64, k: u64, y: [i32; 176]) {
+    let i: u32 = if y[n - 1] < 0 { 1 } else { 0 }
+    let used: u64 = y[n - 1].abs().to_u64()
+    for rest in 2..n + 1 {
+        let d = y[n - rest]
+        i += ways(u, rest, used)
+        used += d.abs().to_u64()
+        if d < 0 { i += ways(u, rest, used + 1) }
+    }
+    w.even(i, ways(u, n, k) + ways(u, n, k + 1))
+}
+
+/// Finds `k` pulses whose direction comes close to x[at..at + n].
+@inline(never)
+@overflow(wrap)
+priv fn Shaper.search(mut s: Shaper, at: u64, n: u64, k: u64) {
+    let sum: f32 = 0.0
+    for i in 0..n {
+        let a = s.x[at + i].abs()
+        s.size[i] = a
+        sum += a
+    }
+    for i in n..(n + 7) / 8 * 8 {
+        s.size[i] = -1000000.0
+        s.twice[i] = 0.0
+    }
+    let left = k
+    let xy: f32 = 0.0
+    let yy: f32 = 0.0
+    let tiny = !(sum > 0.000001 && sum < 1000000.0)
+    if tiny {
+        // Nothing to find: all pulses go to the first line.
+        for i in 0..n { s.pulses[i] = 0 }
+        s.pulses[0] = k.to_i32()
+        return
+    }
+    if 2 * k > n {
+        let g = (k - 1).to_f32() / sum
+        for i in 0..n {
+            let p = (g * s.size[i]).to_i32()
+            s.pulses[i] = p
+            let f = p.to_f32()
+            s.twice[i] = 2.0 * f
+            yy += f * f
+            xy += f * s.size[i]
+            left -= p.to_u64()
+        }
+        // Rounding could only leave a few more pulses than lines.
+        if left > n + 3 {
+            s.pulses[0] += left.to_i32()
+            left = 0
+        }
+    } else {
+        for i in 0..n {
+            s.pulses[i] = 0
+            s.twice[i] = 0.0
+        }
+    }
+    for _ in 0..left {
+        yy += 1.0
+        // The place where (xy + x)^2 / (yy + 2 y) is largest.
+        let vxy = std.simd.f32x8.splat(xy)
+        let vyy = std.simd.f32x8.splat(yy)
+        let best = std.simd.f32x8.splat(-1.0)
+        let i: u64 = 0
+        while i < n {
+            let a = std.simd.f32x8.load_slice(s.size, i).add(vxy)
+            let b = std.simd.f32x8.load_slice(s.twice, i).add(vyy)
+            // Lines behind the end are far below zero; their square must not win.
+            let v = a.max(std.simd.f32x8.splat(0.0))
+            let q = v.mul(v).div(b)
+            q.store_slice(mut s.spare, i)
+            best = best.max(q)
+            i += 8
+        }
+        let top = best.reduce_max()
+        let to: u64 = 0
+        while to < n - 1 && s.spare[to] < top { to += 1 }
+        xy += s.size[to]
+        yy += s.twice[to]
+        s.twice[to] = s.twice[to] + 2.0
+        s.pulses[to] += 1
+    }
+    for i in 0..n { if s.x[at + i] < 0.0 { s.pulses[i] = 0 - s.pulses[i] } }
+}
+
+/// The angle between two halves of a band, in 1/16384 of a quarter turn.
+priv fn angle_of(first: f32, second: f32) -> i32 { std.f64.floor(0.5 + 16384.0 * 0.6366197723675814 * std.f64.atan2(second.to_f64(), first.to_f64())).to_i32() }
+
+@overflow(wrap)
+priv fn energy(x: [f32], at: u64, n: u64) -> f32 {
+    let e: f32 = 0.000000000000001
+    for i in at..at + n { e += x[i] * x[i] }
+    e
+}
+
+/// Chooses and writes the angle of a split; x[at..] and x[to..] are the halves, or the two channels.
+@overflow(wrap)
+priv fn Shaper.angle(mut s: Shaper, mut w: Writer, at: u64, to: u64, n: u64, b: i32, blocks: u64, log: i32, stereo: bool) -> Angle {
+    let cap = BAND_LOG[s.band] + log * 8
+    let offset = (cap >> 1) - (if stereo && n == 2 { 16 } else { 4 })
+    let q = if stereo && s.band >= s.intensity { 1 } else { angle_steps(n.to_i32(), b, offset, cap, stereo) }
+    let raw: i32 = 0
+    if stereo {
+        let m: f32 = 0.000000000000001
+        let d: f32 = 0.000000000000001
+        for i in 0..n {
+            let l = s.x[at + i]
+            let r = s.x[to + i]
+            m += (l + r) * (l + r)
+            d += (l - r) * (l - r)
+        }
+        raw = angle_of(std.f32.sqrt(m), std.f32.sqrt(d))
+    } else {
+        raw = angle_of(std.f32.sqrt(energy(s.x, at, n)), std.f32.sqrt(energy(s.x, to, n)))
+    }
+    let before = w.tell_eighths()
+    let a = Angle { angle: 0, mid: 32767, side: 0, delta: -16384, used: 0, flipped: false }
+    if q != 1 {
+        let x = (raw * q + 8192) >> 14
+        write_angle(mut w, x, q, stereo, n, blocks)
+        a.angle = x * 16384 / q
+    } else if stereo {
+        a.flipped = raw > 8192 && b > 16 && s.left > 16
+        if b > 16 && s.left > 16 { w.flag(a.flipped, 2) }
+    }
+    a.used = w.tell_eighths() - before
+    if a.angle == 16384 {
+        a.mid = 0
+        a.side = 32767
+        a.delta = 16384
+    } else if a.angle != 0 {
+        a.mid = exact_cos(a.angle)
+        a.side = exact_cos(16384 - a.angle)
+        a.delta = part((n.to_i32() - 1) << 7, exact_log_tan(a.side, a.mid))
+    }
+    a
+}
+
+@overflow(wrap)
+priv fn write_angle(mut w: Writer, x: i32, q: i32, stereo: bool, n: u64, blocks: u64) {
+    if stereo && n > 2 {
+        let half = q / 2
+        let total = (3 * (half + 1) + half).to_u32()
+        let low = 3 * (half + 1)
+        if x <= half { w.put((3 * x).to_u32(), (3 * x + 3).to_u32(), total) } else { w.put((x - 1 - half + low).to_u32(), (x - half + low).to_u32(), total) }
+        return
+    }
+    if blocks > 1 || stereo {
+        w.even(x.to_u32(), (q + 1).to_u32())
+        return
+    }
+    let half = q >> 1
+    let total = (half + 1) * (half + 1)
+    let size = if x <= half { x + 1 } else { q + 1 - x }
+    let low = if x <= half { (x * (x + 1)) >> 1 } else { total - (((q + 1 - x) * (q + 2 - x)) >> 1) }
+    w.put(low.to_u32(), (low + size).to_u32(), total.to_u32())
+}
+
+/// Codes `n` lines at `at`, in halves of halves if they have many bits.
+@overflow(wrap)
+fn Shaper.pieces(mut s: Shaper, t: Turns, mut w: Writer, at: u64, n: u64, bits: i32, blocks: u64, log: i32) {
+    let b = bits
+    if log != -1 && n > 2 {
+        let list = costs_of(s.band, log)
+        if b > CACHE_BITS[list + CACHE_BITS[list].to_u64()].to_i32() + 12 {
+            let half = n >> 1
+            let l = log - 1
+            let bl = (blocks + 1) >> 1
+            let a = s.angle(mut w, at, at + half, half, b, blocks, l, false)
+            b -= a.used
+            let delta = a.delta
+            if blocks > 1 && a.angle & 0x3FFF != 0 {
+                if a.angle > 8192 { delta -= delta >> (4 - l) } else { delta = std.num.min(0, delta + ((half.to_i32() << 3) >> (5 - l))) }
+            }
+            let m = std.num.max(0, std.num.min(b, (b - delta) / 2))
+            let d = b - m
+            s.left -= a.used
+            let before = s.left
+            if m >= d {
+                s.pieces(t, mut w, at, half, m, bl, l)
+                let saved = m - (before - s.left)
+                if saved > 24 && a.angle != 0 { d += saved - 24 }
+                s.pieces(t, mut w, at + half, half, d, bl, l)
+            } else {
+                s.pieces(t, mut w, at + half, half, d, bl, l)
+                let saved = d - (before - s.left)
+                if saved > 24 && a.angle != 16384 { m += saved - 24 }
+                s.pieces(t, mut w, at, half, m, bl, l)
+            }
+            return
+        }
+    }
+    let list = costs_of(s.band, log)
+    let q = steps_for(list, b)
+    let price = cost(list, q)
+    s.left -= price
+    while s.left < 0 && q > 0 {
+        s.left += price
+        q -= 1
+        price = cost(list, q)
+        s.left -= price
+    }
+    if q == 0 { return }
+    let k = pulses_in(q)
+    rotate(mut s.x, at, n, true, blocks, k, s.spread)
+    s.search(at, n, k)
+    write_vector(mut w, t.ways, n, k, s.pulses)
+}
+
+/// One channel of a band, or the middle or the side of two.
+@overflow(wrap)
+fn Shaper.mono(mut s: Shaper, t: Turns, mut w: Writer, at: u64, n: u64, bits: i32, blocks: u64, change: i32, log: i32) {
+    if n == 1 {
+        s.sign(mut w, at)
+        return
+    }
+    let long = blocks == 1
+    let joins: u64 = if change > 0 { change.to_u64() } else { 0 }
+    let b = blocks
+    let each = n / b
+    for k in 0..joins { haar(mut s.x, at, n >> k, 1u64 << k) }
+    b >>= joins
+    each <<= joins
+    let c = change
+    while each & 1 == 0 && c < 0 {
+        haar(mut s.x, at, each, b)
+        b <<= 1
+        each >>= 1
+        c += 1
+    }
+    if b > 1 { sort_blocks(mut s.x, at, each >> joins, b << joins, long, mut s.spare) }
+    s.pieces(t, mut w, at, n, bits, b, log)
+}
+
+@inline
+@overflow(wrap)
+priv fn Shaper.sign(mut s: Shaper, mut w: Writer, at: u64) {
+    if s.left < 8 { return }
+    w.raw(if s.x[at] < 0.0 { 1 } else { 0 }, 1)
+    s.left -= 8
+}
+
+/// Two channels of a band as middle and side.
+@overflow(wrap)
+fn Shaper.stereo(mut s: Shaper, t: Turns, mut w: Writer, at: u64, n: u64, bits: i32, blocks: u64, change: i32, log: i32) {
+    let x = at
+    let y = at + RIGHT
+    if n == 1 {
+        s.sign(mut w, x)
+        s.sign(mut w, y)
+        return
+    }
+    let a = s.angle(mut w, x, y, n, bits, blocks, log, true)
+    let b = bits - a.used
+    if a.flipped { for i in y..y + n { s.x[i] = - s.x[i] } }
+    if a.angle == 0 {
+        // One channel for both, each with its share of the energy.
+        let g = 1.0 / std.f32.sqrt(0.000000000000001 + s.loud[0] * s.loud[0] + s.loud[1] * s.loud[1])
+        let gl = s.loud[0] * g
+        let gr = s.loud[1] * g
+        for i in 0..n { s.x[x + i] = gl * s.x[x + i] + gr * s.x[y + i] }
+    } else {
+        let h: f32 = 0.7071067811865476
+        for i in 0..n {
+            let l = h * s.x[x + i]
+            let r = h * s.x[y + i]
+            s.x[x + i] = l + r
+            s.x[y + i] = r - l
+        }
+    }
+    if n == 2 {
+        let price: i32 = if a.angle != 0 && a.angle != 16384 { 8 } else { 0 }
+        s.left -= a.used + price
+        let one = if a.angle > 8192 { y } else { x }
+        let two = if a.angle > 8192 { x } else { y }
+        if price > 0 { w.raw(if s.x[one] * s.x[two + 1] - s.x[one + 1] * s.x[two] < 0.0 { 1 } else { 0 }, 1) }
+        s.mono(t, mut w, one, 2, b - price, blocks, change, log)
+        return
+    }
+    let m = std.num.max(0, std.num.min(b, (b - a.delta) / 2))
+    let d = b - m
+    s.left -= a.used
+    let before = s.left
+    if m >= d {
+        s.mono(t, mut w, x, n, m, blocks, change, log)
+        let saved = m - (before - s.left)
+        if saved > 24 && a.angle != 0 { d += saved - 24 }
+        s.mono(t, mut w, y, n, d, blocks, change, log)
+    } else {
+        s.mono(t, mut w, y, n, d, blocks, change, log)
+        let saved = d - (before - s.left)
+        if saved > 24 && a.angle != 16384 { m += saved - 24 }
+        s.mono(t, mut w, x, n, m, blocks, change, log)
+    }
+}
+
+/// Codes the shapes of all bands. `loud` is the energy of each band as an amplitude, 21 for each channel.
+@overflow(wrap)
+fn Shaper.write_all(mut s: Shaper, t: Turns, mut w: Writer, two: bool, p: Share, short: bool, spread: u64, dual_stereo: bool, intensity: u64, change: [i32; 21], loud: [f32; 42], total: i32, log: u64) {
+    let blocks: u64 = if short { 1u64 << log } else { 1 }
+    s.spread = spread
+    s.intensity = intensity
+    let balance = p.balance
+    let dual = dual_stereo
+    for i in p.start..p.end {
+        s.band = i
+        let at = BAND_EDGES[i] << log
+        let n = (BAND_EDGES[i + 1] << log) - at
+        let before = w.tell_eighths()
+        if i != p.start { balance -= before }
+        s.left = total - before - 1
+        let b: i32 = 0
+        if i < p.coded {
+            let more = balance / std.num.min(3, (p.coded - i).to_i32())
+            b = std.num.max(0, std.num.min(16383, std.num.min(s.left + 1, p.bits[i] + more)))
+        }
+        if dual && i == intensity { dual = false }
+        s.loud = [loud[i], loud[BANDS + i]]
+        if dual {
+            s.mono(t, mut w, at, n, b / 2, blocks, change[i], log.to_i32())
+            s.mono(t, mut w, RIGHT + at, n, b / 2, blocks, change[i], log.to_i32())
+        } else if two {
+            s.stereo(t, mut w, at, n, b, blocks, change[i], log.to_i32())
+        } else {
+            s.mono(t, mut w, at, n, b, blocks, change[i], log.to_i32())
+        }
+        balance += p.bits[i] + before
+    }
+}

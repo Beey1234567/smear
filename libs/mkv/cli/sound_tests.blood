@@ -1,0 +1,22 @@
+namespace mkv.cli
+
+/// Runs a command in memory; the exit status.
+priv fn status(a: Vec<str>) -> u8 needs { std.sys.Fs, std.tasks.Tasks } { provide { std.sys.Stdio.Null, mp4.Blocks.No } { run_with_sound(a) } }
+
+test "options of the command with sound" {
+    let q = read_flags(["mp4", "a.webm", "--sound", "aac", "--sound-bitrate", "96k", "-o", "b.mp4"])? ?? Asked {}
+    assert q.input == "a.webm" && q.output == "b.mp4" && q.bitrate == 96000
+    let r = read_flags(["mp4", "--sound-bitrate", "64000", "-o", "b.mp4", "--sound", "aac", "a.webm"])? ?? Asked {}
+    assert r.input == "a.webm" && r.bitrate == 64000
+    // Wrong use is another status than a value that is refused.
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert status(["mp4", "a.webm", "--sound", "aac"]) == 2 && status(["mp4", "a", "b", "--sound", "aac", "-o", "c"]) == 2
+        assert status(["probe", "a.webm", "--sound", "aac"]) == 2 && status(["mp4", "a.webm", "-o", "b.mp4", "--sound"]) == 2
+        assert status(["mp4", "a.webm", "--sound", "mp3", "-o", "b.mp4"]) == 1
+        for rate in ["47k", "257k", "x", "", "99999999999999999999k"] { assert status(["mp4", "a.webm", "--sound", "aac", "--sound-bitrate", rate.clone(), "-o", "b.mp4"]) == 1 }
+        assert status(["mp4", "missing.webm", "--sound", "aac", "-o", "b.mp4"]) == 1
+        std.sys.Fs.write("a.webm", b"no Matroska file at all".to_vec())?
+        assert status(["mp4", "a.webm", "--sound", "aac", "-o", "a.webm"]) == 1 && status(["mp4", "a.webm", "--sound", "aac", "-o", "b.mp4"]) == 1
+        assert !std.sys.Fs.exists("b.mp4")? && std.sys.Fs.read("a.webm")? == b"no Matroska file at all".to_vec()
+    }
+}

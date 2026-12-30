@@ -1,0 +1,98 @@
+# The screen: with an X server :77 of 1280x720 whose picture does not change (docs/dropin.md, "Method").
+-y -f x11grab -i :77 -frames:v 1 o.png
+-y -f x11grab -i :77.0 -frames:v 1 o.png
+-y -f x11grab -video_size 1280x720 -i :77 -frames:v 1 o.png
+-y -f x11grab -video_size 640x360 -i :77 -frames:v 1 o.png
+-y -f x11grab -video_size 640x360 -i :77.0+100,50 -frames:v 1 o.png
+-y -f x11grab -video_size 640x360 -i :77+640,360 -frames:v 1 o.png
+-y -f x11grab -video_size 200x100 -framerate 30 -i :77.0+600,300 -frames:v 1 o.png
+-y -f x11grab -framerate 25 -video_size 641x361 -i :77.0+1,1 -frames:v 1 o.png
+-y -f x11grab -framerate 60 -video_size 320x240 -i :77 -vframes 1 o.png
+-y -f x11grab -framerate 30000/1001 -video_size 320x240 -i :77 -vframes 1 o.png
+-y -f x11grab -framerate 10 -video_size 320x240 -i :77 -vframes 1 o.png
+-y -f x11grab -framerate 1 -video_size 1000x700 -i :77 -vframes 1 o.png
+-y -draw_mouse 0 -f x11grab -i :77 -frames:v 1 o.png
+-y -draw_mouse 1 -f x11grab -i :77 -frames:v 1 o.png
+-y -f x11grab -draw_mouse 0 -video_size 300x300 -i :77.0+500,200 -frames:v 1 o.png
+-y -f x11grab -video_size 300x300 -i :77.0+500,200 -frames:v 1 o.png
+-y -f x11grab -video_size 64x64 -i :77.0+620,340 -frames:v 1 o.png
+-y -f x11grab -video_size 20x20 -i :77.0+645,365 -frames:v 1 o.png
+-y -f x11grab -i :77 -frames:v 1 -q:v 2 o.jpg
+-y -f x11grab -i :77 -frames:v 1 -q:v 5 o.jpg
+-y -f x11grab -i :77 -frames:v 1 -q:v 10 o.jpeg
+-y -f x11grab -i :77 -frames:v 1 -qscale:v 31 o.jpg
+-y -f x11grab -video_size 640x360 -i :77.0+100,50 -frames:v 1 -q:v 2 o.jpg
+-y -f x11grab -video_size 640x360 -framerate 30 -i :77.0+10,20 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -video_size 100x100 -i :77.0+10,20 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -i :77 -vf scale=640:360 -frames:v 1 o.png
+-y -f x11grab -i :77 -vf scale=640:-1 -frames:v 1 o.png
+-y -f x11grab -i :77 -vf scale=-2:480 -frames:v 1 o.png
+-y -f x11grab -i :77 -vf scale=320:-1:flags=lanczos -frames:v 1 o.png
+-y -f x11grab -i :77 -vf scale=1920:1080 -frames:v 1 o.png
+-y -f x11grab -i :77 -vf scale=640:360 -frames:v 1 -q:v 2 o.jpg
+-y -f x11grab -video_size 800x600 -i :77 -vf scale=400:300 -frames:v 1 -q:v 4 o.jpg
+-v error -y -f x11grab -i :77 -frames:v 1 o.png
+-v warning -y -f x11grab -i :77 -frames:v 1 o.png
+-hide_banner -y -f x11grab -i :77 -frames:v 1 o.png
+-y -f x11grab -i :77 -frames:v 1 -update 1 o.png
+-y -f x11grab -i :77 -frames:v 1 -c:v png o.png
+-y -f x11grab -i :77 -frames:v 1 -c:v mjpeg -q:v 2 o.jpg
+-y -f x11grab -i :77 -map 0:v -frames:v 1 o.png
+-y -f x11grab -i :77 -an -frames:v 1 o.png
+-n -f x11grab -i :77 -frames:v 1 o.png
+-loglevel quiet -y -f x11grab -s 640x360 -i :77 -frames:v 1 o.png
+-y -f x11grab -framerate 30 -video_size 320x180 -i :77.0+0,0 -frames:v 1 o.png
+-y -f x11grab -framerate 30 -video_size 320x180 -i :77.0+0,0 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 25 -video_size 333x177 -i :77.0+5,9 -frames:v 1 o.png
+-y -f x11grab -framerate 25 -video_size 333x177 -i :77.0+5,9 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 60 -video_size 1280x100 -i :77.0+0,620 -frames:v 1 o.png
+-y -f x11grab -framerate 60 -video_size 1280x100 -i :77.0+0,620 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 15 -video_size 100x720 -i :77.0+1180,0 -frames:v 1 o.png
+-y -f x11grab -framerate 15 -video_size 100x720 -i :77.0+1180,0 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 30 -video_size 500x500 -i :77.0+390,110 -frames:v 1 o.png
+-y -f x11grab -framerate 30 -video_size 500x500 -i :77.0+390,110 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 25 -video_size 16x16 -i :77.0+0,0 -frames:v 1 o.png
+-y -f x11grab -framerate 25 -video_size 16x16 -i :77.0+0,0 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 60 -video_size 1279x719 -i :77.0+1,1 -frames:v 1 o.png
+-y -f x11grab -framerate 60 -video_size 1279x719 -i :77.0+1,1 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 15 -video_size 720x480 -i :77.0+280,120 -frames:v 1 o.png
+-y -f x11grab -framerate 15 -video_size 720x480 -i :77.0+280,120 -frames:v 1 -q:v 3 o.jpg
+-y -f x11grab -framerate 24 -video_size 800x450 -i :77.0+240,135 -vf scale=400:-1 -frames:v 1 o.png
+-y -f x11grab -framerate 24 -video_size 800x450 -i :77.0+240,135 -vf scale=400:-2 -frames:v 1 -q:v 6 o.jpg
+-nostdin -y -f x11grab -video_size 1024x576 -i :77 -frames:v 1 o.png
+-y -nostats -f x11grab -framerate 5 -video_size 99x101 -i :77.0+3,2 -frames:v 1 o.png
+# Left to ffmpeg
+-y -f x11grab -video_size 640x360 -framerate 25 -i :77 -t 0.4 o.mp4
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -t 0.4 -c:v libx264 -preset ultrafast o.mp4
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -frames:v 3 o%d.png
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -t 0.4 o.gif
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -frames:v 1 -f rawvideo -pix_fmt rgb24 -
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -frames:v 1 o.yuv
+-y -f x11grab -video_size 320x240 -framerate 25 -i :77 -frames:v 1 o.webp
+-y -f x11grab -video_size 320x240 -i :77 -frames:v 1 -pix_fmt rgb24 o.png
+-y -f x11grab -video_size 320x240 -i :77 -frames:v 1 o.bmp
+-y -f x11grab -video_size 1281x720 -i :77 -frames:v 1 o.png
+-y -f x11grab -video_size 640x360 -i :77+700,400 -frames:v 1 o.png
+-y -f x11grab -i :78 -frames:v 1 o.png
+-y -f x11grab -i nowhere:0 -frames:v 1 o.png
+-y -f x11grab -i :x -frames:v 1 o.png
+-y -f x11grab -video_size vga -i :77 -frames:v 1 o.png
+-y -f x11grab -video_size 0x0 -i :77 -frames:v 1 o.png
+-y -f x11grab -framerate ntsc -video_size 100x100 -i :77 -frames:v 1 o.png
+-y -f x11grab -framerate 0 -video_size 100x100 -i :77 -frames:v 1 o.png
+-y -f x11grab -follow_mouse centered -video_size 100x100 -i :77 -frames:v 1 o.png
+-y -f x11grab -grab_x 10 -grab_y 10 -video_size 100x100 -i :77 -frames:v 1 o.png
+-y -ss 0.1 -f x11grab -video_size 100x100 -i :77 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -ss 0.1 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -frames:v 0 o.png
+-y -f x11grab -video_size 100x100 -i :77 -vf fps=5 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -vf crop=50:50 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -f image2 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -r 5 -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -i p.png -frames:v 1 o.png
+-y -draw_mouse 0 -i p.png -frames:v 1 o.png
+-y -framerate 5 -i p.png -frames:v 1 o.png
+-y -f alsa -i nothing -t 0.2 o.wav
+-y -f pulse -i nothing -t 0.2 o.wav
+-y -f x11grab -video_size 100x100 -i :77 -vf hflip -frames:v 1 o.png
+-y -f x11grab -video_size 100x100 -i :77 -vsync 0 -frames:v 1 o.png

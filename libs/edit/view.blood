@@ -1,0 +1,62 @@
+/// The output file as memory, so that several workers can write to it at once.
+///
+/// Linux lets only one thread at a time write to a file, and for pictures in memory creating the pages of the new file is
+/// most of the work. Pages of a mapped file can be created by several threads. A store into a mapped file whose disk is full
+/// kills the program, though. So the pages are created with madvise(MADV_POPULATE_WRITE) (Linux 5.14 and later), which
+/// returns an error instead; only then are bytes stored. If anything of this does not work, the caller writes in the plain
+/// way, which also finds the right words for the trouble.
+///
+/// This file is the only place of the package where memory is not checked by the compiler. What keeps it right: `addr` is
+/// what mmap gave for `size` bytes, it is used only between [[View.open]] and [[View.close]], and [[View.put]] refuses
+/// every range that is not inside. Only bytes go in; nothing is read back.
+namespace edit
+
+pub shareable extern service Memory {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, at: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(addr: u64, len: u64) -> i32 = "munmap"
+    fn madvise(addr: u64, len: u64, advice: i32) -> i32 = "madvise"
+    fn memcpy(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy"
+}
+
+pub linear struct View { priv addr: u64, priv size: u64 }
+
+priv const PAGE: u64 = 4096
+priv const POPULATE_WRITE: i32 = 23
+priv const DONTNEED: i32 = 4
+
+/// A view that takes nothing.
+pub fn View.none() -> View { View { addr: 0, size: 0 } }
+
+pub fn View.is_open(w: View) -> bool { w.size > 0 }
+
+/// Makes the file `size` bytes long and maps it.
+pub fn View.open(fd: std.os.Fd, size: u64) -> View needs { std.sys.Fs, Memory } {
+    if !(std.os.target() is .Linux) || size == 0 || size > 1u64 << 46 { return View.none() }
+    try {
+        std.sys.Fs.truncate(fd, size)?
+        // Reading and writing (3), shared with the file (1).
+        let at = Memory.mmap(0, size, 3, 1, fd.borrow().raw_fd(), 0)?
+        View { addr: at.to_u64(), size }
+    } catch {
+        std.sys.IoError { .. } => View.none()
+        std.os.Errno { .. } => View.none()
+    }
+}
+
+/// Stores bytes at a place of the file. False if that was not possible; then nothing was stored.
+@overflow(trap)
+pub fn View.put(w: View, at: u64, b: [u8]) -> bool needs { Memory } {
+    let n = b.len()
+    if n == 0 || at > w.size || n > w.size - at { return false }
+    let from = at / PAGE * PAGE
+    if Memory.madvise(w.addr + from, at + n - from, POPULATE_WRITE) != 0 { return false }
+    let _ = Memory.memcpy(w.addr + at, b, n)
+    // Takes the pages out of this process again; they stay in the file. Otherwise one thread would do it for all at the end.
+    let _ = Memory.madvise(w.addr + from, at + n - from, DONTNEED)
+    true
+}
+
+pub fn View.close(move w: View) needs { Memory } {
+    let View { addr, size } = move w
+    if size > 0 { let _ = Memory.munmap(addr, size) }
+}

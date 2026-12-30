@@ -1,0 +1,301 @@
+/// The kernels, called on the processor, against exact arithmetic; and the parts of the tool that need no card.
+namespace nvidia
+
+/// The processor in place of a card.
+fn processor() -> Gpu needs { Card, Driver } fails { Bad } {
+    name_kernels()
+    Gpu.open(-1, [])?
+}
+
+fn check_task(width: u64, height: u64, deep: bool, out_width: u64, out_height: u64, task: Task) -> u64 needs { Card, Driver, std.mem.Arena, std.tasks.Tasks } {
+    gap(width, height, deep, out_width, out_height, task) catch { Bad { why } => 255 }
+}
+
+fn gap(width: u64, height: u64, deep: bool, out_width: u64, out_height: u64, task: Task) -> u64 needs { Card, Driver, std.mem.Arena, std.tasks.Tasks } fails { Bad } {
+    let g = processor()?
+    defer g.close()
+    let (y, c) = Case { width, height, out_width, out_height, task, layout: .Gaps }.gaps(g)?
+    std.num.max(y.worst, c.worst)
+}
+
+test "noise reduction, patches of 3, 5 and 7" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        assert check_task(98, 74, false, 98, 74, .Denoise { strength: 4.0, patch: 5, range: 9 }) <= 1
+        assert check_task(82, 66, false, 82, 66, .Denoise { strength: 9.0, patch: 3, range: 5 }) <= 1
+        assert check_task(66, 50, false, 66, 50, .Denoise { strength: 6.0, patch: 7, range: 15 }) <= 1
+    }
+}
+
+test "the widest search stays inside its margins" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        assert check_task(50, 48, false, 50, 48, .Denoise { strength: 30.0, patch: 7, range: 25 }) <= 1
+    }
+}
+
+test "HDR to SDR, smaller, larger and with the same size" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        assert check_task(480, 270, true, 240, 134, .Sdr { peak: 1000.0 }) <= 1
+        assert check_task(160, 90, true, 160, 90, .Sdr { peak: 4000.0 }) <= 1
+        assert check_task(128, 72, true, 192, 108, .Sdr { peak: 600.0 }) <= 1
+        assert check_task(400, 226, true, 146, 82, .Sdr { peak: 10000.0 }) <= 1
+    }
+}
+
+fn denoised(s: Sheet, task: Task) -> Vec<u8> needs { Card, Driver, std.mem.Arena } fails { Bad } {
+    let g = processor()?
+    defer g.close()
+    s.through(g, s.width, s.height, task, .Gaps)?.0
+}
+
+test "the comparison notices a wrong picture" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let s = Sheet.made(98, 74, false)
+        let got = denoised(s, .Denoise { strength: 4.0, patch: 5, range: 9 }) ?? []
+        assert Gap.of(got, s.exact_denoise(4.0, 5, 9).0).worst <= 1
+        assert Gap.of(got, s.exact_denoise(5.0, 5, 9).0).worst > 1
+        assert Gap.of(got, s.exact_denoise(4.0, 5, 7).0).worst > 1
+        assert Gap.of([1, 2, 3], [1, 2]).worst == 255
+    }
+}
+
+fn why_not(shape: Shape, strength: f64, patch: u64, range: u64) -> str needs { Card, Driver } {
+    let g = processor() catch { Bad { why } => return why }
+    defer g.close()
+    let c = Chain.denoise(g.handle, shape, strength, patch, range) catch { Bad { why } => return why }
+    c.close()
+    "nothing"
+}
+
+test "settings and pictures out of range are refused" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let good = Shape { width: 64, height: 64, pitch: 256, lines: 64, out_width: 64, out_height: 64, out_pitch: 256, out_lines: 64 }
+        assert why_not(good, 4.0, 5, 9) == "nothing"
+        assert why_not(good, 4.0, 4, 9).contains("patches")
+        assert why_not(good, 4.0, 5, 27).contains("search")
+        assert why_not(good, 4.0, 5, 8).contains("search")
+        assert why_not(good, 0.0, 5, 9).contains("strength")
+        assert why_not(good, 0.0 / 0.0, 5, 9).contains("strength")
+        assert why_not(Shape { width: 65, out_width: 65, ..good }, 4.0, 5, 9).contains("sides")
+        assert why_not(Shape { width: 8194, out_width: 8194, pitch: 8448, out_pitch: 8448, ..good }, 4.0, 5, 9).contains("sides")
+        assert why_not(Shape { out_width: 128, ..good }, 4.0, 5, 9).contains("size")
+        assert why_not(Shape { pitch: 32, ..good }, 4.0, 5, 9).contains("lays")
+        assert why_not(Shape { lines: 60, ..good }, 4.0, 5, 9).contains("lays")
+    }
+}
+
+test "start codes become lengths" {
+    let out = std.bytes.Bytes.new()
+    put_units(b"\x00\x00\x00\x01\x65\x88\x00\x00\x03\x01\x00\x00\x01\x41\x9A\x00\x00\x00\x00\x01\x06\x05", mut out)
+    assert out.view_of() == b"\x00\x00\x00\x06\x65\x88\x00\x00\x03\x01\x00\x00\x00\x02\x41\x9A\x00\x00\x00\x02\x06\x05"
+    let odd: [[u8]] = [b"", b"\x00\x00\x01", b"\x00\x00\x00\x00\x01\x00\x00", b"\x65\x88"]
+    for bad in odd {
+        out.clear()
+        put_units(bad, mut out)
+        assert out.len() == 0
+    }
+}
+
+test "planar pictures" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let g = processor() catch { Bad { .. } => return }
+        defer g.close()
+        for (width, height) in [(98u64, 74u64), (64, 48), (54, 50)] {
+            let (y, c) = Case { width, height, out_width: width, out_height: height, task: .Denoise { strength: 4.0, patch: 5, range: 9 }, layout: .Split }.gaps(g) catch { Bad { .. } => (Gap { worst: 255, differing: 0, samples: 0 }, Gap { worst: 255, differing: 0, samples: 0 }) }
+            assert y.worst <= 1 && c.worst <= 1
+        }
+    }
+}
+
+/// Runs raw pictures through a file and back.
+fn raw_run(input: Vec<u8>, task: Task, o: RawOptions) -> Vec<u8> needs { Card, Driver, std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("bbnvidia-raw")?
+    let from = std.path.join(dir.path(), "in")
+    let to = std.path.join(dir.path(), "out")
+    defer std.r#test.TempDir.close(move dir) ?? ()
+    std.sys.Fs.write(from, input)?
+    let g = processor()?
+    let r: Option<Vec<u8>> = try {
+        let _ = convert_raw(g, from, to, task, o)?
+        std.sys.Fs.read(to)?
+    }
+    g.close()
+    r ?? []
+}
+
+test "raw pictures go through in order, more than once, on several lanes" {
+    provide { Card, Driver, std.sys.Host, std.tasks.PoolTasks } {
+        // Two different pictures: the second is the first turned upside down.
+        let s = Sheet.made(64, 48, false)
+        let input: Vec<u8> = [v.to_u8() for v in s.y]
+        for c in 0u64..2 { for i in 0..s.uv.len() / 2 { input.push(s.uv[2 * i + c].to_u8()) } }
+        let one = input.len()
+        for i in 0..one { input.push(input[one - 1 - i]) }
+        let task = Task.Denoise { strength: 4.0, patch: 5, range: 9 }
+        let o = RawOptions { width: 64, height: 48, out_width: 64, out_height: 48, repeat: 3, lanes: 5 }
+        let got = raw_run(input, task, o) ?? []
+        assert got.len() == 6 * one
+        let (y, uv) = s.exact_denoise(4.0, 5, 9)
+        assert Gap.of(got[0..64 * 48], y).worst <= 1
+        for i in 0..uv.len() / 2 {
+            assert Gap.of([got[64 * 48 + i], got[64 * 60 + i]], [uv[2 * i], uv[2 * i + 1]]).worst <= 1
+        }
+        assert got[0..one] != got[one..2 * one]
+        assert got[0..2 * one] == got[2 * one..4 * one]
+        assert got[0..2 * one] == got[4 * one..6 * one]
+    }
+}
+
+test "raw HDR pictures, and files that are not whole pictures" {
+    provide { Card, Driver, std.sys.Host, std.tasks.PoolTasks } {
+        let s = Sheet.made(128, 72, true)
+        let input: Vec<u8> = []
+        for v in s.y { input.push_u16_le(v) }
+        for v in s.uv { input.push_u16_le(v) }
+        let o = RawOptions { width: 128, height: 72, out_width: 64, out_height: 48 }
+        let got = raw_run(input, .Sdr { peak: 1000.0 }, o) ?? []
+        let (y, uv) = s.exact_sdr(64, 48, 1000.0)
+        assert got.len() == 64 * 72 && Gap.of(got[0..64 * 48], y).worst <= 1 && Gap.of(got[64 * 48..], uv).worst <= 1
+        input.push(0)
+        assert (raw_run(input, .Sdr { peak: 1000.0 }, o) ?? []).is_empty()
+        assert (raw_run([], .Sdr { peak: 1000.0 }, o) ?? []).is_empty()
+        assert (raw_run(input, .Sdr { peak: 1000.0 }, RawOptions { width: 0, ..o }) ?? []).is_empty()
+        assert (raw_run(input, .Sdr { peak: 1000.0 }, RawOptions { out_width: 60, ..o }) ?? []).is_empty()
+    }
+}
+
+// ---- Every address of every kernel, for sizes of all kinds. The kernels run as function calls on memory with guards around it: Blood checks
+// each index against the length that a buffer comes with, and native/card.c checks lengths, alignment and guards. No picture is compared here.
+
+/// Runs one job and returns what went wrong. An index outside a buffer ends the test with Blood's own message.
+fn walk(g: Gpu, shape: Shape, task: Task) -> str needs { Driver, std.mem.Arena } {
+    let r: std.Result<(), Bad> = try walk_through(g, shape, task)
+    match r { .Ok(_) => "", .Err(Bad { why }) => "${shape.width}x${shape.height} to ${shape.out_width}x${shape.out_height}: $why" }
+}
+
+fn walk_through(g: Gpu, shape: Shape, task: Task) needs { Driver, std.mem.Arena } fails { Bad } {
+    let store = Store.new(g.handle)
+    defer store.close()
+    let half = if shape.planar { shape.height / 2 * 2 } else { shape.height }
+    let source = store.room(shape.pitch * shape.lines + shape.pitch * half / 2)?
+    let target = store.room(shape.out_pitch * shape.out_lines + shape.out_pitch * (shape.out_height / 2))?
+    let chain = match task {
+        .Denoise { strength, patch, range } => Chain.denoise(g.handle, shape, strength, patch, range)?
+        .Sdr { peak } => Chain.sdr(g.handle, shape, Light { primaries: 9, transfer: 16, matrix: 9, full: false, max_cll: 0.0, mastering: 0.0, peak })?
+    }
+    defer chain.close()
+    let .Some(lane) = Driver.lane_open(g.handle) else { fail driver_error() }
+    defer Driver.lane_close(lane)
+    chain.run(lane, source, target)?
+}
+
+/// Lines without a gap or with one, chroma right behind luma or later.
+fn laid(width: u64, height: u64, out_width: u64, out_height: u64, bytes: u64, planar: bool, gap: bool) -> Shape {
+    let whole = if planar { 8u64 } else { 4 }
+    let up = if gap { 256u64 } else { whole }
+    Shape {
+        width, height, pitch: (width * bytes + up - 1) / up * up, lines: height + (if gap { 6 } else { 0 }),
+        out_width, out_height, out_pitch: (out_width + up - 1) / up * up, out_lines: out_height + (if gap { 2 } else { 0 }), planar,
+    }
+}
+
+test "noise reduction stays inside its memory: all endings of width and height, all patches and searches" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let g = processor() catch { Bad { .. } => return }
+        defer g.close()
+        for width in [48u64, 50, 52, 54] {
+            for height in [48u64, 50, 52, 54] {
+                for patch in [3u64, 5, 7] {
+                    for range in [23u64, 25] {
+                        for way in 0u64..4 {
+                            // Two layouts, chroma mixed and planar.
+                            if way > 0 && range == 23 { continue }
+                            assert walk(g, laid(width, height, width, height, 1, way / 2 == 1, way % 2 == 1), .Denoise { strength: 4.0, patch, range }) == ""
+                        }
+                    }
+                }
+            }
+        }
+        for range in [3u64, 5, 7, 9, 11, 13, 15, 17, 19, 21] {
+            for patch in [3u64, 5, 7] { assert walk(g, laid(54, 50, 54, 50, 1, false, false), .Denoise { strength: 4.0, patch, range }) == "" }
+        }
+    }
+}
+
+test "HDR to SDR stays inside its memory: all endings, smallest and largest steps in size" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let g = processor() catch { Bad { .. } => return }
+        defer g.close()
+        for width in [48u64, 50, 52, 54, 126] {
+            for height in [48u64, 50, 52, 54, 94] {
+                for out in [(48u64, 48u64), (50, 54), (52, 50), (54, 52), (130, 98), (384, 386)] {
+                    for gap in [false, true] { assert walk(g, laid(width, height, out.0, out.1, 2, false, gap), .Sdr { peak: 1000.0 }) == "" }
+                }
+            }
+        }
+        for s in [(384u64, 384u64, 48u64, 48u64), (400, 390, 50, 50), (398, 386, 50, 54), (8192, 48, 1024, 48), (48, 8192, 48, 1024), (8192, 48, 8192, 48), (48, 8192, 48, 8192), (48, 48, 8192, 48), (48, 48, 48, 8192)] {
+            assert walk(g, laid(s.0, s.1, s.2, s.3, 2, false, false), .Sdr { peak: 10000.0 }) == ""
+        }
+    }
+}
+
+test "noise reduction stays inside its memory at the largest sides" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let g = processor() catch { Bad { .. } => return }
+        defer g.close()
+        for (width, height) in [(8192u64, 48u64), (48, 8192), (8190, 50), (50, 8190)] {
+            for planar in [false, true] { assert walk(g, laid(width, height, width, height, 1, planar, true), .Denoise { strength: 4.0, patch: 7, range: 5 }) == "" }
+        }
+    }
+}
+
+test "the guards notice wrong lengths, odd addresses and writes outside" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } {
+        let g = processor() catch { Bad { .. } => return }
+        defer g.close()
+        let s = Store.new(g.handle)
+        defer s.close()
+        let from = s.room(4096) ?? 0
+        let job = s.words([64, 24, 64, 1, 0, 26]) ?? 0
+        let .Some(lane) = Driver.lane_open(g.handle) else { return }
+        // 26 words, 24 + 40 lines.
+        let big = s.room(4 * 26 * 64) ?? 0
+        assert run_pad(lane, [from, 1536, big, 26 * 64, job]) == ""
+        assert run_pad(lane, [from, 1536, big, 26 * 64 + 1, job]).contains("value 2 and its length reach outside")
+        assert run_pad(lane, [from, 4097, big, 26 * 64, job]).contains("value 0 and its length reach outside")
+        assert run_pad(lane, [from, 1536, big + 2, 26 * 63, job]).contains("value 2 is an address that is no multiple of 4")
+        assert run_pad(lane, [from, 1536, big, 26 * 64, job + 1]).contains("value 4 is an address")
+        // A byte behind the end, written by somebody who goes around the check.
+        assert Driver.put(g.handle, big + 4 * 26 * 64, [1]) > 0
+        assert run_pad(lane, [from, 1536, big, 26 * 64, job]).contains("something was written outside")
+    }
+}
+
+fn run_pad(lane: LaneHandle, values: [u64]) -> str needs { Driver, std.mem.Arena } {
+    let name = std.ffi.CStr.from_str("bbn_pad") catch { _ => return "name" }
+    if Driver.lane_run(lane, name, 26, 64, values) > 0 { "" } else { driver_error().why }
+}
+
+test "the case that stopped on the first real card" {
+    provide { Card, Driver, std.mem.Arena, std.tasks.PoolTasks } { assert check_task(178, 74, false, 178, 74, .Denoise { strength: 6.5, patch: 7, range: 25 }) <= 1 }
+}
+
+test "the samples that are compared in large pictures reach all edges" {
+    let p = some_places(1920, 1080, 4000)
+    assert p.len() > 4000 && p.len() < 6000
+    let last: u64 = 0
+    let right: u64 = 0
+    for i in p {
+        assert i < 1920 * 1080
+        if i / 1920 == 1079 { last += 1 }
+        if i % 1920 == 1919 { right += 1 }
+    }
+    assert last > 20 && right > 20
+}
+
+test "how many parts a video gets by itself" {
+    // The clips of the race on a T4, which has one encoder. The first two are too short to ask for it.
+    assert parts_by_itself(118, 1) == 1 && parts_by_itself(236, 1) == 1 && parts_by_itself(1440, 1) == 2
+    assert parts_by_itself(0, 0) == 1 && parts_by_itself(100_000, 0) == 2
+    assert parts_by_itself(600, 1) == 1 && parts_by_itself(600, 2) == 2 && parts_by_itself(600, 3) == 2
+    assert parts_by_itself(1200, 3) == 4 && parts_by_itself(100_000, 3) == 4 && parts_by_itself(100_000, 100) == 8
+}

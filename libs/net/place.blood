@@ -1,0 +1,77 @@
+/// Addresses of files on servers.
+namespace net
+
+/// An http or https address. The name and password in it are kept apart, so that no message can show them.
+@derive(Eq)
+pub struct Place {
+    pub secure: bool
+    pub host: str
+    pub port: u16
+    /// The path with the query, ready to be sent.
+    pub path: str
+    /// The content of the header Authorization, or nothing.
+    pub login: str = ""
+}
+
+/// The longest address.
+priv const ADDRESS_LIMIT: u64 = 8192
+
+/// Whether `s` is an address and not the name of a file here.
+pub fn is_address(s: str) -> bool {
+    let n: u64 = std.num.min(s.len(), 8)
+    let d: [u8] = s
+    (n >= 7 && std.bytes.eq_ignore_ascii_case(d, 0, 7, "http://")) || (n >= 8 && std.bytes.eq_ignore_ascii_case(d, 0, 8, "https://"))
+}
+
+pub fn Place.parse(s: str) -> Place fails { Bad } {
+    if s.len() > ADDRESS_LIMIT { fail Bad { why: "an address has more than $ADDRESS_LIMIT characters" } }
+    // Without the text itself: it can hold a password.
+    let u = std.url.parse(s) catch { _ => fail Bad { why: "this is no valid address" } }
+    of_url(u)?
+}
+
+/// The place that `text` in a file from `base` means, by RFC 3986. Only http and https are possible, whatever it says.
+pub fn Place.join(base: Place, text: str) -> Place fails { Bad } {
+    if text.len() > ADDRESS_LIMIT { fail Bad { why: "an address has more than $ADDRESS_LIMIT characters" } }
+    let u = std.url.resolve(base.href(), text) catch { _ => fail Bad { why: "a file from ${base.host} names an address that is not valid" } }
+    let p = of_url(u)?
+    if base.secure && !p.secure { fail Bad { why: "${base.host} leads from https to http, which is refused" } }
+    // The password is for one server only.
+    if p.login.is_empty() && p.same_server(base) { p.login = base.login.clone() }
+    p
+}
+
+priv fn of_url(u: std.url.Url) -> Place fails { Bad } {
+    if u.scheme != "http" && u.scheme != "https" { fail Bad { why: "an address starts with ${short(u.scheme)}: and not with http: or https:, which is refused" } }
+    let secure = u.scheme == "https"
+    if u.host.is_empty() { fail Bad { why: "an address has no server" } }
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    if u.query is .Some(q) { path.push("?$q") }
+    for i in 0..path.len() { if path.byte(i) <= 32 || path.byte(i) >= 127 { fail Bad { why: "an address has a character that is not allowed" } } }
+    let port = u.port ?? if secure { 443 } else { 80 }
+    if port == 0 { fail Bad { why: "an address has port 0" } }
+    let login = ""
+    if !u.userinfo.is_empty() {
+        let plain = ""
+        std.url.decode_component(u.userinfo, mut plain) catch { _ => fail Bad { why: "the name and password in the address are not valid" } }
+        if !plain.contains(":") { plain.push(":") }
+        login = "Basic ${std.enc.base64_str(plain, .Standard)}"
+    }
+    Place { secure, host: u.host.clone(), port, path, login }
+}
+
+priv fn short(s: str) -> str { if s.len() > 16 { "${s[0..16]}..." } else { s.clone() } }
+
+pub fn Place.same_server(a: Place, b: Place) -> bool { a.secure == b.secure && a.host == b.host && a.port == b.port }
+
+/// The server as the header Host names it.
+pub fn Place.server(p: Place) -> str { if p.port == (if p.secure { 443 } else { 80 }) { p.host.clone() } else { "${p.host}:${p.port}" } }
+
+priv fn Place.href(p: Place) -> str { "${if p.secure { "https" } else { "http" }}://${p.server()}${p.path}" }
+
+/// The address for messages: without name, password and query, because the last often holds a key.
+pub fn Place.shown(p: Place) -> str {
+    let s = "${if p.secure { "https" } else { "http" }}://${p.server()}${p.path}"
+    let end = s.find("?") catch { _ => return s }
+    "${s[0..end]}?..."
+}

@@ -1,0 +1,277 @@
+/// Takes a stream from an RTMP sender: this program is the server that a camera, OBS or ffmpeg sends to.
+namespace net
+
+/// An address such as rtmp://host:1935/app/key. The key is a secret and never appears in a message.
+pub struct Channel { pub secure: bool, pub host: str, pub port: u16, pub app: str, pub key: str }
+
+pub fn is_channel(s: str) -> bool { s.starts_with("rtmp://") || s.starts_with("rtmps://") }
+
+/// The last part of the path is the key, all before it the name of the application.
+pub fn Channel.parse(s: str) -> Channel fails { Bad } {
+    let wrong = Bad { why: "an RTMP address looks like rtmp://host[:port]/app/key" }
+    if s.len() > ADDRESS_LIMIT || !is_channel(s) { fail wrong }
+    let secure = s.starts_with("rtmps://")
+    // As http, so that host and port are read by the same rules as everywhere.
+    let rest = s[(if secure { 8 } else { 7 })..s.len()].clone()
+    let slash = rest.find("/") catch { _ => fail wrong }
+    let place = std.url.parse("http://${rest[0..slash]}/") catch { _ => fail wrong }
+    if !place.userinfo.is_empty() || place.host.is_empty() { fail wrong }
+    let path = rest[slash + 1..rest.len()].clone()
+    for i in 0..path.len() { if path.byte(i) <= 32 || path.byte(i) >= 127 { fail wrong } }
+    let cut = path.len()
+    // A query belongs to the key and can hold slashes.
+    let question = path.find("?") ?? path.len()
+    for i in 0..question { if path.byte(i) == 47 { cut = i } }
+    if cut == path.len() || cut == 0 { fail wrong }
+    // The parser of http leaves out port 80, which is the usual one there and not here.
+    let port = place.port ?? if rest[0..slash].ends_with(":80") { 80 } else if secure { 443 } else { 1935 }
+    Channel { secure, host: place.host.clone(), port, app: path[0..cut].clone(), key: path[cut + 1..path.len()].clone() }
+}
+
+pub fn Channel.shown(c: Channel) -> str { "${if c.secure { "rtmps" } else { "rtmp" }}://${c.host}:${c.port}/${c.app}/..." }
+
+/// The most frames of picture and sound together that are left out before the stream is given up.
+priv const FAULTS: u64 = 1000
+
+/// Where sockets of this machine listen.
+priv fn own_address(host: str, port: u16) -> std.sys.SocketAddr fails { Bad } {
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let ip = std.sys.IpAddr.parse(if bare == "localhost" { "127.0.0.1" } else { bare }) catch { _ => fail Bad { why: "$host is no address of this machine; use a number such as 127.0.0.1, or 0.0.0.0 for all" } }
+    match ip { .V4(v) => std.sys.SocketAddr.v4(v, port), .V6(v) => std.sys.SocketAddr.v6(v, port) }
+}
+
+/// Waits for a sender at the channel, at most `first` nanoseconds, and records what it sends until it ends.
+/// `length` limits the stream, in milliseconds.
+pub fn receive(c: Channel, out: str, w: Window, most: u64, first: u64, length: Option<u64>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, Stop, Machine, Rules } fails { Bad, std.sys.IoError } {
+    if c.secure { fail Bad { why: "receiving with TLS (rtmps) is not supported; put a server such as nginx in front" } }
+    let address = own_address(c.host, c.port)?
+    let listener = std.sys.Net.listen(address, .{ backlog: 4 }) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot listen at ${c.host}:${c.port}: ${kind.message()}" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let until = std.sys.Clock.now() + first
+    let notes: Vec<str> = []
+    loop {
+        let .Some(fd) = next_caller(listener, until)? else {
+            let more = if notes.is_empty() { "" } else { "; ${notes[notes.len() - 1]}" }
+            fail Bad { why: if Stop.asked() { "ended before a sender came$more" } else { "no sender came within ${first / SECOND} s$more" } }
+        }
+        let wire = Wire.of(move fd, Rules.limits().patience) catch { Broken { .. } => continue }
+        wire.peer = "the sender"
+        let r = Rtmp.of(move wire)
+        // Somebody who does not know the key, or no RTMP, does not end the waiting.
+        let welcome = try { r.answer()?; r.admit(c)? } catch {
+            Bad { why } => why
+            Broken { why } => why
+        }
+        if !welcome.is_empty() {
+            r.close()
+            if notes.len() < 20 { notes.push("a caller was turned away: $welcome") }
+            continue
+        }
+        let done = try { r.record(out, w, most, length)? } catch {
+            Bad { why } => {
+                r.close()
+                fail Bad { why }
+            }
+            std.sys.IoError { kind, path } => {
+                r.close()
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        r.close()
+        notes.append_cloned(done)
+        return move notes
+    }
+}
+
+/// The next connection, or nothing at the time `until` or when the program should stop.
+priv fn next_caller(listener: std.os.Fd, until: u64) -> Option<std.os.Fd> needs { Stop, Machine } fails { Bad } {
+    try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        let p = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut p) ?? ()
+        std.sys.Poll.register_fd(mut p, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        while !Stop.asked() && std.sys.Clock.now() < until {
+            let _ = std.sys.Poll.wait(mut p, mut events, .Some(SHORT_NAP))?
+            if events.is_empty() { continue }
+            let got = std.sys.Net.accept_nonblocking(listener) catch { _ => continue }
+            return .Some(move got)
+        }
+        .None
+    } catch { std.sys.IoError { kind, .. } => fail Bad { why: "waiting for a sender failed: ${kind.message()}" } }
+}
+
+/// Listens to the commands of a caller until it begins to send. Returns why it may not, or nothing.
+priv fn Rtmp.admit(mut r: Rtmp, c: Channel) -> str needs { Machine } fails { Bad, Broken } {
+    let until = std.sys.Clock.now() + 2 * r.wire.patience.silence
+    let over = false
+    let connected = false
+    for _ in 0..100 {
+        let .Some(m) = r.read(until, mut over)? else { return if over { "it closed the connection" } else { "it did not begin to send in time" } }
+        if m.kind != COMMAND && m.kind != COMMAND3 { continue }
+        let d = m.body.view_of()
+        // The newer form has one byte in front and is otherwise the same.
+        let v = read_values(if m.kind == COMMAND3 && d.len() > 0 { d[1..d.len()] } else { d })?
+        let .Some(name) = if v.is_empty() { Option<str>.None } else { v[0].text() } else { return "it sent a command without a name" }
+        let number = if v.len() > 1 { v[1].number() ?? 0.0 } else { 0.0 }
+        if name == "connect" {
+            let app = ""
+            if v.len() > 2 { if v[2].field("app") is .Some(x) { app = x.text() ?? "" } }
+            while app.ends_with("/") { app = app[0..app.len() - 1].clone() }
+            if app != c.app {
+                r.command(0, [.Text("_error"), .Number(number), .Null, status("error", "NetConnection.Connect.Rejected", "unknown application")])?
+                return "it asked for an unknown application"
+            }
+            let b = std.bytes.Bytes.new()
+            b.push_u32_be(2_500_000)
+            r.write(2, SET_WINDOW, 0, 0, b)?
+            b.push_byte(2)
+            r.write(2, SET_PEER, 0, 0, b)?
+            r.set_chunk(4096)?
+            r.command(0, [.Text("_result"), .Number(number), .Fields([("fmsVer", .Text("FMS/3,0,1,123")), ("capabilities", .Number(31.0))]), status("status", "NetConnection.Connect.Success", "connected")])?
+            connected = true
+            continue
+        }
+        if !connected { return "it did not begin with connect" }
+        if name == "createStream" {
+            r.command(0, [.Text("_result"), .Number(number), .Null, .Number(1.0)])?
+        } else if name == "publish" {
+            let key = if v.len() > 3 { v[3].text() ?? "" } else { "" }
+            if !same_secret(key, c.key) {
+                r.command(1, [.Text("onStatus"), .Number(0.0), .Null, status("error", "NetStream.Publish.BadName", "refused")])?
+                return "it has a wrong key"
+            }
+            r.command(1, [.Text("onStatus"), .Number(0.0), .Null, status("status", "NetStream.Publish.Start", "started")])?
+            return ""
+        } else if name == "play" { return "it wants to watch, and this program only records" } else if number > 0.0 {
+            // releaseStream, FCPublish and others, which nobody waits for and some wait for.
+            r.command(0, [.Text("_result"), .Number(number), .Null, .Null])?
+        }
+    }
+    "it sent more than 100 commands"
+}
+
+priv fn status(level: str, code: str, text: str) -> Value {
+    .Fields([("level", .Text(level.clone())), ("code", .Text(code.clone())), ("description", .Text(text.clone()))])
+}
+
+/// Compares without telling by the time it takes how much is right.
+priv fn same_secret(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let x: u8 = 0
+    for i in 0..a.len() { x = x | (a.byte(i) ^ b.byte(i)) }
+    x == 0
+}
+
+/// The clock of one stream: 32 bits of milliseconds that go on after 49 days.
+struct Hand { last: i64 = -1 }
+
+fn Hand.read(mut h: Hand, t: u32) -> i64 {
+    let x = t.to_i64()
+    if h.last < 0 { h.last = x } else {
+        let d = (x - h.last) & 0xFFFF_FFFF
+        h.last += if d > 0x7FFF_FFFF { d - 0x1_0000_0000 } else { d }
+    }
+    h.last
+}
+
+/// Records until the sender ends, breaks off, or a limit is reached.
+priv fn Rtmp.record(mut r: Rtmp, out: str, w: Window, most: u64, length: Option<u64>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks, Stop, Machine } fails { Bad, std.sys.IoError } {
+    let sink = Sink.open(out, w, most)?
+    let weave = Weave {}
+    let notes: Vec<str> = []
+    let fault = try { r.take_all(mut weave, mut sink, length)? } catch {
+        Bad { why } => why
+        Broken { why } => why
+        std.sys.IoError { kind, path } => {
+            let _ = try { sink.close()? } catch { _ => [] }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if !fault.is_empty() {
+        if weave.pictures + weave.sounds == 0 && weave.held.is_empty() {
+            let _ = try { sink.close()? } catch { _ => [] }
+            fail Bad { why: fault }
+        }
+        notes.push("warning: the stream broke off: $fault")
+    }
+    let rest = std.bytes.Bytes.new()
+    weave.release(mut rest) catch { Bad { why } => notes.push("warning: $why") }
+    if !rest.is_empty() {
+        sink.put(rest) catch {
+            Bad { why } => notes.push("warning: $why")
+            std.sys.IoError { kind, path } => {
+                let _ = try { sink.close()? } catch { _ => [] }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+    }
+    notes.append_cloned(sink.close()?)
+    notes.push("${weave.pictures} pictures, ${weave.sounds} sound frames")
+    if weave.left_out > 0 { notes.push("warning: ${weave.left_out} frames without settings are left out") }
+    move notes
+}
+
+priv fn Rtmp.take_all(mut r: Rtmp, mut weave: Weave, mut sink: Sink, length: Option<u64>) -> str needs { std.sys.Fs, Stop, Machine } fails { Bad, Broken, std.sys.IoError } {
+    let over = false
+    let buf = std.bytes.Bytes.new()
+    let start: Option<i64> = .None
+    let hand = Hand {}
+    let fresh = std.sys.Clock.now()
+    let faults: u64 = 0
+    while !Stop.asked() && !sink.full() {
+        let now = std.sys.Clock.now()
+        if now - fresh > r.wire.patience.silence { fail Broken { why: "nothing came for ${r.wire.patience.silence / SECOND} s" } }
+        let .Some(m) = r.read(now + SHORT_NAP, mut over)? else {
+            if over { return "" }
+            continue
+        }
+        if m.kind == COMMAND || m.kind == COMMAND3 {
+            let d = m.body.view_of()
+            let v = read_values(if m.kind == COMMAND3 && d.len() > 0 { d[1..d.len()] } else { d })?
+            let name = if v.is_empty() { "" } else { v[0].text() ?? "" }
+            if name == "deleteStream" || name == "closeStream" || name == "FCUnpublish" { return "" }
+            continue
+        }
+        if m.kind != SOUND && m.kind != PICTURE { continue }
+        fresh = now
+        let t = hand.read(m.time)
+        if start is .None { start = .Some(t) }
+        if length is .Some(ms) { if t - (start ?? t) >= ms.to_i64() { return "" } }
+        buf.clear()
+        try { take_tag(m, t, mut weave, mut buf)? } catch {
+            Bad { why } => {
+                faults += 1
+                if faults > FAULTS || weave.pictures + weave.sounds == 0 { fail Bad { why } }
+            }
+        }
+        if !buf.is_empty() { sink.put(buf)? }
+    }
+    ""
+}
+
+/// Reads the head of a message with picture or sound, which is that of a tag in an FLV file (Adobe's "Video File Format
+/// Specification", version 10.1, E.4.2 and E.4.3).
+priv fn take_tag(m: Message, t: i64, mut weave: Weave, mut out: std.bytes.Bytes) fails { Bad } {
+    let d = m.body.view_of()
+    // Some senders mark a pause with an empty message.
+    if d.len() < 2 { return }
+    if m.kind == SOUND {
+        if d[0] >> 4 != 10 { fail Bad { why: "the sound is not AAC, which is not supported" } }
+        if d[1] == 0 { return weave.sound_setup(d[2..d.len()])? }
+        if d.len() == 2 { return }
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(d[2..d.len()])
+        return weave.put(Frame { video: false, pts: t * 90, dts: t * 90, body: move b }, mut out)?
+    }
+    if d[0] & 0x80 != 0 || d[0] & 15 != 7 { fail Bad { why: "the picture is not H.264, which is not supported" } }
+    // Kind 5 of a frame is a command for the player.
+    if d[0] >> 4 == 5 || d.len() < 5 { return }
+    if d[1] == 0 { return weave.picture_setup(d[5..d.len()])? }
+    if d[1] != 1 || d.len() == 5 { return }
+    let shift = (d[2].to_i64() << 16 | d[3].to_i64() << 8 | d[4].to_i64())
+    if shift >= 0x80_0000 { shift -= 0x100_0000 }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d[5..d.len()])
+    weave.put(Frame { video: true, key: d[0] >> 4 == 1, pts: (t + shift) * 90, dts: t * 90, body: move b }, mut out)?
+}

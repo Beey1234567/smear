@@ -1,0 +1,167 @@
+/// MD5 (RFC 1321) of sound that comes in pieces. FLAC asks for it over all samples of a file, in order.
+///
+/// It is the one part of the work that cannot be shared among cores: each step needs the step before. So it sets the
+/// pace, and the order of the additions matters. `b`, the result of the step before, is added as late as possible.
+namespace flac
+
+/// The constants of the 64 steps: 2^32 times the sine of 1, 2, 3 and so on.
+priv const SINES: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+]
+
+pub struct Md5 { a: u32, b: u32, c: u32, d: u32, k: Vec<u32>, rest: std.bytes.Bytes, len: u64 }
+
+priv fn sines() -> Vec<u32> {
+    let k: Vec<u32> = []
+    for x in SINES { k.push(x) }
+    k
+}
+
+pub fn Md5.new() -> Md5 { Md5 { a: 0x67452301, b: 0xefcdab89, c: 0x98badcfe, d: 0x10325476, k: sines(), rest: std.bytes.Bytes.with_capacity(128), len: 0 } }
+
+@inline(always)
+@overflow(wrap)
+priv fn at(m: [u8], w: u64) -> u32 { std.bytes.load_u32_le(m, w * 4) }
+
+@inline(always)
+@overflow(wrap)
+priv fn f(x: u32, b: u32, c: u32, d: u32) -> u32 { x + (d ^ (b & (c ^ d))) }
+
+/// The two halves have no common bit, so adding them one after the other is the same as "or", and the half without `b` can
+/// be added while `b` is not yet known.
+@inline(always)
+@overflow(wrap)
+priv fn g(x: u32, b: u32, c: u32, d: u32) -> u32 { (x + (c & ~d)) + (b & d) }
+
+@inline(always)
+@overflow(wrap)
+priv fn h(x: u32, b: u32, c: u32, d: u32) -> u32 { x + (b ^ (c ^ d)) }
+
+@inline(always)
+@overflow(wrap)
+priv fn i(x: u32, b: u32, c: u32, d: u32) -> u32 { x + (c ^ (b | ~d)) }
+
+/// All additions of MD5 are meant to wrap. Takes in whole blocks of 64 bytes; what is left behind the last whole block is ignored.
+@overflow(wrap)
+priv fn Md5.blocks(mut s: Md5, p: [u8]) {
+    let (a, b, c, d) = (s.a, s.b, s.c, s.d)
+    let k = s.k.view_of()[0..64]
+    let n = p.len() / 64
+    for j in 0..n {
+        let m = p[j * 64..j * 64 + 64]
+        let (a0, b0, c0, d0) = (a, b, c, d)
+        a = b + f(a + at(m, 0) + k[0], b, c, d).rotate_left(7)
+        d = a + f(d + at(m, 1) + k[1], a, b, c).rotate_left(12)
+        c = d + f(c + at(m, 2) + k[2], d, a, b).rotate_left(17)
+        b = c + f(b + at(m, 3) + k[3], c, d, a).rotate_left(22)
+        a = b + f(a + at(m, 4) + k[4], b, c, d).rotate_left(7)
+        d = a + f(d + at(m, 5) + k[5], a, b, c).rotate_left(12)
+        c = d + f(c + at(m, 6) + k[6], d, a, b).rotate_left(17)
+        b = c + f(b + at(m, 7) + k[7], c, d, a).rotate_left(22)
+        a = b + f(a + at(m, 8) + k[8], b, c, d).rotate_left(7)
+        d = a + f(d + at(m, 9) + k[9], a, b, c).rotate_left(12)
+        c = d + f(c + at(m, 10) + k[10], d, a, b).rotate_left(17)
+        b = c + f(b + at(m, 11) + k[11], c, d, a).rotate_left(22)
+        a = b + f(a + at(m, 12) + k[12], b, c, d).rotate_left(7)
+        d = a + f(d + at(m, 13) + k[13], a, b, c).rotate_left(12)
+        c = d + f(c + at(m, 14) + k[14], d, a, b).rotate_left(17)
+        b = c + f(b + at(m, 15) + k[15], c, d, a).rotate_left(22)
+        a = b + g(a + at(m, 1) + k[16], b, c, d).rotate_left(5)
+        d = a + g(d + at(m, 6) + k[17], a, b, c).rotate_left(9)
+        c = d + g(c + at(m, 11) + k[18], d, a, b).rotate_left(14)
+        b = c + g(b + at(m, 0) + k[19], c, d, a).rotate_left(20)
+        a = b + g(a + at(m, 5) + k[20], b, c, d).rotate_left(5)
+        d = a + g(d + at(m, 10) + k[21], a, b, c).rotate_left(9)
+        c = d + g(c + at(m, 15) + k[22], d, a, b).rotate_left(14)
+        b = c + g(b + at(m, 4) + k[23], c, d, a).rotate_left(20)
+        a = b + g(a + at(m, 9) + k[24], b, c, d).rotate_left(5)
+        d = a + g(d + at(m, 14) + k[25], a, b, c).rotate_left(9)
+        c = d + g(c + at(m, 3) + k[26], d, a, b).rotate_left(14)
+        b = c + g(b + at(m, 8) + k[27], c, d, a).rotate_left(20)
+        a = b + g(a + at(m, 13) + k[28], b, c, d).rotate_left(5)
+        d = a + g(d + at(m, 2) + k[29], a, b, c).rotate_left(9)
+        c = d + g(c + at(m, 7) + k[30], d, a, b).rotate_left(14)
+        b = c + g(b + at(m, 12) + k[31], c, d, a).rotate_left(20)
+        a = b + h(a + at(m, 5) + k[32], b, c, d).rotate_left(4)
+        d = a + h(d + at(m, 8) + k[33], a, b, c).rotate_left(11)
+        c = d + h(c + at(m, 11) + k[34], d, a, b).rotate_left(16)
+        b = c + h(b + at(m, 14) + k[35], c, d, a).rotate_left(23)
+        a = b + h(a + at(m, 1) + k[36], b, c, d).rotate_left(4)
+        d = a + h(d + at(m, 4) + k[37], a, b, c).rotate_left(11)
+        c = d + h(c + at(m, 7) + k[38], d, a, b).rotate_left(16)
+        b = c + h(b + at(m, 10) + k[39], c, d, a).rotate_left(23)
+        a = b + h(a + at(m, 13) + k[40], b, c, d).rotate_left(4)
+        d = a + h(d + at(m, 0) + k[41], a, b, c).rotate_left(11)
+        c = d + h(c + at(m, 3) + k[42], d, a, b).rotate_left(16)
+        b = c + h(b + at(m, 6) + k[43], c, d, a).rotate_left(23)
+        a = b + h(a + at(m, 9) + k[44], b, c, d).rotate_left(4)
+        d = a + h(d + at(m, 12) + k[45], a, b, c).rotate_left(11)
+        c = d + h(c + at(m, 15) + k[46], d, a, b).rotate_left(16)
+        b = c + h(b + at(m, 2) + k[47], c, d, a).rotate_left(23)
+        a = b + i(a + at(m, 0) + k[48], b, c, d).rotate_left(6)
+        d = a + i(d + at(m, 7) + k[49], a, b, c).rotate_left(10)
+        c = d + i(c + at(m, 14) + k[50], d, a, b).rotate_left(15)
+        b = c + i(b + at(m, 5) + k[51], c, d, a).rotate_left(21)
+        a = b + i(a + at(m, 12) + k[52], b, c, d).rotate_left(6)
+        d = a + i(d + at(m, 3) + k[53], a, b, c).rotate_left(10)
+        c = d + i(c + at(m, 10) + k[54], d, a, b).rotate_left(15)
+        b = c + i(b + at(m, 1) + k[55], c, d, a).rotate_left(21)
+        a = b + i(a + at(m, 8) + k[56], b, c, d).rotate_left(6)
+        d = a + i(d + at(m, 15) + k[57], a, b, c).rotate_left(10)
+        c = d + i(c + at(m, 6) + k[58], d, a, b).rotate_left(15)
+        b = c + i(b + at(m, 13) + k[59], c, d, a).rotate_left(21)
+        a = b + i(a + at(m, 4) + k[60], b, c, d).rotate_left(6)
+        d = a + i(d + at(m, 11) + k[61], a, b, c).rotate_left(10)
+        c = d + i(c + at(m, 2) + k[62], d, a, b).rotate_left(15)
+        b = c + i(b + at(m, 9) + k[63], c, d, a).rotate_left(21)
+        a += a0
+        b += b0
+        c += c0
+        d += d0
+    }
+    s.a = a
+    s.b = b
+    s.c = c
+    s.d = d
+}
+
+pub fn Md5.add(mut s: Md5, p: [u8]) {
+    s.len += p.len()
+    let from: u64 = 0
+    if s.rest.len() > 0 {
+        let want = 64 - s.rest.len()
+        from = if p.len() < want { p.len() } else { want }
+        s.rest.push_bytes(p[0..from])
+        if s.rest.len() < 64 { return }
+        let whole = std.mem.take(mut s.rest)
+        s.blocks(whole.view_of())
+        whole.clear()
+        s.rest = move whole
+    }
+    s.blocks(p[from..])
+    s.rest.push_bytes(p[p.len() - (p.len() - from) % 64..])
+}
+
+/// The sum of all that was added.
+pub fn Md5.sum(s: Md5) -> [u8; 16] {
+    let t = Md5 { a: s.a, b: s.b, c: s.c, d: s.d, k: sines(), rest: std.bytes.Bytes.new(), len: 0 }
+    let end = std.bytes.Bytes.with_capacity(128)
+    end.push_bytes(s.rest.view_of())
+    end.push_byte(0x80)
+    while end.len() % 64 != 56 { end.push_byte(0) }
+    end.push_u64_le(s.len.wrapping_mul(8))
+    t.blocks(end.view_of())
+    let out: [u8; 16] = [0; 16]
+    std.bytes.store_u32_le_slice(mut out, 0, t.a)
+    std.bytes.store_u32_le_slice(mut out, 4, t.b)
+    std.bytes.store_u32_le_slice(mut out, 8, t.c)
+    std.bytes.store_u32_le_slice(mut out, 12, t.d)
+    out
+}

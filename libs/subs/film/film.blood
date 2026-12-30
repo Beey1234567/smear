@@ -1,0 +1,98 @@
+/// Subtitle tracks inside films: Matroska, WebM, MP4 and MOV.
+namespace subs.film
+
+const SECOND: u64 = 1_000_000_000
+
+/// What a track holds.
+@derive(Copy, Eq)
+pub enum Kind { Text, Pictures, Other }
+
+/// One track with subtitles.
+pub struct Track {
+    /// Its number among all tracks of the film, from 0.
+    pub index: u64
+    /// The number that the file itself gives it.
+    pub id: u64
+    /// The codec, with the names that ffprobe has.
+    pub codec: str
+    pub kind: Kind
+    /// As the file writes it.
+    pub language: str
+    pub name: str = ""
+    /// Shown without being asked for.
+    pub main: bool = false
+    pub forced: bool = false
+    /// Why it can be neither read nor copied to a file; empty when it can.
+    pub closed: str = ""
+}
+
+/// A film with its headers. One of the two is there.
+pub struct Film {
+    pub movie: Option<mp4.Movie> = .None
+    pub file: Option<mkv.File> = .None
+    pub tracks: Vec<Track> = []
+}
+
+/// Whether a file is a film and not a text, by its beginning. [[open]] also reads films with a damaged beginning.
+pub fn is_film(d: [u8]) -> bool {
+    if d.len() < 8 { return false }
+    if std.bytes.load_u32_be(d, 0) == 0x1A45DFA3 { return true }
+    let kind = std.bytes.load_u32_be(d, 4)
+    for x in ["ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"] { if kind == mp4.tag(x) { return true } }
+    false
+}
+
+/// Reads the headers of an open file.
+pub fn open(fd: std.os.Fd) -> Film needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let first = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, 8, mut first)?
+    if first.len() < 8 { fail mp4.Bad { why: "this is neither a Matroska or WebM film nor an MP4 or MOV film" } }
+    if std.bytes.load_u32_be(first, 0) == 0x1A45DFA3 {
+        let f = mkv.File.read_headers(fd)?
+        return Film { tracks: matroska_tracks(f), file: .Some(move f) }
+    }
+    let m = mp4.Movie.read(fd)?
+    Film { tracks: movie_tracks(m)?, movie: .Some(move m) }
+}
+
+/// What came out of a track with text.
+pub struct Found {
+    /// The titles as they were in the film.
+    pub script: subs.Script
+    /// When the film begins on the clock of the file, in nanoseconds. The titles count from there.
+    pub start: i64 = 0
+}
+
+/// Reads the track number `index` of the film, which must hold text, in the format that it has in the film: SubRip for
+/// tx3g. Times count from the beginning of the film.
+pub fn read_text(fd: std.os.Fd, f: Film, index: u64, mut lost: subs.Losses) -> Found needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let t = find(f, index)?
+    if t.closed != "" { fail mp4.Bad { why: "track $index cannot be read: ${t.closed}" } }
+    if t.kind == .Pictures { fail mp4.Bad { why: "track $index (${t.codec}) holds pictures, not text; extract copies them to a file" } }
+    if t.kind != .Text { fail mp4.Bad { why: "track $index (${t.codec}) holds no text that can be read here" } }
+    if f.movie is .Some(m) { return Found { script: movie_script(fd, m, index, mut lost)? } }
+    let x = mkv.File.read_titles(fd, .Some(index))?
+    let start = beginning(x)?
+    Found { script: x.script(index, start)?, start }
+}
+
+/// The track with a number.
+pub fn find(f: Film, index: u64) -> Track fails { mp4.Bad } {
+    for t in f.tracks { if t.index == index { return t.clone() } }
+    fail mp4.Bad { why: "track $index is no track with subtitles" }
+}
+
+/// The only track with text, or the only one that is marked as default.
+pub fn choose(f: Film) -> u64 fails { mp4.Bad } {
+    let found: Vec<u64> = []
+    let main: Vec<u64> = []
+    for t in f.tracks {
+        if t.kind != .Text || t.closed != "" { continue }
+        found.push(t.index)
+        if t.main { main.push(t.index) }
+    }
+    if found.len() == 1 { return found[0] }
+    if main.len() == 1 { return main[0] }
+    if found.is_empty() { fail mp4.Bad { why: "the film has no subtitles that are text" } }
+    fail mp4.Bad { why: "the film has ${found.len()} tracks with text; choose one by its number, which the command list shows" }
+}

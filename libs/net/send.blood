@@ -1,0 +1,218 @@
+/// Sends an MP4 file as a live stream, each frame at its time.
+namespace net
+
+/// Walks over the picture and the sound of a file in the order of decoding.
+struct Player {
+    movie: mp4.Movie
+    plant: hls.Plant
+    flows: Vec<hls.Flow>
+    /// Added to all times in milliseconds, so that none is below zero.
+    ahead: i64 = 0
+    /// The time of the last frame.
+    last: i64 = 0
+}
+
+/// The longest pause between two frames, in milliseconds. Damaged times could ask for a wait of years.
+priv const PAUSE: i64 = 600_000
+
+/// A frame on its way: times in milliseconds, and where it is in the file.
+@derive(Copy)
+struct Shot { video: bool, key: bool, dts: i64, pts: i64, pos: u64, size: u64, entry: u64 }
+
+/// The largest frame that is sent. A message of RTMP cannot have more than 16 MiB.
+priv const SHOT_BYTES: u64 = 16_000_000
+
+fn Player.open(fd: std.os.Fd, mut notes: Vec<str>) -> Player needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    try {
+        let movie = mp4.Movie.read(fd)?
+        if mp4.what_is_missing(movie) is .Some(w) { notes.push("warning: $w") }
+        let plant = hls.choose(movie, mut notes)?
+        if plant.hevc { fail Bad { why: "the picture is HEVC; only H.264 can be sent" } }
+        let flows: Vec<hls.Flow> = []
+        if plant.video is .Some(v) { flows.push(hls.start_flow(movie, v, .None)?) }
+        if plant.audio is .Some(a) {
+            let since: Option<(i64, u64)> = .None
+            if plant.video is .Some(v) { if flows[0].next is .Some(p) { since = .Some((p.pts, movie.tracks[v].timescale)) } }
+            flows.push(hls.start_flow(movie, a, since)?)
+        }
+        let p = Player { movie: move movie, plant: move plant, flows: move flows }
+        for i in 0..p.flows.len() {
+            if p.flows[i].next is .Some(x) { p.ahead = std.num.max(p.ahead, 0 - mp4.scale_signed(x.dts, 1000, p.flows[i].rate)?) }
+        }
+        move p
+    } catch {
+        mp4.Bad { why } => fail Bad { why }
+        Bad { why } => fail Bad { why }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}
+
+fn Player.next(mut p: Player) -> Option<Shot> fails { Bad } {
+    try {
+        let best: Option<Shot> = .None
+        let turn: u64 = 0
+        for i in 0..p.flows.len() {
+            if p.flows[i].next is .Some(x) {
+                let dts = mp4.scale_signed(x.dts, 1000, p.flows[i].rate)? + p.ahead
+                if best is .Some(b) { if b.dts <= dts { continue } }
+                let video = p.plant.video == .Some(p.flows[i].track)
+                best = .Some(Shot { video, key: x.key, dts, pts: mp4.scale_signed(x.pts, 1000, p.flows[i].rate)? + p.ahead, pos: x.pos, size: x.size, entry: x.entry })
+                turn = i
+            }
+        }
+        if best is .Some(b) {
+            if b.dts - p.last > PAUSE { fail Bad { why: "the file has a pause of ${(b.dts - p.last) / 1000} s between two frames, more than the ${PAUSE / 1000} s that are waited for" } }
+            p.last = b.dts
+            if b.size > SHOT_BYTES { fail Bad { why: "a frame has ${b.size} bytes, more than can be sent" } }
+            hls.advance(mut p.flows[turn], p.movie)?
+        }
+        best
+    } catch {
+        mp4.Bad { why } => fail Bad { why }
+        Bad { why } => fail Bad { why }
+    }
+}
+
+/// The settings of a track as they are in the file: the content of avcC, or the AudioSpecificConfig.
+priv fn settings_of(p: Player, track: u64, entry: u64) -> Vec<u8> fails { Bad } {
+    let list = mp4.decoder_settings(p.movie, track) catch { mp4.Bad { why } => fail Bad { why } }
+    if entry == 0 || entry > list.len() || list[entry - 1].is_empty() { fail Bad { why: "a frame has no settings for its decoder" } }
+    list[entry - 1].clone()
+}
+
+priv fn read_shot(fd: std.os.Fd, s: Shot, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    if std.sys.Fs.read_at(fd, s.pos, s.size, mut into)? != s.size { fail Bad { why: "the file became shorter while it was read" } }
+}
+
+/// Counts of what was sent.
+pub struct Sent { pub pictures: u64 = 0, pub sounds: u64 = 0, pub notes: Vec<str> = [] }
+
+/// Sends the file `input` to the channel of an RTMP server.
+pub fn send_rtmp(input: str, c: Channel) -> Sent needs { std.sys.Fs, Stop, Machine, Rules } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(input, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sent = Sent {}
+    let p = Player.open(fd, mut sent.notes)?
+    let wire = dial(Target { host: c.host.clone(), port: c.port, secure: c.secure }, Rules.limits().patience) catch { Bad { why } => fail Bad { why }, Broken { why } => fail Bad { why } }
+    let r = Rtmp.of(move wire)
+    let done = try {
+        r.call()?
+        r.publish(c)?
+        r.play_out(mut p, fd, mut sent)?
+        r.command(0, [.Text("deleteStream"), .Number(0.0), .Null, .Number(1.0)])?
+        r.wire.finish()
+        ""
+    } catch {
+        Bad { why } => why
+        Broken { why } => why
+        std.sys.IoError { kind, path } => {
+            r.close()
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    r.close()
+    if !done.is_empty() { fail Bad { why: if sent.pictures + sent.sounds > 0 { "$done; ${sent.pictures} pictures and ${sent.sounds} sound frames had been sent" } else { done } } }
+    move sent
+}
+
+/// Waits for the answer to the command `number`, or for a status if it is zero.
+priv fn Rtmp.reply(mut r: Rtmp, number: f64) -> Vec<Value> needs { Machine } fails { Bad, Broken } {
+    let until = std.sys.Clock.now() + r.wire.patience.silence
+    let over = false
+    for _ in 0..1000 {
+        let .Some(m) = r.read(until, mut over)? else { fail Broken { why: if over { "${r.wire.peer} closed the connection, which is how many servers refuse" } else { "${r.wire.peer} did not answer in time" } } }
+        if m.kind != COMMAND { continue }
+        let v = read_values(m.body)?
+        if v.len() < 2 { continue }
+        let name = v[0].text() ?? ""
+        if name == "onStatus" && v.len() > 3 {
+            let level = if v[3].field("level") is .Some(x) { x.text() ?? "" } else { "" }
+            if level == "error" { fail Bad { why: "${r.wire.peer} refuses the stream" } }
+            if number == 0.0 { return v }
+        }
+        if v[1].number() != .Some(number) { continue }
+        if name == "_error" { fail Bad { why: "${r.wire.peer} refuses the connection" } }
+        if name == "_result" { return v }
+    }
+    fail Bad { why: "${r.wire.peer} sends messages without an answer" }
+}
+
+/// The commands up to the start of sending (7.2 of the specification).
+priv fn Rtmp.publish(mut r: Rtmp, c: Channel) needs { Machine } fails { Bad, Broken } {
+    r.set_chunk(CHUNK_OUT)?
+    let port = if c.port == (if c.secure { 443 } else { 1935 }) { "" } else { ":${c.port}" }
+    let url = "${if c.secure { "rtmps" } else { "rtmp" }}://${c.host}$port/${c.app}"
+    r.command(0, [.Text("connect"), .Number(1.0), .Fields([("app", .Text(c.app.clone())), ("type", .Text("nonprivate")), ("flashVer", .Text("FMLE/3.0 (compatible; bbnet)")), ("tcUrl", .Text(url))])])?
+    let _ = r.reply(1.0)?
+    r.command(0, [.Text("releaseStream"), .Number(2.0), .Null, .Text(c.key.clone())])?
+    r.command(0, [.Text("FCPublish"), .Number(3.0), .Null, .Text(c.key.clone())])?
+    r.command(0, [.Text("createStream"), .Number(4.0), .Null])?
+    let v = r.reply(4.0)?
+    let id = if v.len() > 3 { v[3].number() ?? 1.0 } else { 1.0 }
+    if !(id >= 0.0 && id < 4_294_967_296.0) { fail Bad { why: "${r.wire.peer} gives the stream a number that is not possible" } }
+    r.stream = id.to_u32()
+    r.command(r.stream, [.Text("publish"), .Number(5.0), .Null, .Text(c.key.clone()), .Text("live")])?
+    let _ = r.reply(0.0)?
+}
+
+/// Sends the frames, each when it is time, and reads what the server says meanwhile.
+priv fn Rtmp.play_out(mut r: Rtmp, mut p: Player, fd: std.os.Fd, mut sent: Sent) needs { std.sys.Fs, Stop, Machine } fails { Bad, Broken, std.sys.IoError } {
+    let about: Vec<(str, Value)> = []
+    if p.plant.video is .Some(v) {
+        about.push(("width", .Number(p.movie.tracks[v].width.to_f64())))
+        about.push(("height", .Number(p.movie.tracks[v].height.to_f64())))
+        about.push(("videocodecid", .Number(7.0)))
+    }
+    if p.plant.audio is .Some(a) {
+        about.push(("audiocodecid", .Number(10.0)))
+        about.push(("audiosamplerate", .Number(p.movie.tracks[a].sample_rate.to_f64())))
+        about.push(("stereo", .Truth(p.movie.tracks[a].channels > 1)))
+    }
+    r.write(4, DATA, 0, r.stream, values([.Text("@setDataFrame"), .Text("onMetaData"), .Fields(move about)]))?
+    let start = std.sys.Clock.now()
+    let entries: (u64, u64) = (0, 0)
+    let b = std.bytes.Bytes.new()
+    while !Stop.asked() {
+        let .Some(s) = p.next()? else { return }
+        let due = start + std.num.max(s.dts, 0).to_u64() * 1_000_000
+        r.listen(due)?
+        if Stop.asked() { return }
+        let time = (s.dts & 0xFFFF_FFFF).to_u32()
+        let track = (if s.video { p.plant.video } else { p.plant.audio }) ?? 0
+        if s.entry != (if s.video { entries.0 } else { entries.1 }) {
+            b.clear()
+            if s.video { b.push_bytes(b"\x17\x00\x00\x00\x00") } else { b.push_bytes(b"\xAF\x00") }
+            b.push_bytes(settings_of(p, track, s.entry)?)
+            r.write(if s.video { 6 } else { 5 }, if s.video { PICTURE } else { SOUND }, time, r.stream, b)?
+            if s.video { entries.0 = s.entry } else { entries.1 = s.entry }
+        }
+        b.clear()
+        if s.video {
+            b.push_byte(if s.key { 0x17 } else { 0x27 })
+            b.push_byte(1)
+            b.push_u24_be(((s.pts - s.dts) & 0xFF_FFFF).to_u32())
+        } else { b.push_bytes(b"\xAF\x01") }
+        read_shot(fd, s, mut b)?
+        r.write(if s.video { 6 } else { 5 }, if s.video { PICTURE } else { SOUND }, time, r.stream, b)?
+        if s.video { sent.pictures += 1 } else { sent.sounds += 1 }
+    }
+}
+
+/// Reads messages of the server until the time `due`. A refusal in the middle of the stream ends it.
+priv fn Rtmp.listen(mut r: Rtmp, due: u64) needs { Stop, Machine } fails { Bad, Broken } {
+    let over = false
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= due || Stop.asked() { return }
+        let got = r.read(std.num.min(due, now + SHORT_NAP), mut over)?
+        if over { fail Broken { why: "${r.wire.peer} closed the connection" } }
+        if got is .Some(m) {
+            if m.kind == COMMAND {
+                let v = read_values(m.body)?
+                if v.len() > 3 && v[0].text() == .Some("onStatus") {
+                    if v[3].field("level") is .Some(x) { if x.text() == .Some("error") { fail Bad { why: "${r.wire.peer} ends the stream" } } }
+                }
+            }
+        }
+    }
+}

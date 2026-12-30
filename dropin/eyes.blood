@@ -1,0 +1,140 @@
+/// The decoders of pictures under one form: H.264, HEVC, VP9 and AV1. Each package has a crew of threads, a film that gives one picture after the other, and pictures that go back to the crew.
+///
+/// To add a decoder: a case in every enum here, and what it can read in [[Coded.of]].
+namespace dropin
+
+@derive(Copy, Eq, Show)
+pub enum Coded { H264, Hevc, Vp9, Av1 }
+
+pub fn Coded.of(codec: str) -> Coded fails { Hand } { match codec { "h264" => .H264, "hevc" => .Hevc, "vp9" => .Vp9, "av1" => .Av1, _ => fail hand("the pictures of the input are $codec") } }
+
+pub fn Coded.name(c: Coded) -> str { match c { .H264 => "h264", .Hevc => "hevc", .Vp9 => "vp9", .Av1 => "av1" } }
+
+/// What the threads share: one crew, in the list of its kind.
+pub struct Crew {
+    a: Vec<h264.Crew>
+    b: Vec<hevc.Crew>
+    c: Vec<vp9.Crew>
+    d: Vec<av1.Crew>
+}
+
+/// A film that is being decoded.
+pub linear enum Eyes {
+    A(h264.Video)
+    B(hevc.Video)
+    C(vp9.Video)
+    D(av1.Video)
+}
+
+/// One picture. It has to go back with [[Crew.give_back]].
+pub linear enum Shot {
+    A(h264.Frame)
+    B(hevc.Frame)
+    C(vp9.Frame)
+    D(av1.Image)
+}
+
+pub fn Crew.new(c: Coded) -> Crew needs { std.tasks.Tasks } {
+    let x = Crew { a: Vec.new_linear(), b: Vec.new_linear(), c: Vec.new_linear(), d: Vec.new_linear() }
+    match c { .H264 => x.a.push_linear(h264.Crew.new()), .Hevc => x.b.push_linear(hevc.Crew.new()), .Vp9 => x.c.push_linear(vp9.Crew.new()), .Av1 => x.d.push_linear(av1.Crew.new(std.tasks.Tasks.width())) }
+    move x
+}
+
+pub fn Crew.work(c: Crew, d: [u8]) {
+    if !c.a.is_empty() { c.a[0].work(d) }
+    if !c.b.is_empty() { c.b[0].work(d) }
+    if !c.c.is_empty() { c.c[0].work(d) }
+    if !c.d.is_empty() { c.d[0].work(d) }
+}
+
+pub fn Crew.stop(c: Crew) {
+    if !c.a.is_empty() { c.a[0].stop() }
+    if !c.b.is_empty() { c.b[0].stop() }
+    if !c.c.is_empty() { c.c[0].stop() }
+    if !c.d.is_empty() { c.d[0].stop() }
+}
+
+pub fn Crew.close(move c: Crew) {
+    let Crew { a, b, c, d } = move c
+    a.drain_with { move x => x.close() }
+    b.drain_with { move x => x.close() }
+    c.drain_with { move x => x.close() }
+    d.drain_with { move x => x.close() }
+}
+
+/// A picture always comes from the crew that gets it back.
+pub fn Crew.give_back(c: Crew, move s: Shot) {
+    match move s { .A(f) => c.a[0].give_back(move f), .B(f) => c.b[0].give_back(move f), .C(f) => c.c[0].give_back(move f), .D(f) => c.d[0].give_back(move f) }
+}
+
+/// Opens one part of a track. `part` is as in h264.Units.of_parts: the packets to read, and the times to show. The others follow an edit list, so the part becomes one; what they tell as times
+/// counts from its start, and [[Eyes.next]] turns that round.
+pub fn Eyes.of(c: Coded, m: mp4.Movie, track: u64, part: mp4.Part, threads: u64, quick: bool) -> Eyes fails { Hand } {
+    if c == .H264 {
+        let units = h264.Units.of_parts(m.clone(), track, [part])
+        return .A(h264.Video.new(move units, h264.Options { threads, smoothing: if quick { .Referred } else { .Everywhere }, all_forms: true }))
+    }
+    let own = m.clone()
+    own.timescale = own.tracks[track].timescale
+    // Behind it comes a pause, so that the last picture is not taken for open.
+    own.tracks[track].edits = [mp4.Edit { length: (part.to - part.from).to_u64(), start: part.from, rate: 0x10000 }, mp4.Edit { length: 1, start: -1, rate: 0x10000 }]
+    match c {
+        .Hevc => .B(hevc.Video.new(hevc.Units.of(move own, false) catch { hevc.Bad { why } => fail hand(why) }, hevc.Options { threads }))
+        .Vp9 => .C(vp9.Video.new(vp9.Packets.of_movie(own) catch { vp9.Bad { why } => fail hand(why) }, vp9.Options { threads }))
+        _ => .D(av1.Video.new(av1.Units.of(move own) catch { av1.Bad { why } => fail hand(why) }, av1.Options { threads }))
+    }
+}
+
+/// The next picture, or nothing at the end, or why there is none. The film is handed in and out, because a case of an enum cannot be changed in its place.
+pub fn Eyes.next(move e: Eyes, c: Crew, d: [u8]) -> (Eyes, Option<Shot>, str) {
+    match move e {
+        .A(v) => {
+            let r = try v.next(c.a[0], d)
+            match move r {
+                .Ok(f) => { if move f is .Some(p) { (.A(move v), .Some(.A(move p)), "") } else { (.A(move v), .None, "") } }
+                .Err(h264.Bad { why }) => (.A(move v), .None, why)
+            }
+        }
+        .B(v) => {
+            let r = try v.next(c.b[0], d)
+            match move r {
+                .Ok(f) => { if move f is .Some(p) { (.B(move v), .Some(.B(move p)), "") } else { (.B(move v), .None, "") } }
+                .Err(hevc.Bad { why }) => (.B(move v), .None, why)
+            }
+        }
+        .C(v) => {
+            let r = try v.next(c.c[0], d)
+            match move r {
+                .Ok(f) => { if move f is .Some(p) { (.C(move v), .Some(.C(move p)), "") } else { (.C(move v), .None, "") } }
+                .Err(vp9.Bad { why }) => (.C(move v), .None, why)
+            }
+        }
+        .D(v) => {
+            let r = try v.next(c.d[0], d)
+            match move r {
+                .Ok(f) => { if move f is .Some(p) { (.D(move v), .Some(.D(move p)), "") } else { (.D(move v), .None, "") } }
+                .Err(av1.Bad { why }) => (.D(move v), .None, why)
+            }
+        }
+    }
+}
+
+pub fn Eyes.close(move e: Eyes, c: Crew) { match move e { .A(v) => v.close(c.a[0]), .B(v) => v.close(c.b[0]), .C(v) => v.close(c.c[0]), .D(v) => v.close(c.d[0]) } }
+
+pub fn Shot.time(s: Shot) -> Option<i64> { match s { .A(f) => f.time, .B(f) => f.time, .C(f) => f.time, .D(f) => f.time } }
+
+/// Width, height, bits of a sample, and whether colour has as many rows as light.
+pub fn Shot.form(s: Shot) -> (u64, u64, u64, bool) {
+    match s {
+        .A(f) => (f.width, f.height, std.num.max(f.depth, f.chroma_depth), f.tall)
+        .B(f) => (f.width, f.height, std.num.max(f.depth, f.chroma_depth), false)
+        .C(f) => (f.shape.width, f.shape.height, f.shape.depth, false)
+        .D(f) => (f.width, f.height, f.depth, false)
+    }
+}
+
+/// Which field comes first in time: nothing when the picture is a whole one.
+pub fn Shot.first_field(s: Shot) -> Option<bool> { match s { .A(f) => match f.lines { .Whole => .None, .TopFirst => .Some(true), .BottomFirst => .Some(false) }, _ => .None } }
+
+/// The samples: light, then both colours. With more than 8 bits each takes two bytes, the low one first.
+pub fn Shot.write(s: Shot, mut out: std.bytes.Bytes) { match s { .A(f) => f.write(mut out), .B(f) => f.write(mut out), .C(f) => f.write(mut out), .D(f) => f.write(mut out) } }

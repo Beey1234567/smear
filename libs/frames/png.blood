@@ -1,0 +1,109 @@
+/// One picture as a PNG file (W3C PNG specification, third edition): 8 or 16 bits per sample, not interlaced.
+namespace frames
+
+@derive(Copy, Eq)
+pub enum Format {
+    Gray, Rgb, Rgba,
+    /// 16 bits for each sample, the high byte first.
+    Rgb16,
+}
+
+/// Bytes of a pixel.
+pub fn Format.bytes(f: Format) -> u64 { match f { .Gray => 1, .Rgb => 3, .Rgba => 4, .Rgb16 => 6 } }
+
+@derive(Copy)
+pub struct Shape { w: u64, h: u64, format: Format }
+
+pub fn Shape.row(s: Shape) -> u64 { s.w * s.format.bytes() }
+
+pub fn Shape.bytes(s: Shape) -> u64 { s.row() * s.h }
+
+/// The most bytes of a picture: its file has to fit in one chunk of 2^31 - 1 bytes, whatever is in it.
+pub const MOST_BYTES: u64 = 1073741824
+
+@derive(Copy, Eq)
+pub enum Level { Fast, Small }
+
+/// Everything one worker needs to make files, kept from picture to picture.
+pub struct Maker {
+    priv shape: Shape, priv packer: Packer, priv trial: Trial, priv block: Vec<u8>, priv zeros: Vec<u8>, priv out: Vec<u8>,
+    /// For pictures in YUV: the rows as RGB, the even one and the odd one.
+    priv even: Vec<u8>, priv odd: Vec<u8>, priv mixer: Mixer,
+}
+
+pub fn Maker.new(s: Shape, level: Level) -> Maker {
+    let row = s.row()
+    Maker { shape: s, packer: Packer.new(level), trial: Trial.new(), block: Vec.zeroed_u8(block_room(row + 1)), zeros: Vec.zeroed_u8(row), out: Vec.zeroed_u8(HEAD + room_for(s.bytes() + s.h) + 32), even: Vec.zeroed_u8(row + 64), odd: Vec.zeroed_u8(row + 64), mixer: Mixer.new(s.w) }
+}
+
+/// Signature, header chunk, and length and name of the data chunk.
+priv const HEAD: u64 = 41
+
+@overflow(wrap)
+priv fn store32(mut out: [u8], at: u64, v: u64) { std.bytes.store_u32_le_slice(mut out, at, v.to_u32().swap_bytes()) }
+
+/// Makes the file for one picture and returns it. The view holds until the next call.
+pub fn Maker.make(mut m: Maker, px: [u8]) -> [u8] { m.build(px, .None) }
+
+/// The same for a picture in YUV 4:2:0; the format of the file is RGB.
+pub fn Maker.make_planar(mut m: Maker, px: [u8], k: Matrix) -> [u8] { m.build(px, .Some(k)) }
+
+priv fn Maker.build(mut m: Maker, px: [u8], planar: Option<Matrix>) -> [u8] {
+    let s = m.shape
+    let row = s.row()
+    let bpp = s.format.bytes()
+    let _ = std.slice.copy_bytes(mut m.out.slice_mut(0, 16), b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+    store32(mut m.out, 16, s.w)
+    store32(mut m.out, 20, s.h)
+    let kind: u8 = match s.format { .Gray => 0, .Rgb | .Rgb16 => 2, .Rgba => 6 }
+    let _ = std.slice.copy_bytes(mut m.out.slice_mut(24, 29), [if s.format == .Rgb16 { 16 } else { 8 }, kind, 0, 0, 0])
+    let check = std.hash.crc32(m.out.view_of()[12..29])
+    store32(mut m.out, 29, check.to_u64())
+    let _ = std.slice.copy_bytes(mut m.out.slice_mut(37, 43), b"IDAT\x78\x01")
+    // The packer looks for equal pixels of 3 or 4 bytes. Two samples of 16 bits serve it just as well.
+    m.packer.start(HEAD + 2, std.num.min(bpp, 4), s.bytes() + s.h)
+    let sum: u32 = 1
+    let crc: u32 = std.hash.crc32(m.out.view_of()[37..43])
+    let summed: u64 = 43
+    let at: u64 = 0
+    for y in 0..s.h {
+        if planar is .Some(k) { m.convert(px, k, y) }
+        let own = planar is .Some(_)
+        let cur: [u8] = if !own { px[y * row..(y + 1) * row] } else if y & 1 == 0 { m.even.view_of()[0..row] } else { m.odd.view_of()[0..row] }
+        let above: [u8] = if y == 0 { m.zeros.view_of() } else if !own { px[(y - 1) * row..y * row] } else if y & 1 == 0 { m.odd.view_of()[0..row] } else { m.even.view_of()[0..row] }
+        let kind = m.trial.choose(cur, above, bpp, y)
+        m.block[at] = kind
+        apply(kind, cur, above, bpp, mut m.block.slice_mut(at + 1, at + 1 + row))
+        m.packer.row(m.block, at, at + 1 + row)
+        at += 1 + row
+        let last = y + 1 == s.h
+        if last || m.packer.full(at) {
+            sum = std.compress.deflate.adler32_from(sum, m.block.view_of()[0..at])
+            m.packer.flush(m.block, at, last, mut m.out)
+            // Checked here, while the bytes are still in the cache.
+            crc = std.hash.crc32_from(crc, m.out.view_of()[summed..m.packer.w.at])
+            summed = m.packer.w.at
+            at = 0
+        }
+    }
+    m.packer.finish(mut m.out)
+    let end = m.packer.w.at
+    store32(mut m.out, end, sum.to_u64())
+    store32(mut m.out, 33, end + 4 - HEAD)
+    crc = std.hash.crc32_from(crc, m.out.view_of()[summed..end + 4])
+    store32(mut m.out, end + 4, crc.to_u64())
+    let _ = std.slice.copy_bytes(mut m.out.slice_mut(end + 8, end + 20), b"\x00\x00\x00\x00IEND\xae\x42\x60\x82")
+    m.out.view_of()[0..end + 20]
+}
+
+/// Makes row `y` of a picture in YUV ready as RGB.
+priv fn Maker.convert(mut m: Maker, px: [u8], k: Matrix, y: u64) {
+    let (w, h) = (m.shape.w, m.shape.h)
+    let half = (w + 1) / 2
+    let u = w * h + y / 2 * half
+    let v = u + half * ((h + 1) / 2)
+    if y & 1 == 0 {
+        m.mixer.colour(k, px[u..u + half], px[v..v + half], w)
+        m.mixer.row(k, px[y * w..(y + 1) * w], mut m.even)
+    } else { m.mixer.row(k, px[y * w..(y + 1) * w], mut m.odd) }
+}

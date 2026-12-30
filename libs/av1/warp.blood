@@ -1,0 +1,103 @@
+/// Local warps: 7.11.3.6 to 7.11.3.8.
+///
+/// Calculated without overflow checks, in 64 bits: see [[Candidates.fit]] for its sums; everything else has factors of at most 17, 17 and 14 bits.
+namespace av1
+
+/// How samples move from a picture to this one: an affine map, and the two shears it is made of.
+@derive(Copy)
+pub struct Warp {
+    /// Whether it can be used.
+    pub ok: bool = false
+    pub m: [i32; 6] = [0, 0, 65536, 0, 0, 65536]
+    pub alpha: i32 = 0
+    pub beta: i32 = 0
+    pub gamma: i32 = 0
+    pub delta: i32 = 0
+}
+
+/// The resolve divisor process: a factor and a shift that divide by `d`, which is not 0.
+@overflow(wrap)
+priv fn divisor(d: i64) -> (i64, i64) {
+    let a = abs(d).to_u64()
+    let n = floor_log(a)
+    let e = a - (1u64 << n)
+    let f = if n > 8 { (e + (1u64 << (n - 9))) >> (n - 8) } else { e << (8 - n) }
+    let x = DIVIDE[f].to_i64()
+    (if d < 0 { 0 - x } else { x }, n.to_i64() + 14)
+}
+
+/// The setup shear process.
+@overflow(wrap)
+pub fn Warp.new(m: [i32; 6]) -> Warp {
+    let w = Warp { m }
+    // A stream can have such a map, but it can never be used.
+    if m[2] <= 0 { return w }
+    let (by, shift) = divisor(m[2].to_i64())
+    let v = m[4].to_i64() << 16
+    let x = m[3].to_i64() * m[4].to_i64()
+    w.alpha = short(m[2].to_i64() - 65536)
+    w.beta = short(m[3].to_i64())
+    w.gamma = short(round_signed(v * by, shift))
+    w.delta = short(m[5].to_i64() - round_signed(x * by, shift) - 65536)
+    w.ok = 4 * abs_32(w.alpha) + 7 * abs_32(w.beta) < 65536 && 4 * abs_32(w.gamma) + 4 * abs_32(w.delta) < 65536
+    w
+}
+
+/// Clamps to 16 bits and drops the last six.
+@overflow(wrap)
+priv fn short(x: i64) -> i32 { (round_signed(std.num.clamp(x, -32768, 32767), 6) << 6).to_i32() }
+
+/// The warp estimation process: the best map for the samples of the neighbours of block `b`.
+///
+/// Samples lie at most about 200 luma samples away, so that sums stay below 2^24 and products below 2^62.
+@overflow(wrap)
+pub fn Candidates.fit(c: Candidates, b: Block) -> Warp {
+    let (a00, a01, a11) = (0i64, 0i64, 0i64)
+    let (bx0, bx1, by0, by1) = (0i64, 0i64, 0i64, 0i64)
+    let mid_y = b.row.to_i64() * 4 + HIGH4[b.size.to_u64()].to_i64() * 2 - 1
+    let mid_x = b.col.to_i64() * 4 + WIDE4[b.size.to_u64()].to_i64() * 2 - 1
+    let (vy, vx) = (b.mv0.y().to_i64(), b.mv0.x().to_i64())
+    for i in 0..std.num.min(c.sample_count, 8) {
+        let s = c.samples[i]
+        let sy = s[0].to_i64() - mid_y * 8
+        let sx = s[1].to_i64() - mid_x * 8
+        let dy = s[2].to_i64() - mid_y * 8 - vy
+        let dx = s[3].to_i64() - mid_x * 8 - vx
+        if abs(sx - dx) >= 256 || abs(sy - dy) >= 256 { continue }
+        a00 += product(sx, sx) + 8
+        a01 += product(sx, sy) + 4
+        a11 += product(sy, sy) + 8
+        bx0 += product(sx, dx) + 8
+        bx1 += product(sy, dx) + 4
+        by0 += product(sx, dy) + 4
+        by1 += product(sy, dy) + 8
+    }
+    let det = a00 * a11 - a01 * a01
+    if det == 0 { return Warp {} }
+    let (by, shift) = divisor(det)
+    shift -= 16
+    if shift < 0 {
+        by = by << (0 - shift)
+        shift = 0
+    }
+    let m: [i32; 6] = [0; 6]
+    m[2] = part((a11 * bx0 - a01 * bx1) * by, shift, 65536)
+    m[3] = part((a00 * bx1 - a01 * bx0) * by, shift, 0)
+    m[4] = part((a11 * by0 - a01 * by1) * by, shift, 0)
+    m[5] = part((a00 * by1 - a01 * by0) * by, shift, 65536)
+    let x = vx * 8192 - (mid_x * (m[2].to_i64() - 65536) + mid_y * m[3].to_i64())
+    let y = vy * 8192 - (mid_x * m[4].to_i64() + mid_y * (m[5].to_i64() - 65536))
+    m[0] = std.num.clamp(x, -8388608, 8388607).to_i32()
+    m[1] = std.num.clamp(y, -8388608, 8388607).to_i32()
+    Warp.new(m)
+}
+
+/// ls_product.
+@inline
+@overflow(wrap)
+priv fn product(a: i64, b: i64) -> i64 { ((a * b) >> 2) + a + b }
+
+/// Divides, and keeps the result near `one`.
+@inline
+@overflow(wrap)
+priv fn part(v: i64, shift: i64, one: i64) -> i32 { std.num.clamp(round_signed(v, shift), one - 8191, one + 8191).to_i32() }

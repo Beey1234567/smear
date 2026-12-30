@@ -1,0 +1,98 @@
+/// Vorbis in Matroska and WebM, with the reader of the package `mkv`.
+namespace vorbis
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// Nanoseconds as samples, rounded; at most a day.
+priv fn to_samples(ns: u64, rate: u64) -> u64 { ((std.num.min(ns, 86400 * SECOND) / 1000) * rate + 500_000) / 1_000_000 }
+
+/// Finds the packets of track `track`, or of the first one that is Vorbis.
+pub fn read_matroska(fd: std.os.Fd, track: Option<u64>) -> Source needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let f = mkv.File.read(fd, .All) catch {
+        mp4.Bad { why } => fail Bad { why }
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path, kind }
+    }
+    let n = track ?? 0
+    while track is .None && n < f.tracks.len() && f.tracks[n].codec_id != "A_VORBIS" { n += 1 }
+    if n >= f.tracks.len() || f.tracks[n].codec_id != "A_VORBIS" { fail Bad { why: "no Vorbis track in this file" } }
+    let k = f.tracks[n]
+    if k.closed != "" { fail Bad { why: "the Vorbis track cannot be read: ${k.closed}" } }
+    let all = f.head.view_of()
+    let s = Source {
+        kind: "matroska", links: [], pieces: [], heads: [], junk: f.damaged, front: all[k.front.at..k.front.at + k.front.len].to_vec(),
+        private: all[k.settings.at..k.settings.at + k.settings.len].to_vec(),
+    }
+    let setup = read_private(s.private)?
+    let rate = setup.head.rate
+    if k.packets.len() > MOST_PACKETS { fail Bad { why: "more than $MOST_PACKETS packets" } }
+    s.links.push(Link { head: setup.head, setup_from: 0, setup_to: 0, first: 0, end: 0 })
+    let before: u64 = 0
+    // Where the sound of the next packet belongs according to the times in the file, in samples; only steps forward count.
+    let next: Option<i64> = .None
+    // Packets are missing before this piece, which gives no sound. How long the gap is tells the next packet behind it with a time;
+    // packets that share a block have only one.
+    let hole: Option<u64> = .None
+    let tick = std.num.min(f.tick, SECOND).to_i64()
+    let window = std.bytes.Bytes.new()
+    let start = std.bytes.Bytes.new()
+    let base: u64 = 0
+    for p in k.packets {
+        let size: u64 = p.size.to_u64()
+        // The first two bytes of the packet.
+        let have = std.num.min(size, 2)
+        if p.pos < base || p.pos + have > base + window.len() {
+            window.clear()
+            base = p.pos
+            opus.read_more(fd, base, 1048576, mut window)?
+            if window.len() < have { fail Bad { why: "the file became shorter while it was read" } }
+        }
+        start.clear()
+        start.push_bytes(s.front)
+        start.push_bytes(window.view_of()[p.pos - base..p.pos - base + have])
+        let lead = setup.lead(start.view_of())
+        if size + s.front.len() > MOST_PACKET { lead = .None }
+        let .Some(l) = lead else {
+            s.bad += 1
+            continue
+        }
+        let time: Option<i64> = .None
+        if p.time != std.i64.MIN && p.time.abs() < 1_000_000_000_000_000 / tick * 80 {
+            // By way of microseconds, so that 64 bits are enough: 10^11 of them are a day, and a rate has 27 bits.
+            let us = p.time * tick / 1000
+            time = .Some(us / 1_000_000 * rate.to_i64() + us % 1_000_000 * rate.to_i64() / 1_000_000)
+        }
+        // Times are rounded, and some programs give others than they should. A gap is longer than that.
+        if hole is .None && next is .Some(x) && time is .Some(t) && before > 0 && t > x && (t - x).to_u64() > std.num.max(setup.head.long, rate / 20) {
+            before = 0
+            hole = .Some(s.pieces.len())
+        }
+        let samples = if before == 0 { 0 } else { before / 4 + l.block / 4 }
+        if samples > 0 && time is .Some(t) {
+            if next is .Some(x) && hole is .Some(k) && t > x {
+                let behind: Vec<Piece> = s.pieces.view_of()[k..].to_vec()
+                s.pieces.truncate(k)
+                s.add_gap((t - x).to_u64())
+                for y in behind { s.pieces.push(y) }
+                next = .Some(t)
+            } else if next is .None {
+                next = .Some(t)
+                s.start = t
+            }
+            hole = .None
+        }
+        s.pieces.push(Piece { at: p.pos, len: p.size, samples: samples.to_u16(), fresh: before == 0 })
+        before = l.block
+        s.packets += 1
+        s.links[0].made += samples
+        s.sound += samples
+        if next is .Some(x) { next = .Some(x + samples.to_i64()) }
+    }
+    let made = s.links[0].made
+    let skip = std.num.min(to_samples(k.drop_front, rate) + to_samples(k.delay, rate), made)
+    // No packet has more than 4096 samples.
+    let drop = std.num.min(to_samples(k.drop_end, rate), LINES)
+    s.links[0].end = s.pieces.len()
+    s.links[0].skip = skip
+    s.links[0].heard = if made > skip + drop { made - skip - drop } else { 0 }
+    s
+}

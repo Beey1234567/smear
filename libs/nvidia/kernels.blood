@@ -1,0 +1,366 @@
+/// The functions that run on the card. They are plain Blood: tools/translate.py turns the compiler's LLVM IR into PTX.
+/// Every index is checked on the card too. One outside its buffer stops the kernel, and the driver reports it.
+///
+/// Each exported function is one kernel. The card calls it once for every place (x, y) of a grid. Calls for the same
+/// buffer run side by side, and each writes only the samples that its comment names.
+namespace nvidia
+
+pub extern service Card {
+    /// The place in the grid that this call is for.
+    fn x() -> u32 = "bbn_x"
+    fn y() -> u32 = "bbn_y"
+    /// 2 to the power of x; on a card its own instruction, with a relative error below 2^-22.
+    fn exp2(x: f32) -> f32 = "bbn_exp2"
+}
+
+// ---- Noise reduction: non-local means (Buades, Coll and Morel, 2005), one plane at a time.
+//
+// A pixel becomes the mean of the pixels around it, each weighted by exp(-D / (10 s)^2), where D is the sum of squared
+// differences between the patches around the two. This is also what ffmpeg's nlmeans computes for the same s, p and r.
+
+/// The samples on each side of a padded plane, a multiple of 4. The largest search (12) and patch (3) reach 15 samples from a block of 4x4,
+/// and the last block sticks out of a plane by up to 3. It was 16 at first, one line too few for some heights.
+pub const MARGIN: u32 = 20
+
+@derive(Copy) @repr(C)
+pub struct PadJob {
+    /// The plane in samples, and the bytes from one line to the next.
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    /// Bytes from one sample to the next: 1, or 2 for the two mixed chroma planes; `first` picks one of them.
+    pub step: u32
+    pub first: u32
+    /// Words from one line of the padded plane to the next.
+    pub words: u32
+}
+
+/// Copies four samples of a plane to a padded one; samples outside repeat the edge. Writes one word.
+/// The host launches it only for planes of at most 8192 x 8192, so no product here reaches 2^32.
+@overflow(wrap)
+@export("bbn_pad") pub fn bbn_pad(from: [u8], mut to: [u32], job: PadJob) needs { Card } {
+    let x = Card.x()
+    let y = Card.y()
+    if x >= job.words || y >= job.height + 2 * MARGIN { return }
+    let row = inside(y, job.height) * job.pitch + job.first
+    let word: u32 = 0
+    for i in 0u32..4 {
+        let sample = from[(row + inside(4 * x + i, job.width) * job.step).to_u64()]
+        word |= sample.to_u32() << (8 * i)
+    }
+    to[(y * job.words + x).to_u64()] = word
+}
+
+/// A place in a padded plane as a place in the plane itself, the nearest one if it is in the margin.
+@overflow(wrap)
+priv fn inside(at: u32, size: u32) -> u32 {
+    if at < MARGIN { 0 } else { std.num.min(at - MARGIN, size - 1) }
+}
+
+@derive(Copy) @repr(C)
+pub struct DenoiseJob {
+    pub width: u32
+    pub height: u32
+    /// Words from one line to the next, of the padded plane and of the result.
+    pub words: u32
+    pub out_words: u32
+    /// How far the search goes to each side, at most 12, see [[MARGIN]].
+    pub reach: u32
+    /// The weight of a patch is 2^(`fall` * D); negative.
+    pub fall: f32
+}
+
+/// 4x4 samples of the result from a padded plane, for patches of 3, 5 and 7 samples. Writes four words.
+@export("bbn_denoise3") pub fn bbn_denoise3(from: [u32], mut to: [u32], job: DenoiseJob) needs { Card } { denoise(from, mut to, job, 1) }
+@export("bbn_denoise5") pub fn bbn_denoise5(from: [u32], mut to: [u32], job: DenoiseJob) needs { Card } { denoise(from, mut to, job, 2) }
+@export("bbn_denoise7") pub fn bbn_denoise7(from: [u32], mut to: [u32], job: DenoiseJob) needs { Card } { denoise(from, mut to, job, 3) }
+
+/// The sums of 16 patches share most of their squares, so a block of 4x4 needs (4 + 2q)^2 of them for each step of the
+/// search instead of 16 (1 + 2q)^2. `q` is known when this is compiled, all arrays end up in registers.
+///
+/// Sums do not wrap: D is at most 49 * 255^2. Places do not either: at most 8192 + 40 lines of 2058 words.
+@overflow(wrap) @inline
+priv fn denoise(from: [u32], mut to: [u32], job: DenoiseJob, q: u32) needs { Card } {
+    let bx = Card.x()
+    let by = Card.y()
+    if 4 * bx >= job.width || 4 * by >= job.height { return }
+    let side = 4 + 2 * q
+    // The left upper corner of the window: the block and q samples around it.
+    let left = 4 * bx + MARGIN - q
+    let top = 4 * by + MARGIN - q
+    let here: [u32; 30] = [0; 30]
+    for row in 0u32..side { window(from, mut here, row, left, (top + row) * job.words, side) }
+
+    // The sample itself has weight 1.
+    let sum: [f32; 16] = [0.0; 16]
+    let weight: [f32; 16] = [1.0; 16]
+    for y in 0u32..4 {
+        for x in 0u32..4 { sum[(4 * y + x).to_u64()] = sample(here, y + q, x + q).to_f32() }
+    }
+
+    let across = 2 * job.reach + 1
+    for step in 0..across * across {
+        if step == across * across / 2 { continue }
+        let dx = step % across
+        let dy = step / across
+        let distance: [u32; 16] = [0; 16]
+        let there: [u32; 30] = [0; 30]
+        for row in 0u32..side {
+            window(from, mut there, row, left + dx - job.reach, (top + dy - job.reach + row) * job.words, side)
+            let squares: [u32; 10] = [0; 10]
+            for x in 0u32..side {
+                let d = sample(here, row, x) - sample(there, row, x)
+                squares[x.to_u64()] = d * d
+            }
+            let line: u32 = 0
+            for x in 0u32..2 * q { line += squares[x.to_u64()] }
+            for x in 0u32..4 {
+                line += squares[(x + 2 * q).to_u64()]
+                for y in 0u32..4 {
+                    if row >= y && row <= y + 2 * q { distance[(4 * y + x).to_u64()] += line }
+                }
+                line -= squares[x.to_u64()]
+            }
+        }
+        for y in 0u32..4 {
+            for x in 0u32..4 {
+                let i = (4 * y + x).to_u64()
+                let w = Card.exp2(distance[i].to_f32() * job.fall)
+                sum[i] += w * sample(there, y + q, x + q).to_f32()
+                weight[i] += w
+            }
+        }
+    }
+    for y in 0u32..4 {
+        let word: u32 = 0
+        for x in 0u32..4 {
+            let i = (4 * y + x).to_u64()
+            word |= (sum[i] / weight[i] + 0.5).to_u32() << (8 * x)
+        }
+        if 4 * by + y < job.height { to[((4 * by + y) * job.out_words + bx).to_u64()] = word }
+    }
+}
+
+/// Reads `side` samples from column `left` on into line `row` of a window: three words, the first sample in the low bits.
+@overflow(wrap) @inline
+priv fn window(from: [u32], mut to: [u32; 30], row: u32, left: u32, line: u32, side: u32) {
+    let first = line + left / 4
+    let shift = 8 * (left % 4)
+    let a = from[first.to_u64()]
+    let b = from[(first + 1).to_u64()]
+    let c = from[(first + 2).to_u64()]
+    to[(3 * row).to_u64()] = joined(a, b, shift)
+    to[(3 * row + 1).to_u64()] = joined(b, c, shift)
+    if side > 8 { to[(3 * row + 2).to_u64()] = joined(c, from[(first + 3).to_u64()], shift) }
+}
+
+@overflow(wrap) @inline
+priv fn joined(low: u32, high: u32, shift: u32) -> u32 { ((((high.to_u64() << 32) | low.to_u64()) >> shift.to_u64()) & 0xFFFF_FFFF).to_u32() }
+
+@overflow(wrap) @inline
+priv fn sample(w: [u32; 30], row: u32, x: u32) -> u32 { (w[(3 * row + x / 4).to_u64()] >> (8 * (x % 4))) & 255 }
+
+@derive(Copy) @repr(C)
+pub struct MixJob { pub width: u32, pub height: u32, pub words: u32, pub pitch: u32 }
+
+/// Puts two samples of each chroma plane into the mixed one. Writes one word.
+@overflow(wrap)
+@export("bbn_mix") pub fn bbn_mix(u: [u32], v: [u32], mut to: [u32], job: MixJob) needs { Card } {
+    let x = Card.x()
+    let y = Card.y()
+    if 2 * x >= job.width || y >= job.height { return }
+    let from = (y * job.words + x / 2).to_u64()
+    let shift = 16 * (x % 2)
+    let a = u[from] >> shift
+    let b = v[from] >> shift
+    to[(y * (job.pitch / 4) + x).to_u64()] = (a & 255) | ((b & 255) << 8) | ((a & 0xFF00) << 8) | ((b & 0xFF00) << 16)
+}
+
+// ---- Resizing and HDR to SDR, as native/kernels.metal does it on the Mac: ITU-R BT.2100, BT.2390, BT.1886.
+
+@derive(Copy) @repr(C)
+pub struct AcrossJob {
+    /// The result in samples.
+    pub width: u32
+    pub height: u32
+    /// 16 bit numbers from one line of the source to the next.
+    pub pitch: u32
+    pub taps: u32
+}
+
+/// The filter across, for a plane with 10 bits in the high part of 16. Writes one number.
+@overflow(wrap)
+@export("bbn_across1") pub fn bbn_across1(from: [u16], starts: [u32], weights: [f32], mut to: [f32], job: AcrossJob) needs { Card } {
+    let x = Card.x()
+    let y = Card.y()
+    if x >= job.width || y >= job.height { return }
+    let first = y * job.pitch + starts[x.to_u64()]
+    let sum: f32 = 0.0
+    for t in 0..job.taps { sum += weights[(x * job.taps + t).to_u64()] * from[(first + t).to_u64()].to_f32() }
+    to[(y * job.width + x).to_u64()] = sum
+}
+
+/// The same for both chroma planes. Writes two numbers.
+@overflow(wrap)
+@export("bbn_across2") pub fn bbn_across2(from: [u16], starts: [u32], weights: [f32], mut to: [f32], job: AcrossJob) needs { Card } {
+    let x = Card.x()
+    let y = Card.y()
+    if x >= job.width || y >= job.height { return }
+    let first = y * job.pitch + 2 * starts[x.to_u64()]
+    let u: f32 = 0.0
+    let v: f32 = 0.0
+    for t in 0..job.taps {
+        let w = weights[(x * job.taps + t).to_u64()]
+        u += w * from[(first + 2 * t).to_u64()].to_f32()
+        v += w * from[(first + 2 * t + 1).to_u64()].to_f32()
+    }
+    let at = 2 * (y * job.width + x).to_u64()
+    to[at] = u
+    to[at + 1] = v
+}
+
+/// Entries of the curves of a [[ToneJob]], each with one more at the end.
+pub const CURVE: u32 = 4096
+
+@derive(Copy) @repr(C)
+pub struct ToneJob {
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+    pub taps_y: u32
+    pub taps_c: u32
+    // From 16 bit numbers to Y' in 0..1 and to Cb and Cr in -0.5..0.5, then to R'G'B'.
+    pub y_mul: f32
+    pub y_add: f32
+    pub c_mul: f32
+    pub c_add: f32
+    pub r_cr: f32
+    pub g_cb: f32
+    pub g_cr: f32
+    pub b_cb: f32
+    /// Linear light to the primaries of BT.709.
+    pub gamut: [f32; 9]
+}
+
+/// The filter down, then PQ to SDR. The curves have [[CURVE]] + 1 entries each, one after the other: light by PQ signal, the
+/// factor of the tone curve by the largest PQ signal of the three, and the SDR signal by the fourth root of light.
+/// Writes one luma sample and two chroma numbers at full size.
+@overflow(wrap)
+@export("bbn_tone") pub fn bbn_tone(
+    from_y: [f32], from_c: [f32], starts_y: [u32], weights_y: [f32], starts_c: [u32], weights_c: [f32], curves: [f32],
+    mut to_y: [u8], mut to_c: [f32], job: ToneJob,
+) needs { Card } {
+    let x = Card.x()
+    let y = Card.y()
+    if x >= job.width || y >= job.height { return }
+    let luma: f32 = 0.0
+    let row = starts_y[y.to_u64()]
+    for t in 0..job.taps_y {
+        luma += weights_y[(y * job.taps_y + t).to_u64()] * from_y[((row + t) * job.width + x).to_u64()]
+    }
+    let cb: f32 = 0.0
+    let cr: f32 = 0.0
+    row = starts_c[y.to_u64()]
+    for t in 0..job.taps_c {
+        let w = weights_c[(y * job.taps_c + t).to_u64()]
+        let at = 2 * ((row + t) * job.width + x).to_u64()
+        cb += w * from_c[at]
+        cr += w * from_c[at + 1]
+    }
+    luma = luma * job.y_mul + job.y_add
+    cb = cb * job.c_mul + job.c_add
+    cr = cr * job.c_mul + job.c_add
+
+    let r = unit(luma + job.r_cr * cr)
+    let g = unit(luma + job.g_cb * cb + job.g_cr * cr)
+    let b = unit(luma + job.b_cb * cb)
+    let gain = curve(curves, 1, higher(higher(r, g), b))
+    r = curve(curves, 0, r) * gain
+    g = curve(curves, 0, g) * gain
+    b = curve(curves, 0, b) * gain
+    let m = job.gamut
+    let red = signal(curves, m[0] * r + m[1] * g + m[2] * b)
+    let green = signal(curves, m[3] * r + m[4] * g + m[5] * b)
+    let blue = signal(curves, m[6] * r + m[7] * g + m[8] * b)
+
+    let out = 0.2126 * red + 0.7152 * green + 0.0722 * blue
+    to_y[(y * job.pitch + x).to_u64()] = (16.5 + 219.0 * out).to_u8()
+    let at = 2 * (y * job.width + x).to_u64()
+    to_c[at] = 128.0 + 224.0 / 1.8556 * (blue - out)
+    to_c[at + 1] = 128.0 + 224.0 / 1.5748 * (red - out)
+}
+
+@inline
+priv fn higher(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// `x` brought into 0..1; what is not a number becomes 0.
+@inline
+priv fn unit(x: f32) -> f32 { if x > 0.0 { if x < 1.0 { x } else { 1.0 } } else { 0.0 } }
+
+/// Curve number `which` at `x` in 0..1, straight between its entries.
+@overflow(wrap) @inline
+priv fn curve(curves: [f32], which: u32, x: f32) -> f32 {
+    let place = x * CURVE.to_f32()
+    let i = std.num.min(place.to_u32(), CURVE - 1)
+    let at = (which * (CURVE + 1) + i).to_u64()
+    let a = curves[at]
+    a + (curves[at + 1] - a) * (place - i.to_f32())
+}
+
+/// The SDR signal of linear light.
+@inline
+priv fn signal(curves: [f32], light: f32) -> f32 { curve(curves, 2, std.f32.sqrt(std.f32.sqrt(unit(light)))) }
+
+@derive(Copy) @repr(C)
+pub struct ShrinkJob {
+    /// The size of the full picture, and bytes from one line of the result to the next.
+    pub width: u32
+    pub height: u32
+    pub pitch: u32
+}
+
+/// Chroma at full size to 4:2:0 with samples on the left: 1 2 1 across, 1 1 down. Writes two samples.
+@overflow(wrap)
+@export("bbn_shrink") pub fn bbn_shrink(from: [f32], mut to: [u8], job: ShrinkJob) needs { Card } {
+    let x = 2 * Card.x()
+    let y = 2 * Card.y()
+    if x >= job.width || y >= job.height { return }
+    let left = if x == 0 { 0 } else { x - 1 }
+    let right = std.num.min(x + 1, job.width - 1)
+    let at = (y / 2 * job.pitch + x).to_u64()
+    for c in 0u32..2 {
+        let sum: f32 = 0.0
+        for row in [y, std.num.min(y + 1, job.height - 1)] {
+            let line = row * job.width
+            sum += from[(2 * (line + left) + c).to_u64()] + 2.0 * from[(2 * (line + x) + c).to_u64()] + from[(2 * (line + right) + c).to_u64()]
+        }
+        to[at + c.to_u64()] = (sum / 8.0 + 0.5).to_u8()
+    }
+}
+
+/// Calls every kernel once for no picture at all, so that a program has all of them: for tools/translate.py and for tests.
+pub fn name_kernels() needs { Card } {
+    let bytes: Vec<u8> = []
+    let shorts: Vec<u16> = []
+    let words: Vec<u32> = []
+    let reals: Vec<f32> = []
+    let out8: Vec<u8> = []
+    let out32: Vec<u32> = []
+    let outf: Vec<f32> = []
+    let outg: Vec<f32> = []
+    bbn_pad(bytes, mut out32, PadJob { width: 0, height: 0, pitch: 0, step: 1, first: 0, words: 0 })
+    let denoise = DenoiseJob { width: 0, height: 0, words: 0, out_words: 0, reach: 0, fall: 0.0 }
+    bbn_denoise3(words, mut out32, denoise)
+    bbn_denoise5(words, mut out32, denoise)
+    bbn_denoise7(words, mut out32, denoise)
+    bbn_mix(words, words, mut out32, MixJob { width: 0, height: 0, words: 0, pitch: 0 })
+    let across = AcrossJob { width: 0, height: 0, pitch: 0, taps: 0 }
+    bbn_across1(shorts, words, reals, mut outf, across)
+    bbn_across2(shorts, words, reals, mut outf, across)
+    let tone = ToneJob {
+        width: 0, height: 0, pitch: 0, taps_y: 0, taps_c: 0, y_mul: 0.0, y_add: 0.0, c_mul: 0.0, c_add: 0.0,
+        r_cr: 0.0, g_cb: 0.0, g_cr: 0.0, b_cb: 0.0, gamut: [0.0; 9],
+    }
+    bbn_tone(reals, reals, words, reals, words, reals, reals, mut out8, mut outg, tone)
+    bbn_shrink(reals, mut out8, ShrinkJob { width: 0, height: 0, pitch: 0 })
+}

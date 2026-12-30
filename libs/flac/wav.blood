@@ -1,0 +1,318 @@
+/// WAV files (RIFF, RF64, BW64): reading the header and writing a new one. Taken from the package `resample` of this repository;
+/// samples of 8 bits, more rates and the text chunk were added, floating point was left out.
+///
+/// Every length in a file is compared with what is left of the file before it is used.
+namespace flac
+
+@derive(Copy, Eq)
+pub enum Kind { U8, S16, S24, S32 }
+
+/// How the samples are stored. `mask` names the loudspeakers, one bit each, lowest first, as in WAVE_FORMAT_EXTENSIBLE.
+@derive(Copy, Eq)
+pub struct Format { kind: Kind, channels: u64, rate: u64, mask: u32 }
+
+pub struct Bad { why: str }
+
+@derive(Copy)
+pub struct Wav { f: Format, data_at: u64, frames: u64 }
+
+pub const MAX_CHANNELS: u64 = 8
+/// FLAC has 20 bits for the rate.
+pub const MAX_RATE: u64 = 1048575
+/// Frames at most: FLAC has 36 bits for them, 16 days at 48 kHz.
+pub const MAX_FRAMES: u64 = 0xF_FFFF_FFFF
+/// More chunks than this are taken for a damaged file.
+const MAX_CHUNKS: u64 = 1000
+/// The end of the format GUID, the same for all formats that have a plain tag.
+const GUID: [u8; 14] = b"\x00\x00\x00\x00\x10\x00\x80\x00\x00\xAA\x00\x38\x9B\x71"
+/// A 32-bit length that stands for "see ds64", or for "not known" in a file written into a pipe.
+const NO_LENGTH: u64 = 0xFFFFFFFF
+
+pub fn Kind.bytes(k: Kind) -> u64 {
+    match k {
+        .U8 => 1
+        .S16 => 2
+        .S24 => 3
+        .S32 => 4
+    }
+}
+
+/// Bytes of one frame, that is one sample of every channel.
+pub fn Format.frame(f: Format) -> u64 { f.kind.bytes() * f.channels }
+
+/// Refuses what FLAC cannot hold.
+pub fn check_format(f: Format) fails { Bad } {
+    if f.channels == 0 || f.channels > MAX_CHANNELS { fail Bad { why: "${f.channels} channels; 1 to $MAX_CHANNELS are supported" } }
+    if f.rate == 0 || f.rate > MAX_RATE { fail Bad { why: "${f.rate} samples per second; 1 to $MAX_RATE are supported" } }
+}
+
+/// Reads the format chunk.
+pub fn read_fmt(b: [u8]) -> Format fails { Bad } {
+    if b.len() < 16 { fail Bad { why: "the fmt chunk has ${b.len()} bytes, at least 16 are needed" } }
+    let tag = std.bytes.load_u16_le(b, 0).to_u64()
+    let channels = std.bytes.load_u16_le(b, 2).to_u64()
+    let rate = std.bytes.load_u32_le(b, 4).to_u64()
+    let align = std.bytes.load_u16_le(b, 12).to_u64()
+    let bits = std.bytes.load_u16_le(b, 14).to_u64()
+    let mask: u32 = 0
+    if tag == 0xFFFE {
+        if b.len() < 40 { fail Bad { why: "the fmt chunk is too short for WAVE_FORMAT_EXTENSIBLE" } }
+        mask = std.bytes.load_u32_le(b, 20)
+        tag = std.bytes.load_u16_le(b, 24).to_u64()
+        if !std.bytes.eq(b[26..40], GUID) {
+            fail Bad { why: "unknown sample format in WAVE_FORMAT_EXTENSIBLE" }
+        }
+    }
+    let kind: Kind = if tag == 1 && bits == 8 { .U8 }
+        else if tag == 1 && bits == 16 { .S16 }
+        else if tag == 1 && bits == 24 { .S24 }
+        else if tag == 1 && bits == 32 { .S32 }
+        else { fail Bad { why: "samples of format $tag with $bits bits; only whole numbers with 8, 16, 24 or 32 bits can be stored in FLAC" } }
+    if mask == 0 && channels > 0 && channels <= MAX_CHANNELS { mask = usual_mask(channels) }
+    let f = Format { kind, channels, rate, mask }
+    check_format(f)?
+    if align != f.frame() { fail Bad { why: "the fmt chunk gives $align bytes per frame, but its other fields give ${f.frame()}" } }
+    f
+}
+
+/// Up to `len` bytes at `at`; fewer only at the end of the file.
+pub fn read_piece(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    into.clear()
+    while into.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + into.len(), len - into.len(), mut into)?
+        if n == 0 { break }
+    }
+}
+
+/// What a file has besides the sound: its texts as FLAC names them, and names of the parts that are not kept.
+pub struct Extra { tags: Vec<Tag>, lost: Vec<str> }
+
+pub struct Tag { name: str, text: str }
+
+/// Bytes of text at most that are taken from a file or put into one.
+pub const MAX_TEXT: u64 = 1048576
+
+/// Texts of a WAV file and the names FLAC files usually have for them. The first one for a name is used for writing.
+const NAMES: [(str, str); 13] = [
+    ("INAM", "TITLE"), ("IART", "ARTIST"), ("IPRD", "ALBUM"), ("ICRD", "DATE"), ("IGNR", "GENRE"), ("ICMT", "COMMENT"),
+    ("IPRT", "TRACKNUMBER"), ("ITRK", "TRACKNUMBER"), ("ICOP", "COPYRIGHT"), ("ISFT", "ENCODER"), ("ILNG", "LANGUAGE"),
+    ("IMUS", "COMPOSER"), ("ITCH", "ENCODED-BY"),
+]
+
+/// UTF-8, or else Latin-1, which older programs wrote.
+priv fn text_of(b: [u8]) -> str {
+    let n = std.bytes.find_byte(b, 0, b.len(), 0)
+    if std.bytes.is_valid_utf8(b[0..n]) { return std.text.from_utf8_lossy(b[0..n]) }
+    let out = std.bytes.Bytes.new()
+    for c in b[0..n] {
+        if c < 128 { out.push_byte(c) } else {
+            out.push_byte(0xC0 | (c >> 6))
+            out.push_byte(0x80 | (c & 63))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// The texts in a LIST chunk of type INFO.
+pub fn read_info(b: [u8], mut extra: Extra) {
+    let at: u64 = 4
+    while b.len() - at >= 8 {
+        let id = printable(b[at..at + 4])
+        let len = std.bytes.load_u32_le(b, at + 4).to_u64()
+        at += 8
+        if len > b.len() - at {
+            extra.lost.push("a text that is cut off")
+            return
+        }
+        let known = false
+        for n in NAMES {
+            if n.0 == id && !known {
+                known = true
+                let text = text_of(b[at..at + len])
+                if !text.is_empty() { extra.tags.push(Tag { name: n.1.clone(), text }) }
+            }
+        }
+        if !known { extra.lost.push("text $id") }
+        at += len
+        if len % 2 == 1 && at < b.len() { at += 1 }
+    }
+}
+
+/// The texts as a LIST chunk, empty when there are none. Those without a place in a WAV file are added to `lost`.
+pub fn make_info(tags: [Tag], mut lost: Vec<str>) -> Vec<u8> {
+    let body: Vec<u8> = []
+    body.push_str("INFO")
+    for n in NAMES {
+        // The second code for a name is for reading only.
+        if n.0 == "ITRK" { continue }
+        let text = ""
+        for t in tags {
+            if t.name == n.1 {
+                if !text.is_empty() { text.push("; ") }
+                text.push(t.text)
+            }
+        }
+        if text.is_empty() { continue }
+        let z: Vec<u8> = []
+        z.push_str(text)
+        z.push(0)
+        push_chunk(mut body, n.0, z)
+    }
+    for t in tags {
+        let known = false
+        for n in NAMES { if n.1 == t.name { known = true } }
+        if !known { lost.push("tag ${printable(std.bytes.of_str(t.name))}") }
+    }
+    let out: Vec<u8> = []
+    if body.len() > 4 { push_chunk(mut out, "LIST", body) }
+    out
+}
+
+/// A name from a file, short and without anything that could steer a terminal.
+pub fn printable(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b[0..if b.len() < 40 { b.len() } else { 40 }] { out.push_byte(if c >= 32 && c < 127 { c } else { '?' }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Reads the header of an open file, and the texts behind the sound.
+pub fn read_wav(fd: std.os.Fd, mut extra: Extra) -> Wav needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    let size = std.sys.Fs.size(fd)?
+    let b = std.bytes.Bytes.with_capacity(64)
+    read_piece(fd, 0, 12, mut b)?
+    let head = b.view_of()
+    if head.len() < 12 || !std.bytes.eq(head[8..12], b"WAVE") { fail Bad { why: "not a WAV file" } }
+    let long = std.bytes.eq(head[0..4], b"RF64") || std.bytes.eq(head[0..4], b"BW64")
+    if !long && !std.bytes.eq(head[0..4], b"RIFF") { fail Bad { why: "not a WAV file" } }
+    let w = Wav { f: Format { kind: .S16, channels: 0, rate: 0, mask: 0 }, data_at: 0, frames: 0 }
+    let long_data: Option<u64> = .None
+    let data_len: u64 = 0
+    let at: u64 = 12
+    let have_fmt = false
+    let chunks: u64 = 0
+    while size - at >= 8 {
+        chunks += 1
+        if chunks > MAX_CHUNKS { fail Bad { why: "more than $MAX_CHUNKS chunks" } }
+        read_piece(fd, at, 8, mut b)?
+        if b.len() < 8 { break }
+        let id = printable(b.view_of()[0..4])
+        let len = std.bytes.load_u32_le(b.view_of(), 4).to_u64()
+        at += 8
+        let left = size - at
+        if id == "data" && w.data_at == 0 {
+            if !have_fmt { fail Bad { why: "the data chunk comes before the fmt chunk" } }
+            w.data_at = at
+            if len == NO_LENGTH {
+                len = long_data ?? left
+            } else if len == 0 && left > 0 && !long {
+                // A writer that could not go back to fill in the length.
+                len = left
+            }
+            if len > left { fail Bad { why: "the file is cut off: the data chunk should have $len bytes, ${left} are there" } }
+            data_len = len
+            // Without a known length the sound goes on to the end.
+            if len == left { break }
+        } else if len > left {
+            if w.data_at != 0 {
+                extra.lost.push("what follows the sound (damaged)")
+                break
+            }
+            fail Bad { why: "chunk '$id' is longer than the rest of the file" }
+        } else if id == "LIST" && len >= 4 {
+            read_piece(fd, at, 4, mut b)?
+            if !std.bytes.eq(b.view_of(), b"INFO") {
+                extra.lost.push("chunk LIST")
+            } else if len > MAX_TEXT || extra.tags.len() > 0 {
+                extra.lost.push("chunk LIST INFO (too long, or a second one)")
+            } else {
+                read_piece(fd, at, len, mut b)?
+                read_info(b.view_of(), mut extra)
+            }
+        } else if id != "fmt " && id != "ds64" && id != "JUNK" && id != "junk" && id != "PAD " && id != "FLLR" && id != "fact" {
+            extra.lost.push("chunk ${id.trim()}")
+        } else if id == "ds64" {
+            if len < 28 { fail Bad { why: "the ds64 chunk is too short" } }
+            read_piece(fd, at, 28, mut b)?
+            if b.len() < 28 { fail Bad { why: "the ds64 chunk is too short" } }
+            if long { long_data = .Some(std.bytes.load_u64_le(b.view_of(), 8)) }
+        } else if id == "fmt " && !have_fmt {
+            if len > 4096 { fail Bad { why: "the fmt chunk has $len bytes" } }
+            read_piece(fd, at, len, mut b)?
+            w.f = read_fmt(b.view_of())?
+            have_fmt = true
+        }
+        // An odd length is followed by one byte that is not counted.
+        at += if len % 2 == 1 && len < left { len + 1 } else { len }
+    }
+    if !have_fmt { fail Bad { why: "no fmt chunk" } }
+    if w.data_at == 0 { fail Bad { why: "no data chunk" } }
+    w.frames = data_len / w.f.frame()
+    if w.frames > MAX_FRAMES { fail Bad { why: "${w.frames} frames; at most $MAX_FRAMES are supported" } }
+    w
+}
+
+priv fn push_chunk(mut out: Vec<u8>, id: str, body: [u8]) {
+    out.push_str(id)
+    out.push_u32_le(body.len().to_u32())
+    out.push_bytes(body)
+    if body.len() % 2 == 1 { out.push(0) }
+}
+
+/// The bytes before the sound of a new file. `valid` bits of each sample are used, the highest ones. Behind the sound
+/// come `behind` bytes, which begin with a zero byte when the sound has an odd length. With `room` the header has the same
+/// length for every number of frames, so that it can be written again when that number is known (EBU Tech 3306).
+pub fn new_header(f: Format, valid: u64, frames: u64, behind: u64, room: bool) -> Vec<u8> {
+    let data = frames * f.frame()
+    let bits = f.kind.bytes() * 8
+    // Microsoft asks for the longer form with more than two channels or more than 16 bits.
+    let long_fmt = f.channels > 2 || bits > 16 || valid != bits || f.mask != usual_mask(f.channels)
+    let fmt: Vec<u8> = []
+    fmt.push_u16_le(if long_fmt { 0xFFFE } else { 1 })
+    fmt.push_u16_le(f.channels.to_u16())
+    fmt.push_u32_le(f.rate.to_u32())
+    fmt.push_u32_le((f.rate * f.frame()).to_u32())
+    fmt.push_u16_le(f.frame().to_u16())
+    fmt.push_u16_le(bits.to_u16())
+    if long_fmt {
+        fmt.push_u16_le(22)
+        fmt.push_u16_le(valid.to_u16())
+        fmt.push_u32_le(f.mask)
+        fmt.push_u16_le(1)
+        fmt.push_bytes(GUID)
+    }
+    let mid: Vec<u8> = []
+    push_chunk(mut mid, "fmt ", fmt)
+    let riff = 4 + mid.len() + 8 + data + behind + if room { 36 } else { 0 }
+    let long = riff >= NO_LENGTH
+    if long && !room { riff += 36 }
+    let out: Vec<u8> = []
+    out.push_str(if long { "RF64" } else { "RIFF" })
+    out.push_u32_le(if long { NO_LENGTH.to_u32() } else { riff.to_u32() })
+    out.push_str("WAVE")
+    if long || room {
+        let d: Vec<u8> = []
+        d.push_u64_le(if long { riff } else { 0 })
+        d.push_u64_le(if long { data } else { 0 })
+        d.push_u64_le(if long { frames } else { 0 })
+        d.push_u32_le(0)
+        push_chunk(mut out, if long { "ds64" } else { "JUNK" }, d)
+    }
+    out.push_bytes(mid)
+    out.push_str("data")
+    out.push_u32_le(if long { NO_LENGTH.to_u32() } else { data.to_u32() })
+    out
+}
+
+/// The loudspeakers that FLAC means by a number of channels (RFC 9639, 9.1.3).
+pub fn usual_mask(channels: u64) -> u32 {
+    match channels {
+        1 => 0x4
+        2 => 0x3
+        3 => 0x7
+        4 => 0x33
+        5 => 0x37
+        6 => 0x3F
+        7 => 0x70F
+        _ => 0x63F
+    }
+}

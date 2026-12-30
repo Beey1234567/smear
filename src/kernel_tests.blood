@@ -1,0 +1,125 @@
+/// The GPU against the CPU reference: at most one 8 bit step apart, 60 dB PSNR or better.
+namespace smear
+
+struct Difference { worst: u64, psnr: f64 }
+
+fn compare(a: [u8], b: [u8]) -> Difference {
+    let worst = 0u64
+    let sum = 0u64
+    for i in 0..a.len() {
+        let d = if a[i] > b[i] { (a[i] - b[i]).to_u64() } else { (b[i] - a[i]).to_u64() }
+        worst = std.num.max(worst, d)
+        sum += d * d
+    }
+    let mse = sum.to_f64() / a.len().to_f64()
+    let psnr = if sum == 0 { 99.0 } else { 10.0 * std.f64.ln(65025.0 / mse) / std.f64.ln(10.0) }
+    Difference { worst, psnr }
+}
+
+fn source_of(f: Frame, job: RefJob) -> SourceInfo {
+    SourceInfo {
+        width: f.width.to_i32()
+        height: f.height.to_i32()
+        bit_depth: f.depth.to_i32()
+        matrix: job.matrix
+        primaries: job.primaries
+        transfer: if job.pq { PQ } else { 1 }
+        chroma_y2: if job.chroma_top { 0 } else { 1 }
+        max_cll: job.peak
+    }
+}
+
+/// A round badge with soft edge and partial alpha, away from the corner.
+fn badge(width: u64, height: u64) -> Image {
+    let img = Image.blank(width, height)
+    let r = height.to_f64() / 3.0
+    for y in 0..height {
+        for x in 0..width {
+            let dx = x.to_f64() - width.to_f64() / 2.0
+            let dy = y.to_f64() - height.to_f64() / 2.0
+            let a = std.f64.clamp(r - std.f64.sqrt(dx * dx + dy * dy), 0.0, 1.0) * 0.8
+            let i = (y * width + x) * 4
+            img.rgba[i] = std.f64.round(a * 230.0).to_u8()
+            img.rgba[i + 1] = std.f64.round(a * 40.0).to_u8()
+            img.rgba[i + 2] = std.f64.round(a * 90.0).to_u8()
+            img.rgba[i + 3] = std.f64.round(a * 255.0).to_u8()
+        }
+    }
+    img
+}
+
+fn agree(name: str, src_width: u64, src_height: u64, depth: u64, job: RefJob, with_overlay: bool) -> () needs { Native, std.os.Libc } fails { Error, std.os.Errno } {
+    let f = make_frame(src_width, src_height, depth)
+    let over: Option<Image> = if with_overlay { .Some(badge(job.width, job.height)) } else { .None }
+    let want = reference(f, job, over)
+    let p = Picture {
+        source: source_of(f, job)
+        width: job.width
+        height: job.height
+        kernel: if job.lanczos { .Lanczos } else { .Bicubic }
+        to_sdr: job.pq
+    }
+    let e = Engine.open(p, over)?
+    defer e.close()
+    let y: Vec<u8> = Vec.filled<u8>(job.width * job.height, 0)
+    let uv: Vec<u8> = Vec.filled<u8>(job.width * job.height / 2, 0)
+    check(Native.gpu_run_raw(e.gpu, f.y, f.uv, mut y, mut uv))?
+    let dy = compare(y, want.y)
+    let dc = compare(uv, want.uv)
+    std.os.eprint("$name: luma max ${dy.worst}, ${dy.psnr} dB; chroma max ${dc.worst}, ${dc.psnr} dB\n")?
+    assert dy.worst <= 1 && dc.worst <= 1
+    assert dy.psnr >= 60.0 && dc.psnr >= 60.0
+}
+
+const SDR: RefJob = RefJob { width: 320, height: 180, lanczos: true, matrix: 1, primaries: 1, pq: false, peak: 0.0, chroma_top: false }
+
+test "scale 8 bit 2:1, Lanczos and bicubic" {
+    provide { Native, std.os.Libc } {
+        agree("8 bit lanczos 2:1", 640, 360, 8, SDR, false)?
+        agree("8 bit bicubic 2:1", 640, 360, 8, RefJob { lanczos: false, ..SDR }, false)?
+    }
+}
+
+test "scale by odd ratios, up and down" {
+    provide { Native, std.os.Libc } {
+        agree("8 bit lanczos 3.2:1", 640, 360, 8, RefJob { width: 200, height: 112, ..SDR }, false)?
+        agree("8 bit bicubic 1:1.5", 320, 180, 8, RefJob { width: 480, height: 270, lanczos: false, ..SDR }, false)?
+        agree("8 bit lanczos 1:1", 320, 180, 8, SDR, false)?
+    }
+}
+
+test "10 bit SDR to 8 bit" {
+    provide { Native, std.os.Libc } { agree("10 bit lanczos 2:1", 640, 360, 10, SDR, false)? }
+}
+
+test "BT.601 and BT.2020 SDR to BT.709" {
+    provide { Native, std.os.Libc } {
+        agree("601 matrix", 640, 360, 8, RefJob { matrix: 6, ..SDR }, false)?
+        agree("2020 SDR", 640, 360, 10, RefJob { matrix: 9, primaries: 9, ..SDR }, false)?
+    }
+}
+
+test "overlay on SDR" {
+    provide { Native, std.os.Libc } { agree("overlay", 640, 360, 8, SDR, true)? }
+}
+
+test "HDR to SDR, both chroma positions" {
+    provide { Native, std.os.Libc } {
+        let hdr = RefJob { matrix: 9, primaries: 9, pq: true, peak: 1000.0, ..SDR }
+        agree("hdr 1000", 640, 360, 10, hdr, false)?
+        agree("hdr 4000, top-left chroma", 640, 360, 10, RefJob { peak: 4000.0, chroma_top: true, ..hdr }, false)?
+        agree("hdr with overlay", 640, 360, 10, hdr, true)?
+    }
+}
+
+@tag("slow")
+test "full size, as in the benchmark" {
+    provide { Native, std.os.Libc } {
+        let full = RefJob { width: 1920, height: 1080, ..SDR }
+        agree("4K scale", 3840, 2160, 8, full, false)?
+        agree("4K overlay", 3840, 2160, 8, full, true)?
+        let hdr = RefJob { matrix: 9, primaries: 9, pq: true, peak: 1000.0, ..full }
+        agree("4K hdr", 3840, 2160, 10, hdr, false)?
+        agree("4K hdr with overlay", 3840, 2160, 10, hdr, true)?
+    }
+}

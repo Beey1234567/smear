@@ -1,0 +1,936 @@
+{
+ "info": {
+  "packets": 258751,
+  "big_bytes": 2167387657,
+  "parts_bytes": 2167400335,
+  "nproc": 4,
+  "ffmpeg": "ffmpeg version 6.1.1-3ubuntu5 Copyright (c) 2000-2023 the FFmpeg developers"
+ },
+ "rows": [
+  {
+   "name": "list packets",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 probe /home/user/bench/long.mp4 --packets",
+    "bbmp4 before": "./bbmp4_old probe /home/user/bench/long.mp4 --packets",
+    "ffprobe, same fields": "ffprobe -v error -show_entries packet=stream_index,pts,dts,duration,size,pos,flags -of compact /home/user/bench/long.mp4",
+    "ffprobe, all fields": "ffprobe -v error -show_packets -of compact /home/user/bench/long.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.021,
+     0.0239,
+     0.0224,
+     0.0246,
+     0.0189,
+     0.0186,
+     0.0217,
+     0.0207,
+     0.0261,
+     0.0405
+    ],
+    "bbmp4 before": [
+     0.0183,
+     0.0252,
+     0.021,
+     0.0262,
+     0.025,
+     0.0198,
+     0.0251,
+     0.0249,
+     0.0217,
+     0.0236
+    ],
+    "ffprobe, same fields": [
+     0.9373,
+     0.9431,
+     1.0221,
+     1.0375,
+     1.0964,
+     1.0018,
+     1.0164,
+     0.998,
+     0.9584,
+     1.0009
+    ],
+    "ffprobe, all fields": [
+     1.0778,
+     0.9691,
+     1.0546,
+     1.1485,
+     1.1085,
+     1.0717,
+     1.0055,
+     1.0791,
+     1.0737,
+     1.2865
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.0207,
+     0.0235,
+     0.0221,
+     0.0242,
+     0.0185,
+     0.0182,
+     0.0214,
+     0.0204,
+     0.024,
+     0.0393
+    ],
+    "bbmp4 before": [
+     0.018,
+     0.0248,
+     0.0207,
+     0.0259,
+     0.0246,
+     0.0195,
+     0.0244,
+     0.0238,
+     0.0212,
+     0.0229
+    ],
+    "ffprobe, same fields": [
+     0.9363,
+     0.9425,
+     1.0215,
+     1.037,
+     1.0959,
+     0.9989,
+     1.0157,
+     0.9974,
+     0.9578,
+     1.0001
+    ],
+    "ffprobe, all fields": [
+     1.0772,
+     0.9685,
+     1.054,
+     1.1479,
+     1.108,
+     1.0711,
+     1.005,
+     1.078,
+     1.0695,
+     1.2705
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.0221,
+    "bbmp4 before": 0.0243,
+    "ffprobe, same fields": 1.0013,
+    "ffprobe, all fields": 1.0758
+   },
+   "ratio": {
+    "bbmp4 before": 0.909,
+    "ffprobe, same fields": 0.022,
+    "ffprobe, all fields": 0.021
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.0186,
+     0.0405
+    ],
+    "bbmp4 before": [
+     0.0183,
+     0.0262
+    ],
+    "ffprobe, same fields": [
+     0.9373,
+     1.0964
+    ],
+    "ffprobe, all fields": [
+     0.9691,
+     1.2865
+    ]
+   }
+  },
+  {
+   "name": "cut 10 s to 230 s",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 cut /home/user/bench/big.mp4 --from 10 --to 230 -o /home/user/bench/new.mp4",
+    "bbmp4 before": "./bbmp4_old cut /home/user/bench/big.mp4 --from 10 --to 230 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -ss 10 -to 230 -i /home/user/bench/big.mp4 -c copy /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.7545,
+     0.7046,
+     0.6195,
+     0.7893,
+     0.7658,
+     0.5338,
+     0.6249,
+     0.8042,
+     0.7351,
+     0.7734
+    ],
+    "bbmp4 before": [
+     0.7659,
+     0.8384,
+     0.5407,
+     0.8054,
+     0.6718,
+     0.4993,
+     0.7592,
+     0.804,
+     0.9573,
+     0.6658
+    ],
+    "ffmpeg": [
+     0.942,
+     1.4988,
+     1.6122,
+     1.0699,
+     0.952,
+     1.0105,
+     1.0126,
+     2.3379,
+     1.302,
+     1.0512
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.7212,
+     0.6999,
+     0.4531,
+     0.733,
+     0.6189,
+     0.3966,
+     0.5221,
+     0.7629,
+     0.4462,
+     0.76
+    ],
+    "bbmp4 before": [
+     0.7293,
+     0.6089,
+     0.4472,
+     0.8016,
+     0.5881,
+     0.4015,
+     0.7488,
+     0.7414,
+     0.9158,
+     0.6235
+    ],
+    "ffmpeg": [
+     1.143,
+     1.4749,
+     1.5836,
+     1.2166,
+     1.202,
+     1.2218,
+     1.1854,
+     1.8712,
+     1.3976,
+     1.2604
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.7448,
+    "bbmp4 before": 0.7626,
+    "ffmpeg": 1.0606
+   },
+   "ratio": {
+    "bbmp4 before": 0.977,
+    "ffmpeg": 0.702
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.5338,
+     0.8042
+    ],
+    "bbmp4 before": [
+     0.4993,
+     0.9573
+    ],
+    "ffmpeg": [
+     0.942,
+     2.3379
+    ]
+   }
+  },
+  {
+   "name": "cut 100 s to 110 s",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 cut /home/user/bench/big.mp4 --from 100 --to 110 -o /home/user/bench/new.mp4",
+    "bbmp4 before": "./bbmp4_old cut /home/user/bench/big.mp4 --from 100 --to 110 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -ss 100 -to 110 -i /home/user/bench/big.mp4 -c copy /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.0271,
+     0.0549,
+     0.0331,
+     0.0301,
+     0.0387,
+     0.0268,
+     0.0358,
+     0.0483,
+     0.0372,
+     0.0425
+    ],
+    "bbmp4 before": [
+     0.0272,
+     0.0608,
+     0.0315,
+     0.0251,
+     0.056,
+     0.0287,
+     0.0439,
+     0.037,
+     0.0288,
+     0.0671
+    ],
+    "ffmpeg": [
+     0.1333,
+     0.136,
+     0.1547,
+     0.1123,
+     0.1305,
+     0.1315,
+     0.1883,
+     0.1375,
+     0.1294,
+     0.1193
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.0263,
+     0.0541,
+     0.0321,
+     0.0296,
+     0.0376,
+     0.0261,
+     0.0344,
+     0.0472,
+     0.0364,
+     0.0415
+    ],
+    "bbmp4 before": [
+     0.0261,
+     0.0583,
+     0.0257,
+     0.0247,
+     0.0526,
+     0.027,
+     0.0403,
+     0.0348,
+     0.0277,
+     0.0597
+    ],
+    "ffmpeg": [
+     0.1365,
+     0.1351,
+     0.1437,
+     0.1159,
+     0.1358,
+     0.1333,
+     0.1638,
+     0.1476,
+     0.1248,
+     0.1167
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.0365,
+    "bbmp4 before": 0.0343,
+    "ffmpeg": 0.1324
+   },
+   "ratio": {
+    "bbmp4 before": 1.064,
+    "ffmpeg": 0.276
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.0268,
+     0.0549
+    ],
+    "bbmp4 before": [
+     0.0251,
+     0.0671
+    ],
+    "ffmpeg": [
+     0.1123,
+     0.1883
+    ]
+   }
+  },
+  {
+   "name": "sound",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 audio /home/user/bench/big.mp4 -o /home/user/bench/new.m4a",
+    "bbmp4 before": "./bbmp4_old audio /home/user/bench/big.mp4 -o /home/user/bench/new.m4a",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -i /home/user/bench/big.mp4 -vn -c copy /home/user/bench/new.m4a"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.0103,
+     0.0129,
+     0.0116,
+     0.016,
+     0.0127,
+     0.0189,
+     0.015,
+     0.0111,
+     0.0115,
+     0.0103
+    ],
+    "bbmp4 before": [
+     0.0117,
+     0.0143,
+     0.0178,
+     0.013,
+     0.013,
+     0.0147,
+     0.0301,
+     0.0095,
+     0.0142,
+     0.0157
+    ],
+    "ffmpeg": [
+     0.4542,
+     0.3383,
+     0.4783,
+     0.5668,
+     0.4224,
+     0.4757,
+     0.7383,
+     0.874,
+     0.3593,
+     0.4502
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.0099,
+     0.0107,
+     0.0097,
+     0.0134,
+     0.0113,
+     0.0167,
+     0.0129,
+     0.0102,
+     0.0094,
+     0.0097
+    ],
+    "bbmp4 before": [
+     0.0097,
+     0.0125,
+     0.0173,
+     0.0107,
+     0.0122,
+     0.0141,
+     0.0251,
+     0.0091,
+     0.013,
+     0.0122
+    ],
+    "ffmpeg": [
+     0.3711,
+     0.3048,
+     0.3445,
+     0.3886,
+     0.3443,
+     0.3394,
+     0.4777,
+     0.555,
+     0.2936,
+     0.3395
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.0121,
+    "bbmp4 before": 0.0143,
+    "ffmpeg": 0.4649
+   },
+   "ratio": {
+    "bbmp4 before": 0.846,
+    "ffmpeg": 0.026
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.0103,
+     0.0189
+    ],
+    "bbmp4 before": [
+     0.0095,
+     0.0301
+    ],
+    "ffmpeg": [
+     0.3383,
+     0.874
+    ]
+   }
+  },
+  {
+   "name": "join ten files to 2 GB",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 join /home/user/bench/part0.mp4 /home/user/bench/part1.mp4 /home/user/bench/part2.mp4 /home/user/bench/part3.mp4 /home/user/bench/part4.mp4 /home/user/bench/part5.mp4 /home/user/bench/part6.mp4 /home/user/bench/part7.mp4 /home/user/bench/part8.mp4 /home/user/bench/part9.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -f concat -safe 0 -i /home/user/bench/parts.txt -c copy /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.956,
+     0.6948,
+     0.6575,
+     0.6682,
+     0.514,
+     0.5287,
+     0.6699,
+     0.5395,
+     0.5962,
+     0.6405
+    ],
+    "ffmpeg": [
+     1.7606,
+     1.5554,
+     1.6009,
+     1.5612,
+     1.2271,
+     1.5204,
+     1.5364,
+     1.8344,
+     1.5372,
+     1.3353
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.49,
+     0.412,
+     0.5832,
+     0.4121,
+     0.4528,
+     0.4519,
+     0.4905,
+     0.4383,
+     0.5197,
+     0.6381
+    ],
+    "ffmpeg": [
+     1.8672,
+     1.9857,
+     2.1013,
+     2.033,
+     1.606,
+     1.9878,
+     2.0136,
+     2.4497,
+     2.1196,
+     1.866
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.649,
+    "ffmpeg": 1.5463
+   },
+   "ratio": {
+    "ffmpeg": 0.42
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.514,
+     0.956
+    ],
+    "ffmpeg": [
+     1.2271,
+     1.8344
+    ]
+   }
+  },
+  {
+   "name": "pack 2 GB, headers at the end",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 pack /home/user/bench/big.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -i /home/user/bench/big.mp4 -c copy -movflags +faststart /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     0.9586,
+     0.8395,
+     1.0186,
+     1.3297,
+     0.9667,
+     0.5603,
+     0.9636,
+     0.7955,
+     0.6432,
+     0.6893
+    ],
+    "ffmpeg": [
+     5.8954,
+     6.7743,
+     7.6804,
+     2.0593,
+     1.7228,
+     6.5981,
+     7.4483,
+     1.8392,
+     1.4603,
+     2.1548
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.4454,
+     0.4197,
+     0.6016,
+     0.6712,
+     0.5524,
+     0.3866,
+     0.4379,
+     0.4457,
+     0.5821,
+     0.4299
+    ],
+    "ffmpeg": [
+     1.8745,
+     2.2533,
+     2.3117,
+     1.3182,
+     1.6498,
+     2.1948,
+     2.2083,
+     1.6858,
+     1.5851,
+     1.7589
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 0.8991,
+    "ffmpeg": 4.0251
+   },
+   "ratio": {
+    "ffmpeg": 0.223
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.5603,
+     1.3297
+    ],
+    "ffmpeg": [
+     1.4603,
+     7.6804
+    ]
+   }
+  },
+  {
+   "name": "pack 2 GB, fragments",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 pack /home/user/bench/fragments.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -i /home/user/bench/fragments.mp4 -c copy -movflags +faststart /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     1.3161,
+     1.1483,
+     0.9764,
+     1.1756,
+     0.6151,
+     0.5849,
+     0.6177,
+     0.598,
+     1.4075,
+     1.0883
+    ],
+    "ffmpeg": [
+     7.1326,
+     5.8203,
+     5.9965,
+     6.5782,
+     6.1935,
+     5.5926,
+     5.594,
+     7.1286,
+     8.2562,
+     7.4462
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.536,
+     0.4861,
+     0.4827,
+     0.679,
+     0.4736,
+     0.4245,
+     0.4562,
+     0.4324,
+     0.7765,
+     0.5525
+    ],
+    "ffmpeg": [
+     2.4894,
+     1.9677,
+     2.0174,
+     2.4959,
+     2.4544,
+     2.0395,
+     1.9993,
+     2.6323,
+     2.9798,
+     2.4911
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 1.0324,
+    "ffmpeg": 6.3858
+   },
+   "ratio": {
+    "ffmpeg": 0.162
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.5849,
+     1.4075
+    ],
+    "ffmpeg": [
+     5.5926,
+     8.2562
+    ]
+   }
+  },
+  {
+   "name": "join ten files to 2 GB, flushed",
+   "cached": 0.8672,
+   "commands": {
+    "bbmp4": "./bbmp4 join /home/user/bench/part0.mp4 /home/user/bench/part1.mp4 /home/user/bench/part2.mp4 /home/user/bench/part3.mp4 /home/user/bench/part4.mp4 /home/user/bench/part5.mp4 /home/user/bench/part6.mp4 /home/user/bench/part7.mp4 /home/user/bench/part8.mp4 /home/user/bench/part9.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -f concat -safe 0 -i /home/user/bench/parts.txt -c copy /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     1.4765,
+     1.377,
+     1.4276,
+     1.2311,
+     1.3292,
+     0.9858,
+     1.2097,
+     1.1545,
+     1.3596,
+     1.5289
+    ],
+    "ffmpeg": [
+     6.4764,
+     2.5273,
+     1.9821,
+     1.9523,
+     2.1025,
+     1.7898,
+     1.7588,
+     2.1511,
+     2.0929,
+     1.9296
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.5974,
+     0.5563,
+     0.6105,
+     0.8373,
+     1.0881,
+     0.4758,
+     0.7368,
+     0.862,
+     0.9366,
+     0.6063
+    ],
+    "ffmpeg": [
+     3.404,
+     2.2008,
+     2.155,
+     2.3144,
+     2.4208,
+     1.9941,
+     1.979,
+     2.4993,
+     2.3187,
+     2.197
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 1.3444,
+    "ffmpeg": 2.0375
+   },
+   "ratio": {
+    "ffmpeg": 0.66
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.9858,
+     1.5289
+    ],
+    "ffmpeg": [
+     1.7588,
+     6.4764
+    ]
+   }
+  },
+  {
+   "name": "pack 2 GB, headers at the end, flushed",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 pack /home/user/bench/big.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -i /home/user/bench/big.mp4 -c copy -movflags +faststart /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     1.3089,
+     1.2229,
+     1.3764,
+     1.6025,
+     1.2498,
+     1.2993,
+     1.3462,
+     1.1928,
+     1.3889,
+     1.3125
+    ],
+    "ffmpeg": [
+     7.299,
+     6.9463,
+     7.0283,
+     7.6819,
+     7.151,
+     7.0631,
+     7.9778,
+     6.8081,
+     6.3766,
+     8.7761
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.4688,
+     0.4375,
+     0.4532,
+     0.8955,
+     0.4227,
+     0.3971,
+     0.497,
+     0.4526,
+     0.498,
+     0.6524
+    ],
+    "ffmpeg": [
+     2.4837,
+     2.0803,
+     2.1459,
+     2.5378,
+     1.8657,
+     2.0713,
+     2.8227,
+     2.0715,
+     1.7738,
+     2.6469
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 1.3107,
+    "ffmpeg": 7.1071
+   },
+   "ratio": {
+    "ffmpeg": 0.184
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     1.1928,
+     1.6025
+    ],
+    "ffmpeg": [
+     6.3766,
+     8.7761
+    ]
+   }
+  },
+  {
+   "name": "pack 2 GB, fragments, flushed",
+   "cached": 1,
+   "commands": {
+    "bbmp4": "./bbmp4 pack /home/user/bench/fragments.mp4 -o /home/user/bench/new.mp4",
+    "ffmpeg": "ffmpeg -nostdin -v error -y -i /home/user/bench/fragments.mp4 -c copy -movflags +faststart /home/user/bench/new.mp4"
+   },
+   "wall_s": {
+    "bbmp4": [
+     1.0886,
+     1.1342,
+     1.2229,
+     1.3063,
+     1.0318,
+     1.0391,
+     1.2406,
+     1.1783,
+     0.9956,
+     0.9152
+    ],
+    "ffmpeg": [
+     4.0545,
+     2.6074,
+     2.1706,
+     2.6167,
+     2.1515,
+     2.0551,
+     2.6559,
+     2.5155,
+     2.8935,
+     1.7532
+    ]
+   },
+   "cpu_s": {
+    "bbmp4": [
+     0.4342,
+     0.4378,
+     0.4406,
+     0.6588,
+     0.4424,
+     0.5768,
+     0.4996,
+     0.5272,
+     0.4384,
+     0.4426
+    ],
+    "ffmpeg": [
+     2.1821,
+     1.7387,
+     1.464,
+     1.8086,
+     1.5261,
+     1.4949,
+     1.4658,
+     2.1098,
+     1.6801,
+     1.3575
+    ]
+   },
+   "median_wall_s": {
+    "bbmp4": 1.1114,
+    "ffmpeg": 2.5614
+   },
+   "ratio": {
+    "ffmpeg": 0.434
+   },
+   "range_wall_s": {
+    "bbmp4": [
+     0.9152,
+     1.3063
+    ],
+    "ffmpeg": [
+     1.7532,
+     4.0545
+    ]
+   }
+  }
+ ]
+}

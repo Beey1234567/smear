@@ -1,0 +1,40 @@
+/// The conversion against the formulas of T.871, section 7.
+namespace jpeg.rgb
+
+priv fn wanted(r: f64, g: f64, b: f64) -> [f64; 3] {
+    let y = 0.299 * r + 0.587 * g + 0.114 * b
+    [y, (b - y) / 1.772 + 128.0, (r - y) / 1.402 + 128.0]
+}
+
+priv fn check_near(got: u8, want: f64) -> bool {
+    let off = got.to_f64() - want
+    off < 0.52 && off > -0.52 || (want > 255.0 && got == 255)
+}
+
+test "colours are the formulas of the standard, rounded" {
+    for (across, down) in [(false, false), (true, false), (true, true)] {
+        for seed in 0..12u64 {
+            let a = jpeg.noise(96, seed)
+            let b = jpeg.noise(96, seed + 100)
+            // Pure and extreme colours, too.
+            for i in 0..96u64 { if seed % 3 == 0 { a[i] = if a[i] < 128 { 0 } else { 255 } } }
+            if !down { b = a.clone() }
+            let luma: [u8; 4096] = [0; 4096]
+            let cb: [u8; 4096] = [0; 4096]
+            let cr: [u8; 4096] = [0; 4096]
+            convert(a, b, 32, across, down, mut luma, 256, mut cb, mut cr, 512)
+            for x in 0..32u64 {
+                assert check_near(luma[256 + x], wanted(a[3 * x].to_f64(), a[3 * x + 1].to_f64(), a[3 * x + 2].to_f64())[0])
+                if down { assert check_near(luma[512 + x], wanted(b[3 * x].to_f64(), b[3 * x + 1].to_f64(), b[3 * x + 2].to_f64())[0]) }
+            }
+            let wide: u64 = if across { 2 } else { 1 }
+            for x in 0..32 / wide {
+                let sum: [f64; 3] = [0.0, 0.0, 0.0]
+                for k in 0..wide { for c in 0..3u64 { sum[c] += (a[(x * wide + k) * 3 + c].to_f64() + b[(x * wide + k) * 3 + c].to_f64()) / (2 * wide).to_f64() } }
+                let want = wanted(sum[0], sum[1], sum[2])
+                assert check_near(cb[512 + x], want[1])
+                assert check_near(cr[512 + x], want[2])
+            }
+        }
+    }
+}

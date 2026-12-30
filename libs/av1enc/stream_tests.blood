@@ -1,0 +1,183 @@
+/// Whole streams: pictures are encoded, decoded by `av1`, and compared with those that the encoder keeps.
+namespace av1enc
+
+/// A picture made of a slope, a texture that moves, a square that moves otherwise, noise, or patches.
+@overflow(wrap)
+priv fn drawn(w: u64, h: u64, i: u64, kind: u64) -> Vec<u8> {
+    let d: Vec<u8> = Vec.with_capacity(w * h * 3 / 2)
+    let s = 88_172_645_463_325_252 + kind * 977 + if kind == 2 { i * 31 } else { 0 }
+    for y in 0..h {
+        for x in 0..w {
+            let v = match kind {
+                0 => x * 2 + y + (((x + i * 3) >> 3) ^ ((y + i) >> 3)) * 9,
+                1 => 90 + ((x * y) & 31) + if (x + 200 - i * 5) % 90 < 17 && (y + i * 2) % 60 < 21 { 120 } else { 0 },
+                2 => next(mut s),
+                3 => 128,
+                _ => (x / 24 * 53) ^ (y / 24 * 91) ^ (((x + i) >> 2) & 7),
+            }
+            d.push((v & 255).to_u8())
+        }
+    }
+    for c in 0..2u64 { for y in 0..h / 2 { for x in 0..w / 2 { d.push(((if kind == 2 { next(mut s) } else { 100 + (x + c * y + i) / 3 }) & 255).to_u8()) } } }
+    d
+}
+
+priv fn copied(d: [u8]) -> Vec<u8> { d.to_vec() }
+
+/// Encodes `n` drawn pictures. Returns the units one after another, and the pictures.
+priv fn made(w: u64, h: u64, n: u64, kind: u64, o: Options) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    o.check()?
+    let s = Shape.new(w, h, 30, 1)?
+    let crew = Crew.new()
+    let nothing: Option<std.os.Fd> = .None
+    defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let threads = o.threads
+    let e = Encoder.new(o.clone(), s)
+    let (units, pictures) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { crew.work(nothing) }) } }
+        for i in 0..n + 1 {
+            if i < n { e.push(crew, nothing, .Own(drawn(w, h, i, kind))) } else { e.end(crew, nothing) }
+            while e.pull(crew, i == n) is .Some(u) {
+                units.push_bytes(u.bytes)
+                u.write_picture(mut pictures)
+                u.close(crew)
+            }
+        }
+        crew.stop()
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    e.close(crew)
+    crew.close()
+    (copied(units), copied(pictures))
+}
+
+/// What `av1` makes of plain units.
+priv fn seen(d: [u8]) -> Vec<u8> fails { av1.Bad } {
+    let units = av1.Units.plain(d)?
+    let crew = av1.Crew.new(1)
+    let v = av1.Video.new(move units, av1.Options { threads: 1 })
+    let out = std.bytes.Bytes.new()
+    let wrong: Option<str> = .None
+    loop {
+        match try v.next(crew, d) {
+            .Ok(.Some(f)) => {
+                f.write(mut out)
+                crew.give_back(move f)
+            }
+            .Ok(.None) => break
+            .Err(av1.Bad { why }) => {
+                wrong = .Some(why.clone())
+                break
+            }
+        }
+    }
+    v.close(crew)
+    crew.close()
+    if wrong is .Some(why) { fail av1.Bad { why } }
+    copied(out)
+}
+
+test "the decoder gives the pictures that the encoder keeps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for (w, h, n) in [(16u64, 16u64, 3u64), (18, 34, 9), (64, 64, 17), (130, 66, 18)] {
+            for kind in 0..4u64 {
+                for (quality, speed, group, gop) in [(1u64, 2u64, 16u64, 240u64), (60, 1, 16, 240), (140, 2, 8, 12), (255, 1, 1, 240), (140, 2, 32, 1)] {
+                    let (units, pictures) = made(w, h, n, kind, Options { quality, speed, group, gop })?
+                    assert pictures.len() == w * h * 3 / 2 * n
+                    assert seen(units)? == pictures
+                }
+            }
+        }
+    }
+}
+
+test "the stream does not depend on the number of threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for kind in 0..2u64 {
+            for speed in [1u64, 2] {
+                let one = made(194, 130, 19, kind, Options { speed })?
+                for threads in [2u64, 4, 9] { assert made(194, 130, 19, kind, Options { speed, threads })? == one }
+            }
+        }
+    }
+}
+
+test "a cut begins with a key picture, a flash and motion do not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let nothing: Option<std.os.Fd> = .None
+        defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        let (w, h) = (320u64, 192u64)
+        let shape = Shape.new(w, h, 30, 1)?
+        // A cut at picture 13 and one at 40; or picture 13 alone is different.
+        for flash in [false, true] {
+            for speed in [1u64, 2] {
+                let crew = Crew.new()
+                let e = Encoder.new(Options { speed }, shape)
+                let (units, pictures) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+                let (keys, k): (Vec<u64>, u64) = ([], 0)
+                for i in 0..52u64 {
+                    if i < 51 {
+                        let kind: u64 = if flash { if i == 13 { 1 } else { 4 } } else if i < 13 || i >= 40 { 4 } else { 1 }
+                        e.push(crew, nothing, .Own(drawn(w, h, i, kind)))
+                    } else {
+                        e.end(crew, nothing)
+                    }
+                    while e.pull(crew, i == 51) is .Some(u) {
+                        if u.key { keys.push(k) }
+                        k += 1
+                        units.push_bytes(u.bytes)
+                        u.write_picture(mut pictures)
+                        u.close(crew)
+                    }
+                }
+                e.close(crew)
+                crew.close()
+                assert k == 51
+                assert keys == if flash { [0u64] } else { [0u64, 13, 40] }
+                assert seen(copied(units))? == copied(pictures)
+            }
+        }
+    }
+}
+
+test "motion in a wide picture stays short enough to be coded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // Squares that jump from one side to the other.
+        let s = Shape.new(4096, 64, 30, 1)?
+        let crew = Crew.new()
+        let nothing: Option<std.os.Fd> = .None
+        defer if move nothing is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+        let e = Encoder.new(Options { quality: 60, group: 2 }, s)
+        let (units, pictures) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        for i in 0..9u64 {
+            let d: Vec<u8> = Vec.filled(s.frame_size(), 60)
+            let at = if i % 2 == 0 { 90 + i } else { 3900 - i }
+            for y in 8..40u64 { for x in 0..32u64 { d[y * 4096 + at + x] = ((x * 7) ^ (y * 5)).to_u8() } }
+            e.push(crew, nothing, .Own(move d))
+        }
+        e.end(crew, nothing)
+        while e.pull(crew, true) is .Some(u) {
+            units.push_bytes(u.bytes)
+            u.write_picture(mut pictures)
+            u.close(crew)
+        }
+        e.close(crew)
+        crew.close()
+        assert seen(copied(units))? == copied(pictures)
+    }
+}
+
+test "sizes, options and headers that cannot be used are refused" {
+    for (w, h) in [(0u64, 0u64), (14, 16), (16, 14), (17, 16), (16, 17), (4098, 16), (16, 8194), (4096, 2306), (0xFFFF_FFFF, 0xFFFF_FFFF)] { assert (try Shape.new(w, h, 30, 1)).ok() is .None }
+    for (rate, per) in [(0u64, 1u64), (1, 0), (1001, 1), (2_000_000_000, 2_000_000_000)] { assert (try Shape.new(64, 64, rate, per)).ok() is .None }
+    for o in [
+        Options { quality: 0 }, Options { quality: 256 }, Options { gop: 0 }, Options { group: 0 }, Options { group: 3 }, Options { group: 64 }, Options { speed: 0 }, Options { speed: 3 },
+        Options { threads: 0 }, Options { threads: 65 },
+    ] { assert (try o.check()).ok() is .None }
+    for line in [
+        "YUV4MPEG2 W64 F30:1\n", "YUV4MPEG2 W64 H64 F30\n", "YUV4MPEG2 W64 H64 F30:1 C444\n", "YUV4MPEG2 W64 H64 F30:1 C420p10\n", "YUV4MPEG2 W99999999999999999999 H64 F30:1\n",
+        "YUV4MPEG2 W64 H64 F30:1", "YUV4MPEG2 W-4 H64 F30:1\n",
+    ] { assert (try Y4m.read(std.bytes.of_str(line))).ok() is .None }
+}

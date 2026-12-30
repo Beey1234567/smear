@@ -1,0 +1,177 @@
+namespace hls
+
+/// What went into a new MP4 file.
+pub struct Recorded {
+    /// How long it is, in milliseconds.
+    pub length: u64
+    pub notes: Vec<str>
+    /// Last explicit AAC presentation time in 90 kHz ticks if the input clock follows the sample count exactly.
+    pub last_audio: Option<u64> = .None
+}
+
+/// Writes the pieces of a transport stream, one after the other, to an ordinary MP4 file at `path` with the
+/// headers in front.
+pub fn record(pieces: Vec<Piece>, path: str) -> Recorded needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    record_in_steps(pieces, path, PIECE)?
+}
+
+/// [[record]] that reads about `step` bytes at a time in each worker. The new file does not depend on it.
+pub fn record_in_steps(pieces: Vec<Piece>, path: str, step: u64) -> Recorded needs { std.sys.Fs, std.tasks.Tasks } fails { mp4.Bad, std.sys.IoError } {
+    let notes: Vec<str> = []
+    let map = find_map(pieces[0].path, pieces[0].at, pieces[0].len, mut notes)?
+    let part = "$path.part"
+    let length: u64 = 0
+    let last_audio: Option<u64> = .None
+    {
+        errdefer { std.sys.Fs.remove(part) ?? () }
+        let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close(move fd)?
+        let x = new_player(pieces, map, false, step)
+        // While new data comes in, the data before it goes to the disk.
+        let done = std.bytes.Bytes.new()
+        let place: Option<u64> = .None
+        loop {
+            let more = scope {
+                let writer = fork { write_done(fd, place, done) }
+                let found = try play(mut x)
+                if writer.join_ok() is .Some(why) { fail mp4.Bad { why: "$path: $why" } }
+                found?
+            }
+            if !more { break }
+            place = pour(mut x.tape, mut done, x.read, x.whole)?
+        }
+        done = std.bytes.Bytes.new()
+        last_audio = last_stamp(x.tape.speech)
+        length = finish(mut x.tape, map, fd)?
+        notes.append_cloned(faults(x.tape))
+    }
+    std.sys.Fs.rename(part, path)?
+    Recorded { length, notes, last_audio }
+}
+
+/// Inspect the PES times before settle smooths over small differences and fills in missing times.
+priv fn last_stamp(a: Speech) -> Option<u64> {
+    if a.voices.len() != 1 || a.packets.is_empty() || a.packets[0].pts < 0 { return .None }
+    let rate = RATES[a.voices[0].rate]
+    if CLOCK * FRAME % rate != 0 { return .None }
+    let step = CLOCK * FRAME / rate
+    let first = a.packets[0].pts.to_u64()
+    let last = first
+    for i in 1..a.packets.len() {
+        if a.packets[i].pts == NEVER { continue }
+        last = first + i * step
+        if a.packets[i].pts != last.to_i64() { return .None }
+    }
+    .Some(last)
+}
+
+/// Writes data to its place, if it has one, and returns what went wrong.
+priv fn write_done(fd: std.os.Fd, place: Option<u64>, bytes: std.bytes.Bytes) -> Option<str> needs { std.sys.Fs } {
+    let .Some(at) = place else { return .None }
+    try {
+        mp4.write_whole(fd, at, bytes)?
+        .None
+    } catch {
+        mp4.Bad { why } => .Some(why.clone()),
+        std.sys.IoError { kind, .. } => .Some("$kind"),
+    }
+}
+
+/// Settles the times and writes the headers. Returns the length in milliseconds.
+priv fn finish(mut t: Tape, map: Map, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let v = std.mem.take(mut t.reel.packets)
+    let a = std.mem.take(mut t.speech.packets)
+    if v.is_empty() && a.is_empty() {
+        fail mp4.Bad { why: if t.reel.dropped > 0 { "the stream has no keyframe with its parameter sets, so no picture can be decoded" } else { "the stream has no packet that can be used" } }
+    }
+    let rate = if t.speech.voices.is_empty() { CLOCK } else { RATES[t.speech.voices[0].rate] }
+    settle(mut v, mut a, t.breaks, t.gaps, t.speech.voices, rate)?
+
+    // The file starts with the first picture or sound that is shown.
+    let timescale = mp4.common_scale([CLOCK, rate])
+    let zero: Option<i64> = .None
+    if !v.is_empty() { zero = .Some(mp4.scale_signed(v[0].pts, timescale, CLOCK)?) }
+    if !a.is_empty() {
+        let x = mp4.scale_signed(a[0].pts, timescale, rate)?
+        zero = .Some(std.num.min(x, zero ?? x))
+    }
+    let tracks: Vec<mp4.NewTrack> = []
+    let takes: Vec<mp4.Take> = []
+    let length: u64 = 0
+    if !v.is_empty() {
+        let s = t.reel.settings[0].shape
+        let n = mp4.NewTrack { handler: mp4.VIDEO, timescale: CLOCK, width: s.width, height: s.height }
+        // The width on the screen, when pixels are not square.
+        if s.across != s.down { n.width = std.num.clamp((s.width * s.across + s.down / 2) / s.down, 1, 65535) }
+        for x in t.reel.settings {
+            n.entries.push(mp4.video_entry(if map_hevc(t) { "hvc1" } else { "avc1" }, setup_box(x.sets, x.shape), x.shape.width, x.shape.height, x.shape.across, x.shape.down))
+        }
+        tracks.push(move n)
+        takes.push(shown(0, move v, CLOCK, timescale, zero ?? 0, mut length)?)
+    }
+    if !a.is_empty() {
+        let n = mp4.NewTrack { handler: mp4.AUDIO, timescale: rate, language: map.language }
+        for x in t.speech.voices { n.entries.push(mp4.aac_entry(config_of(x), RATES[x.rate], SPEAKERS[x.channels])) }
+        let track = tracks.len()
+        tracks.push(move n)
+        takes.push(shown(track, move a, rate, timescale, zero ?? 0, mut length)?)
+    }
+    let m = mp4.Movie.made(tracks)
+    t.out.finish(fd, m, move takes, mp4.Look { timescale })?
+    mp4.scale(length, 1000, timescale)?
+}
+
+priv fn map_hevc(t: Tape) -> bool { t.reel.hevc }
+
+/// A track that starts with its first packet, after a pause if the other one starts before it.
+priv fn shown(track: u64, move packets: Vec<mp4.Packet>, rate: u64, timescale: u64, zero: i64, mut length: u64) -> mp4.Take fails { mp4.Bad } {
+    let pause = (mp4.scale_signed(packets[0].pts, timescale, rate)? - zero).to_u64()
+    let end = packets[0].pts
+    for p in packets { end = std.num.max(end, p.pts + p.duration.to_i64()) }
+    let long = mp4.scale((end - packets[0].pts).to_u64(), timescale, rate)?
+    let edits: Vec<mp4.Edit> = []
+    if pause > 0 { edits.push(mp4.Edit { length: pause, start: -1, rate: 0x10000 }) }
+    edits.push(mp4.Edit { length: long, start: packets[0].pts - packets[0].dts, rate: 0x10000 })
+    length = std.num.max(length, pause + long)
+    mp4.Take { track, packets: move packets, edits: move edits }
+}
+
+/// An initialization segment is read again after every break.
+priv const HEADS_LIMIT: u64 = 256 * 1024 * 1024
+
+/// Puts the fragmented MP4 segments of a playlist together. Every announced break and every new
+/// initialization segment starts a movie of its own; these follow each other like the files of `bbmp4 join`.
+pub fn gather_fragments(list: Playlist) -> mp4.Join needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let groups: Vec<Vec<mp4.Stretch>> = []
+    let last: Option<u64> = .None
+    let heads: u64 = 0
+    for p in list.pieces {
+        if groups.is_empty() || p.breaks || p.start != last {
+            let g: Vec<mp4.Stretch> = []
+            if p.start is .Some(i) {
+                let s = list.starts[i]
+                heads = heads.saturating_add(s.len)
+                if heads > HEADS_LIMIT { fail mp4.Bad { why: "the initialization segments are used too often: together they are larger than ${HEADS_LIMIT / 1048576} MiB" } }
+                g.push(mp4.Stretch { path: s.path.clone(), at: s.at, len: s.len })
+            }
+            groups.push(move g)
+            last = p.start
+        }
+        let n = groups.len() - 1
+        groups[n].push(mp4.Stretch { path: p.path.clone(), at: p.at, len: p.len })
+    }
+    mp4.join_stretches(groups)?
+}
+
+/// Whether the pieces of a playlist are MP4: with an initialization segment, or if the first one starts
+/// with a box that such files have.
+pub fn has_fragments(list: Playlist) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !list.starts.is_empty() { return true }
+    let p = list.pieces[0]
+    let fd = std.sys.Fs.open(p.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(fd, p.at, 8, mut head)? < 8 { return false }
+    let kind = head.view_of()[4..8]
+    kind == b"ftyp" || kind == b"styp" || kind == b"moof" || kind == b"sidx" || kind == b"moov"
+}

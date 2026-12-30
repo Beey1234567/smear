@@ -1,0 +1,26 @@
+# Test the affected packages and the CLI on each pull request.
+name: test
+on:
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Blood 0.0.25
+        run: |
+          curl -fsSL --retry 3 -o /tmp/blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-linux-x86_64.tar.gz
+          echo "0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir /tmp/blood && tar xzf /tmp/blood.tar.gz -C /tmp/blood
+          dirname "$(find /tmp/blood -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - name: Tests of what was touched, and the program
+        run: dropin/ci.sh "origin/${{ github.base_ref }}"

@@ -1,0 +1,87 @@
+/// The inner loops. All of them work on plain slices, whose bounds stay checked.
+namespace edit
+
+/// Copies `n` samples in reverse order: the first of `out` is the last of `from`.
+@overflow(wrap)
+pub fn mirror(from: [u8], mut out: [u8]) {
+    let n = out.len()
+    let s = from[0..n]
+    let turn = std.simd.u8x16.from_array([15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0])
+    let i: u64 = 0
+    // i + 16 <= n, so both places lie inside.
+    while i + 16 <= n {
+        std.simd.u8x16.load_slice(s, n - 16 - i).swizzle(turn).store_slice(mut out, i)
+        i += 16
+    }
+    while i < n {
+        out[i] = s[n - 1 - i]
+        i += 1
+    }
+}
+
+priv const NO: u8 = 128
+
+/// The first halves of two vectors, one sample of each in turn.
+@inline(always)
+priv fn low(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 0, NO, 1, NO, 2, NO, 3, NO, 4, NO, 5, NO, 6, NO, 7]))
+}
+
+/// The second halves.
+@inline(always)
+priv fn high(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> {
+    a.swizzle(std.simd.u8x16.from_array([8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15, NO]))
+        | b.swizzle(std.simd.u8x16.from_array([NO, 8, NO, 9, NO, 10, NO, 11, NO, 12, NO, 13, NO, 14, NO, 15]))
+}
+
+/// Turns a block of 16x16 samples over its main diagonal. The rows of the source begin at `from` and go on by `step`, which may
+/// be negative; row k of the result goes to `to + k * stride`, or to `to + (15 - k) * stride` with `upside`.
+/// Four perfect shuffles of the sixteen rows are the same as swapping rows and columns.
+@inline(always)
+@overflow(wrap)
+pub fn turn_block(s: [u8], from: u64, step: i64, mut out: [u8], to: u64, stride: u64, upside: bool) {
+    let v: [simd<u8, 16>; 16] = [std.simd.u8x16.splat(0); 16]
+    let at = from
+    for i in 0..16 {
+        v[i] = std.simd.u8x16.load_slice(s, at)
+        at += step.to_u64()
+    }
+    for _ in 0..2 {
+        let t: [simd<u8, 16>; 16] = [std.simd.u8x16.splat(0); 16]
+        for i in 0..8 {
+            t[2 * i] = low(v[i], v[i + 8])
+            t[2 * i + 1] = high(v[i], v[i + 8])
+        }
+        for i in 0..8 {
+            v[2 * i] = low(t[i], t[i + 8])
+            v[2 * i + 1] = high(t[i], t[i + 8])
+        }
+    }
+    for i in 0..16 { v[i].store_slice(mut out, to + (if upside { 15 - i } else { i }) * stride) }
+}
+
+/// Lays samples `add` with 8 binary places over a row of which the part `keep` of 65536 stays.
+/// Nothing overflows 16 bits: the caller makes `keep` = (1 - a) * 65536 and `add` = a * c * 256 with c at most 255, so that
+/// the sum is at most 255 * 256 + 1 before 128 is added.
+@overflow(wrap)
+pub fn blend(mut row: [u8], keep: [u16], add: [u16]) {
+    let n = row.len()
+    let k = keep[0..n]
+    let a = add[0..n]
+    for i in 0..n {
+        let stays = (((row[i].to_u16() << 8).to_u32() * k[i].to_u32()) >> 16).to_u16()
+        row[i] = ((stays + a[i] + 128) >> 8).to_u8()
+    }
+}
+
+/// The same with one factor for the whole row, for a fade. The bounds are those of [[blend]].
+@overflow(wrap)
+pub fn weaken(mut row: [u8], keep: u16, add: u16) {
+    let n = row.len()
+    let a = add + 128
+    for i in 0..n {
+        let stays = (((row[i].to_u16() << 8).to_u32() * keep.to_u32()) >> 16).to_u16()
+        row[i] = ((stays + a) >> 8).to_u8()
+    }
+}

@@ -1,0 +1,382 @@
+/// Codes blocks for which everything is decided: prediction, transforms, levels, and the samples that a decoder will have.
+///
+/// Calculated without overflow checks: places have at most 14 bits, and square errors of a block of 64 x 64 samples 28. Every access to memory is checked.
+namespace av1enc
+
+/// The window of the picture that is being made: one row of superblocks, and the rows above it that the filters still change.
+pub struct Canvas {
+    pub planes: [Vec<u8>; 3] = [[], [], []]
+    pub line: [u64; 2] = [0; 2]
+    /// The first row of luma of the superblocks.
+    pub base: u64 = 0
+    /// The last row above the superblocks as it was before the filters.
+    pub above: [Vec<u8>; 3] = [[], [], []]
+}
+
+/// Samples on the left of the picture in the window, and behind it at least as many.
+pub const PAD: u64 = 32
+/// Rows of luma above the superblocks, and half as many of chroma.
+pub const TOP: u64 = 16
+
+pub fn Canvas.open(mut v: Canvas, s: Shape) {
+    let line = [s.wide * 64 + 2 * PAD, s.wide * 32 + 2 * PAD]
+    v.base = 0
+    if v.line == line { return }
+    v.line = line
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        v.planes[c] = Vec.zeroed_u8(line[less] * ((TOP + 64 + 8) >> less))
+        v.above[c] = Vec.zeroed_u8(line[less])
+    }
+}
+
+/// Where a sample of plane `c` lies.
+@inline(always)
+@overflow(wrap)
+pub fn Canvas.at(v: Canvas, c: u64, x: u64, y: u64) -> u64 { if c == 0 { (y + TOP - v.base) * v.line[0] + PAD + x } else { (y + TOP / 2 - v.base / 2) * v.line[1] + PAD + x } }
+
+/// Gathers the samples around a block of `w` x `h` samples at (x, y) of plane `c`; the plane is `wide` x `high` samples large, as far as blocks cover it. `right` and `below`
+/// say whether there are samples above on the right and on the left below.
+@inline(never)
+@overflow(wrap)
+pub fn Edges.gather(mut e: Edges, v: Canvas, c: u64, x: u64, y: u64, w: u64, h: u64, wide: u64, high: u64, right: bool, below: bool) {
+    e.has_up = y > 0
+    e.has_left = x > 0
+    let less: u64 = if c == 0 { 0 } else { 1 }
+    let line = v.line[less]
+    let at = v.at(c, x, y)
+    if e.has_up {
+        let count = std.num.min(std.num.min(wide - x, if right { 2 * w } else { w }), w + h)
+        let fresh = y == v.base >> less
+        let from = if fresh { PAD + x } else { at - line }
+        let d = if fresh { v.above[c].view_of() } else { v.planes[c].view_of() }
+        let _ = std.slice.copy_bytes(mut e.up[E0..E0 + count], d[from..from + count])
+        let last = e.up[E0 + count - 1]
+        for i in count..w + h { e.up[E0 + i] = last }
+        e.up[E0 - 1] = if e.has_left { d[from - 1] } else { e.up[E0] }
+    } else {
+        let u = if e.has_left { v.planes[c][at - 1] } else { 127 }
+        for i in 0..w + h { e.up[E0 + i] = u }
+        e.up[E0 - 1] = if e.has_left { u } else { 128 }
+    }
+    if e.has_left {
+        let count = std.num.min(std.num.min(high - y, if below { 2 * h } else { h }), w + h)
+        for i in 0..count { e.side[E0 + i] = v.planes[c][at - 1 + i * line] }
+        let last = e.side[E0 + count - 1]
+        for i in count..w + h { e.side[E0 + i] = last }
+    } else {
+        let u = if e.has_up { e.up[E0] } else { 129 }
+        for i in 0..w + h { e.side[E0 + i] = u }
+    }
+    e.side[E0 - 1] = e.up[E0 - 1]
+}
+
+/// Copies a prediction into the window.
+@inline(never)
+@overflow(wrap)
+pub fn Canvas.put(mut v: Canvas, c: u64, x: u64, y: u64, guess: Sheet, from: u64, w: u64, h: u64) {
+    let line = v.line[if c == 0 { 0u64 } else { 1 }]
+    let at = v.at(c, x, y)
+    let out = v.planes[c].slice_mut(at, at + (h - 1) * line + w)
+    for i in 0..h {
+        let (p, q) = (i * line, from + i * 64)
+        if w == 4 {
+            std.bytes.store_u32_le_slice(mut out, p, std.bytes.load_u32_le(guess.d, q))
+        } else if w == 8 {
+            std.bytes.store_u64_le_slice(mut out, p, std.bytes.load_u64_le(guess.d, q))
+        } else {
+            let j: u64 = 0
+            while j < w {
+                std.simd.u8x16.load(guess.d, q + j).store(mut out, p + j)
+                j += 16
+            }
+        }
+    }
+}
+
+/// Which samples around and in a superblock are there already (BlockDecoded): for each plane the rows from -1 on in units of 4 samples, in which bit x + 1 stands for place x.
+pub struct There { pub d: [[u32; 18]; 3] = [[0; 18]; 3] }
+
+/// Begins a superblock at (row, col).
+@overflow(wrap)
+pub fn There.clear(mut t: There, row: u64, col: u64, rows: u64, cols: u64) {
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let n = 16u64 >> less
+        let (wide, high) = ((cols - col) >> less, (rows - row) >> less)
+        t.d[c][0] = ((1u64 << (std.num.min(wide, n + 1) + 1)) - 1).to_u32()
+        for y in 0..n + 1 { t.d[c][y + 1] = if y < high && y < n { 1 } else { 0 } }
+    }
+}
+
+/// Notes that the samples of a block of `wide` x `high` times 4 samples are there, or with `yes` false that they are not; (y4, x4) is its place in the plane.
+@inline
+@overflow(wrap)
+pub fn There.mark(mut t: There, c: u64, y4: u64, x4: u64, high: u64, wide: u64, yes: bool) {
+    let mask = if c == 0 { 15u64 } else { 7 }
+    let bits = (((1u64 << wide) - 1) << ((x4 & mask) + 1)).to_u32()
+    for i in 0..high {
+        let k = (y4 & mask) + 1 + i
+        if k < 18 { t.d[c][k] = if yes { t.d[c][k] | bits } else { t.d[c][k] & ~bits } }
+    }
+}
+
+/// The same for all planes of a block.
+@overflow(wrap)
+pub fn There.block(mut t: There, row: u64, col: u64, size: u8, yes: bool) {
+    let (wide, high) = (av1.WIDE4[size.to_u64()].to_u64(), av1.HIGH4[size.to_u64()].to_u64())
+    t.mark(0, row, col, high, wide, yes)
+    for c in 1..3u64 { t.mark(c, row >> 1, col >> 1, high >> 1, wide >> 1, yes) }
+}
+
+/// Whether there are samples above on the right of a block, and below on the left of it.
+@inline
+@overflow(wrap)
+pub fn There.corners(t: There, c: u64, y4: u64, x4: u64, high: u64, wide: u64) -> (bool, bool) {
+    let mask = if c == 0 { 15u64 } else { 7 }
+    let (y, x) = (y4 & mask, x4 & mask)
+    ((t.d[c][y] >> (x + wide + 1).to_u32()) & 1 == 1, (t.d[c][std.num.min(y + high + 1, 17)] >> x.to_u32()) & 1 == 1)
+}
+
+/// How many bits smaller the coefficients of a transform size are than those of small ones.
+@inline(always)
+pub fn less_of(t: u64) -> u64 {
+    let n = (av1.TX_WIDE_LOG[t] + av1.TX_HIGH_LOG[t]).to_u64()
+    if n <= 8 { 0 } else if n <= 10 { 1 } else { 2 }
+}
+
+/// What coding something costs: the square error in samples, and bits in 1/16.
+@derive(Copy)
+pub struct Cost { pub error: i64 = 0, pub bits: i64 = 0 }
+
+/// Error and bits as one number, 16 times as large as the error.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.sum(w: Worker, c: Cost) -> i64 { c.error * 16 + c.bits * w.lambda }
+
+/// Codes one transform block whose prediction lies in sheet `sheet` from `from` on, and in the window at (x, y) of plane `c`. `sb` is its place in the superblock.
+/// Returns whether it has levels.
+@overflow(wrap)
+priv fn Worker.transform_block(mut w: Worker, c: u64, t: u64, kind: u8, x: u64, y: u64, sb: u64, sheet: u64, from: u64, intra: bool, mut cost: Cost) -> bool {
+    let (tw, th) = (WIDE_TX[t].to_u64() * 4, HIGH_TX[t].to_u64() * 4)
+    let done = w.is_ready
+    w.is_ready = false
+    let whole = if done { w.ready_whole } else { differ(w.now[c], sb, w.sheets[sheet], from, tw, th, mut w.desk.diff).to_i64() }
+    let at = w.plan.used
+    // Without levels.
+    let empty = Cost { error: whole, bits: 3 }
+    if whole * 16 <= w.lambda * 24 {
+        w.plan.levels[at] = 0
+        w.plan.used = at + 1
+        cost.error += empty.error
+        cost.bits += empty.bits
+        return false
+    }
+    let less = less_of(t)
+    let f = w.ready
+    if !done {
+        w.desk.ahead(t, kind)
+        f = w.desk.quantise(t, w.steps[(if intra { 3u64 } else { 0 }) + less])
+    }
+    if f.eob > 1 { w.desk.trim(t, mut f, w.lambda) }
+    let full = Cost { error: if f.eob == 0 { whole } else { w.desk.error(t, f, whole) }, bits: level_bits(f, t) }
+    if f.eob == 0 || w.sum(full) >= w.sum(empty) {
+        w.plan.levels[at] = 0
+        w.plan.used = at + 1
+        cost.error += empty.error
+        cost.bits += empty.bits
+        return false
+    }
+    let (cw, ch) = coded(t)
+    let n = cw * ch
+    w.plan.levels[at] = f.eob.to_i16()
+    let out = w.plan.levels.slice_mut(at + 1, at + 1 + n)
+    let i: u64 = 0
+    while i < n {
+        std.simd.i16x16.load_slice(w.desk.level, i).store_slice(mut out, i)
+        i += 16
+    }
+    w.plan.used = at + 1 + n
+    let line = w.canvas.line[if c == 0 { 0u64 } else { 1 }]
+    let place = w.canvas.at(c, x, y)
+    w.desk.add_back(t, kind, f.eob, mut w.canvas.planes[c], place, line)
+    cost.error += full.error
+    cost.bits += full.bits
+    true
+}
+
+/// About how many bits the coefficients of a block take, in 1/16.
+@inline(always)
+@overflow(wrap)
+pub fn level_bits(f: Found, t: u64) -> i64 {
+    if f.eob == 0 { return 3 }
+    // Where the last one is, and about a quarter of a bit for each place before it. All numbers were fitted to 85,000 blocks.
+    f.bits + 32 + 10 * floor_log(f.eob).to_i64() + (9 * f.eob.to_i64() >> 1)
+}
+
+/// Codes an intra block; its modes are decided. Returns what it costs, without the bits for the modes.
+@overflow(wrap)
+pub fn Worker.code_intra(mut w: Worker, mut b: Block) -> Cost {
+    let cost = Cost {}
+    let size = b.size.to_u64()
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    b.at = w.plan.used.to_u32()
+    let some = false
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let t = if c == 0 { b.tx.to_u64() } else { chroma_tx(size) }
+        let kind = if c == 0 { b.kind } else if av1.TX_LARGE[t] > 2 { DCT } else { av1.MODE_TX[b.uv_mode.to_u64()] }
+        let (wide, high) = (w.plan.cols * 4 >> less, w.plan.rows * 4 >> less)
+        let (bw, bh) = (av1.WIDE4[size].to_u64() * 4 >> less, av1.HIGH4[size].to_u64() * 4 >> less)
+        let (tw, th) = (WIDE_TX[t].to_u64() * 4, HIGH_TX[t].to_u64() * 4)
+        let (x0, y0) = (col * 4 >> less, row * 4 >> less)
+        let y: u64 = 0
+        while y < bh {
+            let x: u64 = 0
+            while x < bw {
+                let (px, py) = (x0 + x, y0 + y)
+                if px < wide && py < high {
+                    let (right, below) = w.there.corners(c, py >> 2, px >> 2, th >> 2, tw >> 2)
+                    w.edges.gather(w.canvas, c, px, py, tw, th, wide, high, right, below)
+                    w.edges.predict(if c == 0 { b.mode } else { b.uv_mode }, if c == 0 { b.angle } else { b.uv_angle }, av1.TX_WIDE_LOG[t].to_u64(), av1.TX_HIGH_LOG[t].to_u64(), mut w.turned, mut w.sheets[FINAL])
+                    w.canvas.put(c, px, py, w.sheets[FINAL], 0, tw, th)
+                    let mask = 63 >> less
+                    if w.transform_block(c, t, kind, px, py, (py & mask) * 64 + (px & mask), FINAL, 0, true, mut cost) { some = true }
+                    w.there.mark(c, py >> 2, px >> 2, th >> 2, tw >> 2, true)
+                }
+                x += tw
+            }
+            y += th
+        }
+    }
+    b.skip = !some
+    if !some { w.plan.used = b.at.to_u64() }
+    cost
+}
+
+/// Codes an inter block whose predictions lie in the sheets from [[FINAL]] on. Returns what it costs, without the bits for the modes.
+@overflow(wrap)
+pub fn Worker.code_inter(mut w: Worker, mut b: Block) -> Cost {
+    let size = b.size.to_u64()
+    let (row, col) = (b.row.to_u64(), b.col.to_u64())
+    b.at = w.plan.used.to_u32()
+    let cost = Cost {}
+    let some = false
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let (x0, y0) = (col * 4 >> less, row * 4 >> less)
+        let (bw, bh) = (av1.WIDE4[size].to_u64() * 4 >> less, av1.HIGH4[size].to_u64() * 4 >> less)
+        let t = if c == 0 { b.tx.to_u64() } else { chroma_tx(size) }
+        w.canvas.put(c, x0, y0, w.sheets[FINAL + c], 0, bw, bh)
+        let (wide, high) = (w.plan.cols * 4 >> less, w.plan.rows * 4 >> less)
+        let (tw, th) = (WIDE_TX[t].to_u64() * 4, HIGH_TX[t].to_u64() * 4)
+        let mask = 63 >> less
+        let y: u64 = 0
+        while y < bh {
+            let x: u64 = 0
+            while x < bw {
+                if x0 + x < wide && y0 + y < high {
+                    if w.transform_block(c, t, if c == 0 { b.kind } else { DCT }, x0 + x, y0 + y, ((y0 + y) & mask) * 64 + ((x0 + x) & mask), FINAL + c, y * 64 + x, false, mut cost) { some = true }
+                }
+                x += tw
+            }
+            y += th
+        }
+    }
+    b.skip = !some
+    if !some { w.plan.used = b.at.to_u64() }
+    cost
+}
+
+/// Decides whether the transform of an inter block is divided once. What was made of the whole is kept if it is used.
+@overflow(wrap)
+pub fn Worker.choose_transform(mut w: Worker, mut b: Block) {
+    let size = b.size.to_u64()
+    let most = av1.MOST_TX[size].to_u64()
+    let sb = (b.row & 15).to_u64() * 256 + (b.col & 15).to_u64() * 4
+    let (bw, bh) = (av1.WIDE4[size].to_u64() * 4, av1.HIGH4[size].to_u64() * 4)
+    let whole = differ(w.now[0], sb, w.sheets[FINAL], 0, bw, bh, mut w.desk.diff).to_i64()
+    w.is_ready = true
+    w.ready_whole = whole
+    w.ready = Found {}
+    let empty = whole * 16 + 3 * w.lambda
+    if whole * 16 <= w.lambda * 24 { return }
+    w.desk.ahead(most, DCT)
+    let less = less_of(most)
+    let f = w.desk.quantise(most, w.steps[less])
+    w.ready = f
+    let one = if f.eob > 0 { std.num.min(empty, w.desk.error(most, f, whole) * 16 + level_bits(f, most) * w.lambda) } else { empty }
+    // What costs little keeps one transform.
+    if one <= w.lambda * (if w.careful { 300 } else { 1000 }) { return }
+    // The same with parts.
+    let t = av1.TX_SPLIT[most].to_u64()
+    let (tw, th) = (WIDE_TX[t].to_u64() * 4, HIGH_TX[t].to_u64() * 4)
+    let all = 24 * w.lambda
+    let less = less_of(t)
+    let y: u64 = 0
+    while y < bh {
+        let x: u64 = 0
+        while x < bw {
+            let k = y * 64 + x
+            let part = differ(w.now[0], sb + k, w.sheets[FINAL], k, tw, th, mut w.spare.diff).to_i64()
+            let cost = part * 16 + 3 * w.lambda
+            if part * 16 > w.lambda * 24 {
+                w.spare.ahead(t, DCT)
+                let g = w.spare.quantise(t, w.steps[less])
+                if g.eob > 0 { cost = std.num.min(cost, w.spare.error(t, g, part) * 16 + level_bits(g, t) * w.lambda) }
+            }
+            all += cost
+            if all >= one { return }
+            x += tw
+        }
+        y += th
+    }
+    b.depth = 1
+    b.tx = t.to_u8()
+    w.is_ready = false
+}
+
+/// Makes the prediction of an inter block, a sheet for each plane from [[FINAL]] on.
+@overflow(wrap)
+pub fn Worker.predict_block(mut w: Worker, b: Block) {
+    let size = b.size.to_u64()
+    let (x, y) = (b.col.to_i64() * 4, b.row.to_i64() * 4)
+    let (bw, bh) = (av1.WIDE4[size].to_u64() * 4, av1.HIGH4[size].to_u64() * 4)
+    let one: u64 = if b.ref0 == REF_A { 0 } else { 1 }
+    if b.ref1 <= 0 {
+        w.predict_luma(one, x, y, bw, bh, b.mv0, FINAL)
+        w.predict_tint(b)
+        return
+    }
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        for r in 0..2u64 {
+            let m = if r == 0 { b.mv0 } else { b.mv1 }
+            // In 1/16 samples of the plane.
+            let (px, py) = if c == 0 { (x * 16 + 2 * m.x().to_i64(), y * 16 + 2 * m.y().to_i64()) } else { (x * 8 + m.x().to_i64(), y * 8 + m.y().to_i64()) }
+            let at = w.views[r].at(c, px >> 4, py >> 4)
+            predict_raw(w.views[r].planes[less], at, w.views[r].line, bw >> less, bh >> less, (px & 15).to_u64(), (py & 15).to_u64(), mut w.raw[r])
+        }
+        add_up(w.raw[0], w.raw[1], bw >> less, bh >> less, mut w.sheets[FINAL + c])
+    }
+}
+
+/// Chroma of a block with one reference.
+@overflow(wrap)
+pub fn Worker.predict_tint(mut w: Worker, b: Block) {
+    let size = b.size.to_u64()
+    let one: u64 = if b.ref0 == REF_A { 0 } else { 1 }
+    for c in 1..3u64 {
+        let (px, py) = (b.col.to_i64() * 32 + b.mv0.x().to_i64(), b.row.to_i64() * 32 + b.mv0.y().to_i64())
+        let at = w.views[one].at(c, px >> 4, py >> 4)
+        predict(w.views[one].planes[1], at, w.views[one].line, av1.WIDE4[size].to_u64() * 2, av1.HIGH4[size].to_u64() * 2, (px & 15).to_u64(), (py & 15).to_u64(), mut w.sheets[FINAL + c], 0)
+    }
+}
+
+/// The luma of a block at (x, y) that has moved by `m`, from reference `r`, into sheet `to`.
+@inline(always)
+@overflow(wrap)
+pub fn Worker.predict_luma(mut w: Worker, r: u64, x: i64, y: i64, bw: u64, bh: u64, m: Mv, to: u64) {
+    let at = w.views[r].at(0, x + (m.x() >> 3).to_i64(), y + (m.y() >> 3).to_i64())
+    predict(w.views[r].planes[0], at, w.views[r].line, bw, bh, ((m.x() & 7) * 2).to_u64(), ((m.y() & 7) * 2).to_u64(), mut w.sheets[to], 0)
+}

@@ -1,0 +1,89 @@
+/// The headers of YUV4MPEG2 files, as described in the manual page yuv4mpeg(5) of the MJPEG tools.
+namespace scale
+
+/// The header of a stream. `rest` holds the fields that stay as they are, each with a space before it.
+pub struct Header { w: u64, h: u64, format: Format, place: Place, colour: str, aspect: (u64, u64), rest: str }
+
+pub const MAGIC: str = "YUV4MPEG2"
+
+/// A header line is refused if it is longer than this.
+pub const MOST_LINE: u64 = 1024
+
+priv fn number(v: str, what: str) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "the Y4M header has a wrong $what" } }
+    if n == 0 || n > MOST_SIDE { fail Bad { why: "the Y4M header has a $what that is not from 1 to $MOST_SIDE" } }
+    n
+}
+
+/// Reads the line without its line feed.
+pub fn Header.parse(line: [u8]) -> Header fails { Bad } {
+    for b in line { if b < 32 || b > 126 { fail Bad { why: "the Y4M header has strange characters" } } }
+    let text = std.bytes.to_str(line) catch { _ => fail Bad { why: "the Y4M header has strange characters" } }
+    let fields = text.split(" ")
+    if fields.is_empty() || fields[0] != MAGIC { fail Bad { why: "this is not a Y4M file; raw frames need --in-size" } }
+    let a = Header { w: 0, h: 0, format: .Yuv420p, place: .Centre, colour: "", aspect: (0, 0), rest: "" }
+    let first = true
+    for f in fields {
+        if first || f.is_empty() {
+            first = false
+            continue
+        }
+        let v = f[1..f.len()].clone()
+        match f.byte(0) {
+            87 => a.w = number(v, "width")?
+            72 => a.h = number(v, "height")?
+            67 => a.colour = move v
+            73 => {
+                if v != "p" && v != "?" { fail Bad { why: "interlaced video is not supported; it has to be deinterlaced first" } }
+                a.rest.push(" $f")
+            }
+            65 => {
+                let p = v.split(":")
+                if p.len() == 2 {
+                    let (x, y) = (std.num.parse_u64(p[0]) ?? 0, std.num.parse_u64(p[1]) ?? 0)
+                    if x > 0 && y > 0 && x <= 1000000 && y <= 1000000 { a.aspect = (x, y) }
+                }
+            }
+            _ => a.rest.push(" $f")
+        }
+    }
+    if a.w == 0 || a.h == 0 { fail Bad { why: "the Y4M header has no width or height" } }
+    let c = a.colour.clone()
+    a.format = if c == "" || c == "420" || c == "420jpeg" || c == "420mpeg2" || c == "420paldv" { .Yuv420p } else if c == "422" { .Yuv422p } else if c == "444" { .Yuv444p } else if c == "420p10" { .Yuv420p10le } else if c == "422p10" { .Yuv422p10le } else if c == "444p10" { .Yuv444p10le } else if c == "mono" { .Gray } else if c == "mono10" { .Gray10le } else { fail Bad { why: "Y4M with the colour format $c is not supported" } }
+    // Only 420jpeg and the unnamed 420 are centred. ffmpeg writes 420mpeg2 for H.264
+    // and 420paldv for samples on the upper left one.
+    if c != "" && c != "420" && c != "420jpeg" { a.place = if c == "420paldv" { .TopLeft } else { .Left } }
+    move a
+}
+
+/// The header line for another size, with its line feed. The shape on the screen stays: the aspect of a pixel changes by as much as
+/// the size did.
+pub fn Header.line(a: Header, w: u64, h: u64) -> str {
+    let (x, y) = a.aspect
+    let aspect = if x == 0 { "0:0" } else {
+        // At most 10^6 * 65535 * 65535 = 4.3 * 10^15.
+        let (p, q) = (x * a.w * h, y * a.h * w)
+        let c = common(p, q)
+        let (p, q) = (p / c, q / c)
+        while p > 1000000 || q > 1000000 {
+            p = std.num.max(p / 2, 1)
+            q = std.num.max(q / 2, 1)
+        }
+        "$p:$q"
+    }
+    let colour = if a.colour.is_empty() { "" } else { " C${a.colour}" }
+    "$MAGIC W$w H$h${a.rest} A$aspect$colour\n"
+}
+
+/// The length of the line at the beginning of a frame, with its line feed. .None if there is no line feed in `b`.
+pub fn frame_line(b: [u8]) -> Option<u64> fails { Bad } {
+    let end: u64 = 0
+    while end < b.len && b[end] != 10 { end += 1 }
+    let head = std.num.min(end, 5)
+    if b[0..head] != b"FRAME"[0..head] || (end > 5 && b[5] != 32) { fail Bad { why: "the Y4M file is damaged: a frame does not begin with FRAME" } }
+    if end == b.len { return .None }
+    if end < 5 { fail Bad { why: "the Y4M file is damaged: a frame does not begin with FRAME" } }
+    // Only comments may follow. Other fields say how the frame is interlaced.
+    for i in 5..end { if b[i] == 32 && i + 1 < end && b[i + 1] != 88 && b[i + 1] != 32 { fail Bad { why: "Y4M frames with fields of their own are not supported" } } }
+    .Some(end + 1)
+}

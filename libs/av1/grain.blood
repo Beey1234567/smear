@@ -1,0 +1,344 @@
+/// Film grain synthesis (7.18.3). It makes a new picture, because later frames refer to the one without grain. That happens band by band,
+/// right after a band is done and while it is still in the cache.
+///
+/// Calculated without overflow checks, in 32 bits: grain has at most 10 bits, its factors 8, and at most 25 products are added up.
+namespace av1
+
+/// Grain for luma and both chroma planes, and room for a few rows.
+pub struct Noise {
+    priv g: Grain = Grain {}
+    priv depth: u64 = 8
+    /// The highest values of luma and chroma, and the lowest.
+    priv top: i32 = 0
+    priv top_uv: i32 = 0
+    priv low: i32 = 0
+    /// 73 rows of 82, and 38 rows of 44.
+    priv y: Vec<i16> = []
+    priv cb: Vec<i16> = []
+    priv cr: Vec<i16> = []
+    /// What a sample value does to the strength of the grain.
+    priv strength: [[i16; 1024]; 3] = [[0; 1024]; 3]
+    /// Which part of the grain each block of 32 x 32 samples gets, in the stripe that is being made and in the one above it.
+    priv now: Vec<u8> = Vec.zeroed_u8(520)
+    priv before: Vec<u8> = Vec.zeroed_u8(520)
+    priv number: u64 = 0
+    // Rows: samples, luma, the mean of two samples of luma, noise, noise from above.
+    priv row: Vec<i16> = []
+    priv luma: Vec<i16> = []
+    priv means: Vec<i16> = []
+    priv noise: Vec<i16> = []
+    priv older: Vec<i16> = []
+}
+
+/// get_random_number.
+@inline(always)
+@overflow(wrap)
+priv fn random(mut r: u64, bits: u64) -> u64 {
+    let bit = (r ^ (r >> 1) ^ (r >> 3) ^ (r >> 12)) & 1
+    r = (r >> 1) | (bit << 15)
+    (r >> (16 - bits)) & ((1 << bits) - 1)
+}
+
+/// Round2 for numbers that can be negative.
+@inline(always)
+@overflow(wrap)
+priv fn halve(x: i32, n: i32) -> i32 { if n == 0 { x } else { (x + (1i32 << (n - 1))) >> n } }
+
+/// The generate grain process and the scaling lookup initialization process.
+@overflow(wrap)
+pub fn Noise.start(mut n: Noise, g: Grain, depth: u64, plain_colour: bool, wide: u64) {
+    let up = (depth - 8).to_i32()
+    let (least, most) = (0 - (128i32 << up), (128i32 << up) - 1)
+    let shift = 12 - depth.to_i32() + g.scale_shift.to_i32()
+    let lag = g.lag.to_i64()
+    n.g = g
+    n.depth = depth
+    n.low = if g.narrow { 16i32 << up } else { 0 }
+    n.top = if g.narrow { 235i32 << up } else { (256i32 << up) - 1 }
+    n.top_uv = if g.narrow && !plain_colour { 240i32 << up } else { n.top }
+    n.number = NO_STRIPE
+    n.y = Vec.filled(73 * 82, 0)
+    n.cb = Vec.filled(38 * 44, 0)
+    n.cr = Vec.filled(38 * 44, 0)
+    if n.row.len() != wide + 64 {
+        n.row = Vec.filled(wide + 64, 0)
+        n.luma = Vec.filled(wide + 64, 0)
+        n.means = Vec.filled(wide + 64, 0)
+        n.noise = Vec.filled(wide + 64, 0)
+        n.older = Vec.filled(wide + 64, 0)
+    }
+    let r = g.seed
+    if g.y_count > 0 {
+        for i in 0..73 * 82u64 { n.y[i] = halve(GAUSSIAN[random(mut r, 11)].to_i32(), shift).to_i16() }
+        for y in 3..73u64 {
+            for x in 3..79u64 {
+                let (sum, k) = (0i32, 0u64)
+                for dy in 0 - lag..1 {
+                    for dx in 0 - lag..lag + 1 {
+                        if dy == 0 && dx >= 0 { break }
+                        sum += n.y[((y.to_i64() + dy) * 82 + x.to_i64() + dx).to_u64()].to_i32() * g.y[k].to_i32()
+                        k += 1
+                    }
+                }
+                let at = y * 82 + x
+                n.y[at] = std.num.clamp(n.y[at].to_i32() + halve(sum, g.ar_shift.to_i32()), least, most).to_i16()
+            }
+        }
+    }
+    {
+        for c in 0..2u64 {
+            if (if c == 0 { g.cb_count } else { g.cr_count }) == 0 && !g.from_luma { continue }
+            let r = g.seed ^ if c == 0 { 0xb524 } else { 0x49d8 }
+            let v: Vec<i16> = Vec.filled(38 * 44, 0)
+            for i in 0..38 * 44u64 { v[i] = halve(GAUSSIAN[random(mut r, 11)].to_i32(), shift).to_i16() }
+            let taps = if c == 0 { g.cb } else { g.cr }
+            for y in 3..38u64 {
+                for x in 3..41u64 {
+                    let (sum, k) = (0i32, 0u64)
+                    for dy in 0 - lag..1 {
+                        for dx in 0 - lag..lag + 1 {
+                            if dy == 0 && dx >= 0 { break }
+                            sum += v[((y.to_i64() + dy) * 44 + x.to_i64() + dx).to_u64()].to_i32() * taps[k].to_i32()
+                            k += 1
+                        }
+                    }
+                    if g.y_count > 0 {
+                        let l = ((y - 3) * 2 + 3) * 82 + (x - 3) * 2 + 3
+                        sum += halve(n.y[l].to_i32() + n.y[l + 1].to_i32() + n.y[l + 82].to_i32() + n.y[l + 83].to_i32(), 2) * taps[k].to_i32()
+                    }
+                    let at = y * 44 + x
+                    v[at] = std.num.clamp(v[at].to_i32() + halve(sum, g.ar_shift.to_i32()), least, most).to_i16()
+                }
+            }
+            if c == 0 { n.cb = move v } else { n.cr = move v }
+        }
+    }
+    for c in 0..3u64 {
+        let (from, count) = if c == 0 || g.from_luma { (0u64, g.y_count) } else if c == 1 { (16u64, g.cb_count) } else { (32u64, g.cr_count) }
+        // Without points there is no grain. The table still has those of another picture.
+        if count == 0 {
+            n.strength[c] = [0; 1024]
+            continue
+        }
+        let t: [u8; 257] = [0; 257]
+        for x in 0..g.at[from].to_u64() { t[x] = g.scale[from] }
+        for i in from..from + count - 1 {
+            let (x0, x1) = (g.at[i].to_i64(), g.at[i + 1].to_i64())
+            let step = (g.scale[i + 1].to_i64() - g.scale[i].to_i64()) * ((65536 + ((x1 - x0) >> 1)) / (x1 - x0))
+            for x in 0..x1 - x0 { t[(x0 + x).to_u64()] = (g.scale[i].to_i64() + ((x * step + 32768) >> 16)).to_u8() }
+        }
+        let last = from + count - 1
+        for x in g.at[last].to_u64()..257 { t[x] = g.scale[last] }
+        for v in 0..256u64 << up.to_u64() { n.strength[c][v] = strength(t, v.to_i32(), up).to_i16() }
+    }
+}
+
+/// No stripe has this number.
+priv const NO_STRIPE: u64 = 1_000_000
+
+/// scale_lut.
+@inline(always)
+@overflow(wrap)
+priv fn strength(t: [u8; 257], v: i32, up: i32) -> i32 {
+    let x = (v >> up).to_u64()
+    if up == 0 || x >= 255 { return t[x].to_i32() }
+    let (a, b) = (t[x].to_i32(), t[x + 1].to_i32())
+    a + halve((b - a) * (v - (x.to_i32() << up)), up)
+}
+
+/// Whether plane `c` gets grain.
+priv fn Grain.reaches(g: Grain, c: u64) -> bool { if c == 0 { g.y_count > 0 } else { g.from_luma || (if c == 1 { g.cb_count } else { g.cr_count }) > 0 } }
+
+/// Draws the parts for the blocks of stripe `number`, 32 rows of luma.
+@overflow(wrap)
+priv fn draw(g: Grain, number: u64, mut out: Vec<u8>) {
+    let r = g.seed ^ (((number * 37 + 178) & 255) << 8) ^ ((number * 173 + 105) & 255)
+    for i in 0..out.len() { out[i] = random(mut r, 8).to_u8() }
+}
+
+/// Row `i` of the noise of a stripe, for `n` samples of plane `c`. Whole blocks are written, so up to 31 samples more.
+@overflow(wrap)
+priv fn noise_row(grain: [i16], parts: [u8], c: u64, i: u64, n: u64, overlap: bool, limit: i32, mut out: [i16]) {
+    let x: u64 = 0
+    let block: u64 = 0
+    // Two samples of the block before that reach into this one.
+    let (old_0, old_1) = (0i32, 0i32)
+    while x < n {
+        let v = parts[block].to_u64()
+        let at = if c == 0 { (9 + (v & 15) * 2 + i) * 82 + 9 + (v >> 4) * 2 } else { (6 + (v & 15) + i) * 44 + 6 + (v >> 4) }
+        std.simd.i16x16.load_slice(grain, at).store_slice(mut out, x)
+        if c == 0 { std.simd.i16x16.load_slice(grain, at + 16).store_slice(mut out, x + 16) }
+        if overlap {
+            if block > 0 {
+                out[x] = std.num.clamp((join_noise(old_0, out[x].to_i32(), c, 0) + 16) >> 5, 0 - limit, limit - 1).to_i16()
+                if c == 0 { out[x + 1] = std.num.clamp((join_noise(old_1, out[x + 1].to_i32(), c, 1) + 16) >> 5, 0 - limit, limit - 1).to_i16() }
+            }
+            if c == 0 {
+                old_0 = grain[at + 32].to_i32()
+                old_1 = grain[at + 33].to_i32()
+            } else {
+                old_0 = grain[at + 16].to_i32()
+            }
+        }
+        x += if c == 0 { 32 } else { 16 }
+        block += 1
+    }
+}
+
+/// Where two blocks of noise meet: row or column `i` of the overlap.
+@inline(always)
+@overflow(wrap)
+priv fn join_noise(old: i32, new: i32, c: u64, i: u64) -> i32 {
+    if c > 0 { old * 23 + new * 22 } else if i == 0 { old * 27 + new * 17 } else { old * 17 + new * 27 }
+}
+
+/// The same for whole rows; the result is in `now`.
+@overflow(wrap)
+priv fn join_rows(old: [i16], mut now: [i16], c: u64, i: u64, n: u64, limit: i32) {
+    let k = if c > 0 { pair_of(23, 22) } else if i == 0 { pair_of(27, 17) } else { pair_of(17, 27) }
+    let x: u64 = 0
+    let round = std.simd.i32x8.splat(16)
+    let five = std.simd.i32x8.splat(5)
+    while x < n {
+        let (a, b) = (std.simd.i16x16.load_slice(old, x), std.simd.i16x16.load_slice(now, x))
+        let v = unweave((std.simd.i16x16.madd(weave_low(a, b), k) + round) >> five, (std.simd.i16x16.madd(weave_high(a, b), k) + round) >> five)
+        v.max(all(0 - limit)).min(all(limit - 1)).store_slice(mut now, x)
+        x += 16
+    }
+}
+
+/// Reads `n` samples of a row in a band and some more; `from` is where the row begins behind its edge.
+@overflow(wrap)
+priv fn get_row(d: [u8], from: u64, n: u64, deep: bool, mut out: [i16]) {
+    let i: u64 = 0
+    while i < n + 2 {
+        if deep { std.simd.i16x16.load(d, from + 2 * i).store_slice(mut out, i) } else { std.simd.i16x16.widen_u8(std.simd.u8x16.load(d, from + i)).store_slice(mut out, i) }
+        i += 16
+    }
+}
+
+/// The mean of two samples beside each other, for `n` pairs.
+@overflow(wrap)
+priv fn halve_row(s: [i16], n: u64, mut out: [i16]) {
+    let i: u64 = 0
+    let ones = all(1)
+    while i < n {
+        let v = std.simd.i16x16.madd(std.simd.i16x16.load_slice(s, 2 * i), ones)
+        narrow((v + std.simd.i32x8.splat(1)) >> std.simd.i32x8.splat(1)).store_slice(mut out, i)
+        i += 8
+    }
+}
+
+/// What decides about the strength of the grain in a row of chroma: a mixture of luma and the samples themselves. Products of numbers with
+/// 10 and 8 bits fit easily.
+@overflow(wrap)
+priv fn mix_row(luma: [i16], s: [i16], mix: i32, luma_mix: i32, offset: i32, most: i32, n: u64, mut out: [i16]) {
+    let i: u64 = 0
+    let k = pair_of(luma_mix, mix)
+    let six = std.simd.i32x8.splat(6)
+    while i < n {
+        let (a, b) = (std.simd.i16x16.load_slice(luma, i), std.simd.i16x16.load_slice(s, i))
+        let v = unweave(std.simd.i16x16.madd(weave_low(a, b), k) >> six, std.simd.i16x16.madd(weave_high(a, b), k) >> six)
+        in_range(v + all(offset), all(most)).store_slice(mut out, i)
+        i += 16
+    }
+}
+
+/// Adds noise to a row of samples. `index` says how strong it is for each of them. The products have at most 18 bits.
+@overflow(wrap)
+priv fn noise_to_row(mut s: [i16], index: [i16], noise: [i16], strength: [i16; 1024], shift: i32, low: i32, top: i32, n: u64) {
+    let i: u64 = 0
+    let ones = all(1)
+    let round = all(1i32 << (shift - 1))
+    let down = std.simd.i32x8.splat(shift)
+    while i < n {
+        let x = index[i..i + 16]
+        let f: [i16; 16] = [0; 16]
+        for k in 0..16u64 { f[k] = strength[x[k].to_u64() & 1023] }
+        let (q, by) = (std.simd.i16x16.load_slice(noise, i), std.simd.i16x16.load_slice(f, 0))
+        let v = unweave(std.simd.i16x16.madd(weave_low(q, ones), weave_low(by, round)) >> down, std.simd.i16x16.madd(weave_high(q, ones), weave_high(by, round)) >> down)
+        (std.simd.i16x16.load_slice(s, i) + v).max(all(low)).min(all(top)).store_slice(mut s, i)
+        i += 16
+    }
+}
+
+/// The add noise synthesis process for band `k`: reads `d` and writes `out`.
+@overflow(wrap)
+priv fn Noise.band(mut n: Noise, s: Shape, k: u64, d: [u8], mut out: [u8]) {
+    let g = n.g
+    let limit = 128i32 << (n.depth - 8).to_i32()
+    let size: u64 = if s.deep { 2 } else { 1 }
+    for c in 0..if s.grey { 1u64 } else { 3 } {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let (wide, high) = s.plane(c)
+        let (from, to) = (if k == 0 { 0 } else { (k * 64 - LIFT) >> less }, std.num.min(((k + 1) * 64 - LIFT) >> less, high))
+        if to <= from { continue }
+        let line = s.line(c)
+        let first = s.start(c) + (if k == 0 { LIFT >> less } else { 0 }) * line
+        if !g.reaches(c) {
+            let (a, b) = (first, first + (to - from) * line)
+            let _ = std.slice.copy_from(mut out[a..b], d[a..b])
+            continue
+        }
+        let rows = 32u64 >> less
+        for y in from..to {
+            let (number, i) = (y / rows, y % rows)
+            if n.number != number {
+                draw(g, number, mut n.now)
+                if number > 0 { draw(g, number - 1, mut n.before) }
+                n.number = number
+            }
+            let grain = if c == 0 { n.y.view_of() } else if c == 1 { n.cb.view_of() } else { n.cr.view_of() }
+            let room = n.noise.len()
+            noise_row(grain, n.now, c, i, wide, g.overlap, limit, mut n.noise.slice_mut(0, room))
+            if g.overlap && number > 0 && i < (2 >> less) {
+                noise_row(grain, n.before, c, i + rows, wide, true, limit, mut n.older.slice_mut(0, room))
+                join_rows(n.older, mut n.noise.slice_mut(0, room), c, i, wide, limit)
+            }
+            let at = first + (y - from) * line
+            get_row(d, at + EDGE * size, wide, s.deep, mut n.row.slice_mut(0, room))
+            let shift = g.shift.to_i32()
+            if c == 0 {
+                let _ = std.slice.copy_from(mut n.luma.slice_mut(0, room), n.row)
+                noise_to_row(mut n.row.slice_mut(0, room), n.luma, n.noise, n.strength[0], shift, n.low, n.top, wide)
+            } else {
+                // The row of luma beside it, without grain. Its edge repeats the last sample, which counts twice when the width is odd.
+                let luma = (if k == 0 { LIFT } else { 0 }) + 2 * (y - from)
+                get_row(d, luma * s.line(0) + EDGE * size, s.wide, s.deep, mut n.luma.slice_mut(0, room))
+                halve_row(n.luma, wide, mut n.means.slice_mut(0, room))
+                if !g.from_luma {
+                    let m = (c - 1) * 3
+                    let _ = std.slice.copy_from(mut n.luma.slice_mut(0, room), n.means)
+                    mix_row(n.luma, n.row, g.mix[m], g.mix[m + 1], g.mix[m + 2] << (n.depth - 8).to_i32(), 2 * limit - 1, wide, mut n.means.slice_mut(0, room))
+                }
+                noise_to_row(mut n.row.slice_mut(0, room), n.means, n.noise, n.strength[c], shift, n.low, n.top_uv, wide)
+            }
+            put_row(n.row, 0, wide, s.deep, mut out, at)
+        }
+    }
+}
+
+/// Adds grain to band `k` of a picture and gives the result to `to`.
+pub fn Worker.add_noise(mut w: Worker, b: Band, k: u64, to: Picture, shelf: Shelf) {
+    let r = shelf.band(to.shape.size())
+    let n = r.bytes.len()
+    w.noise.band(to.shape, k, b.bytes, mut r.bytes.slice_mut(0, n))
+    let ready = std.sync.Shared.new(move r)
+    to.publish(k, ready)
+    ready.release()
+}
+
+/// Makes the picture `to` of a picture that others make or have made.
+pub fn Worker.add_all_noise(mut w: Worker, of: Picture, to: Picture, shelf: Shelf) {
+    for k in 0..to.bands.len() {
+        let got = of.share(k)
+        let .Some(h) = move got else {
+            w.fault = true
+            return
+        }
+        w.enter()
+        h.with { b => w.add_noise(b, k, to, shelf) }
+        w.leave()
+        shelf.drop_band(move h)
+    }
+}

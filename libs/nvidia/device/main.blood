@@ -1,0 +1,8 @@
+/// Not a tool: a program that names every kernel, so that the compiler puts all of them into the LLVM IR from which
+/// tools/translate.py makes the kernels for the card.
+namespace nvidia.device
+
+pub fn main() -> u8 {
+    provide { nvidia.Card } { nvidia.name_kernels() }
+    0
+}

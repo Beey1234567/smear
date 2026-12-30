@@ -1,0 +1,277 @@
+namespace ac3
+
+priv fn bytes_of(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let b = std.bytes.of_str(hex)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        let x: u8 = 0
+        for k in 0..2u64 {
+            let c = b[i + k]
+            x = x * 16 + (if c < 'a' { c - '0' } else { c - 'a' + 10 })
+        }
+        out.push(x)
+        i += 2
+    }
+    out
+}
+
+/// The largest difference, in steps of 16 bits, between the sound of a stream and the samples of the model. `order` are the speakers
+/// of the model's channels.
+priv fn apart(hex: str, order: [u64], at: [u64], sound: [f32], power: [f32]) -> f32 fails { Bad } {
+    let d = Decoder.new(Wish { range: .Off })
+    let out: Vec<f32> = []
+    let got = d.packet(bytes_of(hex), mut out)?
+    let to = d.layout().speakers.clone()
+    let most: f32 = 0.0
+    if got.bad != 0 || to.len() != order.len() { return 99999.0 }
+    for c in 0..order.len() {
+        let o: u64 = 0
+        while to[o] != order[c] { o += 1 }
+        for i in 0..at.len() { most = std.f32.max(most, (out[at[i] * to.len() + o] - sound[c * at.len() + i]).abs() * 32768.0) }
+        let sum: f64 = 0.0
+        for i in 0..got.samples { sum += out[i * to.len() + o].to_f64() * out[i * to.len() + o].to_f64() }
+        let mean = sum / got.samples.to_f64()
+        if (mean - power[c].to_f64()).abs() > power[c].to_f64() * 0.0001 + 0.0000000001 { return 88888.0 }
+    }
+    most
+}
+
+test "every tool sounds as in the model that was written from the standard" {
+    assert apart(T_SURROUND, [LEFT, CENTER, RIGHT, LEFT_SIDE, RIGHT_SIDE, LFE], T_SURROUND_AT, T_SURROUND_SOUND, T_SURROUND_POWER)? < 0.1
+    assert apart(T_STEREO, [LEFT, RIGHT], T_STEREO_AT, T_STEREO_SOUND, T_STEREO_POWER)? < 0.1
+    assert apart(T_HYBRID, [CENTER, LFE], T_HYBRID_AT, T_HYBRID_SOUND, T_HYBRID_POWER)? < 0.1
+    assert apart(T_EXTENDED, [LEFT, RIGHT], T_EXTENDED_AT, T_EXTENDED_SOUND, T_EXTENDED_POWER)? < 0.1
+    assert apart(T_ENHANCED, [LEFT, CENTER, RIGHT], T_ENHANCED_AT, T_ENHANCED_SOUND, T_ENHANCED_POWER)? < 0.1
+    assert apart(T_OFFSETS, [LEFT, CENTER, RIGHT, BACK, LFE], T_OFFSETS_AT, T_OFFSETS_SOUND, T_OFFSETS_POWER)? < 0.1
+    assert apart(T_REAR, [LEFT, CENTER, RIGHT, LEFT_SIDE, RIGHT_SIDE, LFE, LEFT_REAR, RIGHT_REAR], T_REAR_AT, T_REAR_SOUND, T_REAR_POWER)? < 0.1
+}
+
+/// Table 6.33, every 15th value.
+const WINDOW: [f64; 18] = [0.00014, 0.00443, 0.01959, 0.05481, 0.11885, 0.21618, 0.34376, 0.49022, 0.63827, 0.76981, 0.87160, 0.93906, 0.97635, 0.99291, 0.99850, 0.99981, 0.99999, 1.0]
+
+test "the window is the one of the standard" {
+    let w = window()
+    // 0, 15, 30 and so on.
+    for i in 0..18u64 { assert (w[i * 15] - WINDOW[i]).abs() < 0.000006 }
+}
+
+/// The inverse transform as one sum, which 6.9.4 takes apart. `n` is 512, or 256 for one of the two short ones, whose phase `a` is -1 or 1.
+priv fn plain_sum(line: [f32], n: u64, first: u64, step: u64, a: f64, t: u64) -> f64 {
+    let sum: f64 = 0.0
+    for k in 0..n / 2 {
+        sum -= line[first + step * k].to_f64() * std.f64.cos(std.f64.TAU / (4 * n).to_f64() * (2 * t + 1).to_f64() * (2 * k + 1).to_f64() + std.f64.PI / 4.0 * (2 * k + 1).to_f64() * (1.0 + a))
+    }
+    sum
+}
+
+test "both transforms are the sums that they stand for" {
+    let t = Turns.new()
+    let m = Room {}
+    let line: Vec<f32> = []
+    let x: u32 = 7
+    for _ in 0..256u64 { line.push(stir(mut x).to_i32().to_f32() * 0.0000000004656612873077392578125) }
+    let front: Vec<f32> = Vec.filled(128, 0.0)
+    let back: Vec<f32> = Vec.filled(128, 0.0)
+    long_turn(t, line, mut m, mut front, mut back)
+    for i in 0..128u64 {
+        assert (front[i].to_f64() - plain_sum(line, 512, 0, 1, 0.0, 128 + i)).abs() < 0.0001
+        assert (back[i].to_f64() - plain_sum(line, 512, 0, 1, 0.0, 384 + i)).abs() < 0.0001
+    }
+    short_turn(t, line, mut m, mut front, mut back)
+    for i in 0..128u64 {
+        assert (front[i].to_f64() - plain_sum(line, 256, 0, 2, -1.0, 128 + i)).abs() < 0.0001
+        assert (back[i].to_f64() - plain_sum(line, 256, 1, 2, 1.0, 128 + i)).abs() < 0.0001
+    }
+}
+
+/// Makes the last check word right again.
+priv fn seal(c: Check, mut b: Vec<u8>) {
+    let n = b.len()
+    let v = c.of(b.view_of()[2..n - 2])
+    b[n - 2] = (v >> 8).to_u8()
+    b[n - 1] = (v & 255).to_u8()
+}
+
+test "the check word finds one wrong bit, and seal makes it right" {
+    let c = Check.new()
+    let b = bytes_of(T_SURROUND).view_of()[0..512].to_vec()
+    assert c.of(b.view_of()[2..]) == 0
+    b[100] ^= 4
+    assert c.of(b.view_of()[2..]) != 0
+    seal(c, mut b)
+    assert c.of(b.view_of()[2..]) == 0
+}
+
+test "random damage behind a right check word neither traps nor leaves the frame" {
+    let k = Keys.new()
+    let v = Voice.new(8)
+    let to = Layout.of([LEFT, RIGHT, CENTER, LFE, LEFT_SIDE, RIGHT_SIDE, LEFT_REAR, RIGHT_REAR])
+    let x: u32 = 99
+    let good: u64 = 0
+    for hex in [T_SURROUND, T_STEREO, T_HYBRID, T_EXTENDED, T_ENHANCED, T_OFFSETS] {
+        let all = bytes_of(hex)
+        let .Some(s) = Start.read(all) else { fail Bad { why: "no frame" } }
+        for round in 0..400u64 {
+            let b = all.view_of()[0..s.bytes].to_vec()
+            for _ in 0..1 + round % 4 {
+                let at = 6 + stir(mut x).to_u64() % (s.bytes - 6)
+                b[at] ^= (1u32 << (stir(mut x) % 8)).to_u8()
+            }
+            seal(k.check, mut b)
+            for _ in 0..SLACK { b.push(0) }
+            if v.unit(k, b, 0, s.bytes, s.blocks, round, to, Wish {}, false) is .None { good += 1 }
+        }
+    }
+    // Damage in the mantissas is not noticed.
+    assert good > 200
+}
+
+test "gain words" {
+    let k = Keys.new()
+    assert k.gain[0] == 1.0 && k.heavy[0] == 1.0
+    // +23.94 dB and -24.08 dB (6.7.2.2), +47.89 dB and -48.16 dB (6.7.3.2).
+    assert k.gain[127] == 15.75 && k.gain[128] == 0.0625
+    assert k.heavy[127] == 248.0 && k.heavy[128] == 0.00390625
+}
+
+priv fn head(acmod: u64, center: u64, surround: u64) -> Head {
+    let s = Start { extended: false, kind: 0, id: 0, bytes: 0, rate_code: 0, blocks: 6, acmod, lfe: false }
+    Head { start: s, acmod, lfe: false, version: 8, dialogue: 31, dialogue2: 31, heavy: [255; 2], center, surround }
+}
+
+priv fn close(a: f32, b: f32) -> bool { (a - b).abs() < 0.00001 }
+
+test "mixes follow the levels in the stream and cannot get louder than full scale" {
+    let two = Layout { speakers: [LEFT, RIGHT], mask: 3 }
+    let h = head(7, 1, 1)
+    let there = speakers_of(h)
+    let w = fold(h, there, two, .Plain)
+    // 1 + 0.595 + 0.5, all divided by the sum.
+    assert close(w[LEFT], 0.477417) && close(w[CENTER], 0.283874) && close(w[LEFT_SIDE], 0.238709) && w[RIGHT] == 0.0 && w[RIGHT_SIDE] == 0.0
+    assert close(w[SPEAKERS + RIGHT], 0.477417) && close(w[SPEAKERS + RIGHT_SIDE], 0.238709)
+    let m = fold(h, there, two, .Matrix)
+    // 1, 0.707, and -0.707 twice, divided by 3.121.
+    assert close(m[LEFT], 0.320377) && close(m[LEFT_SIDE], -0.226541) && close(m[RIGHT_SIDE], -0.226541) && close(m[SPEAKERS + LEFT_SIDE], 0.226541)
+    let one = fold(h, there, Layout { speakers: [CENTER], mask: 4 }, .Plain)
+    let sum: f32 = 0.0
+    for s in 0..SPEAKERS { sum += one[s] }
+    assert close(sum, 1.0) && close(one[CENTER], 0.283874) && close(one[LEFT], 0.238709)
+    // One channel goes to both sides at -3 dB, and stays as it is alone.
+    let c = head(1, 255, 255)
+    assert close(fold(c, speakers_of(c), two, .Plain)[CENTER], 0.70710678)
+    assert fold(c, speakers_of(c), Layout { speakers: [CENTER], mask: 4 }, .Plain)[CENTER] == 1.0
+    // The finer levels win, and the bass comes in when the stream says how loud.
+    h.loro = [2, 7]
+    h.bass = 10
+    h.lfe = true
+    let f = fold(h, speakers_of(h), two, .Plain)
+    assert close(f[LEFT], 0.5) && close(f[CENTER], 0.5) && f[LEFT_SIDE] == 0.0 && close(f[LFE], 0.297831)
+}
+
+test "speakers by mode and by map" {
+    let h = head(7, 0, 0)
+    h.start.kind = 1
+    // Ls, Rs and the rear pair.
+    h.acmod = 6
+    h.places = 0x1A00
+    let l = Layout.of(speakers_of(h))
+    assert l.names() == "Lrs Rrs Ls Rs" && l.mask == 0x630
+    // A map with more places than channels gives no more than there are.
+    h.places = 0xFFFF
+    assert speakers_of(h).len() == 4
+    let all = Layout.of([LFE, LEFT, 11, RIGHT, 20, CENTER])
+    assert all.names() == "L R C LFE Lsd LFE2" && all.mask == 15
+}
+
+/// Runs the tool on files in memory and gives its answer and the output.
+priv fn converted(input: Vec<u8>, more: Vec<str>, width: u64) -> (u8, Vec<u8>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("in.ac3", input)?
+    let a: Vec<str> = ["decode", "in.ac3", "-o", "out.wav"]
+    for x in more { a.push(x.clone()) }
+    let status = run(a, width)
+    (status, std.sys.Fs.read("out.wav") catch { std.sys.IoError { .. } => [] })
+}
+
+priv fn repeated(hex: str, times: u64) -> Vec<u8> {
+    let one = bytes_of(hex)
+    let out: Vec<u8> = []
+    for _ in 0..times { out.push_bytes(one) }
+    out
+}
+
+test "the file does not depend on the number of threads" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        for hex in [T_SURROUND, T_HYBRID, T_REAR] {
+            let input = repeated(hex, 130)
+            let (status, one) = converted(input, [], 1)?
+            assert status == 0 && one.len() > 100000
+            for width in 2..5u64 {
+                let (_, more) = converted(input, [], width)?
+                assert more == one
+            }
+        }
+    }
+}
+
+test "the head of the file names the speakers" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let (_, b) = converted(bytes_of(T_REAR), [], 1)?
+        // Two frames of one block: 512 samples of eight channels.
+        assert b.len() == 68 + 512 * 16
+        assert std.bytes.load_u16_le(b, 20) == 0xFFFE && std.bytes.load_u16_le(b, 22) == 8 && std.bytes.load_u32_le(b, 40) == 0x63F
+        let (_, c) = converted(bytes_of(T_REAR), ["--channels", "2", "--format", "f32"], 1)?
+        assert std.bytes.load_u16_le(c, 22) == 2 && c.len() == 56 + 512 * 8
+        let (_, d) = converted(bytes_of(T_STEREO), ["--channels", "6"], 1)?
+        assert std.bytes.load_u32_le(d, 40) == 0x60F
+    }
+}
+
+test "junk between frames is skipped and a damaged frame becomes silence" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let one = bytes_of(T_STEREO)
+        let input: Vec<u8> = [1, 2, 0x0B, 0x77, 3]
+        for i in 0..5u64 {
+            input.push_bytes(one)
+            if i == 2 { input.push_bytes(b"\x0B\x77\x00\x00\x00\x40 some words that are no sound") }
+        }
+        let (status, b) = converted(input, [], 2)?
+        assert status == 0 && b.len() == 44 + 10 * 1536 * 4
+        // One wrong bit in the fourth frame.
+        input[5 + 350 * 3 + 100] ^= 1
+        let (again, c) = converted(input, [], 2)?
+        assert again == 0 && c.len() == b.len()
+        assert c.view_of()[0..44 + 3 * 6144] == b.view_of()[0..44 + 3 * 6144]
+        // Behind the overlap with the frame before there is nothing.
+        for i in 44 + 3 * 6144 + 1024..44 + 4 * 6144 { assert c[i] == 0 }
+        assert c.view_of()[44 + 5 * 6144 + 1024..] == b.view_of()[44 + 5 * 6144 + 1024..]
+    }
+}
+
+test "what is refused leaves the old output alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        std.sys.Fs.write("out.wav", b"old")?
+        for bad in ["", "0b77", "770b0000000000000000", "00010203040506070809", "0b770000000000000000000000"] {
+            let (status, b) = converted(bytes_of(bad), [], 1)?
+            assert status == 1 && b == b"old"
+        }
+        let good = bytes_of(T_STEREO)
+        for more in [["--channels", "3"], ["--format", "u8"], ["--mix", "x"], ["--dialogue", "0"], ["--drc", "1"], ["--what", "1"], ["in.ac3", "again"]] {
+            let list: Vec<str> = []
+            for x in more { list.push(x.clone()) }
+            let (status, b) = converted(good, list, 1)?
+            assert status == 1 && b == b"old"
+        }
+        assert run([], 1) == 2
+    }
+}
+
+test "a frame cut off at any byte is no reason to trap" {
+    let all = bytes_of(T_EXTENDED)
+    for n in 0..all.len() {
+        let d = Decoder.new(Wish {})
+        let out: Vec<f32> = []
+        let _ = try d.packet(all.view_of()[0..n], mut out)
+        assert out.len() <= 3 * 512 * 2
+    }
+}

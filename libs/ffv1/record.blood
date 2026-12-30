@@ -1,0 +1,233 @@
+/// The configuration record of a stream (RFC 9043, 4.2 and 4.3) and the geometry of its slices.
+namespace ffv1
+
+/// The picture as the codec sees it. Chroma is smaller by `1 << sx` and `1 << sy`.
+@derive(Copy, Eq)
+pub struct Picture { pub width: u64, pub height: u64, pub bits: u64, pub sx: u64, pub sy: u64 }
+
+pub fn Picture.sample(p: Picture) -> u64 { if p.bits > 8 { 2 } else { 1 } }
+fn Picture.chroma_width(p: Picture) -> u64 { (p.width + (1u64 << p.sx) - 1) >> p.sx }
+fn Picture.chroma_height(p: Picture) -> u64 { (p.height + (1u64 << p.sy) - 1) >> p.sy }
+
+/// Bytes of a raw frame: the planes Y, Cb and Cr one after the other, without gaps.
+pub fn Picture.bytes(p: Picture) -> u64 {
+    (p.width * p.height + 2 * p.chroma_width() * p.chroma_height()) * p.sample()
+}
+
+/// The largest side. Slices and line buffers follow from it.
+pub const MOST_SIDE: u64 = 16384
+
+pub fn Picture.check(p: Picture) fails { Bad } {
+    if p.width == 0 || p.height == 0 || p.width > MOST_SIDE || p.height > MOST_SIDE {
+        fail Bad { why: "a picture of ${p.width}x${p.height} is not supported; each side can be 1 to $MOST_SIDE" }
+    }
+}
+
+/// One plane of a slice in a raw frame: where its first sample is, how far apart its rows are (both in bytes), its size.
+@derive(Copy)
+struct Area { at: u64, stride: u64, w: u64, h: u64 }
+
+/// A rectangle of the slice raster.
+@derive(Copy, Eq)
+struct Cell { x: u64, y: u64, w: u64, h: u64 }
+
+/// Plane `plane` of the slice `c` (RFC 9043, 4.7 and 4.8). Slices need not start at even places, so the chroma of
+/// neighbours can overlap by a sample; both hold the same value there.
+fn area(p: Picture, columns: u64, rows: u64, c: Cell, plane: u64) -> Area {
+    let x0 = c.x * p.width / columns
+    let x1 = (c.x + c.w) * p.width / columns
+    let y0 = c.y * p.height / rows
+    let y1 = (c.y + c.h) * p.height / rows
+    let size = p.sample()
+    if plane == 0 { return Area { at: (y0 * p.width + x0) * size, stride: p.width * size, w: x1 - x0, h: y1 - y0 } }
+    let cw = p.chroma_width()
+    let from = p.width * p.height + (plane - 1) * cw * p.chroma_height()
+    let w = (x1 - x0 + (1u64 << p.sx) - 1) >> p.sx
+    let h = (y1 - y0 + (1u64 << p.sy) - 1) >> p.sy
+    Area { at: (from + (y0 >> p.sy) * cw + (x0 >> p.sx)) * size, stride: cw * size, w, h }
+}
+
+/// The places of a slice in a raw frame that begins at `from`.
+fn areas(p: Picture, columns: u64, rows: u64, c: Cell, from: u64) -> [Area; 3] {
+    let out = [area(p, columns, rows, c, 0), area(p, columns, rows, c, 1), area(p, columns, rows, c, 2)]
+    for i in 0..3u64 { out[i].at += from }
+    out
+}
+
+/// Whether slices in `columns` and `rows` hold every sample. Version 3 rounds the size of a chroma slice up and its place
+/// down, so with an odd size and an odd place of the last slice the last chroma sample is in none.
+pub fn covers(p: Picture, columns: u64, rows: u64) -> bool {
+    let a = area(p, columns, rows, Cell { x: columns - 1, y: rows - 1, w: 1, h: 1 }, 1)
+    let left = ((columns - 1) * p.width / columns) >> p.sx
+    let top = ((rows - 1) * p.height / rows) >> p.sy
+    left + a.w >= p.chroma_width() && top + a.h >= p.chroma_height()
+}
+
+/// Quantization tables of one set, already multiplied so that their sum is the context.
+struct Quant { level: Vec<i32>, contexts: u64, five: bool }
+
+@derive(Copy, Eq)
+enum Coder { Rice, Range }
+
+struct Record {
+    /// Everything but the size, which the container has.
+    picture: Picture
+    columns: u64
+    rows: u64
+    coder: Coder
+    next: [u8; 512]
+    sets: Vec<Quant>
+    /// Starting states of each set, or nothing where all are 128.
+    initial: Vec<Vec<u8>>
+    checksums: bool
+    intra: bool
+}
+
+/// The record of a stream made by this encoder.
+pub fn write_record(p: Picture, columns: u64, rows: u64) -> Vec<u8> {
+    let w = RangeWriter {}
+    let s: [u8; 32] = [128; 32]
+    let t = DEFAULT_NEXT
+    w.number(t, mut s, 3, false) // version
+    w.number(t, mut s, 4, false) // micro_version
+    w.number(t, mut s, 2, false) // range coder with its own table
+    for i in 1..256u64 { w.number(t, mut s, OWN_ONE[i].to_i32() - DEFAULT_ONE[i].to_i32(), true) }
+    w.number(t, mut s, 0, false) // YCbCr
+    w.number(t, mut s, p.bits.to_i32(), false)
+    w.bit(t, mut s[0], true) // chroma planes
+    w.number(t, mut s, p.sx.to_i32(), false)
+    w.number(t, mut s, p.sy.to_i32(), false)
+    w.bit(t, mut s[0], false) // no extra plane
+    w.number(t, mut s, (columns - 1).to_i32(), false)
+    w.number(t, mut s, (rows - 1).to_i32(), false)
+    w.number(t, mut s, 1, false) // sets of quantization tables
+    for j in 0..5u64 {
+        let q: [u8; 32] = [128; 32]
+        if j < 3 {
+            for r in RUNS { w.number(t, mut q, (r - 1).to_i32(), false) }
+        } else {
+            w.number(t, mut q, 127, false)
+        }
+    }
+    w.bit(t, mut s[0], true) // the states do not start at 128
+    let start = own_start()
+    let k: Vec<u8> = Vec.filled(CONTEXT * CONTEXT, 128)
+    for i in 0..start.len() {
+        let before: i32 = if i < CONTEXT { 128 } else { start[i - CONTEXT].to_i32() }
+        let at = i % CONTEXT * CONTEXT
+        w.number(t, mut k.slice_mut(at, at + CONTEXT), start[i].to_i32() - before, true)
+    }
+    w.number(t, mut s, 1, false) // checksums in the slices
+    w.number(t, mut s, 1, false) // key frames only
+    let out = w.finish()
+    let c = crc32(0, out)
+    out.push_u32_be(c)
+    out
+}
+
+priv fn damaged(what: str) -> Bad { Bad { why: "the FFV1 settings are damaged: $what" } }
+
+/// Reads one number that must lie in `0..=most`.
+priv fn small(mut r: RangeReader, d: [u8], mut s: [u8], most: u64, what: str) -> u64 fails { Bad } {
+    let v = r.number(d, DEFAULT_NEXT, mut s, false) ?? -1
+    if v < 0 || v.to_u64() > most { fail Bad { why: "this FFV1 file is not supported or damaged: $what" } }
+    v.to_u64()
+}
+
+pub fn read_record(d: [u8], width: u64, height: u64) -> Record fails { Bad } {
+    if d.len() < 6 { fail damaged("they are too short") }
+    if d.len() > 16_777_216 { fail damaged("they are too long") }
+    if crc32(0, d) != 0 { fail damaged("wrong checksum") }
+    let body = d[..d.len() - 4]
+    let t = DEFAULT_NEXT
+    let r = RangeReader.new(body)?
+    let s: [u8; 32] = [128; 32]
+    let version = small(mut r, body, mut s, 1000, "version")?
+    if version != 3 { fail Bad { why: "FFV1 version $version is not supported, only version 3" } }
+    if small(mut r, body, mut s, 1000, "micro version")? < 4 { fail Bad { why: "this is a trial form of FFV1 version 3 from before the standard" } }
+    let kind = small(mut r, body, mut s, 2, "kind of coder")?
+    let next = DEFAULT_NEXT
+    if kind == 2 {
+        let one = DEFAULT_ONE
+        for i in 1..256u64 {
+            let x = r.number(body, t, mut s, true) ?? 1000
+            if x < -255 || x > 255 { fail damaged("state table") }
+            let n = one[i].to_i32() + x
+            if n < 0 || n > 255 { fail damaged("state table") }
+            one[i] = n.to_u8()
+        }
+        next = both_ways(one)
+    }
+    if small(mut r, body, mut s, 1, "colour space")? != 0 { fail Bad { why: "FFV1 with RGB is not supported" } }
+    let bits = small(mut r, body, mut s, 64, "bits per sample")?
+    if bits == 0 { bits = 8 }
+    if bits != 8 && bits != 10 { fail Bad { why: "FFV1 with $bits bits per sample is not supported, only 8 and 10" } }
+    if !r.bit(body, t, mut s[0]) { fail Bad { why: "FFV1 without chroma is not supported" } }
+    let sx = small(mut r, body, mut s, 16, "chroma width")?
+    let sy = small(mut r, body, mut s, 16, "chroma height")?
+    if sx > 1 || sy > sx { fail Bad { why: "this chroma format is not supported, only 4:2:0, 4:2:2 and 4:4:4" } }
+    if r.bit(body, t, mut s[0]) { fail Bad { why: "FFV1 with transparency is not supported" } }
+    if kind == 0 && bits > 8 { fail Bad { why: "Golomb-Rice coding with more than 8 bits is not supported" } }
+    let columns = small(mut r, body, mut s, 255, "slice columns")? + 1
+    let rows = small(mut r, body, mut s, 255, "slice rows")? + 1
+    if columns * rows > 256 { fail Bad { why: "more than 256 slices are not supported" } }
+    let p = Picture { width, height, bits, sx, sy }
+    p.check()?
+    if columns > p.chroma_width() || rows > p.chroma_height() { fail damaged("more slices than samples") }
+    let count = small(mut r, body, mut s, 8, "quantization tables")?
+    if count == 0 { fail damaged("no quantization tables") }
+    let sets: Vec<Quant> = []
+    for _ in 0..count { sets.push(read_quant(mut r, body)?) }
+    let initial: Vec<Vec<u8>> = []
+    for i in 0..count {
+        let states: Vec<u8> = []
+        if r.bit(body, t, mut s[0]) { states = read_states(mut r, body, sets[i].contexts)? }
+        initial.push(move states)
+    }
+    let checksums = small(mut r, body, mut s, 1, "kind of checksum")? == 1
+    let intra = small(mut r, body, mut s, 1, "key frame setting")? == 1
+    if r.at > body.len() + 2 { fail damaged("they end too early") }
+    Record { picture: p, columns, rows, coder: if kind == 0 { .Rice } else { .Range }, next, sets: move sets, initial: move initial, checksums, intra }
+}
+
+/// RFC 9043, 4.1.
+priv fn read_quant(mut r: RangeReader, d: [u8]) -> Quant fails { Bad } {
+    let level: Vec<i32> = Vec.filled(1280, 0)
+    let scale: u64 = 1
+    let five = false
+    for j in 0..5u64 {
+        let s: [u8; 32] = [128; 32]
+        let i: u64 = 0
+        let v: u64 = 0
+        while i < 128 {
+            let run = small(mut r, d, mut s, 127, "quantization table")? + 1
+            if run > 128 - i { fail damaged("quantization table") }
+            for k in i..i + run { level[j * 256 + k] = (scale * v).to_i32() }
+            i += run
+            v += 1
+        }
+        for k in 1..128u64 { level[j * 256 + 256 - k] = -level[j * 256 + k] }
+        level[j * 256 + 128] = -level[j * 256 + 127]
+        if j > 2 && v > 1 { five = true }
+        scale *= 2 * v - 1
+        if scale > 65536 { fail damaged("too many contexts") }
+    }
+    Quant { level: move level, contexts: (scale + 1) / 2, five }
+}
+
+/// RFC 9043, 4.2.15.
+priv fn read_states(mut r: RangeReader, d: [u8], contexts: u64) -> Vec<u8> fails { Bad } {
+    let s: Vec<u8> = Vec.filled(CONTEXT * CONTEXT, 128)
+    let out: Vec<u8> = Vec.with_capacity(contexts * CONTEXT)
+    for c in 0..contexts {
+        if r.at > d.len() + 2 { fail damaged("they end too early") }
+        for k in 0..CONTEXT {
+            let before: i32 = if c == 0 { 128 } else { out[(c - 1) * CONTEXT + k].to_i32() }
+            let x = r.number(d, DEFAULT_NEXT, mut s.slice_mut(k * CONTEXT, (k + 1) * CONTEXT), true) ?? 0
+            let v = ((before.to_i64() + x.to_i64()) & 255).to_u8()
+            if v == 0 { fail damaged("a starting state of zero") }
+            out.push(v)
+        }
+    }
+    out
+}

@@ -1,0 +1,8 @@
+20 ms: http://media.test:8080/filmA.mp4 1801.3 to 1861.3 s, 10 runs
+| Program | Median s | Range s | MB over the wire | Processor s | Memory MB | Packets |
+|---|---|---|---|---|---|---|
+| bbnet | 0.596 | 0.549 to 0.691 | 39.30 | 0.14 | 29 | [['video', 1525, 60.98], ['audio', 2861, 60.98]] |
+| ffmpeg | 0.893 | 0.758 to 1.986 | 48.86 | 0.35 | 70 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |
+| ffmpeg, small probe | 0.880 | 0.845 to 0.943 | 50.40 | 0.33 | 69 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |
+| ffmpeg, large socket buffer | 0.734 | 0.710 to 0.790 | 55.29 | 0.34 | 70 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |
+| ffmpeg, all of these | 0.875 | 0.786 to 0.993 | 53.12 | 0.33 | 69 | [['video', 1527, 60.11], ['audio', 2861, 60.01]] |

@@ -1,0 +1,160 @@
+/// The transform in 32 bits, for fine quantizer steps. It is the definition in T.81, A.3.3, split into sums and differences of
+/// opposite samples. Factors have 14 binary digits. This runs without overflow checks: samples are bytes, and every step says how
+/// large its numbers can become. How the vectors lie, and why some helpers are here again, is said in `quick.blood`.
+namespace jpeg.exact
+
+/// Where the bytes of two vectors go when their 16-bit numbers are woven: 128 for places of the other vector.
+priv const FIRST_LOW: [u8; 32] = woven(0, 0)
+priv const SECOND_LOW: [u8; 32] = woven(1, 0)
+priv const FIRST_HIGH: [u8; 32] = woven(0, 8)
+priv const SECOND_HIGH: [u8; 32] = woven(1, 8)
+
+priv fn woven(which: u64, from: u64) -> [u8; 32] {
+    let t: [u8; 32] = [128; 32]
+    for i in 0..32u64 { if i / 2 % 2 == which { t[i] = (from + i % 16 / 4 * 2 + i % 2).to_u8() } }
+    t
+}
+
+/// Numbers of the first halves of both blocks, of `a` and `b` by turns.
+@inline(always)
+priv fn weave_low(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let t: [u8; 64] = [0; 64]
+    a.store(mut t, 0)
+    b.store(mut t, 32)
+    let r = std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(FIRST_LOW)) | std.simd.u8x32.load(t, 32).swizzle(std.simd.u8x32.from_array(SECOND_LOW))
+    r.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// The same with the second halves.
+@inline(always)
+priv fn weave_high(a: simd<i16, 16>, b: simd<i16, 16>) -> simd<i16, 16> {
+    let t: [u8; 64] = [0; 64]
+    a.store(mut t, 0)
+    b.store(mut t, 32)
+    let r = std.simd.u8x32.load(t, 0).swizzle(std.simd.u8x32.from_array(FIRST_HIGH)) | std.simd.u8x32.load(t, 32).swizzle(std.simd.u8x32.from_array(SECOND_HIGH))
+    r.store(mut t, 0)
+    std.simd.i16x16.load(t, 0)
+}
+
+/// Undoes the order of [[weave_low]] and [[weave_high]] for 32-bit numbers and limits them to 16 bits.
+@inline(always)
+priv fn narrow(a: simd<i32, 8>, b: simd<i32, 8>) -> simd<i16, 16> {
+    let lo = std.simd.i32x8.splat(-32768)
+    let hi = std.simd.i32x8.splat(32767)
+    let x = a.max(lo).min(hi).to_array()
+    let y = b.max(lo).min(hi).to_array()
+    std.simd.i16x16.from_array([
+        x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), y[0].to_i16(), y[1].to_i16(), y[2].to_i16(), y[3].to_i16(),
+        x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16(), y[4].to_i16(), y[5].to_i16(), y[6].to_i16(), y[7].to_i16(),
+    ])
+}
+
+/// Turns both blocks: rows become columns. Three times, the first four vectors are woven with the last four. The steps are written as
+/// byte shuffles, because of lists of elements the compiler (Blood 0.0.25) makes five times as many instructions here.
+@inline(always)
+priv fn turn(m: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let x = m
+    for _ in 0..3u64 {
+        let y = x
+        for i in 0..4u64 {
+            let t: [u8; 64] = [0; 64]
+            x[i].store(mut t, 0)
+            x[i + 4].store(mut t, 32)
+            let (a, b) = (std.simd.u8x32.load(t, 0), std.simd.u8x32.load(t, 32))
+            (a.swizzle(std.simd.u8x32.from_array(FIRST_LOW)) | b.swizzle(std.simd.u8x32.from_array(SECOND_LOW))).store(mut t, 0)
+            (a.swizzle(std.simd.u8x32.from_array(FIRST_HIGH)) | b.swizzle(std.simd.u8x32.from_array(SECOND_HIGH))).store(mut t, 32)
+            y[2 * i] = std.simd.i16x16.load(t, 0)
+            y[2 * i + 1] = std.simd.i16x16.load(t, 32)
+        }
+        x = y
+    }
+    x
+}
+
+/// jpeg.Pairs of factors for [[std.simd.i16x16.madd]].
+@inline(always)
+priv fn both(a: i16, b: i16) -> simd<i16, 16> { std.simd.i16x16.from_array([a, b, a, b, a, b, a, b, a, b, a, b, a, b, a, b]) }
+
+/// The square root of two times the cosine of k * pi / 16, times 2^14, for k from 1 to 7; C[4] is one, and C[0] is not used.
+priv const C: [i16; 8] = [0, 22725, 21407, 19266, 16384, 12873, 8867, 4520]
+
+/// a * f + b * g for the pairs in `lo` and `hi`, plus those of a second pair, shifted down.
+@inline(always)
+@overflow(wrap)
+priv fn four(lo: simd<i16, 16>, hi: simd<i16, 16>, lo2: simd<i16, 16>, hi2: simd<i16, 16>, f: simd<i16, 16>, g: simd<i16, 16>, round: simd<i32, 8>, shift: simd<i32, 8>) -> simd<i16, 16> {
+    narrow((lo.madd(f) + lo2.madd(g) + round) >> shift, (hi.madd(f) + hi2.madd(g) + round) >> shift)
+}
+
+/// The transform of the eight rows of `x`, for all columns at once. Results are 2^(14 - bits) * 2 * sqrt(2) times those of an
+/// orthonormal transform.
+@inline(always)
+@overflow(wrap)
+priv fn eight(x: [simd<i16, 16>; 8], last: bool) -> [simd<i16, 16>; 8] {
+    let bits: i32 = if last { 16 } else { 14 }
+    let shift = std.simd.i32x8.splat(bits)
+    let round = std.simd.i32x8.splat(1i32 << (bits - 1))
+    let (a0, a7) = (x[0] + x[7], x[0] - x[7])
+    let (a1, a6) = (x[1] + x[6], x[1] - x[6])
+    let (a2, a5) = (x[2] + x[5], x[2] - x[5])
+    let (a3, a4) = (x[3] + x[4], x[3] - x[4])
+    let (b0, b3) = (a0 + a3, a0 - a3)
+    let (b1, b2) = (a1 + a2, a1 - a2)
+    let r = [b0 + b1, b0, b0, b0, b0 - b1, b0, b0, b0]
+    if last {
+        let lo = weave_low(b0, b1)
+        let hi = weave_high(b0, b1)
+        r[0] = narrow((lo.madd(both(C[4], C[4])) + round) >> shift, (hi.madd(both(C[4], C[4])) + round) >> shift)
+        r[4] = narrow((lo.madd(both(C[4], -C[4])) + round) >> shift, (hi.madd(both(C[4], -C[4])) + round) >> shift)
+    }
+    let lo = weave_low(b3, b2)
+    let hi = weave_high(b3, b2)
+    r[2] = narrow((lo.madd(both(C[2], C[6])) + round) >> shift, (hi.madd(both(C[2], C[6])) + round) >> shift)
+    r[6] = narrow((lo.madd(both(C[6], -C[2])) + round) >> shift, (hi.madd(both(C[6], -C[2])) + round) >> shift)
+    let (l1, h1) = (weave_low(a7, a6), weave_high(a7, a6))
+    let (l2, h2) = (weave_low(a5, a4), weave_high(a5, a4))
+    r[1] = four(l1, h1, l2, h2, both(C[1], C[3]), both(C[5], C[7]), round, shift)
+    r[3] = four(l1, h1, l2, h2, both(C[3], -C[7]), both(-C[1], -C[5]), round, shift)
+    r[5] = four(l1, h1, l2, h2, both(C[5], -C[1]), both(C[7], C[3]), round, shift)
+    r[7] = four(l1, h1, l2, h2, both(C[7], -C[5]), both(C[3], -C[1]), round, shift)
+    r
+}
+
+/// Coefficients of two blocks from their samples, times 16. Vector u holds column u.
+@inline(always)
+@overflow(wrap)
+priv fn transform(samples: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let x = samples
+    // -1024 to 1016
+    for y in 0..8u64 { x[y] = (x[y] - std.simd.i16x16.splat(128)) << std.simd.i16x16.splat(3) }
+    // The sum of all eight is -8192 to 8128, and no other result is larger. In the second pass the sum of four of those is -32768 to
+    // 32512, which just fits; the results are 16 times a coefficient, and that is at most 1024.
+    eight(turn(eight(x, false)), true)
+}
+
+@inline(always)
+priv fn row(r: [u8], at: u64) -> simd<i16, 16> { std.simd.i16x16.widen_u8(std.simd.u8x16.load(r, at)) }
+
+@inline(never)
+@overflow(wrap)
+pub fn fill(mut b: jpeg.Batch, w: jpeg.Pairs, px: [u8], stride: u64, d: jpeg.Divider) {
+    // Slices of one length, so that one check in the loop is enough for all eight.
+    let n = w.count * 16
+    let at = w.at
+    let r0 = px[at..at + n]
+    let r1 = px[at + stride..at + stride + n]
+    let r2 = px[at + 2 * stride..at + 2 * stride + n]
+    let r3 = px[at + 3 * stride..at + 3 * stride + n]
+    let r4 = px[at + 4 * stride..at + 4 * stride + n]
+    let r5 = px[at + 5 * stride..at + 5 * stride + n]
+    let r6 = px[at + 6 * stride..at + 6 * stride + n]
+    let r7 = px[at + 7 * stride..at + 7 * stride + n]
+    for i in 0..w.count {
+        let k = i * 16
+        let x = [row(r0, k), row(r1, k), row(r2, k), row(r3, k), row(r4, k), row(r5, k), row(r6, k), row(r7, k)]
+        let c = transform(x)
+        for u in 0..8u64 { c[u].store_slice(mut b.pair, u * 16) }
+        // The pair is given; the samples are not looked at.
+        jpeg.quick.fill(mut b, jpeg.Pairs { slot: w.slot + i * w.next, apart: w.apart, next: 0, at: w.at + k, count: 1 }, px, stride, d, true)
+    }
+}

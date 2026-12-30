@@ -1,0 +1,160 @@
+/// Rice codes for what the prediction leaves: how to cut it into partitions, and writing it (RFC 9639, 9.2.7).
+namespace flac
+
+/// Partitions at most, 2 to the power of 8, as in the streamable subset.
+pub const MOST_PARTS: u64 = 256
+/// The largest Rice parameter that is not the escape code, in five bits.
+const MOST_RICE: u64 = 30
+
+/// How the numbers are cut and coded. `bits` is the exact length of the coded residual.
+pub struct Parts { order: u64, wide: bool, k: Vec<u8>, bits: u64, priv sums: Vec<u64>, priv trial: Vec<u8> }
+
+pub fn Parts.new() -> Parts {
+    Parts { order: 0, wide: false, k: Vec.filled(MOST_PARTS, 0), bits: 0, sums: Vec.filled(2 * MOST_PARTS, 0), trial: Vec.filled(MOST_PARTS, 0) }
+}
+
+/// The best parameter for `n` folded numbers with this sum, and about how many bits they take with it.
+///
+/// Cutting k bits off a number loses half of 2^k - 1 on average, so all the upper parts together are about
+/// (sum - n (2^k - 1) / 2) / 2^k.
+@inline
+@overflow(wrap)
+priv fn choose(sum: u64, n: u64) -> (u64, u64) {
+    // n is at most 65535 and each number below 2^32, so sums stay below 2^48 and the products here below 2^63.
+    if n == 0 { return (0, 0) }
+    let mean = sum / n
+    let k: u64 = if mean == 0 { 0 } else { 63 - std.u64.leading_zeros(mean) }
+    let best: u64 = 0
+    let least: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let from = if k > 1 { k - 1 } else { 0 }
+    for t in from..k + 2 {
+        if t > MOST_RICE { break }
+        let lost = (n * ((1u64 << t) - 1)) >> 1
+        let b = n * (t + 1) + (if sum > lost { (sum - lost) >> t } else { 0 })
+        if b < least {
+            least = b
+            best = t
+        }
+    }
+    (best, least)
+}
+
+/// Adds up the folded numbers of each partition of the finest cut into `sums`: at most 65535 numbers below 2^32.
+@overflow(wrap)
+priv fn add_up(u: [i32], skip: u64, len: u64, mut sums: [u64]) {
+    for p in 0..sums.len() {
+        let part = u[(if p == 0 { skip } else { p * len })..(p + 1) * len]
+        let s: u64 = 0
+        for x in part { s += x.to_u32().to_u64() }
+        sums[p] = s
+    }
+}
+
+/// The sum of all upper parts, bounded like the sums above.
+@overflow(wrap)
+priv fn upper(part: [i32], k: u64) -> u64 {
+    let s: u64 = 0
+    let k = k.to_u32()
+    for x in part { s += (x.to_u32() >> k).to_u64() }
+    s
+}
+
+/// All lengths here are at most 65535 samples, and all sums below 2^48. Finds the partitions for `u`, whose first `skip` numbers are not coded, with at most 2^`most` of them.
+@overflow(wrap)
+pub fn Parts.plan(mut q: Parts, u: [i32], skip: u64, most: u64) {
+    let n = u.len()
+    let top: u64 = 0
+    // Every partition must be longer than the predictor, and all must have the same length.
+    while top < most && n % (2u64 << top) == 0 && (n >> (top + 1)) > skip { top += 1 }
+    let count = 1u64 << top
+    add_up(u, skip, n >> top, mut q.sums.items.slice_mut(0, count))
+    let least: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    let o = top
+    loop {
+        let parts = 1u64 << o
+        let len = n >> o
+        let bits: u64 = 4 * parts
+        for p in 0..parts {
+            let (k, b) = choose(q.sums[p], if p == 0 { len - skip } else { len })
+            q.trial[p] = k.to_u8()
+            bits += b
+        }
+        if bits < least {
+            least = bits
+            q.order = o
+            for p in 0..parts { q.k[p] = q.trial[p] }
+        }
+        if o == 0 { break }
+        // Two neighbours become one.
+        for p in 0..parts / 2 { q.sums[p] = q.sums[2 * p] + q.sums[2 * p + 1] }
+        o -= 1
+    }
+    q.measure(u, skip)
+}
+
+/// The exact length for the partitions that were chosen, at most 65535 times 2^32 bits.
+@overflow(wrap)
+priv fn Parts.measure(mut q: Parts, u: [i32], skip: u64) {
+    let parts = 1u64 << q.order
+    let len = u.len() >> q.order
+    q.wide = false
+    for p in 0..parts { if q.k[p] > 14 { q.wide = true } }
+    let bits: u64 = 6 + parts * (if q.wide { 5 } else { 4 })
+    for p in 0..parts {
+        let part = u[(if p == 0 { skip } else { p * len })..(p + 1) * len]
+        let k = q.k[p].to_u64()
+        bits += part.len() * (k + 1) + upper(part, k)
+    }
+    q.bits = bits
+}
+
+/// Writes the numbers as [[Parts.plan]] has cut them. The writer must have room for `bits` more bits.
+@overflow(wrap)
+pub fn Parts.write(q: Parts, u: [i32], skip: u64, mut out: Put) {
+    out.bits(if q.wide { 1 } else { 0 }, 2)
+    out.bits(q.order, 4)
+    let len = u.len() >> q.order
+    for p in 0..1u64 << q.order {
+        out.bits(q.k[p].to_u64(), if q.wide { 5 } else { 4 })
+        write_part(u[(if p == 0 { skip } else { p * len })..(p + 1) * len], q.k[p].to_u64(), mut out)
+    }
+}
+
+/// Every number: its upper part as zeros and a one, then its `k` low bits. `n` stays below 8 between two numbers and below 64 in
+/// between, because at most 56 bits are added at a time; writes are checked against the end of the buffer.
+@overflow(wrap)
+priv fn write_part(part: [i32], k: u64, mut out: Put) {
+    let at = out.at
+    let rest = out.rest
+    let n = out.n
+    let end = out.b.len()
+    let b = out.b.slice_mut(0, end)
+    let one = 1u64 << k
+    for x in part {
+        let v = x.to_u32().to_u64()
+        let len = (v >> k) + k + 1
+        if len > 56 {
+            // Zeros first, as many as it takes until the end of the code fits.
+            let zeros = len - 56
+            while zeros > 0 {
+                let z = if zeros > 56 { 56 } else { zeros }
+                n += z
+                std.bytes.store_u64_le_slice(mut b, at, rest.swap_bytes())
+                at += n >> 3
+                rest = rest << (n & 56)
+                n = n & 7
+                zeros -= z
+            }
+            len = 56
+        }
+        n += len
+        rest = rest | ((one | (v & (one - 1))) << (64 - n))
+        std.bytes.store_u64_le_slice(mut b, at, rest.swap_bytes())
+        at += n >> 3
+        rest = rest << (n & 56)
+        n = n & 7
+    }
+    out.at = at
+    out.rest = rest
+    out.n = n
+}

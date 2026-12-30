@@ -1,0 +1,361 @@
+namespace hls
+
+// Kinds of NAL units in H.264 (ITU-T H.264, table 7-1).
+priv const SLICE: u64 = 1
+priv const IDR: u64 = 5
+priv const SEI: u64 = 6
+priv const SPS: u64 = 7
+priv const PPS: u64 = 8
+priv const DELIMITER: u64 = 9
+// And in HEVC (ITU-T H.265, table 7-1).
+priv const CRA: u64 = 21
+priv const H_VPS: u64 = 32
+priv const H_SPS: u64 = 33
+priv const H_PPS: u64 = 34
+priv const H_DELIMITER: u64 = 35
+
+/// Longer parameter sets do not fit into the boxes of an MP4 file.
+priv const SET_LIMIT: u64 = 65535
+
+/// What kind of NAL unit `d` is.
+@inline
+pub fn nal_kind(d: [u8], hevc: bool) -> u64 {
+    let b = d[0].to_u64()
+    if hevc { (b >> 1) & 63 } else { b & 31 }
+}
+
+/// What a sequence parameter set says about the pictures.
+@derive(Copy)
+pub struct Shape {
+    pub width: u64 = 0
+    pub height: u64 = 0
+    /// The shape of a pixel.
+    pub across: u64 = 1
+    pub down: u64 = 1
+    /// Chroma format and bits of a sample, minus 8.
+    pub chroma: u64 = 1
+    pub deep: u64 = 0
+    pub deep_chroma: u64 = 0
+    /// Layers in time and whether they nest (HEVC).
+    pub layers: u64 = 1
+    pub nested: u64 = 0
+}
+
+/// Pixel shapes by number (H.264, table E-1).
+priv const PIXELS: [(u64, u64); 17] = [
+    (1, 1), (1, 1), (12, 11), (10, 11), (16, 11), (40, 33), (24, 11), (20, 11), (32, 11), (80, 33), (18, 11),
+    (15, 11), (64, 33), (160, 99), (4, 3), (3, 2), (2, 1),
+]
+
+/// Reads a sequence parameter set of H.264 (7.3.2.1.1). Nothing if the size makes no sense.
+priv fn read_sps(nal: [u8]) -> Option<Shape> {
+    let d = unescaped(nal, 4096)
+    if d.len() < 5 { return .None }
+    let s = Shape {}
+    let profile = d[1].to_u64()
+    let at: u64 = 32
+    let _ = golomb(d, mut at)
+    let high = false
+    for p in [100u64, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135] { if p == profile { high = true } }
+    let separate = false
+    if high {
+        s.chroma = golomb(d, mut at)
+        if s.chroma > 3 { return .None }
+        if s.chroma == 3 { separate = bits(d, mut at, 1) == 1 }
+        s.deep = golomb(d, mut at)
+        s.deep_chroma = golomb(d, mut at)
+        if s.deep > 6 || s.deep_chroma > 6 { return .None }
+        at += 1
+        if bits(d, mut at, 1) == 1 {
+            for i in 0..(if s.chroma == 3 { 12u64 } else { 8 }) {
+                if bits(d, mut at, 1) == 1 { skip_scaling(d, mut at, if i < 6 { 16 } else { 64 }) }
+            }
+        }
+    }
+    let _ = golomb(d, mut at)
+    let order = golomb(d, mut at)
+    if order == 0 {
+        let _ = golomb(d, mut at)
+    } else if order == 1 {
+        at += 1
+        let _ = golomb(d, mut at)
+        let _ = golomb(d, mut at)
+        for _ in 0..std.num.min(golomb(d, mut at), 255) { let _ = golomb(d, mut at) }
+    }
+    let _ = golomb(d, mut at)
+    at += 1
+    let wide = golomb(d, mut at) + 1
+    let high_units = golomb(d, mut at) + 1
+    let frames_only = bits(d, mut at, 1)
+    if frames_only == 0 { at += 1 }
+    at += 1
+    if wide > 4096 || high_units > 4096 { return .None }
+    s.width = wide * 16
+    s.height = high_units * 16 * (2 - frames_only)
+    if bits(d, mut at, 1) == 1 {
+        let gray = s.chroma == 0 || separate
+        let x: u64 = if gray || s.chroma == 3 { 1 } else { 2 }
+        let y: u64 = (if !gray && s.chroma == 1 { 2 } else { 1 }) * (2 - frames_only)
+        let sides = golomb(d, mut at) + golomb(d, mut at)
+        let ends = golomb(d, mut at) + golomb(d, mut at)
+        if sides * x >= s.width || ends * y >= s.height { return .None }
+        s.width -= sides * x
+        s.height -= ends * y
+    }
+    if at / 8 >= d.len() { return .None }
+    if bits(d, mut at, 1) == 1 && bits(d, mut at, 1) == 1 {
+        let kind = bits(d, mut at, 8)
+        if kind == 255 {
+            s.across = bits(d, mut at, 16)
+            s.down = bits(d, mut at, 16)
+        } else if kind < 17 {
+            s.across = PIXELS[kind].0
+            s.down = PIXELS[kind].1
+        }
+        if s.across == 0 || s.down == 0 {
+            s.across = 1
+            s.down = 1
+        }
+    }
+    .Some(s)
+}
+
+/// Passes over a scaling list (H.264, 7.3.2.1.1.1).
+priv fn skip_scaling(d: [u8], mut at: u64, n: u64) {
+    let last: i64 = 8
+    let next: i64 = 8
+    for _ in 0..n {
+        if next != 0 { next = (((last + signed_golomb(d, mut at)) % 256) + 256) % 256 }
+        if next != 0 { last = next }
+    }
+}
+
+/// Reads a sequence parameter set of HEVC (ITU-T H.265, 7.3.2.2.1).
+priv fn read_hevc_sps(nal: [u8]) -> Option<Shape> {
+    let d = unescaped(nal, 4096)
+    if d.len() < 16 { return .None }
+    let s = Shape {}
+    let at: u64 = 20
+    let more = bits(d, mut at, 3)
+    s.layers = more + 1
+    s.nested = bits(d, mut at, 1)
+    // The general profile and level, then those of the layers that have their own.
+    at += 96
+    let skip: u64 = 0
+    for i in 0..8 {
+        if more == 0 { break }
+        let has = bits(d, mut at, 2)
+        if i < more { skip += (has >> 1) * 88 + (has & 1) * 8 }
+    }
+    at += skip
+    let _ = golomb(d, mut at)
+    s.chroma = golomb(d, mut at)
+    if s.chroma > 3 { return .None }
+    if s.chroma == 3 { at += 1 }
+    s.width = golomb(d, mut at)
+    s.height = golomb(d, mut at)
+    if s.width == 0 || s.height == 0 || s.width > 65535 || s.height > 65535 { return .None }
+    if bits(d, mut at, 1) == 1 {
+        let sides = golomb(d, mut at) + golomb(d, mut at)
+        let ends = golomb(d, mut at) + golomb(d, mut at)
+        let x: u64 = if s.chroma == 1 || s.chroma == 2 { 2 } else { 1 }
+        let y: u64 = if s.chroma == 1 { 2 } else { 1 }
+        if sides * x >= s.width || ends * y >= s.height { return .None }
+        s.width -= sides * x
+        s.height -= ends * y
+    }
+    s.deep = golomb(d, mut at)
+    s.deep_chroma = golomb(d, mut at)
+    if s.deep > 8 || s.deep_chroma > 8 || at / 8 >= d.len() { return .None }
+    .Some(s)
+}
+
+/// Whether a picture can be a place to start decoding.
+@derive(Copy, Eq)
+pub enum Start {
+    /// It needs others before it.
+    No
+    /// It stands alone, but pictures after it that are shown earlier may need others.
+    Open
+    /// Nothing after it needs anything before it.
+    Clean
+}
+
+/// How the slice `d` starts. `recovers` is whether the picture came with a recovery point.
+priv fn start_of_slice(d: [u8], hevc: bool, recovers: bool) -> Start {
+    let kind = nal_kind(d, hevc)
+    if hevc { return if kind == CRA { .Open } else if kind >= 16 && kind <= 20 { .Clean } else { .No } }
+    if kind == IDR { return .Clean }
+    if kind != SLICE || !recovers { return .No }
+    // The number of the first macroblock, then the type of the slice: 2 and 4 are intra.
+    let head = unescaped(d, 16)
+    let at: u64 = 8
+    let _ = golomb(head, mut at)
+    let kind_of_slice = golomb(head, mut at) % 5
+    if kind_of_slice == 2 || kind_of_slice == 4 { .Open } else { .No }
+}
+
+/// Whether a supplemental NAL unit of H.264 marks a recovery point at once (D.1.7, recovery point message): message 6 with
+/// a frame count of zero.
+priv fn has_recovery_point(nal: [u8]) -> bool {
+    let d = unescaped(nal, 4096)
+    let at: u64 = 1
+    while at + 2 <= d.len() {
+        let kind: u64 = 0
+        while at < d.len() && d[at] == 255 {
+            kind += 255
+            at += 1
+        }
+        if at >= d.len() { return false }
+        kind += d[at].to_u64()
+        at += 1
+        let size: u64 = 0
+        while at < d.len() && d[at] == 255 {
+            size += 255
+            at += 1
+        }
+        if at >= d.len() { return false }
+        size += d[at].to_u64()
+        at += 1
+        if kind == 6 {
+            let bit = at * 8
+            return at < d.len() && golomb(d, mut bit) == 0
+        }
+        at += size
+    }
+    false
+}
+
+/// Parameter sets that decode a stretch of pictures.
+pub struct Sets {
+    pub hevc: bool
+    pub sets: Vec<Vec<u8>> = []
+}
+
+/// The number of a parameter set and its kind; two sets with the same pair replace each other.
+priv fn set_name(d: [u8], hevc: bool) -> (u64, u64) {
+    let kind = nal_kind(d, hevc)
+    let head = unescaped(d, 128)
+    let at: u64 = if hevc { 16 } else { 8 }
+    if hevc && kind == H_VPS { return (kind, bits(head, mut at, 4)) }
+    if hevc && kind == H_SPS {
+        at += 4
+        let more = bits(head, mut at, 3)
+        at += 97
+        let skip: u64 = 0
+        for i in 0..8 {
+            if more == 0 { break }
+            let has = bits(head, mut at, 2)
+            if i < more { skip += (has >> 1) * 88 + (has & 1) * 8 }
+        }
+        at += skip
+        return (kind, golomb(head, mut at))
+    }
+    if !hevc && kind == SPS { at += 24 }
+    (kind, golomb(head, mut at))
+}
+
+priv fn is_set(kind: u64, hevc: bool) -> bool {
+    if hevc { kind >= H_VPS && kind <= H_PPS } else { kind == SPS || kind == PPS }
+}
+
+/// The first parameter set of a kind.
+priv fn first_of(s: Sets, kind: u64) -> Option<u64> {
+    for i in 0..s.sets.len() { if nal_kind(s.sets[i], s.hevc) == kind { return .Some(i) } }
+    .None
+}
+
+/// The shape of the pictures, if a sequence parameter set and a picture parameter set are there.
+pub fn shape_of(s: Sets) -> Option<Shape> {
+    if first_of(s, if s.hevc { H_PPS } else { PPS }) is .None { return .None }
+    if s.hevc && first_of(s, H_VPS) is .None { return .None }
+    let .Some(i) = first_of(s, if s.hevc { H_SPS } else { SPS }) else { return .None }
+    if s.hevc { read_hevc_sps(s.sets[i]) } else { read_sps(s.sets[i]) }
+}
+
+/// The avcC or hvcC box with the parameter sets (ISO/IEC 14496-15).
+pub fn setup_box(s: Sets, shape: Shape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if s.hevc {
+        // After the header of two bytes and one more come the profile, its flags and the level.
+        let sps = unescaped(s.sets[first_of(s, H_SPS) ?? 0], 32)
+        out.push_byte(1)
+        out.push_bytes(sps[3..15])
+        out.push_u16_be(0xF000)
+        out.push_byte(0xFC)
+        out.push_byte((0xFC | shape.chroma).to_u8())
+        out.push_byte((0xF8 | (shape.deep & 7)).to_u8())
+        out.push_byte((0xF8 | (shape.deep_chroma & 7)).to_u8())
+        out.push_u16_be(0)
+        out.push_byte(((shape.layers & 7) << 3 | shape.nested << 2 | 3).to_u8())
+        out.push_byte(3)
+        for kind in [H_VPS, H_SPS, H_PPS] {
+            // All sets of this kind are here and none are in the packets.
+            out.push_byte((0x80 | kind).to_u8())
+            put_sets(mut out, s, kind, true)
+        }
+        return mp4.boxed("hvcC", out)
+    }
+    let sps = s.sets[first_of(s, SPS) ?? 0]
+    out.push_byte(1)
+    out.push_bytes(sps[1..4])
+    out.push_byte(0xFF)
+    put_sets(mut out, s, SPS, false)
+    put_sets(mut out, s, PPS, false)
+    let profile = sps[1]
+    if profile != 66 && profile != 77 && profile != 88 {
+        out.push_byte((0xFC | shape.chroma).to_u8())
+        out.push_byte((0xF8 | shape.deep).to_u8())
+        out.push_byte((0xF8 | shape.deep_chroma).to_u8())
+        out.push_byte(0)
+    }
+    mp4.boxed("avcC", out)
+}
+
+/// The sets of one kind, each with its length in front, and in front of all their number.
+priv fn put_sets(mut out: std.bytes.Bytes, s: Sets, kind: u64, long: bool) {
+    let n: u64 = 0
+    for x in s.sets { if nal_kind(x, s.hevc) == kind { n += 1 } }
+    if long {
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte((if kind == SPS { 0xE0 | n } else { n }).to_u8())
+    }
+    for x in s.sets {
+        if nal_kind(x, s.hevc) != kind { continue }
+        out.push_u16_be(x.len().to_u16())
+        out.push_bytes(x)
+    }
+}
+
+/// The parameter sets in the content of an avcC or hvcC box, each behind a start code, and how many bytes
+/// the length in front of each NAL unit has.
+pub fn read_setup(d: [u8], hevc: bool) -> (Vec<u8>, u64) fails { mp4.Bad } {
+    let s = mp4.Span { at: 0, len: d.len() }
+    let out: Vec<u8> = []
+    if hevc {
+        let width = (mp4.get8(d, s, 21)? & 3) + 1
+        let at: u64 = 23
+        for _ in 0..mp4.get8(d, s, 22)? {
+            let n = mp4.get16(d, s, at + 1)?
+            at += 3
+            for _ in 0..n { put_set(mut out, d, s, mut at)? }
+        }
+        return (out, width)
+    }
+    let width = (mp4.get8(d, s, 4)? & 3) + 1
+    let at: u64 = 6
+    for _ in 0..mp4.get8(d, s, 5)? & 31 { put_set(mut out, d, s, mut at)? }
+    let n = mp4.get8(d, s, at)?
+    at += 1
+    for _ in 0..n { put_set(mut out, d, s, mut at)? }
+    (out, width)
+}
+
+priv fn put_set(mut out: Vec<u8>, d: [u8], s: mp4.Span, mut at: u64) fails { mp4.Bad } {
+    let n = mp4.get16(d, s, at)?
+    if n > s.len - at - 2 { fail mp4.Bad { why: "the decoder settings of the picture end too early" } }
+    out.push_bytes(b"\x00\x00\x00\x01")
+    out.push_bytes(d[at + 2..at + 2 + n])
+    at += 2 + n
+}

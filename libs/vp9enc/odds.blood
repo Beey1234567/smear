@@ -1,0 +1,432 @@
+/// The probabilities of all decisions in one flat table, what the decisions cost in bits, how the second header changes the probabilities, and how
+/// they follow what was counted. The rules are those of libs/vp9/probs.blood.
+///
+/// All values of the format are coded as decisions of two ways, and all rules for adapting a tree of values are the same as adapting each
+/// decision in it by itself. So a decision is only a place in this table, and nothing here has to know what it means.
+namespace vp9enc
+
+// Where the tables begin. Coefficients: by size of transform, kind of plane, kind of prediction, band and context (six each), three nodes.
+pub const COEF: u64 = 0
+pub const PARTITION: u64 = 1728
+pub const Y_MODE: u64 = 1776
+pub const UV_MODE: u64 = 1812
+pub const SKIP: u64 = 1902
+pub const IS_INTER: u64 = 1905
+pub const COMP_MODE: u64 = 1909
+pub const COMP_REF: u64 = 1914
+pub const SINGLE_REF: u64 = 1919
+pub const TX: u64 = 1929
+pub const INTER_MODE: u64 = 1953
+pub const INTERP: u64 = 1974
+pub const MV_JOINT: u64 = 1982
+pub const MV_SIGN: u64 = 1985
+pub const MV_CLASS: u64 = 1987
+pub const MV_CLASS0: u64 = 2007
+pub const MV_BITS: u64 = 2009
+pub const MV_CLASS0_FR: u64 = 2029
+pub const MV_FR: u64 = 2041
+pub const MV_CLASS0_HP: u64 = 2047
+pub const MV_HP: u64 = 2049
+/// What follows never changes.
+pub const FIXED: u64 = 2051
+pub const KF_PARTITION: u64 = 2052
+pub const KF_Y_MODE: u64 = 2100
+pub const KF_UV_MODE: u64 = 3000
+
+@derive(Copy)
+pub struct Odds { p: [u8; 3090] }
+
+priv fn put_table(mut o: Odds, at: u64, t: [u8]) { for i in 0..t.len() { o.p[at + i] = t[i] } }
+
+/// The probabilities that every key picture starts with.
+pub fn Odds.start() -> Odds {
+    let o = Odds { p: [128; 3090] }
+    put_table(mut o, COEF, vp9.DEFAULT_COEF)
+    put_table(mut o, PARTITION, vp9.DEFAULT_PARTITION)
+    put_table(mut o, Y_MODE, vp9.DEFAULT_Y_MODE)
+    put_table(mut o, UV_MODE, vp9.DEFAULT_UV_MODE)
+    put_table(mut o, SKIP, vp9.DEFAULT_SKIP)
+    put_table(mut o, IS_INTER, vp9.DEFAULT_IS_INTER)
+    put_table(mut o, COMP_MODE, vp9.DEFAULT_COMP_MODE)
+    put_table(mut o, COMP_REF, vp9.DEFAULT_COMP_REF)
+    put_table(mut o, SINGLE_REF, vp9.DEFAULT_SINGLE_REF)
+    put_table(mut o, TX, vp9.DEFAULT_TX)
+    put_table(mut o, INTER_MODE, vp9.DEFAULT_INTER_MODE)
+    put_table(mut o, INTERP, vp9.DEFAULT_INTERP_FILTER)
+    put_table(mut o, MV_JOINT, vp9.DEFAULT_MV_JOINT)
+    put_table(mut o, MV_SIGN, vp9.DEFAULT_MV_SIGN)
+    put_table(mut o, MV_CLASS, vp9.DEFAULT_MV_CLASS)
+    put_table(mut o, MV_CLASS0, vp9.DEFAULT_MV_CLASS0_BIT)
+    put_table(mut o, MV_BITS, vp9.DEFAULT_MV_BITS)
+    put_table(mut o, MV_CLASS0_FR, vp9.DEFAULT_MV_CLASS0_FR)
+    put_table(mut o, MV_FR, vp9.DEFAULT_MV_FR)
+    put_table(mut o, MV_CLASS0_HP, vp9.DEFAULT_MV_CLASS0_HP)
+    put_table(mut o, MV_HP, vp9.DEFAULT_MV_HP)
+    put_table(mut o, KF_PARTITION, vp9.KF_PARTITION)
+    put_table(mut o, KF_Y_MODE, vp9.KF_Y_MODE)
+    put_table(mut o, KF_UV_MODE, vp9.KF_UV_MODE)
+    o
+}
+
+/// How often each decision went one way and the other.
+pub struct Tally { n: [u32; 4102] = [0; 4102] }
+
+// --- What a picture is written as ---
+//
+// The blocks of a picture are turned into a list of events, one number each, before the probabilities are known. An event is
+// - a decision: its place in the table, bit 12 its result, bit 13 set when it is only counted and not written;
+// - or, with bit 31, a coefficient: its token in bits 0 to 3, the place of its context (0 to 575) in bits 4 to 13, whether the end of the block was
+//   possible before it in bit 14, its sign in bit 15 and what is left of its size from bit 16 on.
+
+pub const ONLY_COUNT: u32 = 0x2000
+pub const TOKEN: u32 = 0x8000_0000
+pub const CHECKED: u32 = 0x4000
+pub const NEGATIVE: u32 = 0x8000
+pub const TOKEN_END: u32 = 11
+
+@inline(always)
+@overflow(wrap)
+pub fn decision(at: u64, bit: bool) -> u32 { at.to_u32() | (if bit { 0x1000 } else { 0 }) }
+
+/// Counts events.
+@overflow(wrap)
+pub fn Tally.count(mut t: Tally, events: [u32]) {
+    for e in events {
+        if e & TOKEN == 0 {
+            let at = (e & 0xFFF).to_u64()
+            if at < FIXED { t.n[at * 2 + ((e >> 12) & 1).to_u64()] += 1 }
+            continue
+        }
+        let token = e & 15
+        let k = ((e >> 4) & 1023).to_u64() * 6
+        if e & CHECKED != 0 { t.n[k + (if token == TOKEN_END { 0 } else { 1 })] += 1 }
+        if token == TOKEN_END { continue }
+        if token == 0 {
+            t.n[k + 2] += 1
+        } else {
+            t.n[k + 3] += 1
+            t.n[k + (if token == 1 { 4 } else { 5 })] += 1
+        }
+    }
+}
+
+// The probabilities of the further bits of large values.
+priv const EXTRA_1: [u8; 1] = [159]
+priv const EXTRA_2: [u8; 2] = [165, 145]
+
+/// Writes events with these probabilities. `out` grows as needed; returns the coder.
+@overflow(wrap)
+pub fn write_events(events: [u32], o: Odds, mut p: Pen, mut out: Vec<u8>) {
+    let a = p
+    let i: u64 = 0
+    while i < events.len() {
+        // A coefficient has at most 24 decisions of less than eight bits each.
+        let part = std.num.min(events.len() - i, 4096)
+        make_room(mut out, a.at + part * 24 + 64)
+        a = write_some(events[i..i + part], o, a, mut out)
+        i += part
+    }
+    p = a
+}
+
+pub fn make_room(mut out: Vec<u8>, n: u64) {
+    if out.len() >= n { return }
+    let more: Vec<u8> = Vec.zeroed_u8(n + n / 2)
+    let _ = std.slice.copy_from(mut more.slice_mut(0, out.len()), out.view_of())
+    out = move more
+}
+
+@overflow(wrap)
+priv fn write_some(events: [u32], o: Odds, a: Pen, mut d: [u8]) -> Pen {
+    let a = a
+    for e in events {
+        if e & TOKEN == 0 {
+            if e & ONLY_COUNT == 0 { a.put(mut d, e & 0x1000 != 0, o.p[(e & 0xFFF).to_u64()].to_u64()) }
+            continue
+        }
+        let token = e & 15
+        let k = ((e >> 4) & 1023).to_u64() * 3
+        if e & CHECKED != 0 { a.put(mut d, token != TOKEN_END, o.p[k].to_u64()) }
+        if token == TOKEN_END { continue }
+        a.put(mut d, token != 0, o.p[k + 1].to_u64())
+        if token == 0 { continue }
+        let q = o.p[k + 2].to_u64()
+        a.put(mut d, token != 1, q)
+        if token > 1 {
+            let r = (q - 1) * 8
+            let more = (e >> 16).to_u64()
+            a.put(mut d, token > 4, vp9.PARETO[r].to_u64())
+            if token <= 4 {
+                a.put(mut d, token > 2, vp9.PARETO[r + 1].to_u64())
+                if token > 2 { a.put(mut d, token == 4, vp9.PARETO[r + 2].to_u64()) }
+            } else {
+                a.put(mut d, token > 6, vp9.PARETO[r + 3].to_u64())
+                if token <= 6 {
+                    a.put(mut d, token == 6, vp9.PARETO[r + 4].to_u64())
+                    if token == 5 { put_extra(mut a, mut d, more, EXTRA_1) } else { put_extra(mut a, mut d, more, EXTRA_2) }
+                } else {
+                    a.put(mut d, token > 8, vp9.PARETO[r + 5].to_u64())
+                    if token <= 8 {
+                        a.put(mut d, token == 8, vp9.PARETO[r + 6].to_u64())
+                        if token == 7 { put_extra(mut a, mut d, more, vp9.CAT_3) } else { put_extra(mut a, mut d, more, vp9.CAT_4) }
+                    } else {
+                        a.put(mut d, token == 10, vp9.PARETO[r + 7].to_u64())
+                        if token == 9 { put_extra(mut a, mut d, more, vp9.CAT_5) } else { put_extra(mut a, mut d, more, vp9.CAT_6) }
+                    }
+                }
+            }
+        }
+        a.put(mut d, e & NEGATIVE != 0, 128)
+    }
+    a
+}
+
+@overflow(wrap)
+priv fn put_extra(mut a: Pen, mut d: [u8], v: u64, p: [u8]) {
+    let n = p.len()
+    for i in 0..n { a.put(mut d, (v >> (n - 1 - i)) & 1 == 1, p[i].to_u64()) }
+}
+
+/// The token of a size from 1 on, and what is left of the size.
+@inline(always)
+@overflow(wrap)
+pub fn token_of(v: u32) -> (u32, u32) {
+    if v < 5 { (v, 0) } else if v < 7 { (5, v - 5) } else if v < 11 { (6, v - 7) } else if v < 19 { (7, v - 11) } else if v < 35 { (8, v - 19) } else if v < 67 { (9, v - 35) } else { (10, v - 67) }
+}
+
+// --- What decisions cost ---
+
+/// Costs count in 1/256 bits. `one[p]` is that of a decision with probability p in 256.
+pub struct Prices {
+    one: [u16; 257]
+    /// For each context of coefficients twelve tokens when the end was possible before, the last one being the end, and twelve when it was not.
+    token: [u16; 13824]
+    /// Sizes of coefficients: the token and what its further bits and the sign cost.
+    size_token: [u8; 1024]
+    size_more: [u16; 1024]
+    /// All decisions other than coefficients: the cost of false and of true.
+    way: [u16; 6180]
+}
+
+pub fn Prices.new() -> Prices {
+    let x = Prices { one: [0; 257], token: [0; 13824], size_token: [0; 1024], size_more: [0; 1024], way: [0; 6180] }
+    x.one[0] = 2304
+    for i in 1..257 { x.one[i] = std.f64.round((8.0 - std.f64.log2(i.to_f64())) * 256.0).to_u16() }
+    for v in 1..1024 {
+        let (t, more) = token_of(v.to_u32())
+        x.size_token[v] = t.to_u8()
+        x.size_more[v] = 256 + (match t { 5 => x.extra(more, EXTRA_1), 6 => x.extra(more, EXTRA_2), 7 => x.extra(more, vp9.CAT_3), 8 => x.extra(more, vp9.CAT_4), 9 => x.extra(more, vp9.CAT_5), 10 => x.extra(more, vp9.CAT_6), _ => 0 })
+    }
+    x
+}
+
+@overflow(wrap)
+priv fn Prices.of(x: Prices, bit: bool, p: u8) -> u16 { x.one[if bit { 256 - p.to_u64() } else { p.to_u64() }] }
+
+priv fn Prices.extra(x: Prices, v: u32, p: [u8]) -> u16 {
+    let sum: u16 = 0
+    let n = p.len()
+    for i in 0..n { sum += x.of((v.to_u64() >> (n - 1 - i)) & 1 == 1, p[i]) }
+    sum
+}
+
+/// Works out all costs for these probabilities.
+@overflow(wrap)
+pub fn Prices.set(mut x: Prices, o: Odds) {
+    for i in PARTITION..3090 {
+        x.way[2 * i] = x.of(false, o.p[i])
+        x.way[2 * i + 1] = x.of(true, o.p[i])
+    }
+    for k in 0..576 {
+        let (p0, p1, p2) = (o.p[k * 3], o.p[k * 3 + 1], o.p[k * 3 + 2])
+        let r = (std.num.max(p2, 1).to_u64() - 1) * 8
+        let q: [u8; 8] = [0; 8]
+        for i in 0..8 { q[i] = vp9.PARETO[r + i] }
+        let t: [u16; 12] = [0; 12]
+        let some = x.of(true, p1)
+        t[0] = x.of(false, p1)
+        t[1] = some + x.of(false, p2)
+        let many = some + x.of(true, p2)
+        let (small, large) = (many + x.of(false, q[0]), many + x.of(true, q[0]))
+        t[2] = small + x.of(false, q[1])
+        t[3] = small + x.of(true, q[1]) + x.of(false, q[2])
+        t[4] = small + x.of(true, q[1]) + x.of(true, q[2])
+        let (low, high) = (large + x.of(false, q[3]), large + x.of(true, q[3]))
+        t[5] = low + x.of(false, q[4])
+        t[6] = low + x.of(true, q[4])
+        t[7] = high + x.of(false, q[5]) + x.of(false, q[6])
+        t[8] = high + x.of(false, q[5]) + x.of(true, q[6])
+        t[9] = high + x.of(true, q[5]) + x.of(false, q[7])
+        t[10] = high + x.of(true, q[5]) + x.of(true, q[7])
+        let go = x.of(true, p0)
+        for i in 0..11 {
+            x.token[k * 24 + i] = go + t[i]
+            x.token[k * 24 + 12 + i] = t[i]
+        }
+        x.token[k * 24 + 11] = x.of(false, p0)
+        x.token[k * 24 + 23] = 0
+    }
+}
+
+/// The cost of one decision.
+@inline(always)
+@overflow(wrap)
+pub fn Prices.way_of(x: Prices, at: u64, bit: bool) -> u32 { x.way[2 * at + (if bit { 1 } else { 0 })].to_u32() }
+
+// --- How probabilities change ---
+
+/// A probability moved towards what was counted.
+@overflow(wrap)
+priv fn merge(before: u8, zeros: u32, ones: u32, enough: u64, most: u64) -> u8 {
+    let (a, n) = (zeros.to_u64(), zeros.to_u64() + ones.to_u64())
+    if n == 0 { return before }
+    let seen = std.num.clamp((a * 256 + (n >> 1)) / n, 1, 255)
+    let factor = most * std.num.min(n, enough) / enough
+    ((before.to_u64() * (256 - factor) + seen * factor + 128) >> 8).to_u8()
+}
+
+/// What later pictures start with: `before` is what this one started with, `now` what its second header made of it.
+pub fn adapted(before: Odds, now: Odds, t: Tally, intra: bool, behind_key: bool, choose_tx: bool, choose_taps: bool, fine: bool) -> Odds {
+    let out = now
+    let most: u64 = if !intra && behind_key { 128 } else { 112 }
+    for i in 0..PARTITION { out.p[i] = merge(before.p[i], t.n[2 * i], t.n[2 * i + 1], 24, most) }
+    if intra { return out }
+    for i in PARTITION..FIXED {
+        if (i >= TX && i < INTER_MODE && !choose_tx) || (i >= INTERP && i < MV_JOINT && !choose_taps) || (i >= MV_CLASS0_HP && !fine) { continue }
+        out.p[i] = merge(before.p[i], t.n[2 * i], t.n[2 * i + 1], 20, 128)
+    }
+    out
+}
+
+/// Changes of probabilities in the second header.
+pub struct Changer {
+    /// The place in [[vp9.INV_MAP]] of each value.
+    priv place: [u8; 256]
+}
+
+pub fn Changer.new() -> Changer {
+    let c = Changer { place: [0; 256] }
+    for i in 0..255 {
+        let k = 254 - i
+        c.place[vp9.INV_MAP[k].to_u64()] = k.to_u8()
+    }
+    c
+}
+
+/// How the change from `old` to `new` is coded.
+@overflow(wrap)
+pub fn Changer.delta(c: Changer, old: u8, new: u8) -> u64 {
+    let m = old.to_u64() - 1
+    let (m, x) = if 2 * m <= 255 { (m, new.to_u64() - 1) } else { (254 - m, 255 - new.to_u64()) }
+    let v = if x > 2 * m { x } else if x >= m { 2 * (x - m) } else { 2 * (m - x) - 1 }
+    c.place[v & 255].to_u64()
+}
+
+/// Bits for a coded change.
+@overflow(wrap)
+priv fn delta_bits(delta: u64) -> u32 { if delta < 16 { 5 } else if delta < 32 { 6 } else if delta < 64 { 8 } else if delta < 129 { 10 } else { 11 } }
+
+/// The best new value for a probability after these counts, and what it saves in 1/256 bits against leaving it alone.
+@overflow(wrap)
+priv fn Changer.best(c: Changer, x: Prices, old: u8, zeros: u32, ones: u32) -> (u8, i64) {
+    let (a, n) = (zeros.to_u64(), zeros.to_u64() + ones.to_u64())
+    if n == 0 { return (old, 0) }
+    let seen = std.num.clamp((a * 256 + (n >> 1)) / n, 1, 255)
+    let from = old.to_u64()
+    if seen == from { return (old, 0) }
+    let (b, z) = (ones.to_i64(), zeros.to_i64())
+    let flag = x.one[4].to_i64() - x.one[252].to_i64()
+    let was = z * x.one[from].to_i64() + b * x.one[256 - from].to_i64()
+    // No change is cheaper than five bits.
+    let least = z * x.one[seen].to_i64() + b * x.one[256 - seen].to_i64()
+    if was - least <= flag + 1280 { return (old, 0) }
+    let best: i64 = 0
+    let found = old
+    let v = seen
+    while v != from {
+        let gain = was - z * x.one[v].to_i64() - b * x.one[256 - v].to_i64() - flag - delta_bits(c.delta(old, v.to_u8())).to_i64() * 256
+        if gain > best {
+            best = gain
+            found = v.to_u8()
+        }
+        if v < from { v += 1 } else { v -= 1 }
+    }
+    (found, best)
+}
+
+/// Writes whether a probability changes, and how.
+priv fn Changer.write(c: Changer, mut p: Pen, mut out: [u8], old: u8, new: u8) {
+    p.put(mut out, new != old, 252)
+    if new == old { return }
+    let d = c.delta(old, new)
+    if d < 16 {
+        p.literal(mut out, 0, 1)
+        p.literal(mut out, d, 4)
+    } else if d < 32 {
+        p.literal(mut out, 2, 2)
+        p.literal(mut out, d - 16, 4)
+    } else if d < 64 {
+        p.literal(mut out, 6, 3)
+        p.literal(mut out, d - 32, 5)
+    } else {
+        p.literal(mut out, 7, 3)
+        if d < 129 {
+            p.literal(mut out, d - 64, 7)
+        } else {
+            // 65 and more stand for two values each.
+            p.literal(mut out, (d + 1) >> 1, 7)
+            p.literal(mut out, (d + 1) & 1, 1)
+        }
+    }
+}
+
+/// Changes `n` probabilities from `at` on where it saves something.
+pub fn Changer.change(c: Changer, x: Prices, mut o: Odds, t: Tally, at: u64, n: u64, mut p: Pen, mut out: [u8]) {
+    for i in at..at + n {
+        let (new, _) = c.best(x, o.p[i], t.n[2 * i], t.n[2 * i + 1])
+        c.write(mut p, mut out, o.p[i], new)
+        o.p[i] = new
+    }
+}
+
+/// The same for the coefficients of one size of transform, which all stay as they are if that is cheaper.
+pub fn Changer.change_coefs(c: Changer, x: Prices, mut o: Odds, t: Tally, tx: u64, mut p: Pen, mut out: [u8]) {
+    let new: [u8; 432] = [0; 432]
+    let gain: i64 = 0
+    // What the flags cost for those that do not change.
+    for i in 0..432 {
+        let at = tx * 432 + i
+        let (v, g) = c.best(x, o.p[at], t.n[2 * at], t.n[2 * at + 1])
+        new[i] = v
+        gain += g - x.one[252].to_i64()
+    }
+    p.literal(mut out, if gain > 0 { 1 } else { 0 }, 1)
+    if gain <= 0 { return }
+    for i in 0..432 {
+        // The first band has only three contexts.
+        if i / 3 % 36 >= 3 && i / 3 % 36 < 6 { continue }
+        let at = tx * 432 + i
+        c.write(mut p, mut out, o.p[at], new[i])
+        o.p[at] = new[i]
+    }
+}
+
+/// The same for vectors, whose new probabilities are always odd and cost seven bits.
+pub fn change_vectors(x: Prices, mut o: Odds, t: Tally, at: u64, n: u64, mut p: Pen, mut out: [u8]) {
+    for i in at..at + n {
+        let (z, b) = (t.n[2 * i].to_u64(), t.n[2 * i + 1].to_u64())
+        let old = o.p[i].to_u64()
+        let new = old
+        if z + b > 0 {
+            let seen = std.num.clamp((z * 256 + ((z + b) >> 1)) / (z + b), 1, 255) | 1
+            let was = z * x.one[old].to_u64() + b * x.one[256 - old].to_u64()
+            let is = z * x.one[seen].to_u64() + b * x.one[256 - seen].to_u64() + 7 * 256 + x.one[4].to_u64() - x.one[252].to_u64()
+            if is < was { new = seen }
+        }
+        p.put(mut out, new != old, 252)
+        if new != old {
+            p.literal(mut out, new >> 1, 7)
+            o.p[i] = new.to_u8()
+        }
+    }
+}

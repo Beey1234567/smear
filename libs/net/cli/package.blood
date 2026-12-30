@@ -1,0 +1,13 @@
+/// The command `bbnet`. It is a package of its own because it starts threads and calls OpenSSL.
+Package {
+    name: "net.cli"
+    entry: "net.cli.main"
+    deps: [
+        Dep { name: "net", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler] }
+        Dep { name: "net.tls", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+        Dep { name: "hls", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "thumbs", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+    ]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process]
+}

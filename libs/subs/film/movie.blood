@@ -1,0 +1,206 @@
+/// Subtitles of MP4 and MOV: tx3g, wvtt and the older text of QuickTime.
+namespace subs.film
+
+/// What the boxes of a track say beside the tables: its name, its language in the longer form, and its roles.
+struct Marks { name: str = "", tag: str = "", forced: bool = false }
+
+/// The most user data of one track that is read.
+const USER_LIMIT: u64 = 65536
+
+/// Reads the marks of all tracks from the moov box, in the order of [[mp4.Movie.tracks]].
+fn read_marks(m: mp4.Movie) -> Vec<Marks> fails { mp4.Bad } {
+    let out: Vec<Marks> = []
+    let d = m.head.view_of()
+    let at = m.moov.at
+    while mp4.next_atom(d, mut at, m.moov.at + m.moov.len)? is .Some(a) {
+        if a.kind != mp4.tag("trak") { continue }
+        let x = Marks {}
+        let y = a.body.at
+        while mp4.next_atom(d, mut y, a.body.at + a.body.len)? is .Some(b) {
+            if b.kind == mp4.tag("mdia") {
+                if mp4.find_atom(d, b.body, mp4.tag("elng")) is .Some(e) { if e.len > 4 && e.len < 200 { x.tag = until_zero(d[e.at + 4..e.at + e.len]) } }
+            }
+            if b.kind != mp4.tag("udta") || b.body.len > USER_LIMIT { continue }
+            let z = b.body.at
+            // Damaged user data does not make the film unreadable.
+            while (mp4.next_atom(d, mut z, b.body.at + b.body.len) ?? .None) is .Some(u) {
+                let v = d[u.body.at..u.body.at + u.body.len]
+                if u.kind == mp4.tag("name") { x.name = until_zero(v) } else if u.kind == mp4.tag("kind") && v.len() > 4 {
+                    let first = std.bytes.find_byte(v, 4, v.len(), 0)
+                    let value = until_zero(v[std.num.min(first + 1, v.len())..])
+                    if until_zero(v[4..]) == "urn:mpeg:dash:role:2011" && (value == "forced-subtitle" || value == "forced_subtitle") { x.forced = true }
+                }
+            }
+        }
+        out.push(move x)
+    }
+    out
+}
+
+fn until_zero(b: [u8]) -> str {
+    let end = std.bytes.find_byte(b, 0, b.len(), 0)
+    std.bytes.to_str(b[0..end]) ?? ""
+}
+
+/// The name in the handler box: a text that ends with zero, in QuickTime one that begins with its length. Names that
+/// programs write by themselves say nothing.
+fn handler_name(b: [u8]) -> str {
+    if b.len() < 25 { return "" }
+    let v = b[24..]
+    let n: u64 = v[0].to_u64()
+    if n > 0 && n == v.len() - 1 && n < 32 { v = v[1..] }
+    let s = until_zero(v).trim()
+    for x in ["SubtitleHandler", "Subtitles", "Apple Text Media Handler", "Apple Subtitle Media Handler", "SubtitleMediaHandler", "TextHandler", "Text Media Handler"] { if s == x { return "" } }
+    s
+}
+
+fn movie_tracks(m: mp4.Movie) -> Vec<Track> fails { mp4.Bad } {
+    let marks = read_marks(m)?
+    let d = m.head.view_of()
+    // Tracks that others name as their chapters.
+    let chapters: Vec<u64> = []
+    for t in m.tracks {
+        if t.references.len == 0 { continue }
+        if mp4.find_atom(d, t.references, mp4.tag("chap")) is .Some(x) { for k in 0..std.num.min(x.len / 4, 256) { chapters.push(std.bytes.load_u32_be(d, x.at + 4 * k).to_u64()) } }
+    }
+    let out: Vec<Track> = []
+    for i in 0..m.tracks.len() {
+        let t = m.tracks[i]
+        if !mp4.is_subtitle(t.handler) { continue }
+        // A damaged description of one track does not hide the others.
+        let entries: Vec<mp4.Atom> = []
+        try { entries = mp4.sample_entries(m, i)? } catch { mp4.Bad { why } => {
+            out.push(Track { index: i, id: t.id, codec: mp4.tag_text(t.format), kind: .Other, language: mp4.language(t.language), closed: "its description is damaged: $why" })
+            continue
+        } }
+        let formats: Vec<u32> = [e.kind for e in entries]
+        if formats.is_empty() { continue }
+        let format = formats[0]
+        let name = mp4.tag_text(format)
+        let (codec, kind): (str, Kind) = if name == "tx3g" { ("mov_text", .Text) } else if name == "text" { ("text", .Text) } else if name == "wvtt" { ("webvtt", .Text) } else if name == "stpp" { ("ttml", .Other) } else if name == "c608" { ("eia_608", .Other) } else if name == "c708" { ("eia_708", .Other) } else if name == "mp4s" { ("dvd_subtitle", .Pictures) } else { (name, .Other) }
+        let closed = ""
+        for x in formats { if x != format { closed = "its titles have several formats" } }
+        if t.outside { closed = "its titles are in another file" }
+        if chapters.contains(t.id) {
+            codec = "chapters"
+            kind = .Other
+        }
+        let forced = i < marks.len() && marks[i].forced
+        for e in entries { if format == mp4.tag("tx3g") && subs.read_entry(d[e.body.at..e.body.at + e.body.len]).forced { forced = true } }
+        let own = if i < marks.len() { marks[i].name.clone() } else { "" }
+        let tag = if i < marks.len() { marks[i].tag.clone() } else { "" }
+        out.push(Track {
+            index: i, id: t.id, codec: move codec, kind, language: if tag != "" { tag } else { mp4.language(t.language) },
+            name: if own != "" { own } else { handler_name(d[t.handler_box.at..t.handler_box.at + t.handler_box.len]) },
+            main: mp4.get32(d, t.track_header, 0)? & 1 != 0, forced, closed: move closed,
+        })
+    }
+    out
+}
+
+/// A sample with text and the time at which the film shows it, in nanoseconds.
+@derive(Copy)
+struct Shown { from: i64, to: i64, pos: u64, size: u64, entry: u64 }
+
+/// The most samples of a track with text; every title can have an empty one behind it.
+const MOST_SAMPLES: u64 = 2_000_000
+/// The most samples times edits that are looked at.
+const EDITED: u64 = 100_000_000
+/// The largest sample of text: 65,535 bytes of tx3g and its boxes, or several titles of WebVTT.
+const SAMPLE_LIMIT: u64 = 4_194_304
+
+/// The samples of a track in the order of time, as the edit list shows them.
+fn shown_samples(m: mp4.Movie, index: u64) -> Vec<Shown> fails { mp4.Bad } {
+    if mp4.count(m, index) > MOST_SAMPLES { fail mp4.Bad { why: "track $index has more than $MOST_SAMPLES samples, which is too many for subtitles" } }
+    let plan = mp4.plan(m, index)?
+    if plan.parts.len() > 1 && mp4.count(m, index) > EDITED / plan.parts.len() { fail mp4.Bad { why: "track $index has too many edits" } }
+    let rate = m.tracks[index].timescale
+    let packets: Vec<mp4.Packet> = []
+    let walk = mp4.Samples.new(index)
+    while walk.next(m)? is .Some(p) { packets.push(p) }
+    let out: Vec<Shown> = []
+    for x in plan.parts {
+        for i in 0..packets.len() {
+            let p = packets[i]
+            let from = std.num.max(p.pts, x.from)
+            let to = std.num.min(p.pts + p.duration.to_i64(), x.to)
+            if to <= from { continue }
+            if out.len() >= MOST_SAMPLES { fail mp4.Bad { why: "the edits of track $index show more than $MOST_SAMPLES samples" } }
+            out.push(Shown { from: mp4.scale_signed(from + x.shift, SECOND, rate)?, to: mp4.scale_signed(to + x.shift, SECOND, rate)?, pos: p.pos, size: p.size, entry: p.entry })
+        }
+    }
+    for x in out { if x.to >= subs.MOST_TIME { fail mp4.Bad { why: "a time in the file is more than 100,000 hours" } } }
+    out
+}
+
+/// Samples closer together than this are read in one go.
+const NEAR: u64 = 16384
+/// How much is read in one go.
+const READ_LIMIT: u64 = 1_048_576
+
+/// Reads the bytes of samples one after the other.
+struct Reader { at: u64 = 0, bytes: std.bytes.Bytes }
+
+/// Makes sure that sample number `i` is in memory, with those behind it that lie close by.
+fn fetch(mut r: Reader, fd: std.os.Fd, all: Vec<Shown>, i: u64) needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let x = all[i]
+    if x.size > SAMPLE_LIMIT { fail mp4.Bad { why: "a sample with text has ${x.size} bytes, which is too much" } }
+    if x.pos >= r.at && x.pos + x.size <= r.at + r.bytes.len() { return }
+    let end = x.pos + x.size
+    for k in i + 1..all.len() {
+        let y = all[k]
+        if y.pos < end || y.pos - end > NEAR || y.size > READ_LIMIT || y.pos + y.size - x.pos > READ_LIMIT { break }
+        end = y.pos + y.size
+    }
+    r.bytes.clear()
+    r.at = x.pos
+    if std.sys.Fs.read_at(fd, x.pos, end - x.pos, mut r.bytes)? != end - x.pos { fail mp4.Bad { why: "the file became shorter while it was read" } }
+}
+
+/// Tells the system which places are read next, so that a disk can bring many at once.
+fn announce(fd: std.os.Fd, all: Vec<Shown>) needs { std.sys.Fs } {
+    let until: u64 = 0
+    for x in all {
+        if x.size == 0 || (x.pos >= until.saturating_sub(READ_LIMIT) && x.pos + x.size <= until) { continue }
+        until = x.pos + x.size
+        // Only a hint: without it everything is read all the same.
+        std.sys.advise_file(fd.borrow(), x.pos, x.size, .WillNeed) ?? ()
+    }
+}
+
+/// The titles of track `index`.
+fn movie_script(fd: std.os.Fd, m: mp4.Movie, index: u64, mut lost: subs.Losses) -> subs.Script needs { std.sys.Fs } fails { mp4.Bad, std.sys.IoError } {
+    let all = shown_samples(m, index)?
+    announce(fd, all)
+    let d = m.head.view_of()
+    let entries = mp4.sample_entries(m, index)?
+    let web = entries[0].kind == mp4.tag("wvtt")
+    let r = Reader { bytes: std.bytes.Bytes.new() }
+    if web {
+        let g = subs.Gather.new()
+        for i in 0..all.len() {
+            fetch(mut r, fd, all, i)?
+            g.add(r.bytes.view_range(all[i].pos - r.at, all[i].pos - r.at + all[i].size), all[i].from, all[i].to)?
+        }
+        let e = entries[0].body
+        return subs.Script { format: .Vtt, head: subs.read_wvtt_entry(d[e.at..e.at + e.len]), cues: std.mem.take(mut g.cues) }
+    }
+    let looks: Vec<subs.Entry> = []
+    for e in entries { looks.push(if e.kind == mp4.tag("tx3g") { subs.read_entry(d[e.body.at..e.body.at + e.body.len]) } else { subs.read_entry([]) }) }
+    let titles: Vec<subs.Title> = []
+    let bytes: u64 = 0
+    for i in 0..all.len() {
+        if all[i].size <= 2 { continue }
+        fetch(mut r, fd, all, i)?
+        let forced = false
+        let entry = if all[i].entry >= 1 && all[i].entry <= looks.len() { all[i].entry - 1 } else { 0 }
+        let x = subs.rich_from_tx3g(r.bytes.view_range(all[i].pos - r.at, all[i].pos - r.at + all[i].size), looks[entry], mut forced)
+        lost.add(x.lost)
+        x.lost = 0
+        if x.is_blank() { continue }
+        bytes += x.text.len()
+        if titles.len() >= subs.MOST_CUES || bytes > subs.MOST_TEXT { fail mp4.Bad { why: "track $index has more than ${subs.MOST_CUES} titles or ${subs.MOST_TEXT / 1048576} MiB of text" } }
+        titles.push(subs.Title { from: all[i].from, to: all[i].to, rich: move x })
+    }
+    subs.from_titles(titles, .Srt, [], mut lost)
+}

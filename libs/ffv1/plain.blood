@@ -1,0 +1,277 @@
+/// The decoder for one slice, sample by sample. It knows both coders and every table; the fast decoder in lanes.blood
+/// takes over where the range coder and usual tables are used.
+namespace ffv1
+
+/// Rows with two samples left and one right of the picture.
+struct Rows { cur: Vec<i16>, up: Vec<i16>, far: Vec<i16>, part: Vec<i32> }
+
+fn Rows.new(width: u64) -> Rows {
+    Rows { cur: Vec.filled(width + 3, 0), up: Vec.filled(width + 3, 0), far: Vec.filled(width + 3, 0), part: Vec.filled(width + 3, 0) }
+}
+
+priv fn Rows.clear(mut r: Rows) {
+    std.slice.fill(mut r.cur, 0)
+    std.slice.fill(mut r.up, 0)
+    std.slice.fill(mut r.far, 0)
+}
+
+/// Moves on to the next row and sets the sample left of it (RFC 9043, 3.1).
+priv fn Rows.turn(mut r: Rows) {
+    std.mem.swap(mut r.far, mut r.up)
+    std.mem.swap(mut r.up, mut r.cur)
+    r.cur[0] = 0
+    r.cur[1] = r.up[2]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn median(a: i32, b: i32, c: i32) -> i32 {
+    let lo = if a < b { a } else { b }
+    let hi = if a < b { b } else { a }
+    if c < lo { lo } else if c > hi { hi } else { c }
+}
+
+/// The context of the sample at `x` and what is expected there (RFC 9043, 3.3 and 3.5).
+@inline(always)
+@overflow(wrap)
+priv fn look(q: Quant, r: Rows, x: u64) -> (i32, i32) {
+    let l = r.cur[x + 1].to_i32()
+    let tl = r.up[x + 1].to_i32()
+    let t = r.up[x + 2].to_i32()
+    let tr = r.up[x + 3].to_i32()
+    let c = q.level[((l - tl) & 255).to_u64()] + q.level[256 + ((tl - t) & 255).to_u64()] + q.level[512 + ((t - tr) & 255).to_u64()]
+    if q.five {
+        let ll = r.cur[x].to_i32()
+        let tt = r.far[x + 2].to_i32()
+        c += q.level[768 + ((ll - l) & 255).to_u64()] + q.level[1024 + ((tt - t) & 255).to_u64()]
+    }
+    (c, median(l, t, l + t - tl))
+}
+
+priv fn store_row(r: Rows, a: Area, y: u64, bits: u64, mut px: [u8]) {
+    let at = a.at + y * a.stride
+    if bits == 8 {
+        for x in 0..a.w { px[at + x] = r.cur[x + 2].to_u8() }
+    } else {
+        for x in 0..a.w { std.bytes.store_u16_le_slice(mut px, at + 2 * x, r.cur[x + 2].to_u16()) }
+    }
+}
+
+/// Decodes a plane with the range coder. `st` holds the states of its contexts. False when the data cannot be right.
+@inline(never)
+@overflow(wrap)
+fn plain_range(mut r: RangeReader, d: [u8], next: [u8], q: Quant, bits: u64, mut st: [u8], a: Area, mut rows: Rows, mut px: [u8]) -> bool {
+    let mask = (1i32 << bits.to_i32()) - 1
+    rows.clear()
+    for y in 0..a.h {
+        rows.turn()
+        for x in 0..a.w {
+            let (c, guess) = look(q, rows, x)
+            let at = std.i32.unsigned_abs(c).to_u64() * CONTEXT
+            let .Some(v) = r.number(d, next, mut st[at..at + CONTEXT], true) else { return false }
+            rows.cur[x + 2] = ((guess + (if c < 0 { -v } else { v })) & mask).to_i16()
+        }
+        rows.cur[a.w + 2] = rows.cur[a.w + 1]
+        store_row(rows, a, y, bits, mut px)
+        // Past its end a slice reads as zeros, which must not go on for long.
+        if r.at > d.len() + 2 { return false }
+    }
+    true
+}
+
+/// Bits, the highest of each byte first.
+@derive(Copy)
+struct BitReader { at: u64 }
+
+/// The next 57 bits or more, at the top of the number. Zeros follow the end.
+@inline(always)
+priv fn BitReader.peek(b: BitReader, d: [u8]) -> u64 {
+    let i = b.at >> 3
+    let w: u64 = 0
+    if i + 8 <= d.len() {
+        w = std.bytes.load_u64_be(d, i)
+    } else {
+        for k in 0..8u64 { w = (w << 8) | (if i + k < d.len() { d[i + k].to_u64() } else { 0 }) }
+    }
+    w << (b.at & 7)
+}
+
+@inline(always)
+priv fn BitReader.take(mut b: BitReader, d: [u8], n: u64) -> u64 {
+    if n == 0 { return 0 }
+    let v = b.peek(d) >> (64 - n)
+    b.at += n
+    v
+}
+
+/// RFC 9043, 3.8.2.2.1.
+priv const RUN_BITS: [u8; 41] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+    8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+]
+
+/// The state of a context with Golomb-Rice coding (RFC 9043, 3.8.2.5).
+@derive(Copy)
+struct Rice { drift: i32 = 0, error: i32 = 4, bias: i32 = 0, count: i32 = 1 }
+
+/// A difference of 8 bits (RFC 9043, 3.8.2.4). -1000 when the code is no valid one. What to do next is hard to foresee
+/// here, so the way is the same for all values but the rare long ones.
+@inline(always)
+@overflow(wrap)
+priv fn Rice.read(mut s: Rice, mut b: BitReader, d: [u8]) -> i32 {
+    // The least k with count * 2^k >= error.
+    let k = std.u32.leading_zeros(s.count.to_u32()).to_i32() - std.u32.leading_zeros(s.error.to_u32() | 1).to_i32()
+    k = if k < 0 { 0 } else { k }
+    k += if (s.count << k) < s.error { 1 } else { 0 }
+    let w = b.peek(d)
+    let zeros = std.u64.leading_zeros(w | 1)
+    let n = k.to_u64() & 63
+    let u = (zeros << n) | (((w << zeros) << 1) >> 1 >> (63 - n))
+    let long = zeros + 1 + n
+    if zeros >= 12 {
+        u = ((w << 12) >> 56) + 11
+        long = 20
+    }
+    b.at += long
+    if u > 255 { return -1000 }
+    let v = (u >> 1).to_i32() ^ -((u & 1).to_i32())
+    v = v ^ ((2 * s.drift + s.count) >> 31)
+    let out = ((v + s.bias) << 24) >> 24
+    let half = if s.count == 128 { 1 } else { 0 }
+    let error = (s.error + (if v < 0 { -v } else { v })) >> half
+    let drift = (s.drift + v) >> half
+    let count = (s.count >> half) + 1
+    let low = drift <= -count
+    let high = drift > 0
+    let bias = s.bias + (if high { 1 } else { 0 }) - (if low { 1 } else { 0 })
+    bias = if bias < -128 { -128 } else { bias }
+    let up = drift + count
+    let down = drift - count
+    up = if up < 1 - count { 1 - count } else { up }
+    down = if down > 0 { 0 } else { down }
+    drift = if low { up } else { drift }
+    s = Rice { drift: if high { down } else { drift }, error, bias: if bias > 127 { 127 } else { bias }, count }
+    out
+}
+
+/// The part of all contexts of a row that needs earlier rows only.
+@inline(never)
+@overflow(wrap)
+priv fn part_row(q: Quant, r: Rows, w: u64, mut part: [i32]) {
+    assert q.level.len() == 1280 && r.up.len() >= w + 3 && r.far.len() >= w + 3 && part.len() >= w
+    for x in 0..w {
+        let tl = r.up[x + 1].to_i32()
+        let t = r.up[x + 2].to_i32()
+        let tr = r.up[x + 3].to_i32()
+        part[x] = q.level[256 + ((tl - t) & 255).to_u64()] + q.level[512 + ((t - tr) & 255).to_u64()]
+    }
+    if q.five { for x in 0..w { part[x] += q.level[1024 + ((r.far[x + 2] - r.up[x + 2]).to_i32() & 255).to_u64()] } }
+}
+
+/// Decodes a plane with Golomb-Rice codes (RFC 9043, 3.8.2). `step` is the place in [[ffv1.RUN_BITS]], which starts anew
+/// with each plane. False when the data cannot be right.
+@inline(never)
+@overflow(wrap)
+fn plain_rice(mut b: BitReader, d: [u8], q: Quant, mut st: [Rice], a: Area, mut rows: Rows, mut px: [u8]) -> bool {
+    rows.clear()
+    let step: u64 = 0
+    for y in 0..a.h {
+        rows.turn()
+        part_row(q, rows, a.w, mut rows.part)
+        if !rice_row(mut b, d, q, mut st, a.w, mut rows, mut step) { return false }
+        rows.cur[a.w + 2] = rows.cur[a.w + 1]
+        store_row(rows, a, y, 8, mut px)
+        if b.at > d.len() * 8 { return false }
+    }
+    true
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn rice_row(mut b: BitReader, d: [u8], q: Quant, mut st: [Rice], w: u64, mut rows: Rows, mut step: u64) -> bool {
+    assert q.level.len() == 1280 && rows.cur.len() >= w + 3 && rows.up.len() >= w + 3 && rows.part.len() >= w && st.len() >= q.contexts
+    let run: u64 = 0
+    // 0 outside of a run, 1 inside, 2 when the run ends with a difference.
+    let mode: u64 = 0
+    let before = rows.cur[0].to_i32()
+    let l = rows.cur[1].to_i32()
+    let tl = rows.up[1].to_i32()
+    for x in 0..w {
+        let t = rows.up[x + 2].to_i32()
+        let c = rows.part[x] + q.level[((l - tl) & 255).to_u64()]
+        if q.five { c += q.level[768 + ((before - l) & 255).to_u64()] }
+        let sample = median(l, t, l + t - tl)
+        if mode == 0 && c == 0 { mode = 1 }
+        if mode == 1 && run == 0 {
+            let n = RUN_BITS[step].to_u64()
+            if b.take(d, 1) == 1 {
+                run = 1u64 << n
+                if x + run <= w && step < 40 { step += 1 }
+            } else {
+                run = b.take(d, n)
+                if step > 0 { step -= 1 }
+                mode = 2
+            }
+        }
+        if run > 0 {
+            run -= 1
+        } else {
+            let sign = c >> 31
+            let v = st[((c ^ sign) - sign).to_u32().to_u64()].read(mut b, d)
+            if v == -1000 { return false }
+            if mode == 2 {
+                if v >= 0 { v += 1 }
+                mode = 0
+            }
+            sample = (sample + ((v ^ sign) - sign)) & 255
+        }
+        rows.cur[x + 2] = sample.to_i16()
+        before = l
+        l = sample
+        tl = t
+    }
+    true
+}
+
+/// What one slice needs to be decoded, kept from frame to frame.
+struct Plain {
+    rows: Rows
+    /// The states of luma and chroma: for the range coder, and for Golomb-Rice coding.
+    st: [Vec<u8>; 2]
+    rice: [Vec<Rice>; 2]
+}
+
+fn Plain.new(width: u64) -> Plain { Plain { rows: Rows.new(width), st: [[], []], rice: [[], []] } }
+
+/// Decodes the slice `s` of the packet data `d` to the places `to` in `px`. In a key frame all states start anew.
+fn Plain.slice(mut p: Plain, rec: Record, d: [u8], s: Slice, key: bool, to: [Area; 3], mut px: [u8]) fails { Bad } {
+    if rec.checksums && !sound(d, s) { fail broken("the checksum of a slice is wrong") }
+    let body = d[s.from..s.to]
+    let r = s.reader
+    let bits = BitReader { at: 0 }
+    for j in 0..2u64 {
+        let q = rec.sets[if j == 0 { s.luma } else { s.chroma }]
+        let first = rec.initial[if j == 0 { s.luma } else { s.chroma }]
+        if rec.coder == .Rice {
+            if key || p.rice[j].len() < q.contexts { p.rice[j] = Vec.filled(q.contexts, Rice {}) }
+        } else if key || p.st[j].len() < q.contexts * CONTEXT {
+            p.st[j] = if first.is_empty() { Vec.filled(q.contexts * CONTEXT, 128) } else { first.clone() }
+        }
+    }
+    if rec.coder == .Rice {
+        bits.at = s.first_bits(d, rec.next) * 8
+    }
+    for plane in 0..3u64 {
+        let a = to[plane]
+        let j = std.num.min<u64>(plane, 1)
+        let q = rec.sets[if j == 0 { s.luma } else { s.chroma }]
+        let good = if rec.coder == .Rice {
+            plain_rice(mut bits, body, q, mut p.rice[j], a, mut p.rows, mut px)
+        } else {
+            plain_range(mut r, body, rec.next, q, rec.picture.bits, mut p.st[j], a, mut p.rows, mut px)
+        }
+        if !good { fail broken("a slice holds impossible values") }
+    }
+    let read = if rec.coder == .Rice { (bits.at + 7) / 8 + 2 >= body.len() } else { r.at_end(body.len()) }
+    if !read { fail broken("a slice does not end where its data ends") }
+}

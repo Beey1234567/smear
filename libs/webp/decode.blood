@@ -1,0 +1,323 @@
+/// From WebP files to raw pictures, on all cores: each worker takes the next file.
+namespace webp
+
+/// What the files are turned into: PAM with RGB, or with RGBA where something is transparent; always one of them; or the planes of
+/// lossy pictures as they are in the file, before any conversion of colours.
+@derive(Copy, Eq)
+pub enum Wanted { Auto, Rgb, Rgba, Yuv }
+
+/// The most pixels of a picture that are taken without being asked to.
+pub const MOST_PIXELS: u64 = 100000000
+
+/// A decoded picture.
+pub enum Decoded { Argb { px: Vec<u32> }, Lossy { planes: Planes, alpha: Vec<u8> } }
+
+/// Decodes one picture of a file.
+pub fn decode_piece(d: [u8], p: Piece) -> Decoded fails { Bad } {
+    if p.lossless {
+        let px: Vec<u32> = []
+        read_lossless(d[p.from..p.to], mut px)?
+        return .Argb(move px)
+    }
+    let planes = read_lossy(d[p.from..p.to])?
+    let alpha = if p.alpha { read_alpha(d[p.alpha_from..p.alpha_to], p.w, p.h)? } else { [] }
+    .Lossy { planes: move planes, alpha: move alpha }
+}
+
+/// The picture as RGBA in numbers, alpha highest, then red, green and blue.
+priv fn Decoded.argb(p: Decoded, w: u64, h: u64) -> Vec<u32> {
+    match p {
+        .Argb { px } => px.clone()
+        .Lossy { planes, alpha } => {
+            let b = std.bytes.Bytes.new()
+            to_rgb(planes, alpha, w, h, 0, h, mut b)
+            let size: u64 = if alpha.is_empty() { 3 } else { 4 }
+            let out: Vec<u32> = Vec.with_capacity(w * h)
+            let v: [u8] = b.view_of()
+            for i in 0..w * h {
+                let a: u32 = if size == 4 { v[i * 4 + 3].to_u32() } else { 255 }
+                out.push((a << 24) | (v[i * size].to_u32() << 16) | (v[i * size + 1].to_u32() << 8) | v[i * size + 2].to_u32())
+            }
+            out
+        }
+    }
+}
+
+/// Where decoded bytes go: a file under another name until it is complete, or standard output.
+priv struct Sink { fd: Option<std.os.Fd>, path: str }
+
+priv fn Sink.open(path: str) -> Sink needs { std.sys.Fs } fails { Bad } {
+    if path == "-" { return Sink { fd: .None, path: "-" } }
+    let fd = std.sys.Fs.open("$path.part", .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $path.part: ${kind.message()}" } }
+    Sink { fd: .Some(move fd), path: path.clone() }
+}
+
+priv fn Sink.put(s: Sink, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    try {
+        match s.fd {
+            .Some(fd) => std.sys.Fs.write_all(fd, bytes)?
+            .None => std.sys.Stdio.write_out(bytes)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot write ${s.path}: ${kind.message()}" } }
+}
+
+/// Gives the file its name if all went well, else removes it.
+priv fn Sink.close(move s: Sink, good: bool) needs { std.sys.Fs } fails { Bad } {
+    let Sink { fd, path } = move s
+    match move fd {
+        .None => ()
+        .Some(fd) => {
+            let closed: Result<(), str> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+            if good && closed is .Ok(_) {
+                std.sys.Fs.rename("$path.part", path) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot name $path: ${kind.message()}" } }
+                return
+            }
+            std.sys.Fs.remove_os(std.path.OsPath.from_str("$path.part")) ?? ()
+            if closed is .Err(why) { fail Bad { why: why.clone() } }
+        }
+    }
+}
+
+/// The header of a PAM file.
+priv fn pam_head(w: u64, h: u64, alpha: bool) -> str {
+    let (n, kind) = if alpha { (4u64, "RGB_ALPHA") } else { (3u64, "RGB") }
+    "P7\nWIDTH $w\nHEIGHT $h\nDEPTH $n\nMAXVAL 255\nTUPLTYPE $kind\nENDHDR\n"
+}
+
+/// Writes numbers as RGB or RGBA.
+@overflow(wrap)
+priv fn push_pixels(px: [u32], alpha: bool, mut out: std.bytes.Bytes) {
+    let size: u64 = if alpha { 4 } else { 3 }
+    let n = px.len()
+    // Each store takes 16 bytes, of which four pixels need 12 or 16.
+    let row: Vec<u8> = Vec.zeroed_u8(n * size + 16)
+    let order = if alpha { std.simd.u8x16.from_array([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15]) } else { std.simd.u8x16.from_array([2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 128, 128, 128, 128]) }
+    let i: u64 = 0
+    while i + 4 <= n {
+        bytes_at(px, i).swizzle(order).store(mut row, i * size)
+        i += 4
+    }
+    while i < n {
+        row[i * size] = (px[i] >> 16).to_u8()
+        row[i * size + 1] = (px[i] >> 8).to_u8()
+        row[i * size + 2] = px[i].to_u8()
+        if alpha { row[i * size + 3] = (px[i] >> 24).to_u8() }
+        i += 1
+    }
+    out.push_bytes(row.view_of()[0..n * size])
+}
+
+/// Rows that are converted and written at a time.
+priv const ROWS: u64 = 64
+
+/// Writes a decoded picture. It is converted in bands, side by side if there are threads for it.
+priv fn write_picture(p: Decoded, w: u64, h: u64, want: Wanted, path: str, threads: u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    if want == .Yuv && p is .Argb { .. } { fail Bad { why: "it is lossless and has no YUV; without --format yuv it becomes RGB" } }
+    let s = Sink.open(path)?
+    let done: Result<(), str> = try {
+        match p {
+            .Lossy { planes, alpha } => {
+                if want == .Yuv {
+                    let b = std.bytes.Bytes.new()
+                    planes.push_plane(w, h, mut b)
+                    b.push_bytes(alpha)
+                    s.put(b.view_of())?
+                } else {
+                    let clear = want == .Rgba || (want == .Auto && !alpha.is_empty())
+                    let solid: Vec<u8> = if clear && alpha.is_empty() { Vec.filled(w * h, 255) } else { [] }
+                    let a: [u8] = if !clear { solid } else if alpha.is_empty() { solid } else { alpha }
+                    s.put(std.bytes.of_str(pam_head(w, h, clear)))?
+                    let bands = (h + ROWS - 1) / ROWS
+                    let i: u64 = 0
+                    while i < bands {
+                        let n = std.num.min(threads, bands - i)
+                        let done = std.tasks.for_n_bounded(n, threads) { k =>
+                            let b = std.bytes.Bytes.new()
+                            to_rgb(planes, a, w, h, (i + k) * ROWS, std.num.min((i + k + 1) * ROWS, h), mut b)
+                            b
+                        }
+                        for b in done { s.put(b.view_of())? }
+                        i += n
+                    }
+                }
+            }
+            .Argb { px } => write_argb(px, w, h, want, s)?
+        }
+        .Ok(())
+    } catch { Bad { why } => .Err(why) }
+    s.close(done is .Ok(_))?
+    if done is .Err(why) { fail Bad { why: why.clone() } }
+}
+
+priv fn write_argb(px: [u32], w: u64, h: u64, want: Wanted, s: Sink) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let clear = want == .Rgba
+    if want == .Auto { for v in px { if v >> 24 != 255 {
+        clear = true
+        break
+    } } }
+    s.put(std.bytes.of_str(pam_head(w, h, clear)))?
+    let b = std.bytes.Bytes.new()
+    let y: u64 = 0
+    while y < h {
+        let to = std.num.min(y + ROWS, h)
+        b.clear()
+        push_pixels(px[y * w..to * w], clear, mut b)
+        s.put(b.view_of())?
+        y = to
+    }
+}
+
+/// Lays `v` over `u`, both with their own alpha (RFC 9649, section 2.7.1.1), rounded to the nearest.
+@overflow(wrap)
+pub fn over(v: u32, u: u32) -> u32 {
+    let (a, b) = (v >> 24, u >> 24)
+    if a == 255 || b == 0 { return if a == 0 { 0 } else { v } }
+    if a == 0 { return u }
+    // Alpha times 255, and of that what comes from below.
+    let below = b * (255 - a)
+    let whole = a * 255 + below
+    let out = ((whole + 127) / 255) << 24
+    for s in [0u32, 8, 16] { out |= ((((v >> s) & 255) * a * 255 + ((u >> s) & 255) * below + whole / 2) / whole) << s }
+    out
+}
+
+/// The name of the file for a picture: `of` counts all pictures from 1, `nth` those of one file, which has `many`.
+priv fn name_for(target: Target, dir: bool, source: str, nth: u64, many: u64, of: u64, want: Wanted) -> str {
+    if !dir { return target.at(of) }
+    let folder = target.at(0)
+    let b = std.bytes.of_str(source)
+    let (from, to) = (0u64, b.len())
+    for i in 0..b.len() { if b[i] == 47 { from = i + 1 } }
+    if source.len() >= 5 && source.ends_with(".webp") && b.len() - 5 > from { to = b.len() - 5 }
+    let stem = source[from..to].clone()
+    let end = if want == .Yuv { "yuv" } else { "pam" }
+    if many == 1 { return "$folder/$stem.$end" }
+    let digits = "${nth + 1}"
+    let zeros = ""
+    for _ in digits.len()..5 { zeros.push("0") }
+    "$folder/${stem}_$zeros$digits.$end"
+}
+
+pub struct Orders { target: Target, dir: bool, want: Wanted, most: u64 }
+
+/// Reads a file whole. A WebP file has at most 4 GB.
+pub fn read_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { Bad } {
+    std.sys.Fs.read_regular_bounded(path, 4294967302) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read it: ${kind.message()}" } }
+}
+
+/// Decodes one file; `of` is the number of its first picture among all. Returns the number of pictures.
+priv fn decode_file(path: str, o: Orders, of: u64, threads: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let bytes = read_file(path)?
+    let d: [u8] = bytes.view_of()
+    let f = File.parse(d)?
+    if f.w * f.h > o.most { fail Bad { why: "${f.w}x${f.h} pixels are more than ${o.most}; --most-pixels allows more" } }
+    if !f.animated {
+        let p = decode_piece(d, f.pieces[0])?
+        write_picture(p, f.w, f.h, o.want, name_for(o.target, o.dir, path, 0, 1, of, o.want), threads)?
+        return 1
+    }
+    if o.want == .Yuv { fail Bad { why: "it is an animation, whose pictures are put together as RGB; --format yuv is for still pictures" } }
+    // The canvas begins clear, as every reader does it; the background in the file is a hint only.
+    let canvas: Vec<u32> = Vec.filled(f.w * f.h, 0)
+    let i: u64 = 0
+    while i < f.pieces.len() {
+        // Pictures are decoded side by side and put together in order. Each may be as large as the canvas.
+        let n = std.num.min(std.num.clamp(MEMORY_FOR_PIECES / (f.w * f.h * 8 + 1048576), 1, threads), f.pieces.len() - i)
+        let batch = std.tasks.for_n_bounded(n, n) { k =>
+            let p = f.pieces[i + k]
+            let r: Result<Vec<u32>, str> = try { .Ok(decode_piece(d, p)?.argb(p.w, p.h)) } catch { Bad { why } => .Err(why) }
+            r
+        }
+        for k in 0..n {
+            let p = f.pieces[i + k]
+            match batch[k] {
+                .Err(why) => fail Bad { why: "picture ${i + k + 1}: $why" }
+                .Ok(px) => {
+                    for y in 0..p.h {
+                        let row = (p.y + y) * f.w + p.x
+                        for x in 0..p.w { canvas[row + x] = if p.blend { over(px[y * p.w + x], canvas[row + x]) } else { px[y * p.w + x] } }
+                    }
+                }
+            }
+            let s = Sink.open(name_for(o.target, o.dir, path, i + k, f.pieces.len(), of + i + k, o.want))?
+            let done: Result<(), str> = try { .Ok(write_argb(canvas, f.w, f.h, if o.want == .Auto { .Rgba } else { o.want }, s)?) } catch { Bad { why } => .Err(why) }
+            s.close(done is .Ok(_))?
+            if done is .Err(why) { fail Bad { why: why.clone() } }
+            if p.clear { for y in p.y..p.y + p.h { for x in p.x..p.x + p.w { canvas[y * f.w + x] = 0 } } }
+        }
+        i += n
+    }
+    f.pieces.len()
+}
+
+priv const MEMORY_FOR_PIECES: u64 = 536870912
+
+/// Files with more pixels than this are decoded one at a time, so that memory does not grow with the number of workers.
+priv const BIG: u64 = 16777216
+
+/// Decodes all files. What goes wrong with one is said, and the others go on. Returns how many pictures were written and how many
+/// files failed.
+pub fn decode(paths: Vec<str>, o: Orders, threads: u64) -> (u64, u64) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    // Numbered names need the number of pictures in each file before.
+    let starts: Vec<u64> = []
+    let sum: u64 = 0
+    let numbered = !o.dir && paths.len() > 1
+    for p in paths {
+        starts.push(sum)
+        if numbered { sum += count_pieces(p) ?? 0 }
+    }
+    let next = std.sync.Atomic.new(0u64)
+    let alone = std.sync.Mutex.new(0u64)
+    let workers = std.num.min(threads, paths.len())
+    let share = if paths.len() < threads { threads } else { 1 }
+    let done = std.tasks.run_workers(workers) { _ =>
+        let (good, bad) = (0u64, 0u64)
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= paths.len() { break }
+            let r: Result<u64, str> = try {
+                let large = pixels_in(paths[i]) > BIG
+                let n: Result<u64, str> = if large { alone.with(|mut _n: u64| -> Result<u64, str> { decode_quietly(paths[i], o, starts[i], share) }) } else { decode_quietly(paths[i], o, starts[i], share) }
+                match n { .Ok(v) => .Ok(v), .Err(why) => fail Bad { why: why.clone() } }
+            } catch { Bad { why } => .Err(why) }
+            match r {
+                .Ok(n) => { good += n }
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("bbwebp: ${paths[i]}: $why")
+                    bad += 1
+                }
+            }
+        }
+        (good, bad)
+    }
+    let _ = alone.into_inner()
+    let total = (0u64, 0u64)
+    for (g, b) in done { total = (total.0 + g, total.1 + b) }
+    total
+}
+
+priv fn count_pieces(path: str) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let b = read_file(path)?
+    File.parse(b.view_of())?.pieces.len()
+}
+
+/// The size of the canvas as the header says it, or 0 if there is none to be seen.
+priv fn pixels_in(path: str) -> u64 needs { std.sys.Fs } {
+    let head = std.bytes.Bytes.new()
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return 0 }
+    let _ = std.sys.Fs.read_at(fd, 0, 64, mut head) ?? 0
+    std.sys.Fs.close(move fd) ?? ()
+    let d: [u8] = head.view_of()
+    // A lossless file can be shorter than the header of the other two.
+    if d.len() >= 25 && d[12..16] == b"VP8L" {
+        let v = std.bytes.load_u32_le(d, 21).to_u64()
+        return ((v & 0x3fff) + 1) * (((v >> 14) & 0x3fff) + 1)
+    }
+    if d.len() < 30 { return 0 }
+    if d[12..16] == b"VP8X" { return (std.bytes.load_u24_le(d, 24).to_u64() + 1) * (std.bytes.load_u24_le(d, 27).to_u64() + 1) }
+    (std.bytes.load_u16_le(d, 26) & 0x3fff).to_u64() * (std.bytes.load_u16_le(d, 28) & 0x3fff).to_u64()
+}
+
+priv fn decode_quietly(path: str, o: Orders, of: u64, threads: u64) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try { .Ok(decode_file(path, o, of, threads)?) } catch { Bad { why } => .Err(why) }
+}

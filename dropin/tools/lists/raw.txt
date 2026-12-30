@@ -1,0 +1,88 @@
+# Raw video out of films, in files and through standard output: command lines on the files of `media.py films`. compare.py reads such files by what the command says about them.
+-y -ss 1 -i h_8.mp4 -frames:v 9 o.yuv
+-y -i h_8.mp4 -vf fps=5 -f rawvideo -pix_fmt rgb24 -
+-y -i h_8.mp4 -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i h_tff.mp4 -frames:v 9 o.yuv
+-y -i h_tff.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 -
+-y -i h_tff.mp4 -t 1 o.y4m
+-y -ss 1 -i h_bff.mp4 -frames:v 9 o.yuv
+-y -i h_bff.mp4 -vf fps=5 -f rawvideo -pix_fmt gray -
+-y -i h_bff.mp4 -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i h_10.mp4 -frames:v 9 o.yuv
+-y -i h_10.mp4 -vf fps=5 -f rawvideo -pix_fmt rgba -
+-y -i h_10.mp4 -t 1 o.y4m
+-y -ss 1 -i h_422.mp4 -frames:v 9 o.yuv
+-y -i h_422.mp4 -vf fps=5 -f rawvideo -pix_fmt bgra -
+-y -i h_422.mp4 -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i h_42210.mov -frames:v 9 o.yuv
+-y -i h_42210.mov -vf fps=5 -f rawvideo -pix_fmt rgb24 -
+-y -i h_42210.mov -t 1 o.y4m
+-y -ss 1 -i x_8.mp4 -frames:v 9 o.yuv
+-y -i x_8.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 -
+-y -i x_8.mp4 -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i x_10.mp4 -frames:v 9 o.yuv
+-y -i x_10.mp4 -vf fps=5 -f rawvideo -pix_fmt gray -
+-y -i x_10.mp4 -t 1 o.y4m
+-y -ss 1 -i x_709.mov -frames:v 9 o.yuv
+-y -i x_709.mov -vf fps=5 -f rawvideo -pix_fmt rgba -
+-y -i x_709.mov -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i v_8.mp4 -frames:v 9 o.yuv
+-y -i v_8.mp4 -vf fps=5 -f rawvideo -pix_fmt bgra -
+-y -i v_8.mp4 -t 1 o.y4m
+-y -ss 1 -i v_8.webm -frames:v 9 o.yuv
+-y -i v_8.webm -vf fps=5 -f rawvideo -pix_fmt rgb24 -
+-y -i v_8.webm -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i v_10.webm -frames:v 9 o.yuv
+-y -i v_10.webm -vf fps=5 -f rawvideo -pix_fmt bgr24 -
+-y -i v_10.webm -t 1 o.y4m
+-y -ss 1 -i v_709.webm -frames:v 9 o.yuv
+-y -i v_709.webm -vf fps=5 -f rawvideo -pix_fmt gray -
+-y -i v_709.webm -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i a_8.mp4 -frames:v 9 o.yuv
+-y -i a_8.mp4 -vf fps=5 -f rawvideo -pix_fmt rgba -
+-y -i a_8.mp4 -t 1 o.y4m
+-y -ss 1 -i a_10.mkv -frames:v 9 o.yuv
+-y -i a_10.mkv -vf fps=5 -f rawvideo -pix_fmt bgra -
+-y -i a_10.mkv -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i a_8.webm -frames:v 9 o.yuv
+-y -i a_8.webm -vf fps=5 -f rawvideo -pix_fmt rgb24 -
+-y -i a_8.webm -t 1 o.y4m
+-y -ss 1 -i a_709.mp4 -frames:v 9 o.yuv
+-y -i a_709.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 -
+-y -i a_709.mp4 -frames:v 12 -f yuv4mpegpipe -
+-y -ss 1 -i h_8.mkv -frames:v 9 o.yuv
+-y -i h_8.mkv -vf fps=5 -f rawvideo -pix_fmt gray -
+-y -i h_8.mkv -t 1 o.y4m
+-y -ss 1 -i x_10.mkv -frames:v 9 o.yuv
+-y -i x_10.mkv -vf fps=5 -f rawvideo -pix_fmt rgba -
+-y -i x_10.mkv -frames:v 12 -f yuv4mpegpipe -
+-y -i h_8.mp4 -f rawvideo -pix_fmt rgb24 -v error -
+-y -v error -i x_8.mp4 -f rawvideo -pix_fmt bgr24 pipe:1
+-y -i h_8.mp4 -f rawvideo -pix_fmt yuv420p o.raw
+-y -i h_8.mp4 -c:v rawvideo -pix_fmt yuv420p o.yuv
+-y -i h_8.mp4 -c:v rawvideo -an -f rawvideo o.yuv
+-y -i h_8.mp4 -map 0:v:0 -f rawvideo o.yuv
+-y -i h_8.mp4 -vf scale=160:90 -f rawvideo -pix_fmt rgb24 -
+-y -i h_8.mp4 -vf scale=160:-2 o.yuv
+-y -i h_8.mp4 -vf fps=5,scale=160:-2 o.y4m
+-y -i h_tff.mp4 -vf fps=5,scale=160:-2 o.y4m
+-y -i h_422.mp4 -vf fps=5,scale=160:-2 o.yuv
+-y -i h_10.mp4 -vf fps=5,scale=160:-2 o.yuv
+-y -i x_10.mp4 -vf fps=5,scale=160:-2 -pix_fmt rgb24 -f rawvideo o.raw
+-y -i v_709.webm -vf scale=640:360:flags=lanczos -frames:v 10 o.y4m
+-y -i v_709.webm -vf scale=100:-1 -frames:v 10 -pix_fmt gray -f rawvideo o.raw
+-y -ss 1.05 -i h_8.mp4 -frames:v 5 o.yuv
+-y -ss 1.5 -i h_8.mkv -t 1 o.yuv
+-y -ss 1 -t 2 -i a_8.mp4 -vf fps=3 -f rawvideo -pix_fmt gray -
+-y -i h_10.mp4 -frames:v 3 o.y4m
+-y -i h_10.mp4 -frames:v 3 -pix_fmt yuv420p o.yuv
+-y -i h_8.mp4 -frames:v 3 -pix_fmt yuv444p o.yuv
+-y -i h_8.mp4 -frames:v 3 -pix_fmt gray o.y4m
+-y -i h_8.mp4 -frames:v 3 -c:v libx264 -f rawvideo o.264
+-y -i h_8.mp4 -frames:v 3 -f rawvideo -pix_fmt yuyv422 -
+-y -i p2.mp4 -frames:v 3 -f rawvideo -
+-y -i h_8.mp4 -r 10 -f rawvideo -
+-y -i turned.mp4 -frames:v 3 -f rawvideo -
+-n -i h_8.mp4 -frames:v 2 o.yuv
+-y -i h_8.mp4 o.yuv -frames:v 2 p.yuv
+-y -i h_8.mp4 -progress - -nostats -frames:v 2 o.yuv

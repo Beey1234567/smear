@@ -1,0 +1,277 @@
+/// From samples to frames.
+namespace prores
+
+/// The kinds of ProRes that can be written.
+@derive(Copy, Eq)
+pub enum Profile { Proxy, Lt, Standard, Hq, Full }
+
+/// Four letters for the kind in a MOV file.
+pub fn Profile.tag(p: Profile) -> str {
+    match p { .Proxy => "apco", .Lt => "apcs", .Standard => "apcn", .Hq => "apch", .Full => "ap4h" }
+}
+
+pub fn Profile.title(p: Profile) -> str {
+    match p {
+        .Proxy => "Apple ProRes 422 Proxy",
+        .Lt => "Apple ProRes 422 LT",
+        .Standard => "Apple ProRes 422",
+        .Hq => "Apple ProRes 422 HQ",
+        .Full => "Apple ProRes 4444",
+    }
+}
+
+/// Bits for a macroblock: Apple's target rates (white paper of April 2022, pages 19 and 20) for 1920x1080 at 29.97 frames per second, 45, 102, 147, 220 and 330
+/// Mbit/s, divided by 8160 macroblocks and the frames of a second.
+priv fn Profile.budget(p: Profile) -> u64 {
+    match p { .Proxy => 184, .Lt => 417, .Standard => 601, .Hq => 899, .Full => 1349 }
+}
+
+/// Bytes for a frame of `count` macroblocks. The same tables give smaller pictures more for each macroblock.
+pub fn Profile.target(p: Profile, count: u64) -> u64 {
+    let part = if count <= 1620 { 165 } else if count <= 2700 { 129 } else if count <= 3600 { 113 } else { 100 }
+    count * p.budget() * part / 800
+}
+
+/// How to choose the size of a frame.
+@derive(Copy)
+pub enum Aim {
+    /// At most about so many bytes.
+    Size(u64)
+    /// The same quantization index for all.
+    Index(u64)
+}
+
+/// All that the frames of a video have in common.
+@derive(Copy)
+pub struct Style {
+    pub width: u64
+    pub height: u64
+    pub profile: Profile
+    pub aim: Aim
+    /// Lowest scale used with a size target, to avoid overspending on easy pictures.
+    pub minimum: u64 = 1
+    /// The codes of tables 4 to 6.
+    pub rate: u64 = 0
+    pub primaries: u64 = 1
+    pub transfer: u64 = 1
+    pub matrix: u64 = 1
+}
+
+pub fn Style.layout(s: Style) -> Layout { Layout { width: s.width, height: s.height, full: s.profile == .Full, planes: 3, bits: 10 } }
+
+/// Macroblocks in a slice as a power of two.
+priv const SLICE: u64 = 3
+/// The most bytes that a slice can take.
+priv const SLICE_ROOM: u64 = 3 * PLANE_ROOM + 8
+/// How far a coefficient is moved towards zero before rounding, in levels.
+priv const PULL: f32 = 0.1
+
+/// What one thread needs to encode.
+pub struct Encoder {
+    priv table: Writing
+    priv levels: [i16; 4096] = [0; 4096]
+    /// A slice at the edge of the picture, 128 samples wide, whose last samples are repeated.
+    priv edge: [u8; 4096] = [0; 4096]
+    /// Weights for quantization index `i` are at `i * 64`, once they were needed.
+    priv weights: Vec<[f32; 64]> = []
+    priv known: [bool; 225] = [false; 225]
+    /// The frame, of which `used` bytes are written.
+    priv out: Vec<u8> = []
+    priv used: u64 = 0
+}
+
+pub fn Encoder.new() -> Encoder { Encoder { table: Writing.new(), weights: Vec.filled(225, [0.0; 64]) } }
+
+/// The last frame.
+pub fn Encoder.view(e: Encoder) -> [u8] { e.out.view_of()[0..e.used] }
+
+/// The slice that is encoded.
+@derive(Copy)
+priv struct Piece { mb: u64, count: u64, row: u64 }
+
+/// Encodes the slice to byte `at` of the frame and returns the byte behind it. `d` is the frame's samples.
+priv fn Encoder.slice(mut e: Encoder, d: [u8], s: Style, l: Layout, p: Piece, index: u64, at: u64) -> u64 {
+    if !e.known[index] {
+        e.weights[index] = weights_there([4; 64], scale_of(index), 10)
+        e.known[index] = true
+    }
+    let rows = std.num.min(s.height - p.row * 16, 16)
+    let ends: [u64; 3] = [0; 3]
+    let to = at + 6
+    for k in 0..3 {
+        let narrow = k > 0 && !l.full
+        let blocks = if narrow { 2 * p.count } else { 4 * p.count }
+        let order = if k == 0 { Order.Luma } else if narrow { Order.Narrow } else { Order.Wide }
+        let across: u64 = if narrow { 8 } else { 16 }
+        let stride = l.across(k) * 2
+        let first = l.start(k) + p.row * 16 * stride + p.mb * across * 2
+        let there = l.across(k) - p.mb * across
+        if there >= p.count * across && rows == 16 {
+            e.levels_of(d, order, blocks, first, stride, index)
+        } else {
+            fill_edge(d, first, stride, std.num.min(there, p.count * across), rows, p.count * across, mut e.edge)
+            e.levels_of_edge(order, blocks, index)
+        }
+        to = e.table.plane(e.levels, blocks, to, mut e.out)
+        ends[k] = to
+    }
+    e.out[at] = 6 << 3
+    e.out[at + 1] = index.to_u8()
+    std.bytes.store_u16_be_slice(mut e.out, at + 2, (ends[0] - at - 6).to_u16())
+    std.bytes.store_u16_be_slice(mut e.out, at + 4, (ends[1] - ends[0]).to_u16())
+    to
+}
+
+priv fn Encoder.levels_of(mut e: Encoder, d: [u8], order: Order, blocks: u64, at: u64, stride: u64, index: u64) {
+    let k: u64 = 0
+    while k < blocks {
+        group_there(d, order.seats(k, blocks, at, stride), SCAN_WHOLE, e.weights[index], 10, PULL, blocks, k, mut e.levels)
+        k += 8
+    }
+}
+
+priv fn Encoder.levels_of_edge(mut e: Encoder, order: Order, blocks: u64, index: u64) {
+    let k: u64 = 0
+    while k < blocks {
+        group_there(e.edge, order.seats(k, blocks, 0, 256), SCAN_WHOLE, e.weights[index], 10, PULL, blocks, k, mut e.levels)
+        k += 8
+    }
+}
+
+/// Copies a part of a picture, `n` samples wide and `rows` high, and repeats its last samples up to `wide` and 16.
+priv fn fill_edge(d: [u8], at: u64, stride: u64, n: u64, rows: u64, wide: u64, mut out: [u8; 4096]) {
+    for y in 0..16 {
+        let from = at + std.num.min(y, rows - 1) * stride
+        let _ = std.slice.copy_bytes(mut out[y * 256..y * 256 + 2 * n], d[from..from + 2 * n])
+        let last = std.bytes.load_u16_le(d, from + 2 * n - 2)
+        for x in n..wide { std.bytes.store_u16_le_slice(mut out, y * 256 + 2 * x, last) }
+    }
+}
+
+/// A scale between two whole ones: `whole` for all slices and one more for `part` of 1024 of them.
+@derive(Copy)
+priv struct Mix { whole: u64, part: u64 }
+
+/// The index of slice number `i`. The ones with the larger scale are spread evenly.
+priv fn Mix.index(m: Mix, i: u64) -> u64 {
+    let more = if (i * 633) % 1024 < m.part { 1u64 } else { 0 }
+    index_of(m.whole + more)
+}
+
+/// The index with this scale, or the next larger one.
+pub fn index_of(scale: u64) -> u64 {
+    if scale <= 128 { std.num.max(scale, 1) } else { std.num.min(128 + (scale - 128 + 3) / 4, 224) }
+}
+
+/// Bytes of the whole frame if all slices had this scale, judged by every `step`th slice.
+priv fn Encoder.guess(mut e: Encoder, d: [u8], s: Style, l: Layout, scale: u64, step: u64) -> u64 {
+    let (wide, high) = ((s.width + 15) / 16, (s.height + 15) / 16)
+    let across = slices_across(wide, SLICE)
+    let (bytes, seen) = (0u64, 0u64)
+    let i = step / 2
+    if i >= across * high { i = 0 }
+    while i < across * high {
+        let (mb, count) = slice_at(wide, SLICE, i % across)
+        bytes += e.slice(d, s, l, Piece { mb, count, row: i / across }, index_of(scale), 0) + 2
+        seen += count
+        i += step
+    }
+    bytes * wide * high / seen
+}
+
+/// Chooses a scale with which the frame has about `target` bytes. The size falls about as a power of the scale does. So two samples are
+/// mostly enough: one at a usual scale, and one where that says the target is.
+priv fn Encoder.choose(mut e: Encoder, d: [u8], s: Style, l: Layout, target: u64) -> Mix {
+    let slices = slices_across((s.width + 15) / 16, SLICE) * ((s.height + 15) / 16)
+    // About a hundred slices, and a number of steps that does not follow the columns.
+    let step = std.num.max(slices / 97, 1) | 1
+    let goal = std.num.max(target, 1).to_f64()
+    let power = 0.7f64
+    // The samples: scale and size, the last one first.
+    let (scale, size) = (0u64, 0.0f64)
+    let minimum = std.num.clamp(s.minimum, 1, 512)
+    let next: u64 = if minimum > 1 { minimum } else { 4 }
+    for _ in 0..5 {
+        let now = e.guess(d, s, l, next, step).to_f64()
+        if next == minimum && now <= goal { return Mix { whole: minimum, part: 0 } }
+        if scale != 0 && size != now { power = std.num.clamp((size / now).ln() / (next.to_f64() / scale.to_f64()).ln(), 0.2, 1.5) }
+        scale = next
+        size = now
+        if (size / goal - 1.0).abs() < 0.05 { break }
+        next = std.num.clamp((scale.to_f64() * ((size / goal).ln() / power).exp() + 0.5).to_u64(), minimum, 512)
+        if next == scale { break }
+    }
+    let x = scale.to_f64() * ((size / goal).ln() / power).exp()
+    if x <= minimum.to_f64() { return Mix { whole: minimum, part: 0 } }
+    if x >= 512.0 { return Mix { whole: 512, part: 0 } }
+    // Between two scales next to each other some slices take one and some the other.
+    let whole = x.floor()
+    let here = ((x / whole).ln() * power).exp()
+    let there = ((x / (whole + 1.0)).ln() * power).exp()
+    Mix { whole: whole.to_u64(), part: ((here - 1.0) / (here - there) * 1024.0).to_u64() }
+}
+
+/// Encodes a frame. `d` has exactly the bytes of [[Style.layout]]. The result is in [[Encoder.view]].
+pub fn Encoder.frame(mut e: Encoder, d: [u8], s: Style) fails { Bad } {
+    let l = s.layout()
+    s.check(1, 1)?
+    if d.len() != l.size() { fail Bad { why: "a frame has ${d.len()} bytes instead of ${l.size()}" } }
+    e.make_room(SLICE_ROOM)
+    let mix = match s.aim {
+        .Index(i) => Mix { whole: scale_of(std.num.clamp(i, 1, 224)), part: 0 },
+        .Size(n) => e.choose(d, s, l, n),
+    }
+    e.write(d, s, l, mix)?
+}
+
+priv fn Encoder.make_room(mut e: Encoder, n: u64) {
+    if e.out.len() >= n { return }
+    let more: Vec<u8> = Vec.zeroed_u8(n + n / 2)
+    let _ = std.slice.copy_bytes(mut more.slice_mut(0, e.out.len()), e.out)
+    e.out = move more
+}
+
+priv fn Encoder.write(mut e: Encoder, d: [u8], s: Style, l: Layout, mix: Mix) fails { Bad } {
+    let (wide, high) = ((s.width + 15) / 16, (s.height + 15) / 16)
+    let across = slices_across(wide, SLICE)
+    let slices = across * high
+    let head = std.bytes.Bytes.new()
+    head.push_u32_be(0)
+    head.push_u32_be(0x69637066)
+    // The frame header: 20 bytes, because the default matrices are used.
+    head.push_u16_be(20)
+    head.push_u16_be(if l.full { 1 } else { 0 })
+    head.push_bytes(b"bbmp")
+    head.push_u16_be(s.width.to_u16())
+    head.push_u16_be(s.height.to_u16())
+    // Progressive, square pixels.
+    for x in [if l.full { 0xC0u64 } else { 0x80 }, 0x10 | s.rate, s.primaries, s.transfer, s.matrix, 0, 0, 0] { head.push_byte(x.to_u8()) }
+    // The picture header: 8 bytes.
+    head.push_byte(8 << 3)
+    head.push_u32_be(0)
+    head.push_u16_be(if slices < 65536 { slices.to_u16() } else { 0 })
+    head.push_byte((SLICE << 4).to_u8())
+    let table = head.len()
+    let at = table + 2 * slices
+    e.make_room(at + SLICE_ROOM)
+    let _ = std.slice.copy_bytes(mut e.out.slice_mut(0, table), head)
+    for i in 0..slices {
+        let (mb, count) = slice_at(wide, SLICE, i % across)
+        e.make_room(at + SLICE_ROOM)
+        let next = e.slice(d, s, l, Piece { mb, count, row: i / across }, mix.index(i), at)
+        if next - at > 65535 { fail Bad { why: "a slice became larger than ProRes allows" } }
+        std.bytes.store_u16_be_slice(mut e.out, table + 2 * i, (next - at).to_u16())
+        at = next
+    }
+    std.bytes.store_u32_be_slice(mut e.out, 0, at.to_u32())
+    std.bytes.store_u32_be_slice(mut e.out, table - 7, (at - table + 8).to_u32())
+    e.used = at
+}
+
+/// Refuses what cannot be written.
+pub fn Style.check(s: Style, rate: u64, per: u64) fails { Bad } {
+    if s.width == 0 || s.height == 0 || s.width > MOST_WIDE || s.height > MOST_HIGH || s.width * s.height > MOST_AREA {
+        fail Bad { why: "frames of ${s.width}x${s.height} cannot be written" }
+    }
+    if rate == 0 || per == 0 || rate > 1000 * per || rate > 10_000_000 || per > 10_000_000 { fail Bad { why: "$rate/$per frames per second cannot be written" } }
+}

@@ -1,0 +1,336 @@
+namespace scale
+
+/// The filters once more, written from the formulas alone and in f64: nothing here is taken from the program.
+priv fn true_weight(kind: u64, x: f64) -> f64 {
+    let d = if x < 0.0 { -x } else { x }
+    if kind == 0 { return if d < 1.0 { 1.0 - d } else { 0.0 } }
+    if kind == 1 {
+        if d < 1.0 { return 1.5 * d * d * d - 2.5 * d * d + 1.0 }
+        if d < 2.0 { return -0.5 * d * d * d + 2.5 * d * d - 4.0 * d + 2.0 }
+        return 0.0
+    }
+    if d >= 3.0 { return 0.0 }
+    if d < 0.000001 { return 1.0 }
+    let p = 3.141592653589793 * d
+    3.0 * std.f64.sin(p) * std.f64.sin(p / 3.0) / (p * p)
+}
+
+/// One direction of the exact result: sample j of `line` scaled by big_from / big_to.
+priv fn true_line(line: Vec<f64>, to: u64, ratio: f64, place: f64, kind: u64) -> Vec<f64> {
+    let wide = if ratio > 1.0 { ratio } else { 1.0 }
+    let reach = [1.0f64, 2.0, 3.0][kind] * wide
+    let last = line.len().to_i64() - 1
+    let r: Vec<f64> = []
+    for j in 0..to {
+        let at = (j.to_f64() + place) * ratio - place
+        let (sum, all): (f64, f64) = (0.0, 0.0)
+        let i = std.f64.floor(at - reach).to_i64()
+        while i.to_f64() <= at + reach {
+            let w = true_weight(kind, (i.to_f64() - at) / wide)
+            sum += w * line[std.num.clamp(i, 0, last).to_u64()]
+            all += w
+            i += 1
+        }
+        r.push(sum / all)
+    }
+    move r
+}
+
+priv fn true_plane(px: Vec<f64>, w: u64, h: u64, to: (u64, u64), ratio: (f64, f64), place: (f64, f64), kind: u64) -> Vec<f64> {
+    let wide: Vec<f64> = []
+    for y in 0..h { for v in true_line([px[y * w + x] for x in 0..w], to.0, ratio.0, place.0, kind) { wide.push(v) } }
+    let out: Vec<f64> = Vec.filled(to.0 * to.1, 0.0)
+    for x in 0..to.0 {
+        let c = true_line([wide[y * to.0 + x] for y in 0..h], to.1, ratio.1, place.1, kind)
+        for y in 0..to.1 { out[y * to.0 + x] = c[y] }
+    }
+    move out
+}
+
+@derive(Copy)
+priv struct Dice { v: u64 }
+
+priv fn Dice.next(mut d: Dice, n: u64) -> u64 {
+    d.v = d.v.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    (d.v >> 33) % n
+}
+
+/// Noise, steps between the ends of the range, or a slope: what is hard for a filter in different ways.
+priv fn drawn(mut d: Dice, f: Format, w: u64, h: u64) -> Vec<u8> {
+    let n = f.bytes(w, h)
+    let deep = f.bits() > 8
+    let kind = d.next(3)
+    let top = if deep { 1023u64 } else { 255u64 }
+    let r: Vec<u8> = Vec.with_capacity(n)
+    let v = top
+    for i in 0..(if deep { n / 2 } else { n }) {
+        if kind == 0 { v = d.next(top + 1) } else if kind == 1 { if d.next(3) == 0 { v = top - v } } else { v = (i * 3 + i / 50) % (top + 1) }
+        r.push(v.to_u8())
+        if deep { r.push((v >> 8).to_u8()) }
+    }
+    move r
+}
+
+priv const FILTERS: [Filter; 3] = [.Bilinear, .Bicubic, .Lanczos]
+
+/// The samples of one kind of a plane.
+priv fn samples(b: [u8], f: Format, p: Plane, gap: u64, g: u64) -> Vec<f64> {
+    let deep = f.bits() > 8
+    [(if deep { b[p.at + i * 2].to_u64() + b[p.at + i * 2 + 1].to_u64() * 256 } else { b[p.at + i * gap + g].to_u64() }).to_f64() for i in 0..p.w * p.h]
+}
+
+/// Scales one picture and compares every sample with the exact filter. Returns the largest error, the sum
+/// of squares and what that sum is for the exact result after rounding.
+priv fn against_truth(mut d: Dice, f: Format, a: (u64, u64), b: (u64, u64), kind: u64, place: Place) -> (f64, f64, f64) fails { Bad } {
+    let s = Scaler.new(f, a, b, FILTERS[kind], place)?
+    let src = drawn(mut d, f, a.0, a.1)
+    let dst: Vec<u8> = Vec.filled(s.bytes_out(), 0)
+    let desk = s.desk()
+    s.picture(src, mut dst, mut desk)?
+    let top = if f.bits() > 8 { 1023.0 } else { 255.0 }
+    let gap = if f == .Rgb24 { 3u64 } else { 1 }
+    let ratio = (a.0.to_f64() / b.0.to_f64(), a.1.to_f64() / b.1.to_f64())
+    let (worst, sum, ideal): (f64, f64, f64) = (0.0, 0.0, 0.0)
+    for i in 0..s.planes() {
+        let (p, q) = (s.plane_in(i), s.plane_out(i))
+        let halved = f is .Yuv420p | .Yuv422p | .Yuv420p10le | .Yuv422p10le
+        let lower = f is .Yuv420p | .Yuv420p10le
+        let sit: (f64, f64) = (if i > 0 && halved && place != .Centre { 0.25 } else { 0.5 }, if i > 0 && lower && place == .TopLeft { 0.25 } else { 0.5 })
+        for g in 0..gap {
+            let want = true_plane(samples(src, f, p, gap, g), p.w, p.h, (q.w, q.h), ratio, sit, kind)
+            let got = samples(dst, f, q, gap, g)
+            for k in 0..want.len() {
+                let e = got[k] - std.num.clamp(want[k], 0.0, top)
+                let e = if e < 0.0 { -e } else { e }
+                worst = std.num.max(worst, e)
+                sum += e * e
+                let v = std.num.clamp(want[k], 0.0, top)
+                let r = std.f64.floor(v + 0.5) - v
+                ideal += r * r
+            }
+        }
+    }
+    (worst, sum, ideal)
+}
+
+test "every way and format is close to the exact filter" {
+    let d = Dice { v: 5 }
+    let sizes: [((u64, u64), (u64, u64)); 12] = [
+        ((96, 48), (48, 24)), ((96, 54), (32, 18)), ((90, 60), (60, 40)), ((64, 36), (96, 54)), ((100, 60), (37, 23)), ((37, 23), (100, 60)),
+        ((160, 20), (40, 5)), ((99, 33), (33, 99)), ((71, 40), (70, 41)), ((240, 6), (30, 4)), ((40, 40), (80, 20)), ((130, 70), (57, 70)),
+    ]
+    for f in FORMATS {
+        for (a, b) in sizes {
+            for kind in 0..3 {
+                let place: Place = [Place.Left, .Centre, .TopLeft][d.next(3)]
+                let (worst, sum, ideal) = against_truth(mut d, f, a, b, kind, place)?
+                assert worst < 0.75
+                // Nothing is better than the rounded exact result; 5 % more is 0.2 dB. The 1 is for pictures of a few hundred samples.
+                assert sum < ideal * 1.05 + 1.0
+            }
+        }
+    }
+}
+
+test "odd and tiny sizes" {
+    let d = Dice { v: 11 }
+    for i in 0..400 {
+        let f = FORMATS[d.next(9)]
+        let a = (1 + d.next(40), 1 + d.next(40))
+        let b = (1 + d.next(60), 1 + d.next(60))
+        let place: Place = [Place.Left, .Centre, .TopLeft][d.next(3)]
+        let (worst, _, _) = against_truth(mut d, f, a, b, d.next(3), place)?
+        assert worst < 0.85
+    }
+}
+
+test "even areas stay as they are" {
+    for (a, b) in [((64u64, 64u64), (32u64, 32u64)), ((64, 64), (21, 21)), ((60, 60), (40, 40)), ((40, 40), (60, 60)), ((40, 40), (77, 91)), ((640, 640), (40, 40)), ((640, 90), (40, 15)), ((90, 640), (15, 40)), ((640, 640), (16, 16)), ((50, 50), (50, 50))] {
+        for filter in FILTERS {
+            let s = Scaler.new(.Gray, a, b, filter, .Left)?
+            let t = Scaler.new(.Gray10le, a, b, filter, .Left)?
+            let (x, y) = (s.desk(), t.desk())
+            for v in 0..256 {
+                let dst: Vec<u8> = Vec.filled(s.bytes_out(), 0)
+                s.picture(Vec.filled(s.bytes_in(), v.to_u8()), mut dst, mut x)?
+                for q in dst { assert q == v.to_u8() }
+            }
+            for v in [0u64, 1, 64, 511, 512, 513, 940, 1022, 1023] {
+                let src: Vec<u8> = []
+                for _ in 0..t.bytes_in() / 2 {
+                    src.push(v.to_u8())
+                    src.push((v >> 8).to_u8())
+                }
+                let dst: Vec<u8> = Vec.filled(t.bytes_out(), 0)
+                t.picture(src, mut dst, mut y)?
+                for i in 0..dst.len() / 2 { assert dst[i * 2].to_u64() + dst[i * 2 + 1].to_u64() * 256 == v }
+            }
+        }
+    }
+}
+
+test "the same size gives the same picture" {
+    let d = Dice { v: 3 }
+    for f in FORMATS {
+        for filter in FILTERS {
+            let src = drawn(mut d, f, 53, 31)
+            let s = Scaler.new(f, (53, 31), (53, 31), filter, .Left)?
+            let dst: Vec<u8> = Vec.filled(s.bytes_out(), 0)
+            let desk = s.desk()
+            s.picture(src, mut dst, mut desk)?
+            assert dst == src
+        }
+    }
+}
+
+test "bands and pieces give the same bytes as the whole plane" {
+    let d = Dice { v: 8 }
+    for i in 0..150 {
+        let f = FORMATS[d.next(9)]
+        let (a, b) = ((1 + d.next(90), 1 + d.next(90)), (1 + d.next(90), 1 + d.next(90)))
+        let s = Scaler.new(f, a, b, FILTERS[d.next(3)], .Left)?
+        let src = drawn(mut d, f, a.0, a.1)
+        let desk = s.desk()
+        let whole: Vec<u8> = Vec.filled(s.bytes_out(), 0)
+        s.picture(src, mut whole, mut desk)?
+        let (p, q) = (s.plane_in(0), s.plane_out(0))
+        let plan = s.plans[0].across.axis.to
+        assert plan == b.0
+        let (parts, again): (Vec<u8>, Vec<u8>) = (Vec.filled(q.row * q.h, 0), Vec.filled(q.row * q.h, 0))
+        let y: u64 = 0
+        let next = s.plans[0].work()
+        while y < q.h {
+            let end = std.num.min(y + 1 + d.next(20), q.h)
+            s.plans[0].band(src.view_of()[0..p.row * p.h], p.row, y, end, mut parts.slice_mut(y * q.row, end * q.row), q.row, mut desk.works[0])?
+            // Only the rows that are said to be needed, with a gap between them.
+            let (first, last) = s.plans[0].needs_more(next, y, end)
+            let some: Vec<u8> = []
+            for r in first..last {
+                some.push_bytes(src.view_of()[r * p.row..(r + 1) * p.row])
+                for _ in 0..7 { some.push(99) }
+            }
+            s.plans[0].more(some, first, p.row + 7, y, end, mut again.slice_mut(y * q.row, end * q.row), q.row, mut next)?
+            y = end
+        }
+        assert parts.view_of() == whole.view_of()[0..q.row * q.h]
+        assert again == parts
+    }
+}
+
+priv fn refused(r: Result<Scaler, Bad>) -> bool { r is .Err(_) }
+
+test "sizes that cannot be done are refused" {
+    assert refused(try Scaler.new(.Gray, (0, 5), (5, 5), .Lanczos, .Left))
+    assert refused(try Scaler.new(.Gray, (5, 5), (5, 0), .Lanczos, .Left))
+    assert refused(try Scaler.new(.Gray, (65536, 5), (5, 5), .Lanczos, .Left))
+    assert refused(try Scaler.new(.Gray, (65535, 5), (5, 5), .Lanczos, .Left))
+    assert refused(try Scaler.new(.Rgb24, (65535, 65535), (640, 480), .Lanczos, .Left))
+    assert !refused(try Scaler.new(.Gray, (65535, 1), (100, 1), .Lanczos, .Left))
+    let s = Scaler.new(.Gray, (10, 10), (5, 5), .Lanczos, .Left)?
+    let desk = s.desk()
+    let small: Vec<u8> = Vec.filled(99, 0)
+    let out: Vec<u8> = Vec.filled(25, 0)
+    assert (try s.picture(small, mut out, mut desk)) is .Err(_)
+    assert (try s.plans[0].band(small, 10, 0, 5, mut out, 5, mut desk.works[0])) is .Err(_)
+    let big: Vec<u8> = Vec.filled(100, 0)
+    assert (try s.plans[0].band(big, 10, 0, 6, mut out, 5, mut desk.works[0])) is .Err(_)
+    assert (try s.plans[0].band(big, 10, 3, 3, mut out, 5, mut desk.works[0])) is .Err(_)
+    assert (try s.plans[0].band(big, 18446744073709551615, 0, 5, mut out, 5, mut desk.works[0])) is .Err(_)
+    assert (try s.plans[0].band(big, 10, 0, 5, mut out, 18446744073709551615, mut desk.works[0])) is .Err(_)
+}
+
+test "-2 keeps the shape" {
+    assert size_for((1920, 1080), .Some(1280), .None)? == (1280, 720)
+    assert size_for((1920, 1080), .None, .Some(480))? == (854, 480)
+    assert size_for((1920, 800), .Some(640), .None)? == (640, 266)
+    assert size_for((4000, 10), .Some(100), .None)? == (100, 2)
+    assert (try size_for((1920, 1080), .None, .None)) is .Err(_)
+}
+
+test "Y4M headers" {
+    let a = Header.parse(b"YUV4MPEG2 W1920 H1080 F30000:1001 Ip A1:1 C420mpeg2 XYSCSS=420MPEG2")?
+    assert a.w == 1920 && a.h == 1080 && a.format == .Yuv420p && a.place == .Left
+    assert a.line(1280, 720) == "YUV4MPEG2 W1280 H720 F30000:1001 Ip XYSCSS=420MPEG2 A1:1 C420mpeg2\n"
+    assert a.line(1280, 360) == "YUV4MPEG2 W1280 H360 F30000:1001 Ip XYSCSS=420MPEG2 A1:2 C420mpeg2\n"
+    assert Header.parse(b"YUV4MPEG2 W2 H2 C420jpeg")?.place == .Centre
+    assert Header.parse(b"YUV4MPEG2 W2 H2")?.place == .Centre
+    assert Header.parse(b"YUV4MPEG2 W2 H2 C420paldv")?.place == .TopLeft
+    assert Header.parse(b"YUV4MPEG2 W2 H2 C422p10")?.format == .Yuv422p10le
+    for bad in ["", "YUV4MPEG", "YUV4MPEG2", "YUV4MPEG2 W5", "YUV4MPEG2 W0 H5", "YUV4MPEG2 W-1 H5", "YUV4MPEG2 W99999999999999999999 H5", "YUV4MPEG2 W5 H65536", "YUV4MPEG2 W5 H5 C411", "YUV4MPEG2 W5 H5 It", "YUV4MPEG2 W5 H5 C420p16", "YUV4MPEG2 W5 H5 \t"] {
+        assert (try Header.parse(std.bytes.of_str(bad))) is .Err(_)
+    }
+    assert frame_line(b"FRAME\nxyz")? == .Some(6)
+    assert frame_line(b"FRAME Xabc\nxyz")? == .Some(11)
+    assert frame_line(b"FRAME")? == .None
+    assert frame_line(b"FR")? == .None
+    for bad in ["FRAMES\n", "FRAM\n", "frame\n", "FRAME Ip\n", "\n"] { assert (try frame_line(std.bytes.of_str(bad))) is .Err(_) }
+}
+
+/// Scales gray frames of 3x2 to 6x2 that come from an input read from beginning to end, the first 1024 bytes ahead of the rest.
+fn all_at_once(name: str, out: str, lines: bool, threads: u64) -> Result<u64, str> needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = Scaler.new(.Gray, (3, 2), (6, 2), .Bilinear, .Left) catch { Bad { why } => return .Err(why) }
+    let from = std.sys.Fs.open(name, .Read)?
+    errdefer std.sys.Fs.close(move from) ?? ()
+    let to = std.sys.Fs.open(out, .ReadWriteCreateTrunc)?
+    let input = Input.Pipe { fd: move from }
+    let output = Output.File { fd: move to }
+    let r: Result<u64, str> = try {
+        let begun = std.bytes.Bytes.new()
+        input.fill(1024, mut begun)?
+        .Ok(Task { scaler: move s, header: [], frame: [], lines, threads }.run(input, output, std.bytes.Bytes.into_vec(move begun))?)
+    } catch { Bad { why } => .Err(why) }
+    match move input {
+        .Pipe { fd } | .File { fd, .. } => std.sys.Fs.close(move fd) ?? ()
+        .Stdin => ()
+    }
+    match move output {
+        .Pipe { fd } | .File { fd } => std.sys.Fs.close(move fd) ?? ()
+        .Stdout => ()
+    }
+    move r
+}
+
+fn through_pipe(bytes: [u8], lines: bool, threads: u64) -> Result<Vec<u8>, str> needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("scale")?
+    let (name, out) = (std.path.join(dir.path(), "in"), std.path.join(dir.path(), "out"))
+    let r: Result<Vec<u8>, str> = try {
+        std.sys.Fs.write_atomic(name, bytes)?
+        match all_at_once(name, out, lines, threads)? {
+            .Ok(_) => .Ok(std.sys.Fs.read(out)?)
+            .Err(why) => .Err(why.clone())
+        }
+    } catch { std.sys.IoError { kind, .. } => .Err("io ${kind.message()}") }
+    dir.close()?
+    move r
+}
+
+test "many small frames in a pipe, with short and long lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for frames in [1u64, 2, 170, 171, 500] {
+            for threads in [1u64, 4] {
+                let (raw, lined, want): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+                for i in 0..frames {
+                    let v = (i % 251).to_u8()
+                    lined.push_bytes(b"FRAME")
+                    if i % 7 == 3 { for _ in 0..i { lined.push_bytes(b" X") } }
+                    lined.push(10)
+                    for _ in 0..6 {
+                        raw.push(v)
+                        lined.push(v)
+                    }
+                    for _ in 0..12 { want.push(v) }
+                }
+                assert through_pipe(raw, false, threads)? == .Ok(want.clone())
+                assert through_pipe(lined, true, threads)? == .Ok(want.clone())
+                raw.push(1)
+                let cut = through_pipe(raw, false, threads)?
+                assert cut is .Err(_)
+                if cut is .Err(why) { assert why.starts_with("the input ends in") }
+                lined.push_bytes(b"FRAME X")
+                let cut = through_pipe(lined, true, threads)?
+                assert cut is .Err(_)
+                if cut is .Err(why) { assert why.starts_with("the input ends in") }
+            }
+        }
+    }
+}

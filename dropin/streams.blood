@@ -1,0 +1,147 @@
+/// Standard input and output, and the output that is thrown away.
+///
+/// Bytes that are read from a pipe are gone for ffmpeg. So nothing is read before the command line itself is known to be one of ours; then everything is
+/// kept in a file until it is known who does the job, up to [[MOST_KEPT]] bytes. When ffmpeg does it after all, it gets the same bytes through a new pipe:
+/// a small shell writes the file and then the rest of the old one. In the other direction nothing is written before the whole result is there.
+namespace dropin
+
+/// How much of standard input is kept.
+priv const MOST_KEPT: u64 = 268_435_456
+
+/// Standard input, as far as it was read.
+pub struct Kept {
+    pub folder: str = ""
+    /// Where standard input stood in its file, when it is a file.
+    pub place: Option<i64> = .None
+}
+
+/// A new folder for files that are only needed for a while, which nobody else can enter.
+pub fn hidden_folder(what: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Hand } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    // The call fails when there is something of that name already, also a link.
+    let path = "${if base == "" { "/tmp" } else { base }}/smear-$what-${std.os.current_pid()}-${std.perf.now_ns()}"
+    let b: [u8] = path
+    for x in b { if x == '\'' { fail hand("the folder $base has a quote in its name") } }
+    std.sys.Fs.create_dir_mode(path, 0o700) catch { _ => fail hand("there is no room for files in $base") }
+    path.clone()
+}
+
+pub fn is_stdin(name: str) -> bool { name == "-" || name == "pipe:" || name == "pipe:0" }
+pub fn is_stdout(name: str) -> bool { name == "-" || name == "pipe:" || name == "pipe:1" }
+
+/// Gets ready to keep standard input, before anything of it is read.
+pub fn Kept.new() -> Kept needs { dropin.system.Kernel, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    if std.sys.Stdio.is_tty(0) { fail hand("the input is typed at a terminal") }
+    Kept { folder: hidden_folder("in")?, place: dropin.system.place_of_stdin() }
+}
+
+pub fn Kept.forget(k: Kept) needs { std.sys.Fs } { if k.folder != "" { std.sys.Fs.remove_tree(k.folder) ?? () } }
+
+/// Reads standard input into a file.
+pub fn Kept.read(k: Kept) needs { std.sys.Fs, std.sys.Stdio } fails { Hand } {
+    let fd = std.sys.Fs.open("${k.folder}/in", .ReadWriteCreateNew) catch { _ => fail hand("there is no room to keep standard input") }
+    let whole = false
+    let b = std.bytes.Bytes.new()
+    let n: u64 = 0
+    // What was read must be written, or it is lost for everybody.
+    let r = try {
+        loop {
+            b.clear()
+            if n >= MOST_KEPT { break }
+            let got = std.sys.Stdio.read_in_max(mut b, 1_048_576)?
+            if got == 0 {
+                whole = true
+                break
+            }
+            std.sys.Fs.write_all(fd, b.view_of())?
+            n += got
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if r is .Err(_) { fail hand("standard input cannot be kept") }
+    if !whole { fail hand("standard input is longer than $MOST_KEPT bytes") }
+}
+
+/// Lets what was read of standard input be read once more, by the program that comes next in this process.
+pub fn Kept.put_back(k: Kept) needs { std.sys.Fs, std.sys.Process, dropin.system.Kernel } {
+    if k.folder == "" { return }
+    if k.place is .Some(at) {
+        dropin.system.rewind_stdin(at)
+        std.sys.Fs.remove_tree(k.folder) ?? ()
+        return
+    }
+    // Also when all was read: a program can do things with a file that it cannot do with a pipe, and ffmpeg does.
+    // When nothing was read, the pipe is as it was.
+    if !(std.sys.Fs.exists("${k.folder}/in") ?? false) {
+        k.forget()
+        return
+    }
+    dropin.system.feed_stdin("cat -- '${k.folder}/in' -; rm -rf -- '${k.folder}'")
+}
+
+/// Writes a finished file to standard output. Gives the number of the error that stopped it, or zero.
+pub fn pour_out(path: str) -> i32 needs { std.sys.Fs, dropin.system.Kernel } fails { Hand } {
+    let (fd, input) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    while at < input.size {
+        let b = piece(fd, at, std.num.min(input.size - at, 1_048_576))?
+        if b.is_empty() { break }
+        let code = dropin.system.write_all(1, b.view_of())
+        if code != 0 { return code }
+        at += b.len()
+    }
+    0
+}
+
+/// What ffmpeg says when its output cannot be written.
+pub fn broken_words(format: str, code: i32) -> str {
+    let why = match code { 32 => "Broken pipe", 28 => "No space left on device", 9 => "Bad file descriptor", 27 => "File too large", 5 => "Input/output error", _ => "Error number $code occurred" }
+    let out = "[out#0/$format @ 0x0] "
+    let from = match format { "rawvideo" => "vost#0:0/rawvideo", "yuv4mpegpipe" => "vost#0:0/wrapped_avframe", _ => "aost#0:0/pcm_$format" }
+    "[$from @ 0x0] Error submitting a packet to the muxer: $why\n${out}Error muxing a packet\n${out}Error writing trailer: $why\n${out}Error closing file: $why\n"
+}
+
+/// What the filter volumedetect tells, for samples of 16 bits. The manual describes it (ffmpeg-filters, "volumedetect"): the mean of the squares and the largest sample against full scale,
+/// and how many samples lie in each step of one decibel from the largest on, until a thousandth of all is told.
+pub fn volume_of(path: str) -> (str, u64) needs { std.sys.Fs } fails { Hand } {
+    let m = Middle.of(path)?
+    if m.wav.f.kind != .S16 { fail hand("samples of another kind than 16 bits") }
+    let (fd, _) = open_plain(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let many: Vec<u64> = Vec.filled(32769, 0)
+    let at = m.wav.data_at
+    let end = at + m.wav.frames * m.wav.f.frame()
+    while at < end {
+        let b = piece(fd, at, std.num.min(end - at, 1_048_576))?
+        if b.len() < 2 { fail hand("$path is cut off") }
+        let d = b.view_of()
+        for i in 0..d.len() / 2 { many[std.bytes.load_i16_le(d, 2 * i).to_i32().abs().to_u64()] += 1 }
+        at += d.len()
+    }
+    let n = m.wav.frames * m.wav.f.channels
+    let line = "[Parsed_volumedetect_0 @ 0x0] "
+    let out = "${line}n_samples: $n\n"
+    if n == 0 { return (move out, 0) }
+    let power = 0.0
+    let top: u64 = 0
+    let steps: [u64; 92] = [0; 92]
+    for v in 0..32769u64 {
+        if many[v] == 0 { continue }
+        top = v
+        power += many[v].to_f64() * (v * v).to_f64()
+        let down = if v == 0 { 91 } else { std.num.min((-20.0 * std.f64.log10(v.to_f64() / 32768.0) + 1e-12).to_u64(), 91) }
+        steps[down] += many[v]
+    }
+    if top == 0 { fail hand("the sound is silent") }
+    let mean = 10.0 * std.f64.log10(power / n.to_f64() / 1_073_741_824.0)
+    let most = 20.0 * std.f64.log10(top.to_f64() / 32768.0)
+    out.push("${line}mean_volume: ${fixed(mean, 1)} dB\n${line}max_volume: ${fixed(most, 1)} dB\n")
+    let sum: u64 = 0
+    for i in 0..92u64 {
+        if steps[i] == 0 || sum * 1000 >= n { continue }
+        out.push("${line}histogram_${i}db: ${steps[i]}\n")
+        sum += steps[i]
+    }
+    (move out, n)
+}

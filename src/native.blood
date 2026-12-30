@@ -1,0 +1,129 @@
+/// Bindings for the Objective-C layer in `native/`. Layouts match `native/bbm.h`.
+namespace smear
+
+@derive(Copy) @repr(transparent) pub struct GpuHandle { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct MediaHandle { priv raw: u64 }
+@derive(Copy) @repr(transparent) pub struct RateHandle { priv raw: u64 }
+
+/// What the input file says about its video. Colour fields are ITU-T H.273 codes, 2 is unknown.
+@derive(Copy) @repr(C)
+pub struct SourceInfo {
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub bit_depth: i32 = 0
+    pub matrix: i32 = 2
+    pub transfer: i32 = 2
+    pub primaries: i32 = 2
+    pub full_range: i32 = 0
+    pub chroma_x2: i32 = 0
+    pub chroma_y2: i32 = 1
+    pub audio_tracks: i32 = 0
+    pub fps: f64 = 0.0
+    pub duration: f64 = 0.0
+    pub max_cll: f64 = 0.0
+    pub mastering_peak: f64 = 0.0
+}
+
+/// Constants for the kernels, see `native/kernels.metal`.
+@derive(Copy) @repr(C)
+pub struct ColorParams {
+    pub y_mul: f32 = 1.0
+    pub y_add: f32 = 0.0
+    pub c_mul: f32 = 1.0
+    pub c_add: f32 = 0.0
+    pub in_y_mul: f32 = 1.0
+    pub in_y_add: f32 = 0.0
+    pub in_c_mul: f32 = 1.0
+    pub in_c_add: f32 = 0.0
+    pub r_cr: f32 = 0.0
+    pub g_cb: f32 = 0.0
+    pub g_cr: f32 = 0.0
+    pub b_cb: f32 = 0.0
+    pub gamut: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    pub src_peak_pq: f32 = 1.0
+    pub knee: f32 = 1.0
+    pub target_pq: f32 = 1.0
+    pub target_nits: f32 = 203.0
+    pub kr: f32 = 0.2126
+    pub kb: f32 = 0.0722
+}
+
+@derive(Copy) @repr(C)
+pub struct GpuConfig {
+    pub src_width: i32
+    pub src_height: i32
+    pub src_depth: i32
+    pub dst_width: i32
+    pub dst_height: i32
+    pub mode: i32
+    pub overlay: i32
+    pub taps_lh: i32
+    pub taps_lv: i32
+    pub taps_ch: i32
+    pub taps_cv: i32
+    pub color: ColorParams
+}
+
+@derive(Copy) @repr(C)
+pub struct EncodeConfig {
+    pub bitrate: i32
+    pub gop: i32
+    pub b_frames: i32
+    pub in_flight: i32
+    pub drop_audio: i32 = 0
+    pub timescale: i32 = 0
+}
+
+/// See `BbmRateConfig` in `native/bbm.h`.
+@derive(Copy) @repr(C)
+pub struct RateConfig {
+    pub width: i32
+    pub height: i32
+    pub direct: i32
+    pub sessions: i32
+    pub group: i32
+    pub slots: i32
+    pub small_width: i32
+    pub small_height: i32
+    pub ticks: i32
+}
+
+pub extern service Native {
+    fn last_error(mut buf: [u8]) -> u64 = "bbm_last_error"
+    fn probe(path: std.ffi.CStr, mut info: SourceInfo) -> i32 = "bbm_probe"
+    fn gpu_new(config: GpuConfig) -> Option<GpuHandle> = "bbm_gpu_new"
+    fn gpu_free(gpu: GpuHandle) = "bbm_gpu_free"
+    fn gpu_set_axis(gpu: GpuHandle, axis: i32, starts: [i32], weights: [f32]) -> i32 = "bbm_gpu_set_axis"
+    fn gpu_set_overlay(gpu: GpuHandle, luma: [u16], chroma: [u16]) -> i32 = "bbm_gpu_set_overlay"
+    fn gpu_run_raw(gpu: GpuHandle, y: [u8], uv: [u8], mut out_y: [u8], mut out_uv: [u8]) -> i32 = "bbm_gpu_run_raw"
+    fn gpu_time(gpu: GpuHandle, iterations: i32, mut out: [f64]) -> i32 = "bbm_gpu_time"
+    fn media_open(input: std.ffi.CStr, output: std.ffi.CStr, config: GpuConfig, encode: EncodeConfig, gpu: Option<GpuHandle>) -> Option<MediaHandle> = "bbm_media_open"
+    fn media_next(media: MediaHandle) -> i32 = "bbm_media_next"
+    fn media_process(media: MediaHandle) -> i32 = "bbm_media_process"
+    fn media_finish(media: MediaHandle) -> i32 = "bbm_media_finish"
+    fn media_free(media: MediaHandle) = "bbm_media_free"
+    fn rate_supported(width: i32, height: i32) -> i32 = "bbm_rate_supported"
+    fn rate_open(config: RateConfig, media: MediaHandle, gpu: Option<GpuHandle>) -> Option<RateHandle> = "bbm_rate_open"
+    fn rate_push(rate: RateHandle, mut small: [u16], mut times: [f64]) -> i32 = "bbm_rate_push"
+    fn rate_make(rate: RateHandle, index: i64, phases: [f32], pts: [i64], done: i32) -> i32 = "bbm_rate_make"
+    fn rate_finish(rate: RateHandle) -> i32 = "bbm_rate_finish"
+    fn rate_free(rate: RateHandle) = "bbm_rate_free"
+    fn rate_round_trip(width: i32, height: i32, y: [u8], uv: [u8], mut out_y: [u8], mut out_uv: [u8]) -> i32 = "bbm_rate_round_trip"
+    fn png_load(path: std.ffi.CStr, @ptr mut size: [i32], mut rgba: [u8]) -> i32 = "bbm_png_load"
+    fn text_draw(text: std.ffi.CStr, font: std.ffi.CStr, points: f64, rgb: u32, @ptr mut size: [i32], mut rgba: [u8]) -> i32 = "bbm_text_draw"
+}
+
+/// Every expected failure of the program, with a message for the person who ran it.
+@derive(Show) pub struct Error { pub message: str }
+
+/// The message the native layer left behind.
+pub fn native_error() -> Error needs { Native } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024, 0)
+    let n = Native.last_error(mut buf)
+    Error { message: std.text.from_utf8_lossy(buf[0..n]) }
+}
+
+/// Fails with the native message unless `status` is positive.
+pub fn check(status: i32) -> () needs { Native } fails { Error } {
+    if status <= 0 { fail native_error() }
+}

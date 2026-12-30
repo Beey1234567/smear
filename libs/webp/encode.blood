@@ -1,0 +1,268 @@
+/// From raw pictures to WebP files, on all cores.
+///
+/// If there are at least as many pictures as workers, each worker takes the next picture while it holds the lock of the input and
+/// makes its file alone. If there are fewer, they are made one after another, each by all workers. The files are the same either
+/// way.
+namespace webp
+
+@derive(Copy, Eq)
+pub enum Format { Rgb, Rgba, Yuv }
+
+@derive(Copy, Eq)
+pub enum Level { Fast, Small, Graphics }
+
+fn Level.tuning(level: Level) -> Tuning {
+    let tune = Tuning {}
+    if level == .Small { tune.v[6] = 60 }
+    // Flat colours and sharp edges. Keep a uniform quantiser so that colour boundaries
+    // get the same precision as flat regions, and search modes after quantisation.
+    if level == .Graphics {
+        tune.search = true
+        tune.chroma_dc = 128
+        tune.v[0] = 0
+        tune.v[1] = 96
+        tune.v[4] = 30
+        tune.v[5] = 15
+        tune.v[6] = 35
+    }
+    tune
+}
+
+/// What to make of the pictures.
+@derive(Copy)
+pub struct Wish { w: u64, h: u64, format: Format, lossless: bool = false, quality: u64 = 75, level: Level = .Fast }
+
+/// Bytes of a picture in 4:2:0.
+pub fn planar_size(w: u64, h: u64) -> u64 { w * h + (w + 1) / 2 * ((h + 1) / 2) * 2 }
+
+/// Bytes of a raw picture. Sides are at most 16384, so nothing overflows.
+pub fn Wish.size(q: Wish) -> u64 { match q.format { .Rgb => q.w * q.h * 3, .Rgba => q.w * q.h * 4, .Yuv => planar_size(q.w, q.h) } }
+
+/// Everything one worker needs to make pictures, kept from one to the next.
+pub struct Maker { priv exact: Exact, priv lossy: Lossy, priv planes: Vec<u8>, priv clear: Vec<u8>, priv split: Split, out: std.bytes.Bytes }
+
+pub fn Maker.new() -> Maker { Maker { exact: Exact.new(), lossy: Lossy.new(), planes: [], clear: [], split: Split.new(), out: std.bytes.Bytes.new() } }
+
+/// Makes one picture out of raw bytes.
+pub fn Maker.code(mut m: Maker, px: [u8], q: Wish, threads: u64) -> Coded needs { std.tasks.Tasks } fails { Bad } {
+    let c = Coded { lossless: q.lossless, alpha: false, data: [], clear: [] }
+    if q.lossless {
+        let s = Shape { w: q.w, h: q.h, colours: if q.format == .Rgba { .Rgba } else { .Rgb } }
+        let n = m.exact.write(px, s, false, threads)
+        c.data.push_bytes(m.exact.out.view_of()[0..n])
+        c.alpha = q.format == .Rgba
+        return c
+    }
+    let tune = q.level.tuning()
+    let s = Source.packed(q.w, q.h)
+    if q.format == .Yuv {
+        let n = m.lossy.write(px, s, q.quality, tune, threads)?
+        c.data.push_bytes(m.lossy.out.view_of()[0..n])
+        return c
+    }
+    let shape = Shape { w: q.w, h: q.h, colours: if q.format == .Rgba { .Rgba } else { .Rgb } }
+    let clear = m.to_planes(px, shape, threads)
+    let n = m.lossy.write(m.planes, s, q.quality, tune, threads)?
+    c.data.push_bytes(m.lossy.out.view_of()[0..n])
+    if clear {
+        let n = m.exact.write(m.clear, Shape { w: q.w, h: q.h, colours: .One }, true, threads)
+        c.clear.push_bytes(m.exact.out.view_of()[0..n])
+        c.alpha = true
+    }
+    c
+}
+
+/// Rows of a band that one worker converts.
+priv const BAND: u64 = 64
+
+/// The planes of some rows.
+priv struct Band { y: Vec<u8>, u: Vec<u8>, v: Vec<u8>, a: Vec<u8>, clear: bool }
+
+/// Turns RGB into planes. Returns whether a pixel is not opaque.
+priv fn Maker.to_planes(mut m: Maker, px: [u8], s: Shape, threads: u64) -> bool needs { std.tasks.Tasks } {
+    let (cw, ch) = ((s.w + 1) / 2, (s.h + 1) / 2)
+    m.planes.resize_u8(planar_size(s.w, s.h), 0)
+    m.clear.resize_u8(if s.colours == .Rgba { s.w * s.h } else { 0 }, 0)
+    if threads == 1 {
+        // The planes lie one behind another; each is lent on its own.
+        let planes: [u8] = m.planes.view_of_mut()
+        let (u, v) = (s.w * s.h, s.w * s.h + cw * ch)
+        let cb: Vec<u8> = Vec.zeroed_u8(cw * ch)
+        let cr: Vec<u8> = Vec.zeroed_u8(cw * ch)
+        let clear = from_rgb(px, s, 0, s.h, mut m.split, mut planes[0..u], mut cb, mut cr, mut m.clear)
+        let _ = std.slice.copy_bytes(mut planes[u..v], cb)
+        let _ = std.slice.copy_bytes(mut planes[v..v + cw * ch], cr)
+        return clear
+    }
+    let bands = std.tasks.for_n_bounded((s.h + BAND - 1) / BAND, threads) { i =>
+        let (y0, y1) = (i * BAND, std.num.min((i + 1) * BAND, s.h))
+        let half = (y1 - y0 + 1) / 2 * cw
+        let b = Band { y: Vec.zeroed_u8((y1 - y0) * s.w), u: Vec.zeroed_u8(half), v: Vec.zeroed_u8(half), a: Vec.zeroed_u8(if s.colours == .Rgba { (y1 - y0) * s.w } else { 0 }), clear: false }
+        let t = Split.new()
+        b.clear = from_rgb(px, s, y0, y1, mut t, mut b.y, mut b.u, mut b.v, mut b.a)
+        b
+    }
+    let clear = false
+    for i in 0..bands.len() {
+        let b = bands[i]
+        let (at, half) = (i * BAND * s.w, i * BAND / 2 * cw)
+        let _ = std.slice.copy_bytes(mut m.planes.slice_mut(at, at + b.y.len()), b.y)
+        let u = s.w * s.h + half
+        let _ = std.slice.copy_bytes(mut m.planes.slice_mut(u, u + b.u.len()), b.u)
+        let _ = std.slice.copy_bytes(mut m.planes.slice_mut(u + cw * ch, u + cw * ch + b.v.len()), b.v)
+        if b.a.len() > 0 { let _ = std.slice.copy_bytes(mut m.clear.slice_mut(at, at + b.a.len()), b.a) }
+        clear = clear || b.clear
+    }
+    clear
+}
+
+/// Where the pictures come from: bytes that are there already, or standard input.
+pub struct Feed { stdin: bool, next: u64 = 0, ended: bool = false, over: Vec<u8> = [], trouble: Option<str> = .None }
+
+/// Reads the next picture from standard input to `into`. Returns its number, or nothing at the end.
+priv fn Feed.take(mut f: Feed, size: u64, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio } fails { Bad } {
+    if f.ended { return .None }
+    into.clear()
+    into.push_bytes(f.over)
+    f.over.clear()
+    while into.len() < size {
+        let got = std.sys.Stdio.read_in_max(mut into, size - into.len()) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read the input: ${kind.message()}" } }
+        if got == 0 {
+            f.ended = true
+            if into.len() == 0 { return .None }
+            fail Bad { why: "the input ends in the middle of picture ${f.next + 1}: ${into.len()} of $size bytes are there" }
+        }
+    }
+    if into.len() > size {
+        f.over.push_bytes(into.view_of()[size..into.len()])
+        into.truncate(size)
+    }
+    f.next += 1
+    .Some(f.next - 1)
+}
+
+/// The next picture of those that are in memory.
+priv fn Feed.point(mut f: Feed, size: u64, data: [u8]) -> Option<u64> {
+    let i = f.next
+    if (i + 1) * size > data.len() { return .None }
+    f.next += 1
+    .Some(i)
+}
+
+/// Writes one file under another name first, so that no half of a file is ever found under its own.
+pub fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Bad } {
+    let part = "$path.part"
+    let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot create $part: ${kind.message()}" } }
+    let wrote: Result<(), str> = try { .Ok(std.sys.Fs.write_all(fd, bytes)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    let closed: Result<(), str> = try { .Ok(std.sys.Fs.close(move fd)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot write $path: ${kind.message()}") }
+    let named: Result<(), str> = if wrote is .Ok(_) && closed is .Ok(_) {
+        try { .Ok(std.sys.Fs.rename(part, path)?) } catch { std.sys.IoError { kind, .. } => .Err("cannot name $path: ${kind.message()}") }
+    } else { .Ok(()) }
+    for r in [wrote, closed, named] {
+        if r is .Err(why) {
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(part)) ?? ()
+            fail Bad { why: why.clone() }
+        }
+    }
+}
+
+/// The names of the files: numbered, or one name for one picture.
+pub enum Target { Many { name: frames.Name, first: u64 }, One { path: str } }
+
+pub fn Target.at(t: Target, i: u64) -> str { match t { .Many { name, first } => name.at(first + i), .One { path } => path.clone() } }
+
+pub struct Report { pictures: u64, bytes: u64 }
+
+/// The most that raw pictures, planes and files of all workers may take together.
+priv const MEMORY: u64 = 1073741824
+
+/// As many workers as asked for, unless their pictures would fill the memory. A picture is there up to four times: raw, as
+/// planes, as differences or tokens, and as a file.
+pub fn workers_for(threads: u64, q: Wish) -> u64 { std.num.clamp(MEMORY / (q.w * q.h * 14 + 4194304), 1, threads) }
+
+/// Makes the files. `data` holds the pictures if they are not on standard input.
+pub fn encode(q: Wish, target: Target, stdin: bool, data: [u8], threads: u64) -> Report needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let size = q.size()
+    if !stdin && data.len() % size != 0 { fail Bad { why: "the input ends in the middle of picture ${data.len() / size + 1}: ${data.len() % size} of $size bytes are there" } }
+    if !stdin && data.is_empty() { fail Bad { why: "the input has no picture in it" } }
+    let feed = Feed { stdin }
+    // From standard input it is not known how many there are, but whether there is a second one shows at once.
+    let first = std.bytes.Bytes.new()
+    let second = std.bytes.Bytes.new()
+    let begun: u64 = 0
+    if stdin {
+        if feed.take(size, mut first)? is .None { fail Bad { why: "the input has no picture in it" } }
+        begun = 1
+        if feed.take(size, mut second)? is .Some(_) {
+            begun = 2
+            // It goes back to the front of the line.
+            second.push_bytes(feed.over)
+            feed.over.clear()
+            feed.over.push_bytes(second.view_of())
+            feed.next = 1
+            feed.ended = false
+        }
+    }
+    let known = if stdin { begun } else { data.len() / size }
+    if target is .One(_) && known > 1 { fail Bad { why: "there are several pictures; the file name needs a number like %05d" } }
+    let workers = workers_for(threads, q)
+    if known < (if stdin { 2 } else { workers }) {
+        let m = Maker.new()
+        let r = Report { pictures: known, bytes: 0 }
+        for i in 0..known {
+            let c = m.code(if stdin { first.view_of() } else { data[i * size..(i + 1) * size] }, q, threads)?
+            still(mut m.out, c, q.w, q.h)?
+            save(target.at(i), m.out.view_of())?
+            r.bytes += m.out.len()
+        }
+        return r
+    }
+    let shared = std.sync.Mutex.new(feed)
+    let stop = std.sync.Atomic.new(false)
+    let made = std.tasks.run_workers(workers) { nth =>
+        let m = Maker.new()
+        let buf = std.bytes.Bytes.new()
+        let r = Report { pictures: 0, bytes: 0 }
+        // The picture that was read ahead.
+        let early: Option<u64> = if stdin && nth == 0 { .Some(0) } else { .None }
+        while !stop.load(.Relaxed) {
+            let done: Result<Option<u64>, str> = try {
+                let taken: Option<u64> = if early is .Some(i) { .Some(i) } else {
+                    let t: Result<Option<u64>, str> = shared.with(|mut f: Feed| -> Result<Option<u64>, str> { f.next_picture(size, data, mut buf) })
+                    match t { .Ok(i) => i, .Err(why) => fail Bad { why: why.clone() } }
+                }
+                if taken is .Some(i) {
+                    let px: [u8] = if !stdin { data[i * size..(i + 1) * size] } else if early is .None { buf.view_of() } else { first.view_of() }
+                    let c = m.code(px, q, 1)?
+                    still(mut m.out, c, q.w, q.h)?
+                    save(target.at(i), m.out.view_of())?
+                    r.pictures += 1
+                    r.bytes += m.out.len()
+                }
+                .Ok(taken)
+            } catch { Bad { why } => .Err(why) }
+            early = .None
+            match done {
+                .Ok(.Some(_)) => ()
+                .Ok(.None) => break
+                .Err(why) => {
+                    stop.store(true, .Relaxed)
+                    shared.with(|mut f: Feed| { if f.trouble is .None { f.trouble = .Some(why.clone()) } })
+                }
+            }
+        }
+        r
+    }
+    let f = shared.into_inner()
+    if f.trouble is .Some(why) { fail Bad { why: why.clone() } }
+    let total = Report { pictures: 0, bytes: 0 }
+    for r in made {
+        total.pictures += r.pictures
+        total.bytes += r.bytes
+    }
+    total
+}
+
+pub fn Feed.next_picture(mut f: Feed, size: u64, data: [u8], mut buf: std.bytes.Bytes) -> Result<Option<u64>, str> needs { std.sys.Stdio } {
+    try { .Ok(if f.stdin { f.take(size, mut buf)? } else { f.point(size, data) }) } catch { Bad { why } => .Err(why) }
+}

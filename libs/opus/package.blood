@@ -1,0 +1,13 @@
+/// Opus sound: reading Ogg and WebM files into WAV files, and writing Ogg files.
+Package {
+    name: "opus"
+    version: "0.1.0"
+    entry: "opus.main"
+    deps: [
+        Dep { name: "loud", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "mkv", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "mp3", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] },
+        Dep { name: "resample", caps: [.Fs, .Stdio, .Env] },
+    ]
+}

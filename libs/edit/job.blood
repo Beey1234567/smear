@@ -1,0 +1,326 @@
+/// From one stream of raw pictures to another, on all cores.
+///
+/// From a file every worker takes the next part of a picture: it reads what the part is made of, makes its lines and writes
+/// them to their place, all in buffers that fit into its own cache. (Reading costs a third of the time that the same file
+/// takes when it is mapped into memory, and a file that gets shorter meanwhile is an error, not a crash.) A pipe is read
+/// picture by picture: a worker reads while it holds the lock of the input, and works on its picture alone. If the output is
+/// a pipe, the workers write in turn. So the bytes are the same for any number of workers, and at most one picture and its
+/// result for each worker are in memory.
+namespace edit
+
+pub struct Options {
+    threads: u64,
+    /// Whether the input is Y4M: every picture then begins with a line, in the output too.
+    lines: bool,
+    /// What goes to the output before the first picture.
+    head: str = "",
+}
+
+/// Where the pictures come from: a file of `size` bytes whose pictures begin at byte `at`, or standard input or a pipe.
+pub enum Source { File { fd: std.os.Fd, size: u64 }, Stdin, Pipe { fd: std.os.Fd } }
+
+pub enum Sink { File { fd: std.os.Fd }, Stdout, Pipe { fd: std.os.Fd } }
+
+@derive(Copy)
+pub struct Report { pictures: u64, bytes: u64 }
+
+/// About how many bytes a worker makes before it writes them. Twice this stays in the cache of one core.
+priv const PART: u64 = 393216
+/// What the pictures of all workers may take when the input is a pipe.
+priv const MEMORY: u64 = 1073741824
+
+/// The input as the workers share it. `begun` is what was read from a pipe and not used yet.
+priv struct Feed { begun: std.bytes.Bytes, picture: u64, unit: u64, at: u64, ended: bool, trouble: Option<str> }
+
+/// A unit of a picture to make; `at` is where the picture begins in the file.
+@derive(Copy)
+priv struct Work { picture: u64, unit: u64, at: u64 }
+
+/// Lets the workers write one after the other. Each waits at the gate of its own number; the numbers in hand at one time are
+/// at most as many as there are workers, so as many gates are enough.
+priv struct Turns { gates: Vec<std.sync.Semaphore> }
+
+priv fn Turns.new(workers: u64) -> Turns {
+    let g: Vec<std.sync.Semaphore> = []
+    for i in 0..workers { g.push(std.sync.Semaphore.new(if i == 0 { 1 } else { 0 })) }
+    Turns { gates: move g }
+}
+
+priv fn Turns.wait(t: Turns, n: u64) { t.gates[n % t.gates.len()].acquire(1) }
+
+priv fn Turns.pass(t: Turns, n: u64) { t.gates[(n + 1) % t.gates.len()].release(1) }
+
+/// Nobody has to wait any more.
+priv fn Turns.open(t: Turns) { for i in 0..t.gates.len() { t.gates[i].release(1000000) } }
+
+priv fn short(n: u64, there: u64, size: u64) -> Bad { Bad { why: "the input ends in the middle of picture ${n + 1}: $there of $size bytes are there" } }
+
+priv fn no_input(kind: std.sys.IoKind) -> Bad { Bad { why: "cannot read the input: ${kind.message()}" } }
+
+/// Reads `n` bytes from `at` on to the end of `into`.
+priv fn read_part(fd: std.os.Fd, at: u64, n: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad } {
+    let have: u64 = 0
+    while have < n {
+        let got = std.sys.Fs.read_at(fd, at + have, n - have, mut into) catch { std.sys.IoError { kind, .. } => fail no_input(kind) }
+        if got == 0 { fail Bad { why: "the input became shorter while it was read" } }
+        have += got
+    }
+}
+
+/// Checks the line before picture `n` and returns where the picture begins.
+priv fn after_line(fd: std.os.Fd, size: u64, at: u64, n: u64) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let b = std.bytes.Bytes.new()
+    read_part(fd, at, std.num.min(size - at, MOST_LINE), mut b)?
+    let d = b.view_of()
+    if d.len() < 6 || d[0..5] != b"FRAME" || (d[5] != 10 && d[5] != 32) { fail Bad { why: "picture ${n + 1} of the Y4M file does not begin with FRAME" } }
+    for i in 5..d.len() { if d[i] == 10 { return at + i + 1 } }
+    fail Bad { why: "the line before picture ${n + 1} of the Y4M file is too long" }
+}
+
+/// The next unit of a file of `all` bytes, in pictures of `size` bytes and `units` units.
+priv fn Feed.next_unit(mut f: Feed, fd: std.os.Fd, all: u64, size: u64, units: u64, lines: bool) -> Option<Work> needs { std.sys.Fs } fails { Bad } {
+    if f.unit == 0 {
+        if f.at == all { return .None }
+        if lines { f.at = after_line(fd, all, f.at, f.picture)? }
+        if all - f.at < size { fail short(f.picture, all - f.at, size) }
+    }
+    let w = Work { picture: f.picture, unit: f.unit, at: f.at }
+    f.unit += 1
+    if f.unit == units {
+        f.unit = 0
+        f.picture += 1
+        f.at += size
+    }
+    .Some(w)
+}
+
+/// Reads at most `want` bytes from a pipe to the end of `into`; 0 at the end of the input.
+priv fn read_more(s: Source, want: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Stdio, std.sys.Fs } fails { Bad } {
+    try {
+        match s {
+            .Stdin => std.sys.Stdio.read_in_max(mut into, want)?
+            .Pipe { fd } => std.sys.Fs.read_some_max(fd, mut into, want)?
+            .File { .. } => 0
+        }
+    } catch { std.sys.IoError { kind, .. } => fail no_input(kind) }
+}
+
+/// Reads from a pipe until `begun` holds a whole line. Returns the line without its end; what comes after it stays in
+/// `begun`. Nothing at the end of the input.
+pub fn next_line(s: Source, mut begun: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs } fails { Bad } {
+    let looked: u64 = 0
+    loop {
+        for i in looked..std.num.min(begun.len(), MOST_LINE) {
+            if begun.view_of()[i] != 10 { continue }
+            let line: Vec<u8> = []
+            line.push_bytes(begun.view_of()[0..i])
+            drop_front(mut begun, i + 1)
+            return .Some(move line)
+        }
+        looked = begun.len()
+        if looked >= MOST_LINE { fail Bad { why: "a line of the Y4M input is too long" } }
+        if read_more(s, 4096, mut begun)? == 0 {
+            if looked == 0 { return .None }
+            fail Bad { why: "the input ends in the middle of a line" }
+        }
+    }
+}
+
+priv fn drop_front(mut b: std.bytes.Bytes, n: u64) {
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(b.view_of()[n..b.len()])
+    b = move rest
+}
+
+/// Reads the next picture of a pipe to `into`, which grows only as bytes arrive. Returns its number.
+priv fn Feed.next_picture(mut f: Feed, s: Source, size: u64, lines: bool, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs } fails { Bad } {
+    if f.ended { return .None }
+    into.clear()
+    if lines {
+        let line = next_line(s, mut f.begun)?
+        if line is .None {
+            f.ended = true
+            return .None
+        }
+        if line is .Some(l) && (l.len() < 5 || l.view_of()[0..5] != b"FRAME" || (l.len() > 5 && l[5] != 32)) { fail Bad { why: "picture ${f.picture + 1} of the Y4M input does not begin with FRAME" } }
+    }
+    let n = std.num.min(f.begun.len(), size)
+    into.push_bytes(f.begun.view_of()[0..n])
+    drop_front(mut f.begun, n)
+    while into.len() < size {
+        if read_more(s, size - into.len(), mut into)? == 0 {
+            f.ended = true
+            if into.len() == 0 && !lines { return .None }
+            fail short(f.picture, into.len(), size)
+        }
+    }
+    f.picture += 1
+    .Some(f.picture - 1)
+}
+
+priv fn Sink.is_file(s: Sink) -> bool { s is .File { .. } }
+
+/// Writes bytes to their place in a file, or next in a pipe.
+priv fn Sink.put(s: Sink, at: u64, b: [u8]) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    try {
+        match s {
+            .File { fd } => { let _ = std.sys.Fs.write_at(fd, at, b)? }
+            .Stdout => std.sys.Stdio.write_out(b)?
+            .Pipe { fd } => std.sys.Fs.write_all(fd, b)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot write the output: ${kind.message()}" } }
+}
+
+/// What the workers share.
+priv linear struct Shared { writer: std.sync.Mutex<()>, view: View, feed: std.sync.Mutex<Feed>, stop: std.sync.Atomic<bool>, turns: Turns }
+
+priv fn Shared.fail_with(s: Shared, why: str) {
+    s.stop.store(true, .Release)
+    s.feed.with { mut f => if f.trouble is .None { f.trouble = .Some(why.clone()) } }
+    s.turns.open()
+}
+
+/// Writes to a file. One worker at a time does it in the plain way; the others use the view meanwhile.
+priv fn Shared.store(s: Shared, sink: Sink, at: u64, b: [u8]) needs { Memory, std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let plain = s.writer.try_with { mut _ =>
+        let r: Result<(), str> = try { .Ok(sink.put(at, b)?) } catch { Bad { why } => .Err(why) }
+        r
+    }
+    if plain is .Some(r) {
+        if r is .Err(why) { fail Bad { why: why.clone() } }
+        return
+    }
+    if !s.view.put(at, b) { sink.put(at, b)? }
+}
+
+/// Edits all pictures. The pictures of a file begin at byte `at`; `begun` is what was read from a pipe already.
+/// Source and sink stay open.
+pub fn edit_all(p: Plan, o: Options, source: Source, at: u64, move begun: std.bytes.Bytes, sink: Sink) -> Report needs { Memory, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let from_file = source is .File { .. }
+    if source is .File { size, .. } && !o.lines {
+        let over = (size - at) % p.bytes_in()
+        if over != 0 { fail short((size - at) / p.bytes_in(), over, p.bytes_in()) }
+    }
+    let each = p.bytes_in() + p.bytes_out()
+    let workers = std.num.max(if from_file { o.threads } else { std.num.min(o.threads, MEMORY / each) }, 1)
+    if !o.head.is_empty() { sink.put(0, std.bytes.of_str(o.head))? }
+    // How long the output of a file can become. The line before a picture has six bytes or more, so there may be fewer.
+    let line: u64 = if o.lines { 6 } else { 0 }
+    let most = if source is .File { size, .. } { place_of(p, o, (size - at) / (p.bytes_in() + line)) } else { 0 }
+    let view = if sink is .File { fd } && workers > 1 { View.open(fd, most) } else { View.none() }
+    let mapped = view.is_open()
+    let shared = Shared { writer: std.sync.Mutex.new(()), view: move view, feed: std.sync.Mutex.new(Feed { begun: move begun, picture: 0, unit: 0, at, ended: false, trouble: .None }), stop: std.sync.Atomic.new(false), turns: Turns.new(workers) }
+    let _ = std.tasks.run_workers(workers) { _ =>
+        try {
+            if from_file { work_on_file(p, o, shared, source, sink)? } else { work_on_pipe(p, o, shared, source, sink)? }
+        } catch { Bad { why } => shared.fail_with(why) }
+    }
+    let Shared { feed, writer, view, .. } = move shared
+    view.close()
+    writer.into_inner()
+    let Feed { picture, trouble, .. } = feed.into_inner()
+    if trouble is .Some(why) { fail Bad { why: why.clone() } }
+    let bytes = place_of(p, o, picture)
+    if sink is .File { fd } && mapped && bytes != most { std.sys.Fs.truncate(fd, bytes) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot write the output: ${kind.message()}" } } }
+    if picture == 0 { fail Bad { why: "the input has no picture in it" } }
+    Report { pictures: picture, bytes }
+}
+
+/// Where picture `n` begins in the output, before its line.
+priv fn place_of(p: Plan, o: Options, n: u64) -> u64 { o.head.len() + n * (p.bytes_out() + (if o.lines { 6 } else { 0 })) }
+
+priv fn work_on_file(p: Plan, o: Options, s: Shared, source: Source, sink: Sink) needs { Memory, std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let .File { fd, size: all } = source else { return }
+    let parts = p.parts(PART)
+    // Where a unit begins in `parts`. Turned pictures need a whole plane to be read for a few lines, so there a unit is a plane.
+    let units: Vec<u64> = []
+    for i in 0..parts.len() { if i == 0 || !p.is_turned() || p.begins_plane(parts[i].0) { units.push(i) } }
+    let count = units.len()
+    units.push(parts.len())
+    let most: u64 = 0
+    for (from, to) in parts { most = std.num.max(most, p.line_at(to) - p.line_at(from)) }
+    let input = std.bytes.Bytes.new()
+    let output: Vec<u8> = []
+    let size = p.bytes_in()
+    while !s.stop.load(.Acquire) {
+        let got: Result<Option<Work>, str> = s.feed.with { mut f => try { .Ok(f.next_unit(fd, all, size, count, o.lines)?) } catch { Bad { why } => .Err(why) } }
+        let w = match got {
+            .Ok(.Some(w)) => w
+            .Ok(.None) => { return }
+            .Err(why) => fail Bad { why: why.clone() }
+        }
+        let (first, last) = (units[w.unit], units[w.unit + 1])
+        let place = place_of(p, o, w.picture)
+        if o.lines && sink.is_file() {
+            if w.unit == 0 { sink.put(place, b"FRAME\n")? }
+            place += 6
+        }
+        input.clear()
+        let (start, end) = (p.line_at(parts[first].0), p.line_at(parts[last - 1].1))
+        let here: Option<(u64, u64)> = if last - first == 1 { p.stands(parts[first].0, parts[first].1) } else { .None }
+        let in_place = here is .Some(_)
+        if here is .Some(h) {
+            read_part(fd, w.at + h.0, h.1 - h.0, mut input)?
+            p.finish_lines(w.picture, parts[first].0, parts[first].1, mut input.slice_mut(0, input.len()))
+            if sink.is_file() { s.store(sink, place + start, input.view_of())? }
+        } else {
+            let (a, b) = p.needs(parts[first].0, parts[last - 1].1)
+            read_part(fd, w.at + a, b - a, mut input)?
+            // Only here, before the first part: a new buffer in between would lose the parts that are in the old one.
+            let room = if sink.is_file() { most } else { end - start }
+            if output.len() < room { output = Vec.zeroed_u8(room) }
+            for (from, to) in parts.view_of()[first..last] {
+                // A file gets every part at once, while it is in the cache; a pipe gets the unit in one piece, in turn.
+                let to_place = if sink.is_file() { 0 } else { p.line_at(from) - start }
+                let n = p.line_at(to) - p.line_at(from)
+                p.make_lines(w.picture, input.view_of(), a, from, to, mut output.slice_mut(to_place, to_place + n))
+                if sink.is_file() { s.store(sink, place + p.line_at(from), output.view_of()[0..n])? }
+            }
+        }
+        if sink.is_file() { continue }
+        let turn = w.picture * count + w.unit
+        s.turns.wait(turn)
+        if s.stop.load(.Acquire) { return }
+        if o.lines && w.unit == 0 { sink.put(0, b"FRAME\n")? }
+        sink.put(0, if in_place { input.view_of() } else { output.view_of()[0..end - start] })?
+        s.turns.pass(turn)
+    }
+}
+
+priv fn work_on_pipe(p: Plan, o: Options, s: Shared, source: Source, sink: Sink) needs { std.sys.Fs, std.sys.Stdio } fails { Bad } {
+    let parts = p.parts(PART)
+    let input = std.bytes.Bytes.new()
+    let output: Vec<u8> = []
+    while !s.stop.load(.Acquire) {
+        let got: Result<Option<u64>, str> = s.feed.with { mut f => try { .Ok(f.next_picture(source, p.bytes_in(), o.lines, mut input)?) } catch { Bad { why } => .Err(why) } }
+        let n = match got {
+            .Ok(.Some(n)) => n
+            .Ok(.None) => { return }
+            .Err(why) => fail Bad { why: why.clone() }
+        }
+        if output.is_empty() { output = Vec.zeroed_u8(p.bytes_out()) }
+        for (from, to) in parts { p.make_lines(n, input.view_of(), 0, from, to, mut output.slice_mut(p.line_at(from), p.line_at(to))) }
+        if !sink.is_file() {
+            s.turns.wait(n)
+            if s.stop.load(.Acquire) { return }
+        }
+        let place = place_of(p, o, n)
+        if o.lines {
+            sink.put(place, b"FRAME\n")?
+            place += 6
+        }
+        sink.put(place, output)?
+        if !sink.is_file() { s.turns.pass(n) }
+    }
+}
+
+pub fn Source.close(move s: Source) needs { std.sys.Fs } {
+    match move s { .File { fd, .. } | .Pipe { fd } => std.sys.Fs.close_quiet(move fd), .Stdin => () }
+}
+
+pub fn Sink.close(move s: Sink) needs { std.sys.Fs } fails { Bad } {
+    match move s {
+        .File { fd } | .Pipe { fd } => std.sys.Fs.close(move fd) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot write the output: ${kind.message()}" } }
+        .Stdout => ()
+    }
+}

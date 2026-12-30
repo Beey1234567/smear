@@ -1,0 +1,191 @@
+/// Feeds damaged films to all of bbthumbs but its command line. Every input depends only on its number, so a failure can be repeated:
+/// `fuzz SEEDS_DIR FIRST COUNT [SECONDS]`. A crash ends the program; so does an input that takes longer than five seconds, or that gives
+/// something else with three threads than with one. Files are in memory.
+namespace thumbs.fuzz
+
+/// A random number generator (splitmix64).
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn Dice.next(mut r: Dice) -> u64 {
+    r.state += 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+priv fn Dice.below(mut r: Dice, n: u64) -> u64 { if n == 0 { 0 } else { r.next() % n } }
+
+priv struct Seed {
+    name: str
+    bytes: Vec<u8>
+    /// Where the boxes with tables begin: the most worthwhile places.
+    boxes: Vec<u64>
+    /// Where the moov box and the moof boxes are.
+    heads: Vec<(u64, u64)>
+}
+
+/// What came out: a number made of all files and times, how many pictures, and the message.
+@derive(Eq)
+priv struct Outcome { sum: u64 = 0, pictures: u64 = 0, why: str = "" }
+
+priv const TABLES: [str; 18] = ["mvhd", "tkhd", "elst", "mdhd", "hdlr", "stsd", "avc1", "avcC", "stts", "ctts", "stss", "stsc", "stsz", "stco", "trex", "tfhd", "tfdt", "trun"]
+
+priv fn find_places(d: [u8], mut s: Seed) {
+    if d.len() < 16 { return }
+    for i in 0..d.len() - 8 {
+        let kind = std.bytes.load_u32_be(d, i)
+        for t in TABLES { if kind == mp4.tag(t) { s.boxes.push(i) } }
+        if (kind == mp4.tag("moov") || kind == mp4.tag("moof")) && i >= 4 {
+            let n = std.bytes.load_u32_be(d, i - 4).to_u64()
+            if n <= d.len() - i { s.heads.push((i, n)) }
+        }
+    }
+    if s.boxes.is_empty() { s.boxes.push(0) }
+    if s.heads.is_empty() { s.heads.push((0, d.len())) }
+}
+
+/// Damages a copy of the seed in one to six places.
+priv fn damage(s: Seed, mut r: Dice) -> Vec<u8> {
+    let b = s.bytes.clone()
+    for _ in 0..1 + r.below(6) {
+        if b.len() < 32 { return b }
+        let place = r.below(10)
+        let at = if place < 5 {
+            s.boxes[r.below(s.boxes.len())] + 4 + r.below(40)
+        } else if place < 7 {
+            let (from, n) = s.heads[r.below(s.heads.len())]
+            from + r.below(n)
+        } else {
+            r.below(b.len())
+        }
+        if at + 16 >= b.len() { continue }
+        let what = r.below(20)
+        if what < 6 {
+            b[at] = b[at] ^ (1u8 << r.below(8).to_u8())
+        } else if what < 9 {
+            b[at] = r.next().to_u8()
+        } else if what < 15 {
+            // Numbers that are likely to be a border somewhere, at a place that is likely to be one number.
+            let edges: [u64; 12] = [0, 1, 2, 3, 0x7F, 0xFF, 0xFFFF, 0x7FFF_FFFF, 0x8000_0000, 0xFFFF_FFFF, 0xFFFF_FFFE, 0x1000_0000]
+            let v = edges[r.below(12)]
+            for i in 0..4 { b[at + i] = ((v >> (24 - 8 * i)) & 255).to_u8() }
+        } else if what < 16 {
+            b.truncate(at)
+        } else if what < 18 {
+            let to = std.num.min(at + 1 + r.below(200), b.len())
+            let tail = b.view_of()[to..].to_vec()
+            b.truncate(at)
+            b.push_bytes(tail)
+        } else {
+            let from = r.below(b.len())
+            let n = std.num.min(r.below(300), std.num.min(b.len() - at, b.len() - from))
+            let part = b.view_of()[from..from + n].to_vec()
+            for i in 0..n { b[at + i] = part[i] }
+        }
+    }
+    b
+}
+
+@overflow(wrap)
+priv fn add_up(d: [u8], from: u64) -> u64 {
+    let sum = from
+    for x in d { sum = (sum ^ x.to_u64()) * 0x100_0000_01B3 }
+    sum ^ (sum >> 29)
+}
+
+/// Makes the pictures that the number of the input asks for.
+priv fn take(d: Vec<u8>, dice: Dice, threads: u64) -> Outcome needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = dice
+    let out = Outcome {}
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("film", d)?
+        let fd = std.sys.Fs.open("film", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let widths: [u64; 5] = [16, 40, 90, 320, 0]
+        let o = thumbs.Options { width: widths[r.below(5)], exact: r.below(4) == 0, plain: r.below(3) == 0, threads, jpeg: if r.below(3) == 0 { .Some(1 + r.below(100)) } else { .None } }
+        let name = frames.Name { before: "p", digits: 1, after: "x" }
+        let kind = r.below(6)
+        let goal: thumbs.Goal = if kind == 0 { .Sheet { path: "sheet", cols: 3, rows: 2 } } else if kind == 1 { .Raw { name: name.clone() } } else { .Files { name: name.clone() } }
+        let wishes = r.below(3)
+        let wish: thumbs.Wish = if wishes == 0 { .Every { step: 100_000 + r.below(3_000_000) } } else if wishes == 1 { .At { times: [r.below(4_000_000), 0, r.below(1_000_000)] } } else { .Count { n: 1 + r.below(6) } }
+        try {
+            let film = thumbs.Film.open(fd)?
+            let times = film.times(wish)?
+            let few = std.num.min(times.len(), 6)
+            let told = thumbs.make(move film, fd, times.view_of()[0..few].to_vec(), goal, o)?
+            for i in 0..told.len() {
+                out.pictures += 1
+                out.sum = add_up(std.bytes.of_str("${told[i].time} ${told[i].passed}"), out.sum)
+                if kind != 0 { out.sum = add_up(std.sys.Fs.read(name.at(i + 1))?, out.sum) }
+            }
+            if kind == 0 { out.sum = add_up(std.sys.Fs.read("sheet")?, out.sum) }
+        } catch {
+            thumbs.Bad { why } => { out.why = why.clone() }
+            std.sys.IoError { kind, path } => { out.why = "$path $kind" }
+        }
+    }
+    out
+}
+
+pub fn main() -> u8 { provide { std.sys.Host, std.tasks.PoolTasks } { run(std.os.args()) } }
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    try {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("fuzz SEEDS_DIR FIRST COUNT [SECONDS]")
+            return 2
+        }
+        let first = std.num.parse_u64(args[1])?
+        let count = std.num.parse_u64(args[2])?
+        let limit = if args.len() > 3 { std.num.parse_u64(args[3])? } else { 1_000_000 }
+        let seeds: Vec<Seed> = []
+        let names = [e.name.clone() for e in std.sys.Fs.list(args[0])?]
+        names.sort()
+        for name in names {
+            let bytes = std.sys.Fs.read(std.path.join(args[0], name))?
+            let s = Seed { name: name.clone(), bytes: bytes.clone(), boxes: [], heads: [] }
+            find_places(bytes, mut s)
+            seeds.push(move s)
+        }
+        let began = std.perf.now_ns()
+        let (slowest, told, pictures): (u64, u64, u64) = (0, 0, 0)
+        for i in first..first + count {
+            let r = Dice { state: i }
+            let s: view Seed = seeds[r.below(seeds.len())]
+            let data = damage(s, mut r)
+            if count == 1 { std.sys.Fs.write("fuzz-input", data)? }
+            let start = std.perf.now_ns()
+            let one = take(data, r, 1)?
+            let took = std.perf.now_ns() - start
+            slowest = std.num.max(slowest, took)
+            if took > 5_000_000_000 {
+                std.sys.Stdio.eprintln("input $i from ${s.name} takes ${took / 1_000_000} ms")
+                return 3
+            }
+            if i % 4 == 0 || count == 1 {
+                let many = take(data, r, 3)?
+                if !(many == one) {
+                    std.sys.Stdio.eprintln("input $i from ${s.name}: ${one.pictures} pictures (${one.why}) with one thread, ${many.pictures} (${many.why}) with three")
+                    return 3
+                }
+            }
+            pictures += one.pictures
+            if one.why != "" { told += 1 }
+            let over = (std.perf.now_ns() - began) / 1_000_000_000 >= limit
+            if (i + 1 - first) % 5000 == 0 || i + 1 == first + count || over {
+                std.sys.Stdio.write_out("${i + 1 - first} inputs from $first on: refused $told, pictures $pictures, slowest ${slowest / 1_000_000} ms\n")?
+            }
+            if over { return 0 }
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("$path: $kind")
+            1
+        }
+        std.Malformed { .. } | std.Overflow {} => 2,
+    }
+}

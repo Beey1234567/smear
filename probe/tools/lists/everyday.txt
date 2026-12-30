@@ -1,0 +1,61 @@
+# Sixty commands as they stand in manuals, answers and scripts. Run in a folder with film.mp4, film.mov, film.mkv, film.webm, film.ts, phone.mp4 (turned), book.m4b (chapters), song.mp3, song.flac, song.wav, song.m4a, voice.opus, photo.jpg.
+film.mp4
+-hide_banner film.mp4
+-hide_banner film.mkv
+-i song.mp3 -hide_banner
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 film.mp4
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 film.mkv
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 song.mp3
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 song.wav
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 film.ts
+-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 -sexagesimal film.mp4
+-v error -select_streams v:0 -show_entries stream=duration -of default=noprint_wrappers=1:nokey=1 film.mp4
+-v quiet -print_format json -show_format -show_streams film.mp4
+-v quiet -print_format json -show_format -show_streams film.mov
+-v quiet -print_format json -show_format -show_streams film.mkv
+-v quiet -print_format json -show_format -show_streams film.webm
+-v quiet -print_format json -show_format -show_streams film.ts
+-v quiet -print_format json -show_format -show_streams phone.mp4
+-v quiet -print_format json -show_format -show_streams song.mp3
+-v quiet -print_format json -show_format -show_streams song.flac
+-v quiet -print_format json -show_format -show_streams song.m4a
+-v quiet -print_format json -show_format -show_streams voice.opus
+-v quiet -print_format json -show_format -show_streams photo.jpg
+-v quiet -print_format json -show_format -show_streams -show_chapters film.mp4
+-v quiet -print_format json -show_error -show_format -show_streams film.mp4
+-i book.m4b -print_format json -show_chapters -loglevel error
+-v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 film.mp4
+-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 film.webm
+-v error -select_streams v:0 -show_entries stream=width,height -of csv=p=0 photo.jpg
+-v error -show_entries stream=width,height -of default=noprint_wrappers=1 film.mp4
+-v error -select_streams v:0 -show_entries stream=codec_name -of default=noprint_wrappers=1:nokey=1 film.mp4
+-v error -select_streams a:0 -show_entries stream=codec_name -of default=nokey=1:noprint_wrappers=1 film.mkv
+-v error -select_streams v:0 -show_entries stream=codec_name,codec_long_name,profile,level,pix_fmt -of json film.mp4
+-v error -select_streams v:0 -show_entries stream=pix_fmt -of csv=p=0 film.mov
+-v 0 -of csv=p=0 -select_streams v:0 -show_entries stream=r_frame_rate film.mp4
+-v error -select_streams v -of default=noprint_wrappers=1:nokey=1 -show_entries stream=r_frame_rate film.mkv
+-v error -select_streams v:0 -show_entries stream=avg_frame_rate,nb_frames -of default=nw=1 film.mp4
+-v error -select_streams v:0 -show_entries stream=bit_rate -of default=noprint_wrappers=1:nokey=1 film.mp4
+-v error -select_streams a:0 -show_entries stream=sample_rate,channels,channel_layout,bit_rate -of json song.m4a
+-v error -show_entries format=size,bit_rate -of default=noprint_wrappers=1 film.mp4
+-v error -show_entries stream=index,codec_name,codec_type:stream_tags=language -of csv=p=0 film.mkv
+-v error -select_streams a -show_entries stream=index:stream_tags=language -of csv=p=0 film.mp4
+-v error -select_streams s -show_entries stream=index:stream_tags=language,title -of csv=p=0 film.mkv
+-loglevel error -select_streams v:0 -show_entries stream_tags=rotate -of default=nw=1:nk=1 phone.mp4
+-v error -select_streams v:0 -show_entries stream_side_data=rotation -of default=nw=1:nk=1 phone.mp4
+-v error -select_streams v:0 -show_entries side_data=rotation -of default=nw=1:nk=1 phone.mp4
+-v error -show_entries format_tags=title,artist,album -of default=noprint_wrappers=1 song.mp3
+-v error -show_entries format_tags -of json song.flac
+-v error -count_packets -select_streams v:0 -show_entries stream=nb_read_packets -of csv=p=0 film.mp4
+-v error -count_frames -select_streams v:0 -show_entries stream=nb_read_frames -of default=nokey=1:noprint_wrappers=1 film.mp4
+-v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=print_section=0 film.mp4
+-v error -select_streams v:0 -show_entries packet=pts_time,flags -of csv=print_section=0 film.mkv
+-v error -select_streams v:0 -show_packets -of json film.mp4
+-loglevel error -select_streams v:0 -skip_frame nokey -show_entries frame=pts_time -of csv=p=0 film.mp4
+-v error -select_streams v:0 -show_entries frame=pict_type -of csv=p=0 film.mp4
+-show_frames -select_streams v:0 -read_intervals %+#3 -v quiet film.mp4
+-v error -show_format -show_streams -pretty film.mp4
+-v error -show_programs -of json film.ts
+-v quiet -show_streams -select_streams a film.mov
+-version
+-v error -show_entries stream=color_space,color_transfer,color_primaries,color_range -select_streams v:0 -of default=nw=1 film.mp4

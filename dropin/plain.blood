@@ -1,0 +1,165 @@
+/// Films as plain samples, in a file or through a pipe: `-f rawvideo` and `-f yuv4mpegpipe`.
+///
+/// A film of an hour is hundreds of gigabytes then, so nothing is kept: what is finished goes out at once. When something is wrong in the middle, ffmpeg still does the job. It begins anew,
+/// and the bytes that are out already are taken off the front of what it writes: see [[resume]].
+namespace dropin
+
+/// An open end to which bytes go one behind the other: standard output. How many are out stands in a small file, so that another process knows it when this one ends unexpectedly.
+@derive(Copy)
+pub struct Door { pub count: i32 }
+
+/// What the small file holds: two numbers, up to where was begun to write and up to where it was done.
+priv const NOTED: u64 = 16
+
+/// The bytes that are out, or nothing when that is not sure.
+pub fn flowed(place: Place) -> Option<u64> needs { std.sys.Fs } {
+    if place.name != "-" { return .Some(0) }
+    let b = std.sys.Fs.read("${place.folder}/count") catch { _ => return .Some(0) }
+    if b.len() < NOTED { return .Some(0) }
+    let (begun, done) = (std.bytes.load_u64_le(b, 0), std.bytes.load_u64_le(b, 8))
+    if begun == done { .Some(done) } else { .None }
+}
+
+/// Writes pictures from the number `first` on, all alike. Gives the number of the error that stopped it, or zero.
+pub fn Door.put(o: Door, front: str, first: u64, count: u64, d: [u8]) -> i32 needs { dropin.system.Kernel } {
+    if first == 0 && front != "" {
+        let code = o.write(std.bytes.of_str(front).view_of())
+        if code != 0 { return code }
+    }
+    for _ in 0..count {
+        let code = o.write(d)
+        if code != 0 { return code }
+    }
+    0
+}
+
+priv fn Door.write(o: Door, d: [u8]) -> i32 needs { dropin.system.Kernel } {
+    dropin.system.count_up(o.count, 0, d.len())
+    let code = dropin.system.write_all(1, d)
+    if code == 0 { dropin.system.count_up(o.count, 8, d.len()) }
+    code
+}
+
+/// The kinds of samples with their names in a file of raw video (the four letters of [[tag_name]]), and bits for a pixel, without those that fill a sample of 10 up to 16.
+priv fn mark_of(form: str) -> ([u8; 4], u64) fails { Hand } {
+    match form {
+        "yuv420p" | "yuvj420p" => ([0x49u8, 0x34, 0x32, 0x30], 12),
+        "yuv422p" | "yuvj422p" => ([0x59u8, 0x34, 0x32, 0x42], 16),
+        "yuv420p10le" => ([0x59u8, 0x33, 11, 10], 15),
+        "yuv422p10le" => ([0x59u8, 0x33, 10, 10], 20),
+        "rgb24" => ([0x52u8, 0x47, 0x42, 24], 24),
+        "bgr24" => ([0x42u8, 0x47, 0x52, 24], 24),
+        "rgba" => ([0x52u8, 0x47, 0x42, 0x41], 32),
+        "bgra" => ([0x42u8, 0x47, 0x52, 0x41], 32),
+        "gray" => ([0x59u8, 0x38, 0x30, 0x30], 8),
+        _ => fail hand("samples of the kind $form"),
+    }
+}
+
+/// The first line of YUV4MPEG2, with [[ORDER]] in the place of the letter for the fields. `left` says that the first column of colour lies on the first column of light.
+priv fn first_line(w: u64, h: u64, rate: Rate, across: u64, down: u64, form: str, left: bool, full: Option<bool>) -> str fails { Hand } {
+    let kind = match form { "yuv420p" => if left { "420mpeg2 XYSCSS=420MPEG2" } else { "420jpeg XYSCSS=420JPEG" }, "yuvj420p" => "420jpeg XYSCSS=420JPEG", "yuv422p" | "yuvj422p" => "422 XYSCSS=422", _ => fail hand("YUV4MPEG2 with samples of the kind $form") }
+    "YUV4MPEG2 W$w H$h F${rate.n}:${rate.per} I$ORDER A$across:$down C$kind${if full is .Some(f) { if f { " XCOLORRANGE=FULL" } else { " XCOLORRANGE=LIMITED" } } else { "" }}\n"
+}
+
+pub fn plain_job(mut c: Command, w: Wish, format: str, place: str, mut what: str, mut pulse: Pulse) -> Told needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
+    if c.inputs.len() != 1 { fail hand("raw pictures are made from one input only") }
+    let kind = container_of(c.inputs[0].name)?
+    if kind != .Movie && kind != .Matroska { fail hand("the input is neither MP4 nor Matroska") }
+    let framed = format == "yuv4mpegpipe"
+    let usual = if framed { "wrapped_avframe" } else { "rawvideo" }
+    if c.outputs[0].take_for("c", "v") is .Some(x) { if x != usual { fail hand("the codec $x for raw pictures") } }
+    for k in ["an", "sn", "dn"] { let _ = c.outputs[0].take(k, "") }
+    let maps = c.outputs[0].take_all("map")
+    if maps.len() > 1 || (maps.len() == 1 && maps[0] != "0:v" && maps[0] != "0:v:0") { fail hand("-map ${maps[0]} for pictures") }
+    let most: Option<u64> = if c.outputs[0].take_for("frames", "v") is .Some(n) { .Some(whole_of(n, "the number of pictures")?) } else { .None }
+    if most == .Some(0) { fail hand("no picture is wanted") }
+    let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
+    let asked = c.outputs[0].take("pix_fmt", "")
+    let part = Span.take(mut c.inputs[0], mut c.outputs[0])?
+    if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
+    let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: "raw", most, other: Pixels.named(asked ?? "") is .Some(_) }))?
+    if c.leftover() is .Some(z) { fail hand("$z is not used for raw pictures here") }
+    what = "film to $usual"
+    let film = Film.open(c.inputs[0].name, move movie, track, step, others)?
+    if f.rate is .None && film.step is .None { fail hand("the pictures of the film come at uneven times") }
+    let s = film.sheet
+    let own = if s.depth > 8 { if s.tall { "yuv422p10le" } else { "yuv420p10le" } } else if film.looks.samples.starts_with("yuvj") { if s.tall { "yuvj422p" } else { "yuvj420p" } } else if s.tall { "yuv422p" } else { "yuv420p" }
+    let form = asked ?? own
+    let (x, y) = f.size_for(s.w, s.h)
+    let to = Finish { paper: .Plain, w: x, h: y, filter: f.filter, framed }
+    if form != own {
+        let .Some(k) = Pixels.named(form) else { fail hand("-pix_fmt $form out of $own") }
+        if framed { fail hand("YUV4MPEG2 with -pix_fmt $form") }
+        to.pixels = k
+    }
+    let (mark, bits) = mark_of(form)?
+    let wanted = Wanted { from: (part.seek ?? 0) + (part.skip ?? 0), long: part.long, rate: f.rate, most }
+    film.check_part(part, mut wanted, false)?
+    let (d, u) = film.step ?? (1, 25)
+    let g = mp4.gcd(d, u)
+    let rate = if f.rate is .Some((a, z)) { Rate { n: a, per: z } } else { Rate { n: u / g, per: d / g } }
+    let seen = film.looks
+    let same = x == s.w && y == s.h
+    let front = ""
+    if pulse.m.info || framed {
+        let page = if ready is .Some(p) { p.clone() } else { page_of_film(c.inputs[0].name, film.movie, input.size)? }
+        let from = page.lines[number].clone()
+        let output = picture_page(from, page.tags, s, x, y, rate, usual, form, c.outputs[0].name)?
+        output.format = format.clone()
+        let l = Line { ..output.lines[0].clone() }
+        let (across, down) = if same || from.across == 0 { (from.across, from.down) } else {
+            let (a, b) = (from.across * s.w * y, from.down * s.h * x)
+            let k = mp4.gcd(a, b)
+            (a / k, b / k)
+        }
+        // As they are in the film, samples keep their range and colours; only a scaler always tells the range.
+        let shape = shape_text(x, y, across, down, " [", "]")
+        let colours = Looks { full: if same { seen.full } else { .Some(seen.full ?? false) }, primaries: seen.primaries, transfer: seen.transfer, matrix: seen.matrix, fields: seen.fields }
+        if to.pixels == .Gray { colours.full = .Some(true) }
+        if to.pixels == .Own || to.pixels == .Gray { l.looks = "$form${colours.marks()?}, ${x}x$y$shape" }
+        if !framed {
+            l.tag = tag_name(mark)
+            l.rate = mp4.scale(x * y * bits, rate.n, rate.per) ?? 0
+        }
+        output.lines[0] = l.clone()
+        if pulse.m.info { pulse.opening = Speech { inputs: [move page], output: move output, map: [turned_line(0, number, from.codec, usual)] }.text(pulse.m) }
+        if framed {
+            if seen.placed { fail hand("the input tells where its colour lies") }
+            front = first_line(x, y, rate, across, down, form, from.codec.starts_with("h264") || from.codec.starts_with("hevc"), if form.starts_with("yuvj") { .Some(true) } else { colours.full })?
+        }
+    }
+    let each = to.each(s)
+    let flows = c.outputs[0].name == "-" || is_stdout(c.outputs[0].name)
+    let n: u64 = 0
+    if flows {
+        let (folder, _) = split_path(place)
+        let count = std.sys.Fs.open("${folder}count", .ReadWriteCreateTrunc) catch { _ => fail hand("there is no room to count what goes out") }
+        defer std.sys.Fs.close_quiet(move count)
+        n = film.make(input, wanted, to, folder, front, .Some(Door { count: count.borrow().raw_fd() }), mut pulse)?
+    } else {
+        std.sys.Fs.write(place, []) catch { _ => fail hand("the output cannot be written") }
+        n = film.make(input, wanted, to, place, front, .None, mut pulse)?
+    }
+    let size = front.replace(ORDER, "p").len() + n * each
+    // What ffmpeg counts for a picture of YUV4MPEG2 is only the note that passes it on.
+    Told { format: format.clone(), frames: .Some(n), twice: if wanted.twice { 1 } else { 0 }, size: .Some(size), video: if framed { 480 * n } else { n * each }, until: .Some(wanted.behind(n) * 1_000_000 * rate.per / rate.n), flowed: flows }
+}
+
+/// Goes on with ffmpeg where this program had to stop in the middle of its output: ffmpeg does the whole job, and the first `out` bytes of what it writes are not passed on. Gives the status with
+/// which this process should end.
+pub fn resume(s: Setting, args: Vec<std.bytes.Bytes>, why: str, out: u64) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, dropin.system.Kernel } {
+    let .Some(path) = find_other(s) else {
+        std.sys.Stdio.eprintln("smear: the output broke off after $out bytes, and there is no ffmpeg to go on: $why")
+        return 1
+    }
+    if s.say { std.sys.Stdio.eprintln("smear: ffmpeg goes on after $out bytes ($path): $why") }
+    let all: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(path))]
+    for a in args { all.push(a.clone()) }
+    let (status, left) = dropin.system.run_past(path, all, out)
+    if left > 0 && status == 0 {
+        std.sys.Stdio.eprintln("smear: ffmpeg wrote less than was already out")
+        return 1
+    }
+    status
+}

@@ -1,0 +1,208 @@
+namespace webp
+
+const USAGE: str = """
+    bbwebp encode --size WxH --format rgb24|rgba|yuv420p [options] RAW|- -o DIR/%05d.webp
+    bbwebp decode IN.webp ... [options] -o DIR|OUT.pam
+
+    encode writes raw pictures, one after another in a file or on standard input (-), as WebP files.
+
+      --size WxH       size of the pictures in pixels, at most 16383x16383
+      --format KIND    rgb24, rgba, or yuv420p: planes in ITU-R BT.601 with luma from 16 to 235, for lossy files only
+      --lossless       keep every pixel as it is
+      --quality Q      0 to 100 for lossy files (default 75)
+      --level KIND     fast (default) or small: smaller lossy files of the same quality in about twice the time
+      -o NAME          the files; %05d stands for the number with at least five digits, and one picture needs none
+      --start N        number of the first file (default 1)
+      --fps N[/D]      write one animated file instead, with this many pictures per second
+      --loop N         how often an animation is shown (default 0: without end)
+
+    decode turns WebP files, animations too, into raw pictures.
+
+      -o OUT           a folder, a name for one picture, a name with %05d for all, or - for standard output
+      --format KIND    rgb24, rgba, or yuv420p: the planes of a lossy picture as they are, with alpha behind them.
+                       Without it: PAM files with RGB, or RGBA where something is transparent
+      --most-pixels N  refuse larger pictures (default 100000000)
+
+    Both:
+      --threads N      workers; default and maximum: the number of processors
+      --stats          print the number of pictures to standard error
+    """
+
+/// The largest side of a lossy picture; its header has 14 bits for it.
+priv const WIDEST: u64 = 16383
+
+priv struct Asked {
+    inputs: Vec<str> = []
+    size: Option<(u64, u64)> = .None
+    format: str = ""
+    lossless: bool = false
+    quality: Option<u64> = .None
+    level: Option<Level> = .None
+    out: str = ""
+    first: Option<u64> = .None
+    rate: Option<(u64, u64)> = .None
+    loops: Option<u64> = .None
+    most: Option<u64> = .None
+    threads: u64
+    stats: bool = false
+}
+
+priv fn limited_number(flag: str, v: str, lo: u64, hi: u64) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(v) catch { _ => fail Bad { why: "$flag needs a whole number, not '$v'" } }
+    if n < lo || n > hi { fail Bad { why: "$flag must be from $lo to $hi" } }
+    n
+}
+
+/// Reads the command line behind the command.
+priv fn read_flags(a: Vec<str>, width: u64) -> Asked fails { Bad } {
+    let q = Asked { threads: width }
+    let i: u64 = 1
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if f == "--stats" {
+            q.stats = true
+            continue
+        }
+        if f == "--lossless" {
+            q.lossless = true
+            continue
+        }
+        if f == "-" || !f.starts_with("-") {
+            if f.is_empty() { fail Bad { why: "the name of an input is empty" } }
+            q.inputs.push(move f)
+            continue
+        }
+        if i >= a.len() { fail Bad { why: "$f needs a value, or is not an option" } }
+        let v = a[i].clone()
+        i += 1
+        if f == "--size" {
+            let p = v.split("x")
+            if p.len() != 2 { fail Bad { why: "--size must look like 1920x1080" } }
+            q.size = .Some((limited_number(f, p[0], 1, WIDEST)?, limited_number(f, p[1], 1, WIDEST)?))
+        } else if f == "--format" {
+            if v != "rgb24" && v != "rgba" && v != "yuv420p" { fail Bad { why: "--format is rgb24, rgba or yuv420p, not '$v'" } }
+            q.format = move v
+        } else if f == "--quality" {
+            q.quality = .Some(limited_number(f, v, 0, 100)?)
+        } else if f == "--level" {
+            q.level = if v == "fast" { .Some(.Fast) } else if v == "small" { .Some(.Small) } else { fail Bad { why: "--level is fast or small" } }
+        } else if f == "--start" {
+            q.first = .Some(limited_number(f, v, 0, 1000000000)?)
+        } else if f == "--fps" {
+            let p = v.split("/")
+            if p.len() > 2 { fail Bad { why: "--fps must look like 25 or 30000/1001" } }
+            q.rate = .Some((limited_number(f, p[0], 1, 1000000)?, if p.len() == 2 { limited_number(f, p[1], 1, 1000000)? } else { 1 }))
+        } else if f == "--loop" {
+            q.loops = .Some(limited_number(f, v, 0, 65535)?)
+        } else if f == "--most-pixels" {
+            q.most = .Some(limited_number(f, v, 1, 4294967295)?)
+        } else if f == "--threads" {
+            q.threads = std.num.min(limited_number(f, v, 1, 4096)?, width)
+        } else if f == "-o" {
+            q.out = move v
+        } else {
+            fail Bad { why: "unknown option $f" }
+        }
+    }
+    if q.inputs.is_empty() { fail Bad { why: "the input is missing" } }
+    if q.out.is_empty() { fail Bad { why: "-o is missing" } }
+    q
+}
+
+/// Checks the folder of a file before any work is done.
+priv fn check_folder(path: str) needs { std.sys.Fs } fails { Bad } {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != 47 { end -= 1 }
+    if end == 0 { return }
+    if !is_folder(path[0..end]) { fail Bad { why: "${path[0..end]} is not a folder" } }
+}
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => return false }
+    s.kind == .Dir
+}
+
+priv fn target_of(q: Asked) -> Target needs { std.sys.Fs } fails { Bad } {
+    let first = if q.first is .Some(n) { n } else { 1 }
+    if !q.out.contains("%") {
+        if q.first is .Some(_) { fail Bad { why: "--start needs a file name with a number like %05d" } }
+        check_folder(q.out)?
+        return .One(q.out.clone())
+    }
+    let name = frames.Name.parse(q.out) catch { frames.Bad { why } => fail Bad { why } }
+    check_folder(name.before)?
+    .Many { name: move name, first }
+}
+
+priv fn run_encode(q: Asked) needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+    let .Some((w, h)) = q.size else { fail Bad { why: "--size is missing" } }
+    if q.format.is_empty() { fail Bad { why: "--format is missing" } }
+    if q.most is .Some(_) { fail Bad { why: "--most-pixels is for decode" } }
+    if q.inputs.len() > 1 { fail Bad { why: "there can be one input only, not both '${q.inputs[0]}' and '${q.inputs[1]}'" } }
+    let format: Format = if q.format == "rgb24" { .Rgb } else if q.format == "rgba" { .Rgba } else { .Yuv }
+    if q.lossless {
+        if format == .Yuv { fail Bad { why: "--lossless keeps RGB; yuv420p would have to be converted first" } }
+        if q.quality is .Some(_) || q.level is .Some(_) { fail Bad { why: "--quality and --level are for lossy files, not for --lossless" } }
+    }
+    if q.loops is .Some(_) && q.rate is .None { fail Bad { why: "--loop is for animations and needs --fps" } }
+    let wish = Wish { w, h, format, lossless: q.lossless, quality: if q.quality is .Some(n) { n } else { 75 }, level: if q.level is .Some(l) { l } else { .Fast } }
+    if q.rate is .Some(_) && (q.out.contains("%") || q.first is .Some(_)) { fail Bad { why: "an animation is one file; its name has no number" } }
+    if q.out == "-" { fail Bad { why: "encode writes files; -o cannot be -" } }
+    let target = target_of(q)?
+    if q.inputs[0] == "-" {
+        let r = make(q, wish, target, true, [])?
+        if q.stats { std.sys.Stdio.eprintln("pictures ${r.pictures} bytes ${r.bytes}") }
+        return
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(q.inputs[0])) catch { std.sys.IoError { kind, .. } => fail Bad { why: "cannot read ${q.inputs[0]}: ${kind.message()}" } }
+    let made: Result<Report, str> = try { .Ok(make(q, wish, target, false, map.view_of())?) } catch { Bad { why } => .Err(why) }
+    std.ReadMap.close(move map) ?? ()
+    match made {
+        .Ok(r) => if q.stats { std.sys.Stdio.eprintln("pictures ${r.pictures} bytes ${r.bytes}") }
+        .Err(why) => fail Bad { why: why.clone() }
+    }
+}
+
+priv fn make(q: Asked, wish: Wish, target: Target, stdin: bool, data: [u8]) -> Report needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+    if q.rate is .Some(rate) { return animate(wish, q.out, stdin, data, rate, if q.loops is .Some(n) { n } else { 0 }, q.threads)? }
+    encode(wish, target, stdin, data, q.threads)?
+}
+
+priv fn run_decode(q: Asked) -> u8 needs { std.sys.Host, std.tasks.Tasks } fails { Bad } {
+    if q.size is .Some(_) || q.lossless || q.quality is .Some(_) || q.level is .Some(_) || q.rate is .Some(_) || q.loops is .Some(_) { fail Bad { why: "--size, --lossless, --quality, --level, --fps and --loop are for encode" } }
+    let want: Wanted = if q.format == "rgb24" { .Rgb } else if q.format == "rgba" { .Rgba } else if q.format == "yuv420p" { .Yuv } else { .Auto }
+    let dir = is_folder(q.out)
+    let target: Target = if dir || q.out == "-" { .One(q.out.clone()) } else { target_of(q)? }
+    if !dir && target is .One(_) {
+        if q.inputs.len() > 1 { fail Bad { why: "${q.out} is not a folder, and there are several inputs" } }
+        let b = read_file(q.inputs[0])?
+        let f = File.parse(b.view_of())?
+        if f.pieces.len() > 1 { fail Bad { why: "${q.inputs[0]} has ${f.pieces.len()} pictures; -o has to be a folder or a name with %05d" } }
+    }
+    let (good, bad) = decode(q.inputs, Orders { target: move target, dir, want, most: if q.most is .Some(n) { n } else { MOST_PIXELS } }, q.threads)
+    if q.stats { std.sys.Stdio.eprintln("pictures $good failed $bad") }
+    if bad > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let a = std.os.args()
+        if a.is_empty() || (a[0] != "encode" && a[0] != "decode") {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            let q = read_flags(a, std.tasks.Tasks.width())?
+            if a[0] == "encode" {
+                run_encode(q)?
+                0
+            } else { run_decode(q)? }
+        } catch {
+            Bad { why } => {
+                std.sys.Stdio.eprintln("bbwebp: $why")
+                1
+            }
+        }
+    }
+}

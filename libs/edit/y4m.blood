@@ -1,0 +1,66 @@
+/// The headers of YUV4MPEG2 files (Y4M), as mjpegtools documents them in yuv4mpeg(5).
+namespace edit
+
+/// What the first line says. `rest` are the fields that go to the output as they are.
+pub struct Header { w: u64, h: u64, rate: u64, per: u64, across: u64, down: u64, full: bool, rest: Vec<str> }
+
+/// The longest line that is read, without its end.
+pub const MOST_LINE: u64 = 1024
+
+/// Reads the first line without its end.
+pub fn Header.parse(line: str) -> Header fails { Bad } {
+    let f = line.split(" ")
+    if f.is_empty() || f[0] != "YUV4MPEG2" { fail Bad { why: "the input is not a Y4M file; raw pictures need --size" } }
+    let k = Header { w: 0, h: 0, rate: 0, per: 0, across: 0, down: 0, full: false, rest: [] }
+    for x in f {
+        if x.is_empty() || x == "YUV4MPEG2" { continue }
+        let v = std.bytes.of_str(x)
+        let value = std.bytes.to_str(v.view_of()[1..v.len()]) catch { _ => fail Bad { why: "the header of the Y4M file cannot be read" } }
+        match v[0] {
+            'W' => { k.w = whole(value)? }
+            'H' => { k.h = whole(value)? }
+            'F' => {
+                let (a, b) = pair(value)?
+                k.rate = a
+                k.per = b
+            }
+            'A' => {
+                let (a, b) = pair(value)?
+                k.across = a
+                k.down = b
+            }
+            'C' => {
+                if value != "420" && value != "420jpeg" && value != "420mpeg2" && value != "420paldv" { fail Bad { why: "only 8 bit 4:2:0 is read, not the format C$value of this Y4M file" } }
+                k.rest.push(x.clone())
+            }
+            _ => {
+                if x == "XCOLORRANGE=FULL" { k.full = true }
+                k.rest.push(x.clone())
+            }
+        }
+    }
+    check_size("a picture", k.w, k.h)?
+    move k
+}
+
+priv fn whole(s: str) -> u64 fails { Bad } {
+    let n = std.num.parse_u64(s) catch { _ => fail Bad { why: "the header of the Y4M file has a number that cannot be read" } }
+    if n > 4294967295 { fail Bad { why: "the header of the Y4M file has a number that is too large" } }
+    n
+}
+
+priv fn pair(s: str) -> (u64, u64) fails { Bad } {
+    let p = s.split(":")
+    if p.len() != 2 { fail Bad { why: "the header of the Y4M file has a ratio that cannot be read" } }
+    (whole(p[0])?, whole(p[1])?)
+}
+
+/// The first line of the output, with its end. A quarter turn swaps the sides of the pixels.
+pub fn Header.line(k: Header, w: u64, h: u64, turned: bool) -> str {
+    let s = "YUV4MPEG2 W$w H$h"
+    if k.per > 0 { s.push(" F${k.rate}:${k.per}") }
+    if k.down > 0 || k.across > 0 { s.push(if turned { " A${k.down}:${k.across}" } else { " A${k.across}:${k.down}" }) }
+    for x in k.rest { s.push(" $x") }
+    s.push("\n")
+    s
+}

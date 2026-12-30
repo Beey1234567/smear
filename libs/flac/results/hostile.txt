@@ -1,0 +1,18 @@
+     300 frames of 48 bytes, each 2 MB of sound                 exit 0  1.033 s   66.6 MB  out 629136104  bbflac: not kept: a check of the whole sound; the file has no MD5
+     2^36 - 1 samples promised, one frame there                 exit 1  0.008 s    6.7 MB  out None  bbflac: the file ends inside of a frame, or a frame is longer than 16777216 bytes (byte 92)
+     a frame whose first number never ends, 40 MB of zeros      exit 1  0.038 s   19.9 MB  out None  bbflac: the file ends inside of a frame, or a frame is longer than 16777216 bytes (byte 42)
+     the same with good frame headers all over the zeros        exit 1  0.010 s    4.0 MB  out None  bbflac: the checksum of a frame is wrong (byte 42)
+     40 MB of good headers of large frames, 11 bytes apart      exit 1  0.014 s    8.9 MB  out None  bbflac: frames are missing or in the wrong order (byte 92)
+     40 MB of bytes that begin like a frame                     exit 1  0.009 s    4.1 MB  out None  bbflac: a frame has a header with a reserved value (byte 42)
+     40 MB of 0xFF                                              exit 1  0.007 s    3.6 MB  out None  bbflac: no frame begins where one should (byte 42)
+     200,000 frames of one sample                               exit 0  0.018 s    5.6 MB  out 400080  bbflac: not kept: a check of the whole sound; the file has no MD5
+     a million empty blocks in front                            exit 1  0.045 s    2.5 MB  out None  bbflac: more than 65536 blocks before the sound
+     four million empty tags                                    exit 0  0.022 s   17.6 MB  out 80  bbflac: not kept: 4000000 tags that are too long or have no name | bbflac: not kept: a check of the whole soun
+     a tag that is longer than its block                        exit 0  0.005 s    2.5 MB  out 80  bbflac: not kept: some of the tags (damaged) | bbflac: not kept: a check of the whole sound; the file has no M
+     an ID3 tag longer than the file                            exit 1  0.003 s    2.3 MB  out None  bbflac: not a FLAC file
+     no sound at all                                            exit 0  0.005 s    2.6 MB  out 80  bbflac: not kept: a check of the whole sound; the file has no MD5
+     WAV: a million chunks                                      exit 1  0.005 s    2.4 MB  out None  bbflac: more than 1000 chunks
+     WAV: 4 GB promised in 1 MB                                 exit 1  0.003 s    2.3 MB  out None  bbflac: the file is cut off: the data chunk should have 4294967294 bytes, 1000000 are there
+     WAV: a text chunk of 40 MB                                 exit 0  0.009 s    3.5 MB  out 8299  bbflac: not kept: chunk LIST INFO (too long, or a second one)
+     WAV: 100,000 texts                                         exit 0  0.027 s    9.5 MB  out 1308299  
+     WAV: 40 MB of noise                                        exit 0  0.098 s    8.5 MB  out 40551367  

@@ -1,0 +1,206 @@
+/// Looking for where blocks were in another picture, in whole samples.
+///
+/// Calculated without overflow checks: places have at most 14 bits, and the sum of 4096 absolute differences 20. Every access to memory is checked.
+namespace av1enc
+
+/// The sums of the bytes of a vector beside each other, as numbers of 16 bits.
+@inline(always)
+@overflow(wrap)
+priv fn add_pairs(a: simd<i16, 16>) -> simd<i16, 16> { (a & all(255)) + signed(unsigned(a) >> std.simd.u16x16.splat(8)) }
+
+@inline(always)
+priv fn gap(p: simd<u8, 32>, q: simd<u8, 32>) -> simd<i16, 16> { shorts_of_bytes(p.sat_sub(q) | q.sat_sub(p)) }
+
+/// Four sums of absolute differences at once, for the quarters of 16 x 16 samples: up left, up right, down left, down right.
+@inline(always)
+@overflow(wrap)
+priv fn quarters(now: Sheet, at: u64, d: [u8], line: u64) -> [i32; 4] {
+    let s = all(0)
+    for y in 0..8u64 {
+        let p = both(std.simd.u8x16.load(now.d, (at + y * 64) & 4095), std.simd.u8x16.load(now.d, (at + (y + 8) * 64) & 4095))
+        s = s + add_pairs(gap(p, both(std.simd.u8x16.load(d, y * line), std.simd.u8x16.load(d, (y + 8) * line))))
+    }
+    // Four numbers for each quarter.
+    let t = std.simd.i16x16.madd(s, all(1)).to_array()
+    [t[0] + t[1], t[2] + t[3], t[4] + t[5], t[6] + t[7]]
+}
+
+/// The same for each length of rows, see [[LINES]].
+@inline(never)
+@overflow(wrap)
+pub fn look_16(now: Sheet, at: u64, view: [u8], k: u64, line: u64) -> [i32; 4] {
+    if line == 1472 { return quarters(now, at, view[k..k + 15 * 1472 + 16], 1472) }
+    if line == 2304 { return quarters(now, at, view[k..k + 15 * 2304 + 16], 2304) }
+    quarters(now, at, view[k..k + 15 * 4288 + 16], 4288)
+}
+
+/// The sum of absolute differences of a square of 32 or 64 samples.
+@inline(always)
+@overflow(wrap)
+priv fn large(now: Sheet, at: u64, view: [u8], k: u64, line: u64, side: u64) -> u32 {
+    let sum = words(0)
+    let y: u64 = 0
+    while y < side {
+        let d = view[k + y * line..k + y * line + 7 * line + side]
+        let s = all(0)
+        for i in 0..8u64 {
+            let p = at + (y + i) * 64
+            s = s + add_pairs(gap(std.simd.u8x32.load(now.d, p & 4095), std.simd.u8x32.load(d, i * line)))
+            if side == 64 { s = s + add_pairs(gap(std.simd.u8x32.load(now.d, (p + 32) & 4095), std.simd.u8x32.load(d, i * line + 32))) }
+        }
+        sum = sum + std.simd.i16x16.madd(s, all(1))
+        y += 8
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}
+
+/// The sum of absolute differences of a square of `side` samples, from 16 on.
+@inline(never)
+@overflow(wrap)
+pub fn look(now: Sheet, at: u64, view: [u8], k: u64, line: u64, side: u64) -> u32 {
+    if side == 16 {
+        let q = look_16(now, at, view, k, line)
+        return (q[0] + q[1] + q[2] + q[3]).to_u32()
+    }
+    if side == 32 {
+        if line == 1472 { return large(now, at, view, k, 1472, 32) }
+        if line == 2304 { return large(now, at, view, k, 2304, 32) }
+        return large(now, at, view, k, 4288, 32)
+    }
+    if line == 1472 { return large(now, at, view, k, 1472, 64) }
+    if line == 2304 { return large(now, at, view, k, 2304, 64) }
+    large(now, at, view, k, 4288, 64)
+}
+
+/// The sum of absolute differences of 8 x 8 samples.
+@inline(never)
+@overflow(wrap)
+pub fn look_8(now: Sheet, at: u64, view: [u8], k: u64, line: u64) -> u32 { Tile.of(now.d, at, 64).away(Tile.of(view, k, line)) }
+
+/// What the difference of two vectors costs in bits, for one direction, in 1/8 samples.
+@inline(always)
+@overflow(wrap)
+pub fn step_bits(d: i32) -> i32 {
+    if d == 0 { return 1 }
+    let a = (if d < 0 { 0 - d } else { d }).to_u32()
+    3 + 2 * (31 - std.u32.leading_zeros(a + 7).to_i32())
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn vector_bits(y: i32, x: i32, from: Mv) -> i32 { step_bits(y - from.y()) + step_bits(x - from.x()) - 1 }
+
+/// Where a parabola through three costs, one sample apart, has its lowest point: from -4 to 4 eighths, in steps of a quarter. The middle one should be the lowest.
+@inline(always)
+@overflow(wrap)
+pub fn lowest(a: i32, b: i32, c: i32) -> i32 {
+    let (l, r) = (a - b, c - b)
+    let sum = l + r
+    if sum <= 0 { return 0 }
+    // (l - r) / (2 * sum) of a sample, rounded to quarters.
+    let d = 2 * (l - r)
+    let half = sum / 2
+    std.num.clamp(2 * if d >= 0 { (d + half) / sum } else { 0 - (half - d) / sum }, -4, 4)
+}
+
+/// The differences of a block to its prediction, as sixteen numbers.
+@inline(always)
+@overflow(wrap)
+priv fn minus(now: Sheet, a: u64, guess: Sheet, b: u64) -> simd<i16, 16> { wide(std.simd.u8x16.load(now.d, a & 4095)) - wide(std.simd.u8x16.load(guess.d, b & 4095)) }
+
+/// For each 8 x 8 samples of a superblock how far a prediction is away there.
+pub struct Far { pub d: [u32; 64] = [0; 64] }
+
+/// The sums of the absolute values of the Hadamard transforms of all 8 x 8 blocks, divided by 4, which is about as large as the sum of absolute differences where those are
+/// noise. `at` is the place of the block in the superblock, `from` that in the prediction; the sums of its parts go to `parts`.
+@inline(never)
+@overflow(wrap)
+pub fn hadamard(now: Sheet, at: u64, guess: Sheet, from: u64, w: u64, h: u64, mut parts: Far) -> u32 {
+    let sum: u32 = 0
+    let place = (at >> 9) * 8 + ((at & 63) >> 3)
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        while x < w {
+            let v: [simd<i16, 16>; 8] = [all(0); 8]
+            for i in 0..8u64 {
+                let k = (y + i) * 64 + x
+                v[i] = minus(now, at + k, guess, from + k)
+            }
+            // The last step would be |p + q| + |p - q| for each pair, which is twice the larger one of |p| and |q|. Those are at most 32 * 255, and four of them fit into 16 bits.
+            let t = four(turn_8(eight(v)))
+            let m = size_of(t[0]).max(size_of(t[1])) + size_of(t[2]).max(size_of(t[3])) + size_of(t[4]).max(size_of(t[5])) + size_of(t[6]).max(size_of(t[7]))
+            let a = std.simd.i16x16.madd(m, all(2)).to_array()
+            let k = place + y + (x >> 3)
+            let one = ((a[0] + a[1] + a[2] + a[3]).to_u32() + 2) >> 2
+            parts.d[k & 63] = one
+            sum += one
+            if w > 8 {
+                let two = ((a[4] + a[5] + a[6] + a[7]).to_u32() + 2) >> 2
+                parts.d[(k + 1) & 63] = two
+                sum += two
+            }
+            x += 16
+        }
+        y += 8
+    }
+    sum
+}
+
+/// The sum for the square of `n` times 8 samples at place `at` of the superblock.
+@inline
+@overflow(wrap)
+pub fn Far.sum(f: Far, at: u64, n: u64) -> i32 {
+    let place = (at >> 9) * 8 + ((at & 63) >> 3)
+    let sum: u32 = 0
+    for y in 0..n { for x in 0..n { sum += f.d[(place + y * 8 + x) & 63] } }
+    sum.to_i32()
+}
+
+/// The first two of the three steps of [[eight]].
+@inline(always)
+@overflow(wrap)
+priv fn four(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (a0, a1, a2, a3) = (v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7])
+    let (a4, a5, a6, a7) = (v[0] - v[4], v[1] - v[5], v[2] - v[6], v[3] - v[7])
+    [a0 + a2, a1 + a3, a0 - a2, a1 - a3, a4 + a6, a5 + a7, a4 - a6, a5 - a7]
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn eight(v: [simd<i16, 16>; 8]) -> [simd<i16, 16>; 8] {
+    let (a0, a1, a2, a3) = (v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7])
+    let (a4, a5, a6, a7) = (v[0] - v[4], v[1] - v[5], v[2] - v[6], v[3] - v[7])
+    let (b0, b1, b2, b3) = (a0 + a2, a1 + a3, a0 - a2, a1 - a3)
+    let (b4, b5, b6, b7) = (a4 + a6, a5 + a7, a4 - a6, a5 - a7)
+    [b0 + b1, b0 - b1, b2 + b3, b2 - b3, b4 + b5, b4 - b5, b6 + b7, b6 - b7]
+}
+
+/// The differences of a block, for the transform; returns the sum of their squares.
+@inline(never)
+@overflow(wrap)
+pub fn differ(now: Sheet, at: u64, guess: Sheet, from: u64, w: u64, h: u64, mut out: [i16; 4160]) -> u32 {
+    let sum = words(0)
+    if w < 16 {
+        // Numbers behind the block count nothing.
+        let keep = if w == 8 { low_half(all(-1), all(0)) } else { std.simd.i16x16.from_array([-1, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) }
+        for y in 0..h & 31 {
+            let d = minus(now, at + y * 64, guess, from + y * 64) & keep
+            d.store_slice(mut out, (y * 64) & 4095)
+            sum = sum + std.simd.i16x16.madd(d, d)
+        }
+        return std.simd.i32x8.reduce_add(sum).to_u32()
+    }
+    let x: u64 = 0
+    while x < w {
+        let k = x
+        while k < h * 64 {
+            let d = minus(now, at + k, guess, from + k)
+            d.store_slice(mut out, k & 4095)
+            sum = sum + std.simd.i16x16.madd(d, d)
+            k += 64
+        }
+        x += 16
+    }
+    std.simd.i32x8.reduce_add(sum).to_u32()
+}

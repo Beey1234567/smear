@@ -1,0 +1,213 @@
+/// Prefix codes of the lossless format (RFC 9649, section 3.7.2.1), and reading bits, the lowest first.
+namespace webp
+
+/// The state of reading. Behind the end of the data come zeros; `short` then says so.
+@derive(Copy)
+pub struct Bits { acc: u64 = 0, have: u64 = 0, at: u64 = 0, short: bool = false }
+
+/// Makes sure that 56 bits or more are there.
+@inline(always)
+@overflow(wrap)
+pub fn Bits.fill(mut b: Bits, d: [u8]) {
+    if b.at + 8 <= d.len() {
+        b.acc |= std.bytes.load_u64_le(d, b.at) << b.have
+        // As many whole bytes as fit. `have` is at most 63 at all times.
+        b.at += (63 - b.have) >> 3
+        b.have |= 56
+    } else {
+        // A copy, so that `b` itself can stay in registers.
+        let t = b
+        t.fill_end(d)
+        b = t
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn Bits.fill_end(mut b: Bits, d: [u8]) {
+    while b.have <= 55 {
+        if b.at < d.len() { b.acc |= d[b.at].to_u64() << b.have }
+        b.at += 1
+        b.have += 8
+    }
+    // `at` counts on behind the end, so what was taken and was not there shows here.
+    if b.at > d.len() && (b.at - d.len()) * 8 > b.have { b.short = true }
+}
+
+/// Takes `n` bits that are known to be there, at most 32.
+@inline(always)
+@overflow(wrap)
+pub fn Bits.take(mut b: Bits, n: u64) -> u64 {
+    let v = b.acc & ((1 << n) - 1)
+    b.acc >>= n
+    b.have -= n
+    v
+}
+
+/// Reads `n` bits.
+pub fn Bits.read(mut b: Bits, d: [u8], n: u64) -> u64 {
+    b.fill(d)
+    b.take(n)
+}
+
+/// Whether more was taken than there is.
+@overflow(wrap)
+pub fn Bits.over(b: Bits, d: [u8]) -> bool { b.short || (b.at > d.len() && (b.at - d.len()) * 8 > b.have) }
+
+/// How many bits the first table of a code looks at.
+pub const ROOT: u64 = 8
+
+/// A code: where its table begins in [[Codes.table]] and how many bits the first look takes. With 0 bits there is only
+/// one symbol, which takes no room in the stream.
+@derive(Copy)
+pub struct Code { at: u32 = 0, bits: u32 = 0 }
+
+/// All codes of a picture. An entry is symbol << 8 | length. In a first table it can instead be
+/// place of a second table << 8 | 128 | bits of the second look.
+pub struct Codes { table: Vec<u32> = [] }
+
+/// The most entries for all codes of one picture, 256 MB. It is there for hostile files: 65,536 groups of codes are allowed.
+priv const MOST_ENTRIES: u64 = 67108864
+
+/// Makes the tables for the lengths of a code. They have to fill the tree, or be only one.
+pub fn Codes.add(mut c: Codes, lengths: [u8]) -> Code fails { Bad } {
+    let count: [u64; 16] = [0; 16]
+    let last: u64 = 0
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u64()
+        count[l] += 1
+        if l > 0 { last = i }
+    }
+    let used = lengths.len() - count[0]
+    let start = c.table.len()
+    if start > MOST_ENTRIES { fail Bad { why: "a lossless picture has more codes than this program takes" } }
+    if used <= 1 {
+        c.table.push((last << 8).to_u32())
+        return Code { at: start.to_u32(), bits: 0 }
+    }
+    let left: u64 = 32768
+    let longest: u64 = 0
+    for l in 1..16u64 {
+        let need = count[l] << (15 - l)
+        if need > left { fail Bad { why: "a code of a lossless picture has too many symbols" } }
+        left -= need
+        if count[l] > 0 { longest = l }
+    }
+    if left != 0 { fail Bad { why: "a code of a lossless picture is not complete" } }
+    let bits = std.num.min(longest, ROOT)
+    for _ in 0..1u64 << bits { c.table.push(0) }
+    // Codes in order of length, then of symbol; the first bit of a code is the lowest in the stream.
+    let next: [u64; 17] = [0; 17]
+    for l in 1..16u64 { next[l + 1] = (next[l] + count[l]) << 1 }
+    // Symbols that need a second look, by the first ROOT bits: how many bits it has to take.
+    let more: [u64; 256] = [0; 256]
+    if longest > ROOT {
+        let code = next
+        for i in 0..lengths.len() {
+            let l = lengths[i].to_u64()
+            if l == 0 { continue }
+            let r = turned(code[l], l)
+            code[l] += 1
+            if l > ROOT { more[r & 255] = std.num.max(more[r & 255], l - ROOT) }
+        }
+        for i in 0..256u64 {
+            if more[i] == 0 { continue }
+            c.table[start + i] = ((c.table.len() - start) << 8).to_u32() | 128 | more[i].to_u32()
+            for _ in 0..1u64 << more[i] { c.table.push(0) }
+        }
+    }
+    let table: [u32] = c.table.slice_mut(start, c.table.len())
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u64()
+        if l == 0 { continue }
+        let r = turned(next[l], l)
+        next[l] += 1
+        if l <= bits {
+            let v = ((i << 8) | l).to_u32()
+            let k = r
+            while k < 1 << bits {
+                table[k] = v
+                k += 1 << l
+            }
+        } else {
+            let from = (table[r & 255] >> 8).to_u64()
+            let v = ((i << 8) | (l - ROOT)).to_u32()
+            let k = r >> ROOT
+            while k < 1 << more[r & 255] {
+                table[from + k] = v
+                k += 1 << (l - ROOT)
+            }
+        }
+    }
+    Code { at: start.to_u32(), bits: bits.to_u32() }
+}
+
+/// The lowest `n` bits of `v` in the other order.
+@overflow(wrap)
+pub fn turned(v: u64, n: u64) -> u64 { std.u64.reverse_bits(v) >> (64 - n) }
+
+/// Reads a symbol. At least 15 bits have to be there.
+@inline(always)
+@overflow(wrap)
+pub fn symbol(table: [u32], c: Code, mut b: Bits) -> u64 {
+    let at = c.at.to_u64()
+    let e = table[at + (b.acc & ((1 << c.bits.to_u64()) - 1))].to_u64()
+    if e & 128 != 0 {
+        b.acc >>= ROOT
+        b.have -= ROOT
+        e = table[at + (e >> 8) + (b.acc & ((1 << (e & 127)) - 1))].to_u64()
+    }
+    b.acc >>= e & 63
+    b.have -= e & 63
+    e >> 8
+}
+
+/// Section 3.7.2.1.2.
+priv const LENGTH_ORDER: [u8; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+/// Reads the lengths of a code for as many symbols as `lengths` has places, and makes its tables.
+pub fn Codes.read(mut c: Codes, d: [u8], mut b: Bits, mut lengths: [u8]) -> Code fails { Bad } {
+    for l in mut lengths { l = 0 }
+    if b.read(d, 1) == 1 {
+        let two = b.take(1) == 1
+        let wide = b.take(1) == 1
+        let first = b.take(if wide { 8 } else { 1 })
+        let second = if two { b.take(8) } else { first }
+        // The distance code has fewer symbols than eight bits can say.
+        if first >= lengths.len() || second >= lengths.len() { fail Bad { why: "a code of a lossless picture has a symbol that does not exist" } }
+        lengths[first] = 1
+        lengths[second] = 1
+        return c.add(lengths)?
+    }
+    let few: [u8; 19] = [0; 19]
+    let n = b.take(4) + 4
+    for i in 0..n { few[LENGTH_ORDER[i].to_u64()] = b.read(d, 3).to_u8() }
+    let before = c.table.len()
+    let code = c.add(few)?
+    let left = lengths.len()
+    if b.read(d, 1) == 1 {
+        let bits = 2 + 2 * b.take(3)
+        left = 2 + b.take(bits)
+        if left > lengths.len() { fail Bad { why: "a code of a lossless picture has more lengths than symbols" } }
+    }
+    let i: u64 = 0
+    let last: u8 = 8
+    while i < lengths.len() && left > 0 {
+        left -= 1
+        b.fill(d)
+        let s = symbol(c.table, code, mut b)
+        if s < 16 {
+            lengths[i] = s.to_u8()
+            if s > 0 { last = s.to_u8() }
+            i += 1
+            continue
+        }
+        let times = if s == 16 { 3 + b.take(2) } else if s == 17 { 3 + b.take(3) } else { 11 + b.take(7) }
+        if times > lengths.len() - i { fail Bad { why: "a code of a lossless picture has more lengths than symbols" } }
+        if s == 16 { for k in i..i + times { lengths[k] = last } }
+        i += times
+    }
+    c.table.truncate(before)
+    if b.over(d) { fail Bad { why: "a lossless picture is cut off" } }
+    c.add(lengths)?
+}

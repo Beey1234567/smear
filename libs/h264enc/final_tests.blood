@@ -1,0 +1,749 @@
+/// The encoder for final files: its fast functions against what the standard says, written down one number at a time, and whole films.
+namespace h264enc
+
+priv fn any(mut seed: u64) -> u64 {
+    seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    seed >> 33
+}
+
+/// The arithmetic decoder as the standard describes it (9.3.1.2 and 9.3.3.2), one bit at a time.
+priv struct Reader {
+    d: Vec<u8>
+    at: u64
+    range: u64 = 510
+    offset: u64 = 0
+    states: [u8; 512] = [0; 512]
+}
+
+priv fn Reader.bit(mut r: Reader) -> u64 {
+    let b = if r.at / 8 < r.d.len() { (r.d[r.at / 8].to_u64() >> (7 - r.at % 8)) & 1 } else { 0 }
+    r.at += 1
+    b
+}
+
+priv fn Reader.new(d: Vec<u8>, from: u64, kind: u64, qp: u64) -> Reader {
+    let r = Reader { d: d.clone(), at: from * 8 }
+    for _ in 0..9 { r.offset = r.offset * 2 + r.bit() }
+    for i in 0..460 {
+        let k = (kind * 460 + i) * 2
+        let pre = std.num.clamp(((h264.CONTEXTS[k].to_i64() * qp.to_i64()) >> 4) + h264.CONTEXTS[k + 1].to_i64(), 1, 126)
+        r.states[i] = (if pre <= 63 { (63 - pre) * 2 } else { (pre - 64) * 2 + 1 }).to_u8()
+    }
+    r
+}
+
+priv fn Reader.again(mut r: Reader) {
+    while r.range < 256 {
+        r.range *= 2
+        r.offset = r.offset * 2 + r.bit()
+    }
+}
+
+priv fn Reader.bin(mut r: Reader, k: u64) -> u64 {
+    let s = r.states[k].to_u64()
+    let less = h264.LESS_RANGE[s * 4 + (r.range >> 6) % 4].to_u64()
+    r.range -= less
+    let b = s & 1
+    if r.offset >= r.range {
+        r.offset -= r.range
+        r.range = less
+        b ^= 1
+        r.states[k] = h264.NEXT_STATE[s + 128]
+    } else {
+        r.states[k] = h264.NEXT_STATE[s]
+    }
+    r.again()
+    b
+}
+
+priv fn Reader.even(mut r: Reader) -> u64 {
+    r.offset = r.offset * 2 + r.bit()
+    if r.offset < r.range { return 0 }
+    r.offset -= r.range
+    1
+}
+
+priv fn Reader.last(mut r: Reader) -> bool {
+    r.range -= 2
+    if r.offset >= r.range { return true }
+    r.again()
+    false
+}
+
+test "bins are read back by the decoder that the standard describes" {
+    let seed: u64 = 11
+    for round in 0..40 {
+        let a = Arith {}
+        // A slice of one of four kinds at some QP, behind a header of three bytes.
+        let (kind, qp) = (round % 4, any(mut seed) % 52)
+        a.start([1, 2, 255], kind, qp)
+        let steps: Vec<(u64, u64)> = []
+        let some = any(mut seed) % 9000
+        for _ in 0..some {
+            let k = any(mut seed) % 460
+            // Most bins are the likely ones, so that ranges grow long and carries run far.
+            let b: u64 = if any(mut seed) % 10 < round / 4 { any(mut seed) & 1 } else { a.states[k].to_u64() & 1 }
+            let way = any(mut seed) % 16
+            a.room(16)
+            if way == 0 {
+                a.even(1, b)
+                steps.push((1000, b))
+            } else if way == 1 {
+                a.goes_on()
+                steps.push((2000, 0))
+            } else {
+                a.bin(k, b)
+                steps.push((k, b))
+            }
+        }
+        a.room(16)
+        a.finish()
+        let d = a.view().to_vec()
+        assert d[0] == 1 && d[1] == 2 && d[2] == 255
+        let c = Reader.new(d, 3, kind, qp)
+        let wrong: u64 = 0
+        for (k, b) in steps {
+            let got = if k == 1000 { c.even() } else if k == 2000 { if c.last() { 1 } else { 0 } } else { c.bin(k) }
+            if got != b { wrong += 1 }
+        }
+        assert wrong == 0
+        assert c.last()
+        // The last one bit is the stop bit, and nothing but zeros to a whole byte follow it.
+        assert d[d.len() - 1] != 0
+    }
+}
+
+test "what levels cost is what writing them would add up to, and they are read back" {
+    let seed: u64 = 21
+    for round in 0..600 {
+        let kind = round % 6
+        let count = COUNT[kind].to_u64()
+        let levels: [i16; 512] = [0; 512]
+        let mask: u64 = 0
+        let full = any(mut seed) % 8
+        for i in 0..count {
+            if any(mut seed) % 8 > full { continue }
+            let size = (1 + any(mut seed) % (if any(mut seed) % 6 == 0 { 60 } else { 2 })).to_i16()
+            levels[64 + i] = if any(mut seed) & 1 == 0 { size } else { 0 - size }
+            mask |= 1 << i
+        }
+        if mask == 0 { continue }
+        let a = Arith {}
+        let qp = 12 + any(mut seed) % 40
+        a.start([9], 1 + round % 3, qp)
+        a.room(4000)
+        let p = Prices {}
+        a.price(kind, mut p)
+        // Written down once more with the states standing still: as the pictures in the standard have it.
+        let sum: u32 = 0
+        let last = 63 - std.u64.leading_zeros(mask)
+        for i in 0..last + 1 {
+            if i == count - 1 { break }
+            let (s, l) = if kind == LUMA_8 { (h264.SIG_8X8[i].to_u64(), h264.LAST_8X8[i].to_u64()) } else if kind == TINT_DC { (std.num.min(i, 2), std.num.min(i, 2)) } else { (i, i) }
+            let some = (mask >> i) & 1
+            sum += a.cost(SIG_CTX[kind].to_u64() + s, some)
+            if some == 1 { sum += a.cost(LAST_CTX[kind].to_u64() + l, if i == last { 1 } else { 0 }) }
+        }
+        let (ones, large): (u64, u64) = (0, 0)
+        for j in 0..last + 1 {
+            let v = levels[64 + last - j]
+            if v == 0 { continue }
+            let size = (if v < 0 { 0 - v } else { v }).to_u64()
+            let base = LEVEL_CTX[kind].to_u64()
+            let first = base + (if large > 0 { 0 } else { std.num.min(4, 1 + ones) })
+            let next = base + 5 + std.num.min(if kind == TINT_DC { 3u64 } else { 4 }, large)
+            sum += 256 + a.cost(first, if size > 1 { 1 } else { 0 })
+            for n in 2..15 { if n < size { sum += a.cost(next, 1) } else if n == size { sum += a.cost(next, 0) } }
+            if size >= 15 {
+                let (x, k): (u64, u64) = (size - 15, 0)
+                while x >= 1 << k {
+                    x -= 1 << k
+                    k += 1
+                }
+                sum += (2 * k + 1).to_u32() * 256
+            }
+            if size > 1 { large += 1 } else { ones += 1 }
+        }
+        assert p.block(mask, levels, 64) == sum
+        a.block(kind, mask, levels, 64)
+        a.finish()
+        let d = a.view().to_vec()
+        let c = Reader.new(d, 1, 1 + round % 3, qp)
+        let wrong: u64 = 0
+        let i: u64 = 0
+        let found: u64 = 0
+        while i < count - 1 {
+            let (s, l) = if kind == LUMA_8 { (h264.SIG_8X8[i].to_u64(), h264.LAST_8X8[i].to_u64()) } else if kind == TINT_DC { (std.num.min(i, 2), std.num.min(i, 2)) } else { (i, i) }
+            if c.bin(SIG_CTX[kind].to_u64() + s) == 1 {
+                found |= 1 << i
+                if c.bin(LAST_CTX[kind].to_u64() + l) == 1 { break }
+            }
+            i += 1
+        }
+        if i == count - 1 { found |= 1 << i }
+        assert found == mask
+        ones = 0
+        large = 0
+        for j in 0..last + 1 {
+            let v = levels[64 + last - j].to_i64()
+            if v == 0 { continue }
+            let base = LEVEL_CTX[kind].to_u64()
+            let size: i64 = 1
+            if c.bin(base + (if large > 0 { 0 } else { std.num.min(4, 1 + ones) })) == 1 {
+                size = 2
+                let next = base + 5 + std.num.min(if kind == TINT_DC { 3u64 } else { 4 }, large)
+                while size < 15 && c.bin(next) == 1 { size += 1 }
+                if size == 15 {
+                    let k: i64 = 0
+                    while c.even() == 1 {
+                        size += 1 << k
+                        k += 1
+                    }
+                    while k > 0 {
+                        k -= 1
+                        size += c.even().to_i64() << k
+                    }
+                }
+                large += 1
+            } else {
+                ones += 1
+            }
+            if c.even() == 1 { size = 0 - size }
+            if size != v { wrong += 1 }
+        }
+        assert wrong == 0 && c.last()
+    }
+}
+
+priv fn plain_rough(d: [i32; 16]) -> u32 {
+    // The 4x4 transform without scaling: both passes of sums and differences.
+    let t = d
+    for y in 0..4 {
+        let (a, b, c, e) = (t[y * 4], t[y * 4 + 1], t[y * 4 + 2], t[y * 4 + 3])
+        t[y * 4] = a + b + c + e
+        t[y * 4 + 1] = a - b + c - e
+        t[y * 4 + 2] = a + b - c - e
+        t[y * 4 + 3] = a - b - c + e
+    }
+    let sum: u32 = 0
+    for x in 0..4 {
+        let (a, b, c, e) = (t[x], t[x + 4], t[x + 8], t[x + 12])
+        for v in [a + b + c + e, a - b + c - e, a + b - c - e, a - b - c + e] { sum += (if v < 0 { 0 - v } else { v }).to_u32() }
+    }
+    sum / 2
+}
+
+test "transformed differences, for every distance between rows" {
+    let seed: u64 = 31
+    for line in [704u64, 1024, 1344, 1984, 3904, 416] {
+        let view = Vec.zeroed_u8(line * 20 + 64)
+        for i in 0..view.len() { view[i] = (if line % 3 == 0 { any(mut seed) } else { (any(mut seed) & 1) * 255 }).to_u8() }
+        let now: [u8; 256] = [0; 256]
+        for i in 0..256 { now[i] = any(mut seed).to_u8() }
+        let (one, two) = (line + 7, 2 * line + 12)
+        let mixed: [u8; 256] = [0; 256]
+        for y in 0..16 { for x in 0..16 { mixed[y * 16 + x] = ((view[one + y * line + x].to_u32() + view[two + y * line + x].to_u32() + 1) / 2).to_u8() } }
+        let want: [u32; 4] = [0; 4]
+        for b in 0..16 {
+            let d: [i32; 16] = [0; 16]
+            for i in 0..16 {
+                let k = (b / 4 * 4 + i / 4) * 16 + b % 4 * 4 + i % 4
+                d[i] = now[k].to_i32() - mixed[k].to_i32()
+            }
+            want[b / 8 * 2 + b % 4 / 2] += plain_rough(d)
+        }
+        assert rough_16(now, view, one, two, line).q == want
+        assert rough_pair(now, mixed).q == want
+        for b in 0..4 {
+            let (bx, by) = (b % 2 * 8, b / 2 * 8)
+            assert rough_8(now, by * 16 + bx, view, one + by * line + bx, two + by * line + bx, line) == want[b]
+            assert rough_8_pair(now, mixed, by * 16 + bx) == want[b]
+        }
+        let out: [u8; 256] = [0; 256]
+        blend_16(view, one, two, line, mut out)
+        assert out == mixed
+        let parts: [u8; 256] = [0; 256]
+        for b in [0u64, 8, 128, 136] { blend_8(view, one + b / 16 * line + b % 16, two + b / 16 * line + b % 16, line, mut parts, b) }
+        assert parts == mixed
+        let tight: [u8; 64] = [0; 64]
+        let far: u32 = 0
+        for y in 0..8 {
+            for x in 0..8 {
+                tight[y * 8 + x] = now[y * 16 + x]
+                let (p, q) = (now[y * 16 + x].to_u32(), view[one + y * line + x].to_u32())
+                far += if p > q { p - q } else { q - p }
+            }
+        }
+        assert far_8(tight, view, one, line) == far
+        // The same modes side by side, as small blocks have them.
+        let s = Shades {}
+        for i in 0..576 { s.all[i] = any(mut seed).to_u8() }
+        let four: [u8; 16] = [0; 16]
+        for i in 0..16 { four[i] = now[i] }
+        let got = s.rough_4(four, 5)
+        for m in 0..4 {
+            let d: [i32; 16] = [0; 16]
+            for i in 0..16 { d[i] = four[i].to_i32() - s.all[(5 + m) * 16 + i].to_i32() }
+            assert got[m] == plain_rough(d)
+        }
+        let sum: u32 = 0
+        for b in 0..4 {
+            let d: [i32; 16] = [0; 16]
+            for i in 0..16 {
+                let k = (b / 2 * 4 + i / 4) * 8 + b % 2 * 4 + i % 4
+                d[i] = tight[k].to_i32() - s.all[3 * 64 + k].to_i32()
+            }
+            sum += plain_rough(d)
+        }
+        assert s.rough_8(tight, 3) == sum
+    }
+}
+
+test "means of blocks, and only where they belong" {
+    let seed: u64 = 41
+    let (a, b, out): ([u8; 256], [u8; 256], [u8; 256]) = ([0; 256], [0; 256], [0; 256])
+    for i in 0..256 {
+        a[i] = any(mut seed).to_u8()
+        b[i] = any(mut seed).to_u8()
+        out[i] = any(mut seed).to_u8()
+    }
+    let before = out
+    mean_of_8(a, b, mut out, 136)
+    for i in 0..256 {
+        let mean = ((a[i].to_u32() + b[i].to_u32() + 1) / 2).to_u8()
+        assert out[i] == (if i >= 128 && i % 16 >= 8 { mean } else { before[i] })
+    }
+    let d: u32 = 0
+    for i in 0..256 { d += ((a[i].to_i32() - b[i].to_i32()) * (a[i].to_i32() - b[i].to_i32())).to_u32() }
+    assert square_16(a, b) == d
+}
+
+test "every place between samples is the mean that a pane says" {
+    // One row of macroblocks whose strips are filled as a finished picture would be.
+    let seed: u64 = 51
+    let (wide, line): (u64, u64) = (2, 32 + 2 * EDGE)
+    let w = Maker {}
+    w.size(wide, 3)
+    for i in 0..w.made.len() { w.made[i] = any(mut seed).to_u8() }
+    let depot = Depot.new()
+    let b = depot.strip(wide)
+    w.fill_between(mut b, 8)
+    let mid: [u8; 1024] = [0; 1024]
+    // The planes for rows 8 to 23 against the interpolation of the fast encoder, which has its own test.
+    for y in 0..21 { for x in 0..32 { mid[y * 32 + x] = w.made[(8 + y - 2) * line + EDGE + 5 + x - 2] } }
+    for (plane, fx, fy) in [(1u64, 2u64, 0u64), (2, 0, 2), (3, 2, 2)] {
+        let out: [u8; 256] = [0; 256]
+        luma(mid, fx, fy, mut out)
+        let wrong: u64 = 0
+        for y in 0..16 { for x in 0..16 { if out[y * 16 + x] != b.samples[(plane * 16 + y) * line + EDGE + 5 + x] { wrong += 1 } } }
+        assert wrong == 0
+    }
+    depot.close()
+}
+
+/// The sample p[x, -1] above a block of n, or the corner for x = -1. Behind the last one it repeats.
+priv fn up_of(s: [u8; 32], n: i64, x: i64) -> i64 { s[std.num.min(n + 1 + x, 3 * n).to_u64()].to_i64() }
+
+/// The sample p[-1, y] on the left, or the corner for y = -1.
+priv fn side_of(s: [u8; 32], n: i64, y: i64) -> i64 { s[std.num.max(n - 1 - y, 0).to_u64()].to_i64() }
+
+priv fn two_of(a: i64, b: i64) -> i64 { (a + b + 1) >> 1 }
+
+priv fn three_of(a: i64, b: i64, c: i64) -> i64 { (a + 2 * b + c + 2) >> 2 }
+
+/// Sample x, y of a block of n predicted with `mode`, as 8.3.1.2 and 8.3.2.2 have it for n = 4 and 8.
+priv fn plain_shade(s: [u8; 32], n: i64, mode: u64, x: i64, y: i64) -> i64 {
+    if mode == 0 { return up_of(s, n, x) }
+    if mode == 1 { return side_of(s, n, y) }
+    if mode == 2 {
+        let sum: i64 = 0
+        for i in 0..n { sum += up_of(s, n, i) + side_of(s, n, i) }
+        return (sum + n) / (2 * n)
+    }
+    if mode == 3 { return three_of(up_of(s, n, x + y), up_of(s, n, x + y + 1), up_of(s, n, x + y + 2)) }
+    if mode == 4 {
+        if x > y { return three_of(up_of(s, n, x - y - 2), up_of(s, n, x - y - 1), up_of(s, n, x - y)) }
+        if x < y { return three_of(side_of(s, n, y - x - 2), side_of(s, n, y - x - 1), side_of(s, n, y - x)) }
+        return three_of(up_of(s, n, 0), up_of(s, n, -1), side_of(s, n, 0))
+    }
+    if mode == 5 {
+        let z = 2 * x - y
+        let k = x - (y >> 1)
+        if z >= 0 && z % 2 == 0 { return two_of(up_of(s, n, k - 1), up_of(s, n, k)) }
+        if z >= 0 { return three_of(up_of(s, n, k - 2), up_of(s, n, k - 1), up_of(s, n, k)) }
+        if z == -1 { return three_of(side_of(s, n, 0), up_of(s, n, -1), up_of(s, n, 0)) }
+        return three_of(side_of(s, n, y - 2 * x - 1), side_of(s, n, y - 2 * x - 2), side_of(s, n, y - 2 * x - 3))
+    }
+    if mode == 6 {
+        let z = 2 * y - x
+        let k = y - (x >> 1)
+        if z >= 0 && z % 2 == 0 { return two_of(side_of(s, n, k - 1), side_of(s, n, k)) }
+        if z >= 0 { return three_of(side_of(s, n, k - 2), side_of(s, n, k - 1), side_of(s, n, k)) }
+        if z == -1 { return three_of(side_of(s, n, 0), up_of(s, n, -1), up_of(s, n, 0)) }
+        return three_of(up_of(s, n, x - 2 * y - 1), up_of(s, n, x - 2 * y - 2), up_of(s, n, x - 2 * y - 3))
+    }
+    let k = x + (y >> 1)
+    if mode == 7 { return if y % 2 == 0 { two_of(up_of(s, n, k), up_of(s, n, k + 1)) } else { three_of(up_of(s, n, k), up_of(s, n, k + 1), up_of(s, n, k + 2)) } }
+    let z = x + 2 * y
+    let j = y + (x >> 1)
+    if z > 2 * n - 3 { return side_of(s, n, n - 1) }
+    if z == 2 * n - 3 { return (side_of(s, n, n - 2) + 3 * side_of(s, n, n - 1) + 2) >> 2 }
+    if z % 2 == 0 { two_of(side_of(s, n, j), side_of(s, n, j + 1)) } else { three_of(side_of(s, n, j), side_of(s, n, j + 1), side_of(s, n, j + 2)) }
+}
+
+test "detail is what transformed samples have besides their means" {
+    let seed: u64 = 12
+    for t in 0..40 {
+        let d: [u8; 256] = [0; 256]
+        let spread = [1u64, 3, 40, 256][t % 4]
+        for i in 0..256 { d[i] = (any(mut seed) % spread + (256 - spread) / 2).to_u8() }
+        let got = detail_of(d)
+        for b in 0..4 {
+            let sum: u32 = 0
+            for k in 0..4 {
+                let c: [i32; 16] = [0; 16]
+                let mean: u32 = 0
+                for i in 0..16 {
+                    c[i] = d[(b / 2 * 8 + k / 2 * 4 + i / 4) * 16 + b % 2 * 8 + k % 2 * 4 + i % 4].to_i32()
+                    mean += c[i].to_u32()
+                }
+                sum += 2 * plain_rough(c) - mean
+            }
+            assert got[b] <= sum / 2 + 2 && sum / 2 <= got[b] + 2
+        }
+    }
+}
+
+test "the most common motions are found, and rare ones are not" {
+    let v: Vec<Motion> = Vec.filled(1000, STILL)
+    let (a, b, c) = (Motion { x: 0, y: 49 }, Motion { x: -12, y: 3 }, Motion { x: 7, y: 7 })
+    for i in 0..300 { v[i * 3] = a }
+    for i in 0..40 { v[i * 3 + 1] = b }
+    for i in 0..4 { v[i * 3 + 2] = c }
+    let r = commonest(v)
+    assert r[0] == a && r[1] == b && r[2] == STILL
+    let none: Vec<Motion> = Vec.filled(50, STILL)
+    assert commonest(none)[0] == STILL
+}
+
+test "all nine ways to predict blocks of 4x4 and 8x8" {
+    let seed: u64 = 61
+    for round in 0..40 {
+        let r = Rim { up: true, side: true, corner: true }
+        for i in 0..25 { r.s[i] = any(mut seed).to_u8() }
+        for n in [4i64, 8] {
+            let o = Shades {}
+            if n == 4 { o.draw_4(r) } else { o.draw_8(r) }
+            assert o.fits == 0x1FF
+            let wrong: u64 = 0
+            for mode in 0..9 {
+                for y in 0..n { for x in 0..n { if o.all[mode * (n * n).to_u64() + (y * n + x).to_u64()].to_i64() != plain_shade(r.s, n, mode, x, y) { wrong += 1 } } }
+            }
+            assert wrong == 0
+        }
+        // The samples around an 8x8 block are smoothed first (8.3.2.2.1).
+        let q = Rim { s: r.s, up: true, side: true, corner: true }
+        q.smooth()
+        for i in 1..24 { assert q.s[i].to_i64() == three_of(r.s[i - 1].to_i64(), r.s[i].to_i64(), r.s[i + 1].to_i64()) }
+        assert q.s[0].to_i64() == (3 * r.s[0].to_i64() + r.s[1].to_i64() + 2) >> 2 && q.s[24].to_i64() == (r.s[23].to_i64() + 3 * r.s[24].to_i64() + 2) >> 2
+    }
+}
+
+test "levels that are chosen are near what they stand for, and errors are measured right" {
+    let seed: u64 = 71
+    for qp in [12u64, 15, 22, 29, 36, 43, 51] {
+        let g = Grid.new(qp)
+        let a = Arith {}
+        a.start([9], 1, qp)
+        let p = Prices {}
+        a.price(LUMA_8, mut p)
+        let (now, guess): ([u8; 256], [u8; 256]) = ([0; 256], [0; 256])
+        for i in 0..256 {
+            now[i] = (any(mut seed) % 256).to_u8()
+            guess[i] = std.num.clamp(now[i].to_i64() + (any(mut seed) % 41).to_i64() - 20, 0, 255).to_u8()
+        }
+        let l = Layers {}
+        // Without a price every level is the nearest one, so that the samples come back within what the step allows.
+        l.choose_8(to_coefficients_8(rows_of(now, guess, 0)), 0, g, p, [0, 0], 0, 2)
+        let e = from_levels_8(l.give_8(0, 2), g.near)
+        let step = 0.625 * std.f64.exp2(qp.to_f64() / 6.0)
+        let far: f64 = 0.0
+        for y in 0..8 {
+            let row = e[y].to_array()
+            for x in 0..16 {
+                let d = now[y * 16 + x].to_f64() - guess[y * 16 + x].to_f64() - row[x].to_f64()
+                far += d * d
+            }
+        }
+        assert far / 128.0 < step * step / 12.0 + 1.0
+        // What [[Layers.weigh_8]] says is that error, too, for the levels that it takes.
+        let m = Layers {}
+        let off = m.weigh_8(now, guess, 0, g).to_f64() / 65536.0 * step * step
+        let f = from_levels_8(m.give_8(0, 2), g.near)
+        far = 0.0
+        for y in 0..8 {
+            let row = f[y].to_array()
+            for x in 0..16 {
+                let d = now[y * 16 + x].to_f64() - guess[y * 16 + x].to_f64() - row[x].to_f64()
+                far += d * d
+            }
+        }
+        assert off < far * 1.08 + 24.0 && off > far * 0.92 - 24.0
+    }
+}
+
+// --- Whole films ---
+
+/// Encodes a film. Returns the stream with start codes, and the encoder's own pictures in the order in which they are shown.
+priv fn shoot(f: Vec<Vec<u8>>, o: Aim) -> (Vec<u8>, Vec<Vec<u8>>) needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    o.check()?
+    let shape = Shape.new(o.width, o.height, o.rate, o.per, 0)?
+    let threads = o.threads
+    let studio = Studio.new()
+    let film = Film.new(o.clone(), shape)
+    let form = film.shape
+    let file: Option<std.os.Fd> = .None
+    defer if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let out = std.bytes.Bytes.new()
+    let own: Vec<Vec<u8>> = [[] for _ in f]
+    let r = scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { studio.work(file) }) } }
+        let r = try {
+            for i in 0..f.len() + 1 {
+                if i < f.len() { film.push(studio, file, Still { samples: f[i].clone() })? }
+                while film.pull(studio, file, i == f.len()) is .Some(d) {
+                    let slot = film.slot(0)
+                    if slot.key {
+                        out.push_bytes(b"\x00\x00\x00\x01")
+                        put_unit(mut out, 0x67, film_sequence(form, o.high))
+                        out.push_bytes(b"\x00\x00\x00\x01")
+                        put_unit(mut out, 0x68, film_picture(o.high))
+                    }
+                    out.push_bytes(b"\x00\x00\x00\x01")
+                    out.push_bytes(d.unit)
+                    let b = std.bytes.Bytes.new()
+                    d.picture(shape, mut b)
+                    own[slot.id] = b.view_of().to_vec()
+                    studio.give_back(move d)
+                }
+            }
+        }
+        studio.stop()
+        tasks.drain_with { move t => t.join_ok() }
+        r
+    }
+    film.finish(studio)
+    studio.close()
+    r?
+    (out.view_of().to_vec(), move own)
+}
+
+/// Whether the decoder of this repository gets these pictures from the stream.
+priv fn is_decoded(d: Vec<u8>, own: Vec<Vec<u8>>) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("film.h264", d)?
+    if h264.cli.run(["decode", "film.h264", "-o", "film.yuv"]) != 0 { return false }
+    let got = std.sys.Fs.read("film.yuv")?
+    let at: u64 = 0
+    for p in own {
+        if at + p.len() > got.len() || !std.slice.eq(got.view_of()[at..at + p.len()], p) { return false }
+        at += p.len()
+    }
+    at == got.len()
+}
+
+test "final files: the decoder of this repository gets the encoder's own pictures, for any number of threads the same bytes" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        // Sizes that are no whole macroblocks, every length up to more than one group, key pictures close together, all switches.
+        let cases = [
+            Aim { width: 130, height: 82, rate: 25, quality: 24 }, Aim { width: 16, height: 16, rate: 25, quality: 12 },
+            Aim { width: 18, height: 50, rate: 30, quality: 35, gop: 7 }, Aim { width: 96, height: 64, rate: 25, quality: 51, gop: 1 },
+            Aim { width: 176, height: 98, rate: 25, quality: 20, high: false }, Aim { width: 64, height: 98, rate: 25, quality: 28, both_ways: false },
+            Aim { width: 80, height: 48, rate: 25, quality: 30, smooth: false, depth: 3 }, Aim { width: 48, height: 34, rate: 25, quality: 26, depth: 0 },
+        ]
+        let length: u64 = 1
+        for o in cases {
+            length += 3
+            let f = film(o.width, o.height, length)
+            let aim = o.clone()
+            aim.threads = 1
+            let (one, own) = shoot(f, aim)?
+            assert is_decoded(one, own)?
+            aim.threads = 3
+            let (more, _) = shoot(f, aim)?
+            assert more == one
+        }
+    }
+}
+
+test "final files: pictures that are asked for row by row give the same bytes" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let f = film(130, 82, 21)
+        let o = Aim { width: 130, height: 82, rate: 25, quality: 27 }
+        let (want, _) = run_film(f, o, .None, true)?
+        for threads in [1u64, 3] {
+            o.threads = threads
+            let shape = Shape.new(130, 82, 25, 1, 0)?
+            let studio = Studio.new()
+            let film = Film.new(o.clone(), shape)
+            let file: Option<std.os.Fd> = .None
+            let sum: u64 = 0
+            let bad: u64 = 0
+            scope {
+                let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                if threads > 1 { for _ in 0..threads { tasks.push_linear(fork { studio.work_with(file) { id, y, a, b, n => give(f[id], 130, 82, y, mut a, mut b, n) } }) } }
+                for i in 0..22 {
+                    if i < 21 {
+                        let r = try film.push_with(studio, file, Still { asked: true }) { id, y, a, b, n => give(f[id], 130, 82, y, mut a, mut b, n) }
+                        if r is .Err(_) { bad += 1 }
+                    }
+                    while film.pull(studio, file, i == 21) is .Some(d) {
+                        if d.trouble is .Some(_) { bad += 1 }
+                        sum += d.unit.len()
+                        studio.give_back(move d)
+                    }
+                }
+                studio.stop()
+                tasks.drain_with { move t => t.join_ok() }
+            }
+            film.finish(studio)
+            studio.close()
+            if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            assert sum == want && bad == 0
+        }
+    }
+}
+
+test "final files: noise at the best quality stays within the limits of the level" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let seed: u64 = 81
+        let f: Vec<Vec<u8>> = []
+        for _ in 0..5 { f.push([((any(mut seed) & 1) * 255).to_u8() for _ in 0..176 * 144 * 3 / 2]) }
+        let o = Aim { width: 176, height: 144, rate: 25, quality: 12 }
+        let (d, own) = shoot(f, o)?
+        assert is_decoded(d, own)?
+        let shape = Shape.new(176, 144, 25, 1, 0)?
+        assert d.len() < shape.most * 5 + 400
+    }
+}
+
+/// Goes through a film once; returns what it has in bytes, and what a survey finds.
+priv fn run_film(f: Vec<Vec<u8>>, o: Aim, loads: Option<Vec<Load>>, codes: bool) -> (u64, Vec<Load>) needs { std.sys.Fs } fails { Bad } {
+    let shape = Shape.new(o.width, o.height, o.rate, o.per, 0)?
+    let studio = Studio.new()
+    let film = Film.new(o.clone(), shape)
+    if !codes { film.survey() }
+    if loads is .Some(l) { film.learn(l.clone()) }
+    let sum: u64 = 0
+    let file: Option<std.os.Fd> = .None
+    let r = try {
+        for i in 0..f.len() + 1 {
+            if i < f.len() { film.push(studio, file, Still { samples: f[i].clone() })? }
+            while film.pull(studio, file, i == f.len()) is .Some(d) {
+                sum += d.unit.len()
+                studio.give_back(move d)
+            }
+        }
+    }
+    let found = film.result()
+    film.finish(studio)
+    studio.close()
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    r?
+    (sum, move found)
+}
+
+test "final files: a bit rate is kept without a survey, and with one" {
+    provide { std.sys.MemFs } {
+        let f = film(176, 98, 150)
+        let o = Aim { width: 176, height: 98, rate: 25, bitrate: .Some(150_000), depth: 20 }
+        let (one, _) = run_film(f, o, .None, true)?
+        o.count = .Some(150)
+        let (_, loads) = run_film(f, o, .None, false)?
+        assert loads.len() == 150
+        let (two, _) = run_film(f, o, .Some(move loads), true)?
+        for sum in [one, two] {
+            let share = sum.to_f64() * 8.0 / 6.0 / 150_000.0
+            assert share > 0.9 && share < 1.1
+        }
+    }
+}
+
+test "final files: the command makes MP4 files, keeps to a size and refuses what makes no sense" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.tasks.PoolTasks } {
+        let f = film(130, 82, 30)
+        assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", ["--final", "--quality", "28", "--recon", "own.yuv", "-o", "out.mp4"])? == 0
+        assert h264.cli.run(["decode", "out.mp4", "-o", "decoded.yuv"]) == 0
+        assert std.sys.Fs.read("own.yuv")? == std.sys.Fs.read("decoded.yuv")?
+        assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", ["--final", "--max-size", "20000", "-o", "small.mp4"])? == 0
+        let size = std.sys.Fs.stat("small.mp4")?.len
+        assert size <= 20000 && size > 14000
+        // Not possible, or no sense.
+        assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", ["--final", "--max-size", "3000", "-o", "no.mp4"])? == 1
+        for wrong in ["--main-profile", "--no-b-pictures", "--no-filter"] { assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", [wrong.clone(), "-o", "no.mp4"])? == 2 }
+        assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", ["--max-size", "20000", "-o", "no.mp4"])? == 2
+        assert command(f, "YUV4MPEG2 W130 H82 F25:1\n", ["--final", "--quality", "60", "-o", "no.mp4"])? == 1
+    }
+}
+
+/// Fills what a thread keeps from macroblock to macroblock with junk.
+@overflow(wrap)
+priv fn Maker.spoil(mut w: Maker, mut seed: u64) {
+    let (a, b, c) = (Layers {}, Layers {}, Layers {})
+    for k in 0..512 {
+        a.levels[k] = (any(mut seed) % 9).to_i16() - 4
+        b.levels[k] = (any(mut seed) % 9).to_i16() - 4
+        c.levels[k] = (any(mut seed) % 9).to_i16() - 4
+    }
+    for k in 0..28 {
+        a.masks[k] = any(mut seed) & 0xFFFF
+        b.masks[k] = any(mut seed) & 0xFFFF
+        c.masks[k] = any(mut seed) & 0xFFFF
+    }
+    w.layers = move a
+    w.spare = move b
+    w.held.layers = move c
+    w.held.cost = 1
+    w.pattern = 47
+    w.coded = 0xFFFF
+    w.eight = !w.eight
+    for k in 0..256 {
+        w.guess[k] = any(mut seed).to_u8()
+        w.one[k] = any(mut seed).to_u8()
+        w.two[k] = any(mut seed).to_u8()
+    }
+    for k in 0..w.made.len() { w.made[k] = any(mut seed).to_u8() }
+}
+
+test "final files: nothing that a thread has in its memory from other pictures changes the bytes" {
+    provide { std.sys.MemFs } {
+        let f = film(176, 98, 24)
+        for q in [14u64, 20, 26, 32, 38, 44] {
+            // Without looking ahead and without B pictures every picture is one errand.
+            let o = Aim { width: 176, height: 98, rate: 25, quality: q, depth: 0, both_ways: false, high: q != 26 }
+            let sums: [u64; 2] = [0; 2]
+            for turn in 0..2 {
+                let shape = Shape.new(176, 98, 25, 1, 0)?
+                let studio = Studio.new()
+                let film = Film.new(o.clone(), shape)
+                let file: Option<std.os.Fd> = .None
+                film.maker.size(shape.wide, shape.high)
+                let seed: u64 = 5
+                for i in 0..25 {
+                    if turn == 1 { film.maker.spoil(mut seed) }
+                    if i < 24 { assert (try film.push(studio, file, Still { samples: f[i].clone() })) is .Ok(_) }
+                    loop {
+                        if turn == 1 { film.maker.spoil(mut seed) }
+                        let .Some(d) = film.pull(studio, file, i == 24) else { break }
+                        for x in d.unit.view_of() { sums[turn] = sums[turn].wrapping_mul(31).wrapping_add(x.to_u64()) }
+                        studio.give_back(move d)
+                    }
+                }
+                film.finish(studio)
+                studio.close()
+                if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+            }
+            assert sums[0] == sums[1]
+        }
+    }
+}

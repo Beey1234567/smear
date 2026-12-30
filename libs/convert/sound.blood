@@ -1,0 +1,136 @@
+/// The sound that goes along with the pictures.
+namespace convert
+
+/// The sound of the new file: packets as they are in the input, and which part of them is heard.
+pub struct Sound {
+    pub track: u64
+    pub timescale: u64
+    pub language: u64
+    pub entries: Vec<Vec<u8>>
+    pub packets: Vec<mp4.Packet>
+    /// How much later than its decode time each packet is shown, so that the first one is at zero.
+    pub pieces: Vec<Piece>
+    /// The bytes of all packets.
+    pub size: u64
+    /// The packets, if they were made here; else they lie in the input.
+    pub held: Vec<u8> = []
+}
+
+/// So many packets before the first one that is heard come along, because sound decoders need them to begin with.
+priv const LEAD: u64 = 2
+
+/// The kinds of sound that an MP4 file can hold as they are, by the type of their sample entry.
+priv const PLAIN: [str; 6] = ["mp4a", "ac-3", "ec-3", "Opus", "fLaC", "alac"]
+
+/// Chooses the packets of a track that the pieces need. None when nothing of it is heard.
+priv fn sound_of(m: mp4.Movie, track: u64, pieces: Vec<Piece>) -> Option<Sound> fails { mp4.Bad } {
+    if pieces.is_empty() { return .None }
+    let t = m.tracks[track]
+    if t.codec == "encrypted" { fail no("the sound is encrypted; --no-sound leaves it out") }
+    if t.outside { fail no("the data of the sound is in another file; --no-sound leaves it out") }
+    if t.timescale > std.u32.MAX_U64 { fail no("the sound has an impossible time scale") }
+    let entries = entries_of(m, track)?
+    let (low, high): (i64, i64) = (std.i64.MAX, std.i64.MIN)
+    for x in pieces {
+        low = std.num.min(low, x.from)
+        high = std.num.max(high, x.to)
+    }
+    let packets: Vec<mp4.Packet> = []
+    let size: u64 = 0
+    let heard = false
+    let walk = mp4.Samples.new(track)
+    while walk.next(m)? is .Some(p) {
+        if p.pts >= high { break }
+        packets.push(p)
+        size += p.size
+        if !heard && p.pts + p.duration.to_i64() > low { heard = true }
+        if !heard && packets.len() > LEAD {
+            size -= packets[0].size
+            let _ = try packets.remove(0)
+        }
+        if packets.len() > mp4.MOST { fail no("the sound has more than ${mp4.MOST} packets") }
+    }
+    if packets.is_empty() || !heard { return .None }
+    .Some(Sound { track, timescale: t.timescale, language: t.language, entries: move entries, packets: move packets, pieces: pieces.clone(), size })
+}
+
+/// The sample entries for the new file. QuickTime's own form of AAC becomes that of MP4.
+priv fn entries_of(m: mp4.Movie, track: u64) -> Vec<Vec<u8>> fails { mp4.Bad } {
+    let t = m.tracks[track]
+    let out: Vec<Vec<u8>> = []
+    let settings = mp4.decoder_settings(m, track)?
+    let list = mp4.sample_entries(m, track)?
+    for i in 0..list.len() {
+        let e = list[i]
+        let name = mp4.tag_text(e.kind)
+        if !is_plain(name) || t.frames != 1 {
+            fail no("the sound is ${t.codec}, which cannot be taken into an MP4 file as it is; --no-sound leaves it out")
+        }
+        let body = m.head.view_range(e.body.at, e.body.at + e.body.len)
+        let old = mp4.get16(m.head, e.body, 8)? == 0 && mp4.find_atom(m.head, mp4.tail(e.body, 28)?, mp4.tag("wave")) is .None
+        if old {
+            out.push(mp4.boxed(name, body))
+        } else if settings[i].len() >= 2 && settings[i].len() <= 64 {
+            out.push(mp4.aac_entry(settings[i], t.sample_rate, std.num.clamp(t.channels, 1, 255)))
+        } else {
+            fail no("the sound is ${t.codec} in a form that only QuickTime files have; --no-sound leaves it out")
+        }
+    }
+    if out.is_empty() { fail no("the sound has no settings for a decoder; --no-sound leaves it out") }
+    out
+}
+
+priv fn is_plain(name: str) -> bool {
+    for x in PLAIN { if x == name { return true } }
+    false
+}
+
+/// Makes the sound smaller: `bitrate` bits per second. A note says so when it stays as it is, because it takes no more than that already.
+pub fn make_smaller(mut x: Input, d: [u8], bitrate: u64, threads: u64) needs { std.tasks.Tasks } fails { Bad } {
+    let .Some(old) = x.sound else { return }
+    if bitrate < 48000 || bitrate > 256000 { fail bad("--sound-bitrate must be from 48k to 256k") }
+    let ticks: u64 = 0
+    for p in old.packets { ticks += p.duration }
+    let rate = old.size.to_f64() * 8.0 * old.timescale.to_f64() / std.num.max(ticks, 1).to_f64()
+    if rate <= bitrate.to_f64() * 1.02 {
+        x.notes.push("the sound has only ${(rate / 1000.0).round().to_u64()} kbit/s, so it is copied as it is")
+        return
+    }
+    let (made, begin) = try {
+        let s = aac.read_track(x.movie, old.track)?
+        let start = first_time(x.movie, old.track)?
+        let pieces: Vec<aac.Heard> = []
+        // A pause before the sound stays a pause; it is not encoded as silence.
+        let begin = old.pieces[0].at
+        for p in old.pieces {
+            // Times before the first packet have no sound.
+            let from = std.num.max(p.from, start)
+            if p.to <= from { continue }
+            let at = mp4.scale((p.at - begin + from - p.from).to_u64(), s.rate, old.timescale)?
+            pieces.push(aac.Heard { from: mp4.scale((from - start).to_u64(), s.rate, old.timescale)?, to: std.num.min(mp4.scale((p.to - start).to_u64(), s.rate, old.timescale)?, s.place.len() * aac.FRAME), at })
+        }
+        (aac.smaller(s, d, pieces, bitrate, threads)?, mp4.scale(begin.to_u64(), s.rate, old.timescale)?)
+    } catch {
+        aac.Refused { why } => fail Bad { why }
+        mp4.Bad { why } => fail Bad { why }
+    }
+    let packets: Vec<mp4.Packet> = Vec.with_capacity(made.sizes.len())
+    let at: u64 = 0
+    for i in 0..made.sizes.len() {
+        let time = (i * aac.FRAME).to_i64()
+        packets.push(mp4.Packet { dts: time, pts: time, duration: aac.FRAME, size: made.sizes[i].to_u64(), pos: at, key: true, entry: 1 })
+        at += made.sizes[i].to_u64()
+    }
+    // The first packet only prepares the second.
+    let heard = Piece { from: aac.FRAME.to_i64(), to: (aac.FRAME + made.samples).to_i64(), at: begin.to_i64() }
+    x.sound = .Some(Sound {
+        track: old.track, timescale: made.rate, language: old.language, entries: [mp4.aac_entry(made.setup, made.rate, made.channels)], packets: move packets, pieces: [heard],
+        size: at, held: made.bytes.clone(),
+    })
+}
+
+/// The time of the first packet of a track.
+priv fn first_time(m: mp4.Movie, track: u64) -> i64 fails { mp4.Bad } {
+    let walk = mp4.Samples.new(track)
+    if walk.next(m)? is .Some(p) { p.pts } else { 0 }
+}

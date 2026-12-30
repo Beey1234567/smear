@@ -1,0 +1,415 @@
+/// Decoding on all cores: the packets are cut into blocks of about the same time, and each thread takes the next block.
+///
+/// The CELT layer of a block begins some packets early, so that it has the state it would have had. That does not work for the
+/// SILK layer, which never forgets a difference while a voice sounds; there the exact state goes from block to block. Only two
+/// short steps need it, so that threads rarely wait for each other.
+///
+/// Where the CELT layer has to make frames up, their loudness depends on the quietest sound of the last minutes, and few packets
+/// come in a long silence. Blocks near such frames therefore go on with the exact state of the block before, one after another.
+///
+/// Blocks depend on the file alone, so the output is the same for any number of threads.
+namespace opus
+
+@derive(Copy, Eq)
+pub enum Form { S16, S24, F32 }
+
+pub fn Form.bytes(f: Form) -> u64 { if f == .S16 { 2 } else if f == .S24 { 3 } else { 4 } }
+
+/// How a stream is cut: samples in a block, and samples that are decoded before it.
+@derive(Copy)
+pub struct Cut { pub block: u64, pub warm: u64 }
+
+/// Blocks of 5 to 30 s. With a SILK layer 10 s at most, because all of a block is in memory then.
+pub fn usual_cut(total: u64, silk: bool) -> Cut { Cut { block: std.num.min(std.num.max(total / 32, 240000), if silk { 480000 } else { 1440000 }), warm: 48000 } }
+
+/// The pieces from `first` to `end`, whose samples start at `at` in the stream. Decoding starts at piece `warm`, and before that
+/// piece `prior` is read, a packet that shows the mode, if there are only empty ones from `warm` on. `turn` counts the blocks with
+/// a SILK layer.
+@derive(Copy)
+struct Block {
+    link: u64
+    turn: u64
+    prior: u64
+    warm: u64
+    first: u64
+    end: u64
+    at: u64
+    /// Goes on with the state of the block before.
+    chained: bool = false
+}
+
+/// How far back the past counts for made-up frames, in samples: 110 s. The level of a band lies between -28 and about 16 and what
+/// is remembered as quiet rises by 0.4 per second, so nothing older matters.
+const MEMORY: u64 = 5280000
+
+pub struct Job { source: Source, outs: u64, form: Form, out_at: u64, blocks: Vec<Block>, starts: Vec<u64>, pub total: u64 }
+
+/// `cut` is a wish for measurements; without it the length of the stream decides.
+pub fn Job.new(move s: Source, outs: u64, form: Form, out_at: u64, cut: Option<Cut>) -> Job {
+    let blocks: Vec<Block> = []
+    let starts: Vec<u64> = []
+    let total: u64 = 0
+    let turn: u64 = 0
+    for n in 0..s.links.len() {
+        let l = s.links[n]
+        let c = cut ?? usual_cut(l.made, l.silk)
+        starts.push(total)
+        total += l.heard
+        let at: u64 = 0
+        let first = l.first
+        let begin: u64 = 0
+        // `warm` follows at a distance.
+        let warm = l.first
+        let warm_at: u64 = 0
+        // The last packet that is not empty, up to here and before the block.
+        let real = l.first
+        let prior = l.first
+        for i in l.first..l.end {
+            let p = s.pieces[i]
+            // The samples of a packet stand at its first piece.
+            let fresh = i == l.first || !s.pieces[i - 1].more
+            if fresh && at - begin >= c.block {
+                while begin - warm_at > c.warm {
+                    warm_at += s.pieces[warm].samples.to_u64()
+                    warm += 1
+                    while s.pieces[warm - 1].more { warm += 1 }
+                }
+                blocks.push(Block { link: n, turn, prior, warm: early(s, warm, l.first), first, end: i, at: begin })
+                if l.silk { turn += 1 }
+                first = i
+                prior = real
+                begin = at
+            }
+            if fresh { at += p.samples.to_u64() }
+            if fresh && !p.gap() && p.len > 2 { real = i }
+        }
+        if first < l.end {
+            while begin - warm_at > c.warm {
+                warm_at += s.pieces[warm].samples.to_u64()
+                warm += 1
+                while s.pieces[warm - 1].more { warm += 1 }
+            }
+            blocks.push(Block { link: n, turn, prior, warm: early(s, warm, l.first), first, end: l.end, at: begin })
+            if l.silk { turn += 1 }
+        }
+    }
+    chain(s, mut blocks)
+    Job { source: move s, outs, form, out_at, blocks, starts, total }
+}
+
+/// Marks the blocks that need the exact state: those with frames to make up, in the time before them, too, and enough before them.
+priv fn chain(s: Source, mut blocks: Vec<Block>) {
+    // Behind this place in the stream, and in this link, blocks are chained.
+    let since: u64 = 0
+    let k = blocks.len()
+    let link: Option<u64> = .None
+    while k > 0 {
+        k -= 1
+        let b = blocks[k]
+        if !s.links[b.link].celt { continue }
+        let i = b.warm
+        while i < b.end && !s.pieces[i].gap() && !s.pieces[i].rests { i += 1 }
+        if i < b.end {
+            since = if b.at > MEMORY { b.at - MEMORY } else { 0 }
+            link = .Some(b.link)
+        }
+        if link is .Some(n) && n == b.link && b.at > since { blocks[k].chained = true }
+    }
+}
+
+/// The packet before `i`, so that the time in front of a block is not shorter than asked for.
+priv fn early(s: Source, i: u64, first: u64) -> u64 {
+    if i == first { return i }
+    let k = i - 1
+    while k > first && s.pieces[k - 1].more { k -= 1 }
+    k
+}
+
+/// What one thread needs.
+pub struct Worker {
+    scan: Scan
+    sheet: Sheet = Sheet {}
+    /// A part of the file, from `base` on.
+    window: std.bytes.Bytes
+    base: u64 = 0
+    /// A packet that is not in one piece.
+    packet: std.bytes.Bytes
+    made: std.bytes.Bytes
+    pub bad: u64 = 0
+    pub fault: Option<str> = .None
+}
+
+pub fn Worker.new(outs: u64) -> Worker { Worker { scan: Scan.new(outs), window: std.bytes.Bytes.new(), packet: std.bytes.Bytes.new(), made: std.bytes.Bytes.new() } }
+
+const READ: u64 = 262144
+/// Bytes of sound that are written at once.
+const WRITE: u64 = 262144
+
+/// Makes sure that `len` bytes at `at` are in the window. `end` is where the last piece of the block ends.
+priv fn Worker.load(mut w: Worker, fd: std.os.Fd, at: u64, len: u64, end: u64) -> bool needs { std.sys.Fs } {
+    if at >= w.base && at + len <= w.base + w.window.len() { return true }
+    w.window.clear()
+    w.base = at
+    let want = std.num.max(len, std.num.min(READ, if end > at { end - at } else { 0 }))
+    try { read_more(fd, at, want, mut w.window)? } catch { std.sys.IoError { .. } => return false }
+    w.window.len() >= len
+}
+
+/// Puts the packet that starts at piece `i` into `w.packet`; returns the piece behind it.
+priv fn Worker.gather(mut w: Worker, s: Source, fd: std.os.Fd, i: u64, end: u64) -> Option<u64> needs { std.sys.Fs } {
+    w.packet.clear()
+    w.packet.push_bytes(s.front)
+    let k = i
+    loop {
+        let p = s.pieces[k]
+        if !w.load(fd, p.at, p.len.to_u64(), end) { return .None }
+        w.packet.push_bytes(w.window.view_of()[p.at - w.base..p.at - w.base + p.len.to_u64()])
+        k += 1
+        if !p.more { return .Some(k) }
+    }
+}
+
+fn write_all_at(fd: std.os.Fd, at: u64, b: [u8]) -> bool needs { std.sys.Fs } {
+    let done: u64 = 0
+    while done < b.len() {
+        let n = std.sys.Fs.write_at(fd, at + done, b[done..]) catch { std.sys.IoError { .. } => return false }
+        if n == 0 { return false }
+        done += n
+    }
+    true
+}
+
+/// Rounds to 16 bits, within the range. Eight samples at a time.
+@inline(never)
+@overflow(wrap)
+priv fn push_s16(l: [f32], r: [f32], n: u64, outs: u64, gain: f32, mut out: [u8]) {
+    // Adding this number leaves the whole part in the lowest bits.
+    let magic = std.simd.f32x8.splat(12582912.0)
+    let hi = std.simd.f32x8.splat(32767.0)
+    let lo = std.simd.f32x8.splat(-32768.0)
+    let g = std.simd.f32x8.splat(gain)
+    let mask = std.simd.u32x8.splat(65535)
+    let up = std.simd.u32x8.splat(16)
+    let i: u64 = 0
+    let tmp: [u8; 64] = [0; 64]
+    if outs == 1 {
+        while i + 8 <= n {
+            std.simd.f32x8.store(std.simd.f32x8.load_slice(l, i).mul(g).min(hi).max(lo).add(magic), mut tmp, 0)
+            for k in 0..8u64 {
+                out[2 * (i + k)] = tmp[4 * k]
+                out[2 * (i + k) + 1] = tmp[4 * k + 1]
+            }
+            i += 8
+        }
+    } else {
+        while i + 8 <= n {
+            std.simd.f32x8.store(std.simd.f32x8.load_slice(l, i).mul(g).min(hi).max(lo).add(magic), mut tmp, 0)
+            std.simd.f32x8.store(std.simd.f32x8.load_slice(r, i).mul(g).min(hi).max(lo).add(magic), mut tmp, 32)
+            std.simd.u32x8.store((std.simd.u32x8.load(tmp, 0) & mask) | (std.simd.u32x8.load(tmp, 32) << up), mut out, 4 * i)
+            i += 8
+        }
+    }
+    while i < n {
+        std.bytes.store_u16_le_slice(mut out, 2 * outs * i, whole(l[i] * gain, 32768.0).to_u16())
+        if outs == 2 { std.bytes.store_u16_le_slice(mut out, 4 * i + 2, whole(r[i] * gain, 32768.0).to_u16()) }
+        i += 1
+    }
+}
+
+@inline(always)
+priv fn whole(x: f32, full: f64) -> i32 { std.f64.round_ties_even(std.f64.min(std.f64.max(x.to_f64(), -full), full - 1.0)).to_i32() }
+
+/// Appends samples `from` to `to` of the sheet to `w.made`.
+priv fn Worker.push(mut w: Worker, j: Job, gain: f32, from: u64, to: u64) {
+    let frame = j.outs * j.form.bytes()
+    let at = w.made.len()
+    let n = to - from
+    w.made.resize(at + n * frame, 0)
+    let l = w.sheet.left.view_of()[from..to]
+    let r = w.sheet.right.view_of()[from..to]
+    let out = w.made.slice_mut(at, at + n * frame)
+    if j.form == .S16 {
+        push_s16(l, r, n, j.outs, gain, mut out)
+        return
+    }
+    let size = j.form.bytes()
+    for i in 0..n {
+        for ch in 0..j.outs {
+            let x = (if ch == 0 { l[i] } else { r[i] }) * gain
+            let p = (i * j.outs + ch) * size
+            if j.form == .F32 {
+                std.bytes.store_u32_le_slice(mut out, p, std.f32.to_bits(x * 0.000030517578125))
+            } else {
+                let v = whole(x * 256.0, 8388608.0).to_u32()
+                std.bytes.store_u16_le_slice(mut out, p, v.to_u16())
+                out[p + 2] = (v >> 16).to_u8()
+            }
+        }
+    }
+}
+
+/// Reads the packet or gap at piece `i` into the sheet; returns the piece behind it. `end` is where the block ends in the file.
+priv fn Worker.read(mut w: Worker, j: Job, t: Turns, input: std.os.Fd, i: u64, end: u64, last: u64, early: bool) -> u64 needs { std.sys.Fs } fails { Bad } {
+    let s = j.source
+    let p = s.pieces[i]
+    let n: u64 = p.samples.to_u64()
+    if p.gap() {
+        // The packet behind the gap can have a copy of the frame before it.
+        w.packet.clear()
+        if i + 1 < last && !s.pieces[i + 1].gap() && w.gather(s, input, i + 1, end) is .None { fail Bad { why: "cannot read the input" } }
+        w.scan.lost(t, n, w.packet, mut w.sheet)
+        return i + 1
+    }
+    let next: u64 = i + 1
+    let good = false
+    if p.more || s.front.len() > 0 {
+        let .Some(k) = w.gather(s, input, i, end) else { fail Bad { why: "cannot read the input" } }
+        next = k
+        good = (try w.scan.packet(t, w.packet, mut w.sheet)).is_ok()
+    } else {
+        if !w.load(input, p.at, p.len.to_u64(), end) { fail Bad { why: "cannot read the input" } }
+        good = (try w.scan.packet(t, w.window.view_of()[p.at - w.base..p.at - w.base + p.len.to_u64()], mut w.sheet)).is_ok()
+    }
+    if !good {
+        w.scan.lost(t, n, b"", mut w.sheet)
+        if !early { w.bad += 1 }
+    }
+    next
+}
+
+/// Reads one block into the sheet and, if it has no SILK layer, writes it along the way.
+priv fn Worker.scan_block(mut w: Worker, j: Job, t: Turns, input: std.os.Fd, output: std.os.Fd, b: Block, mut pen: Pen) needs { std.sys.Fs } fails { Bad } {
+    let link = j.source.links[b.link]
+    // Where the block ends in the file. A gap at its end has no place; then the window is read in smaller steps.
+    let last = j.source.pieces[b.end - 1]
+    let end = last.at + last.len.to_u64()
+    w.sheet.clear()
+    let i = b.first
+    if !b.chained {
+        w.scan.reset()
+        if b.prior < b.warm {
+            let _ = w.read(j, t, input, b.prior, 0, link.end, true)?
+        }
+        i = b.warm
+    }
+    while i < b.first {
+        w.sheet.clear()
+        i = w.read(j, t, input, i, end, link.end, true)?
+    }
+    w.sheet.clear()
+    while i < b.end {
+        i = w.read(j, t, input, i, end, link.end, false)?
+        if !link.silk {
+            w.sheet.mix(t, j.outs)
+            w.write(j, output, mut pen, i >= b.end)?
+            w.sheet.clear()
+        }
+    }
+}
+
+/// Where the samples of a block go.
+@derive(Copy)
+struct Pen {
+    gain: f32
+    /// In samples of the stream: the next one in the sheet, the first one in `made`, and what is to be heard.
+    at: u64
+    place: u64
+    low: u64
+    high: u64
+    /// The file offset that belongs to sample `low`.
+    out: u64
+}
+
+/// Turns the sheet into bytes and writes them when there are enough, or with `all` whatever there is.
+priv fn Worker.write(mut w: Worker, j: Job, output: std.os.Fd, mut pen: Pen, all: bool) needs { std.sys.Fs } fails { Bad } {
+    let frame = j.outs * j.form.bytes()
+    let done: u64 = 0
+    while done < w.sheet.made {
+        let n = std.num.min(w.sheet.made - done, WRITE / frame)
+        let from = std.num.max(pen.at, pen.low)
+        let to = std.num.min(pen.at + n, pen.high)
+        if from < to { w.push(j, pen.gain, done + from - pen.at, done + to - pen.at) }
+        pen.at += n
+        done += n
+        if w.made.len() >= WRITE || (all && done == w.sheet.made && w.made.len() > 0) {
+            if !write_all_at(output, pen.out + (pen.place - pen.low) * frame, w.made.view_of()) { fail Bad { why: "cannot write the output" } }
+            pen.place += w.made.len() / frame
+            w.made.clear()
+        }
+    }
+}
+
+/// Decodes one block and writes it to its place. The state of the two ordered steps comes from the block before by way of `voices`
+/// and `blend`: the block with number n takes it from place n modulo the number of places.
+priv fn Worker.run(mut w: Worker, j: Job, t: Turns, input: std.os.Fd, output: std.os.Fd, k: u64, scans: Vec<std.sync.Channel<Vec<Scan>>>, voices: Vec<std.sync.Channel<Voices>>, blend: Vec<std.sync.Channel<Blend>>) needs { std.sys.Fs } {
+    let b = j.blocks[k]
+    let link = j.source.links[b.link]
+    let pen = Pen {
+        gain: std.f64.exp(link.setup.gain.to_f64() * 0.0004497236509753996).to_f32(), at: b.at, place: std.num.max(b.at, link.skip), low: link.skip, high: link.skip + link.heard,
+        out: j.out_at + j.starts[b.link] * j.outs * j.form.bytes(),
+    }
+    w.made.clear()
+    if b.chained {
+        let got = scans[k].recv() catch { _ => return }
+        std.mem.swap(mut got[0], mut w.scan)
+    }
+    if w.fault is .None { try { w.scan_block(j, t, input, output, b, mut pen)? } catch { Bad { why } => { w.fault = .Some(why) } } }
+    if k + 1 < j.blocks.len() && j.blocks[k + 1].chained {
+        // In any case, so that no thread waits for ever.
+        let mine: Vec<Scan> = [Scan.new(j.outs)]
+        std.mem.swap(mut mine[0], mut w.scan)
+        let _ = scans[k + 1].send(move mine)
+    }
+    if !link.silk { return }
+    if w.fault is .Some(_) { w.sheet.clear() }
+    // The state is handed on in any case, so that no thread waits for ever.
+    let here = b.turn % voices.len()
+    let next = (b.turn + 1) % voices.len()
+    let v = voices[here].recv() catch { _ => return }
+    if b.first == link.first { v = Voices.new() }
+    v.run(mut w.sheet)
+    let _ = voices[next].send(move v)
+    let m = blend[here].recv() catch { _ => return }
+    if b.first == link.first { m = Blend {} }
+    m.run(j.outs, mut w.sheet)
+    let _ = blend[next].send(m)
+    if w.fault is .Some(_) { return }
+    w.sheet.mix(t, j.outs)
+    try { w.write(j, output, mut pen, true)? } catch { Bad { why } => { w.fault = .Some(why) } }
+}
+
+/// Decodes everything. Returns how many packets turned out to be wrong inside.
+pub fn Job.run(j: Job, t: Turns, input: std.os.Fd, output: std.os.Fd, mut workers: Vec<Worker>) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { Bad } {
+    let next = std.sync.Atomic.new(0u64)
+    // Each thread has one block at a time, so no two of them wait at the same place.
+    let voices = std.Vec.new_linear<std.sync.Channel<Voices>>()
+    // The state for each block that is chained. Blocks without one do not wait, so that places cannot be used again here. A channel
+    // keeps room for what went through it until the end, therefore only the handle of a `Vec` is sent and not 65 KB.
+    let scans = std.Vec.new_linear<std.sync.Channel<Vec<Scan>>>()
+    for _ in 0..j.blocks.len() { scans.push_linear(std.sync.Channel.unbounded()) }
+    let blend = std.Vec.new_linear<std.sync.Channel<Blend>>()
+    for _ in 0..workers.len() + 1 {
+        voices.push_linear(std.sync.Channel.unbounded())
+        blend.push_linear(std.sync.Channel.unbounded())
+    }
+    let _ = voices[0].send(Voices.new())
+    let _ = blend[0].send(Blend {})
+    std.tasks.par_for_chunks_mut(mut workers, 1) { _, w =>
+        loop {
+            let k = next.fetch_add(1, .Relaxed)
+            if k >= j.blocks.len() { break }
+            w[0].run(j, t, input, output, k, scans, voices, blend)
+        }
+    }
+    std.Vec.drain_with(move scans) { move c => std.sync.Channel.release(move c) }
+    std.Vec.drain_with(move voices) { move c => std.sync.Channel.release(move c) }
+    std.Vec.drain_with(move blend) { move c => std.sync.Channel.release(move c) }
+    let bad: u64 = 0
+    let fault: Option<str> = .None
+    for w in workers {
+        if w.fault is .Some(why) { fault = .Some(why.clone()) }
+        bad += w.bad
+    }
+    if fault is .Some(why) { fail Bad { why: why.clone() } }
+    bad
+}

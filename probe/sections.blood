@@ -1,0 +1,152 @@
+/// The parts of the output, as `ffprobe -sections` lists them, and which of their entries are wanted.
+namespace probe
+
+/// Why ffprobe does the job, in one sentence. Every function that finds something it is not sure about fails with this, and then the whole command goes to ffprobe as it was given.
+@derive(Show)
+pub struct Hand { pub why: str }
+
+pub fn hand(why: str) -> Hand { Hand { why: why.clone() } }
+
+@derive(Copy, Eq)
+pub enum Part {
+    Packets, Packet, PacketSides, PacketSide,
+    Programs,
+    Streams, Stream, Disposition, StreamTags, StreamSides, StreamSide,
+    Chapters, Chapter, ChapterTags,
+    Format, FormatTags,
+}
+
+/// How a part is written: a list of others, names with values, or both under a fixed name.
+@derive(Copy, Eq)
+pub enum Build { List, Plain, Tags, Side }
+
+pub fn Part.build(p: Part) -> Build {
+    match p {
+        .Packets | .PacketSides | .Programs | .Streams | .StreamSides | .Chapters => .List,
+        .StreamTags | .ChapterTags | .FormatTags => .Tags,
+        .PacketSide | .StreamSide => .Side,
+        _ => .Plain,
+    }
+}
+
+pub fn Part.name(p: Part) -> str {
+    match p {
+        .Packets => "packets", .Packet => "packet", .Programs => "programs", .Streams => "streams", .Stream => "stream", .Disposition => "disposition",
+        .Chapters => "chapters", .Chapter => "chapter", .Format => "format",
+        .StreamTags | .ChapterTags | .FormatTags => "tags",
+        .PacketSides | .StreamSides => "side_data_list",
+        .PacketSide | .StreamSide => "side_data",
+    }
+}
+
+/// What of a part is wanted: nothing, everything, or some entries.
+pub struct Want {
+    pub on: bool = false
+    pub all: bool = false
+    pub names: Vec<str> = []
+}
+
+/// Letters may be large or small on both sides.
+pub fn Want.has(w: Want, name: str) -> bool { w.all || w.names.contains(name) || w.names.contains(name.lower()) }
+
+pub struct Wants {
+    pub packet: Want = Want {}
+    pub packet_side: Want = Want {}
+    pub programs: bool = false
+    pub stream: Want = Want {}
+    pub disposition: Want = Want {}
+    pub stream_tags: Want = Want {}
+    pub stream_side: Want = Want {}
+    pub chapter: Want = Want {}
+    pub chapter_tags: Want = Want {}
+    pub format: Want = Want {}
+    pub format_tags: Want = Want {}
+}
+
+pub fn Wants.of(w: Wants, p: Part) -> Want {
+    match p {
+        .Packet => w.packet.clone(), .PacketSide => w.packet_side.clone(), .Stream => w.stream.clone(), .Disposition => w.disposition.clone(), .StreamTags => w.stream_tags.clone(),
+        .StreamSide => w.stream_side.clone(), .Chapter => w.chapter.clone(), .ChapterTags => w.chapter_tags.clone(), .Format => w.format.clone(), .FormatTags => w.format_tags.clone(),
+        _ => Want { on: true, all: true },
+    }
+}
+
+priv fn everything(mut w: Want) {
+    w.on = true
+    w.all = true
+}
+
+/// A part with all below it, as -show_format and the like and `format` without entries ask for.
+pub fn Wants.whole(mut w: Wants, name: str) {
+    if name == "packet" {
+        everything(mut w.packet)
+        everything(mut w.packet_side)
+    }
+    if name == "stream" {
+        everything(mut w.stream)
+        everything(mut w.disposition)
+        everything(mut w.stream_tags)
+        everything(mut w.stream_side)
+    }
+    if name == "chapter" {
+        everything(mut w.chapter)
+        everything(mut w.chapter_tags)
+    }
+    if name == "format" {
+        everything(mut w.format)
+        everything(mut w.format_tags)
+    }
+}
+
+priv fn only(mut w: Want, names: Vec<str>) {
+    w.all = false
+    for n in names {
+        w.on = true
+        if !w.names.contains(n) { w.names.push(n.clone()) }
+    }
+}
+
+/// Reads the value of -show_entries: parts between colons, each with its entries behind `=` and between commas.
+pub fn Wants.read(mut w: Wants, list: str) fails { Hand } {
+    for one in list.split(":") {
+        if one == "" { continue }
+        let at: Option<u64> = try { .Some(one.find("=")?) } catch { std.NotFound {} => .None }
+        let name = if at is .Some(i) { one[..i].trim().clone() } else { one.trim().clone() }
+        let names: Vec<str> = []
+        if at is .Some(i) {
+            // Spaces around a name do not count.
+            let rest: str = one[i + 1..].clone()
+            for x in rest.split(",") {
+                let y = x.trim().clone()
+                let letters: [u8] = y
+                for b in letters { if b == '\'' || b == '\\' || b == '=' { fail hand("-show_entries has quotes or signs of equality in its names") } }
+                if y != "" { names.push(y.lower()) }
+            }
+        }
+        let whole = at is .None
+        match name {
+            "packet" | "format" | "chapter" => { if whole { w.whole(name) } else { match name { "packet" => only(mut w.packet, names), "format" => only(mut w.format, names), _ => only(mut w.chapter, names) } } }
+            "stream" => {
+                // The streams of programs have the same name. There are no programs in the files that are read here, but their empty list shows.
+                if whole || !names.is_empty() { w.programs = true }
+                if whole { w.whole(name) } else { only(mut w.stream, names) }
+            }
+            "stream_tags" => if whole { everything(mut w.stream_tags) } else { only(mut w.stream_tags, names) }
+            "format_tags" => if whole { everything(mut w.format_tags) } else { only(mut w.format_tags, names) }
+            "chapter_tags" => if whole { everything(mut w.chapter_tags) } else { only(mut w.chapter_tags, names) }
+            "stream_disposition" => if whole { everything(mut w.disposition) } else { only(mut w.disposition, names) }
+            "disposition" => {
+                if whole || !names.is_empty() { w.programs = true }
+                if whole { everything(mut w.disposition) } else { only(mut w.disposition, names) }
+            }
+            "stream_side_data" => if whole { everything(mut w.stream_side) } else { only(mut w.stream_side, names) }
+            "packet_side_data" => if whole { everything(mut w.packet_side) } else { only(mut w.packet_side, names) }
+            _ => fail hand("-show_entries names the section '$name', which is not written here"),
+        }
+    }
+}
+
+pub fn Wants.packets(w: Wants) -> bool { w.packet.on || w.packet_side.on }
+pub fn Wants.streams(w: Wants) -> bool { w.stream.on || w.disposition.on || w.stream_tags.on || w.stream_side.on }
+pub fn Wants.chapters(w: Wants) -> bool { w.chapter.on || w.chapter_tags.on }
+pub fn Wants.formats(w: Wants) -> bool { w.format.on || w.format_tags.on }

@@ -1,0 +1,143 @@
+/// Colour decisions and constants, from ITU-R BT.601, BT.709, BT.2020, BT.2100 and BT.2390.
+namespace smear
+
+/// How the kernels treat colour. The numbers are `BbmGpuConfig.mode`.
+@derive(Copy, Eq, Show) pub enum Mode {
+    Direct    // already BT.709: only depth changes, chroma is never upsampled
+    Matrix    // other Y'CbCr matrix, same primaries
+    Gamut     // SDR with other primaries: through linear light, gamma 2.4
+    HdrToSdr  // PQ, tone mapped
+}
+
+pub fn Mode.code(m: Mode) -> i32 { match m { .Direct => 0, .Matrix => 1, .Gamut => 2, .HdrToSdr => 3 } }
+
+pub const PQ: i32 = 16
+pub const HLG: i32 = 18
+/// SDR white is placed at the HDR reference white of BT.2408, 203 cd/m2.
+pub const SDR_WHITE_NITS: f64 = 203.0
+
+/// SMPTE ST 2084: cd/m2 to signal 0..1.
+pub fn pq_from_nits(nits: f64) -> f64 {
+    let p = std.f64.pow(nits / 10000.0, 2610.0 / 16384.0)
+    let a = 3424.0 / 4096.0 + 2413.0 / 128.0 * p
+    let b = 1.0 + 2392.0 / 128.0 * p
+    std.f64.pow(a / b, 2523.0 / 32.0)
+}
+
+/// Luma weights (Kr, Kb) of a matrix code. Unknown: BT.709 from 1280 pixels of width or 720 lines up, BT.601 below both.
+pub fn luma_weights(matrix: i32, width: i32, height: i32) -> (f64, f64) fails { Error } {
+    if matrix == 1 || (matrix == 2 && (width >= 1280 || height >= 720)) { return (0.2126, 0.0722) }
+    if matrix == 5 || matrix == 6 || matrix == 2 { return (0.299, 0.114) }
+    if matrix == 9 { return (0.2627, 0.0593) }
+    fail Error { message: "colour matrix $matrix is not supported" }
+}
+
+/// Primaries as x and y of red, green and blue. White is always D65.
+priv fn chromaticities(primaries: i32) -> [f64; 6] fails { Error } {
+    if primaries == 1 || primaries == 2 { return [0.64, 0.33, 0.30, 0.60, 0.15, 0.06] }
+    if primaries == 5 { return [0.64, 0.33, 0.29, 0.60, 0.15, 0.06] }
+    if primaries == 6 { return [0.630, 0.340, 0.310, 0.595, 0.155, 0.070] }
+    if primaries == 9 { return [0.708, 0.292, 0.170, 0.797, 0.131, 0.046] }
+    if primaries == 12 { return [0.680, 0.320, 0.265, 0.690, 0.150, 0.060] }
+    fail Error { message: "colour primaries $primaries are not supported" }
+}
+
+pub fn mat_mul(a: [f64; 9], b: [f64; 9]) -> [f64; 9] {
+    let out: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for r in 0u64..3 {
+        for c in 0u64..3 {
+            out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c]
+        }
+    }
+    out
+}
+
+pub fn mat_inverse(m: [f64; 9]) -> [f64; 9] {
+    let c0 = m[4] * m[8] - m[5] * m[7]
+    let c1 = m[5] * m[6] - m[3] * m[8]
+    let c2 = m[3] * m[7] - m[4] * m[6]
+    let d = m[0] * c0 + m[1] * c1 + m[2] * c2
+    [
+        c0 / d, (m[2] * m[7] - m[1] * m[8]) / d, (m[1] * m[5] - m[2] * m[4]) / d,
+        c1 / d, (m[0] * m[8] - m[2] * m[6]) / d, (m[2] * m[3] - m[0] * m[5]) / d,
+        c2 / d, (m[1] * m[6] - m[0] * m[7]) / d, (m[0] * m[4] - m[1] * m[3]) / d,
+    ]
+}
+
+/// Linear RGB to XYZ, scaled so that RGB (1, 1, 1) is D65 white (SMPTE RP 177).
+priv fn rgb_to_xyz(p: [f64; 6]) -> [f64; 9] {
+    let m: [f64; 9] = [
+        p[0] / p[1], p[2] / p[3], p[4] / p[5],
+        1.0, 1.0, 1.0,
+        (1.0 - p[0] - p[1]) / p[1], (1.0 - p[2] - p[3]) / p[3], (1.0 - p[4] - p[5]) / p[5],
+    ]
+    let inv = mat_inverse(m)
+    let wx = 0.3127 / 0.3290
+    let wz = (1.0 - 0.3127 - 0.3290) / 0.3290
+    let s: [f64; 3] = [
+        inv[0] * wx + inv[1] + inv[2] * wz,
+        inv[3] * wx + inv[4] + inv[5] * wz,
+        inv[6] * wx + inv[7] + inv[8] * wz,
+    ]
+    let out = m
+    for r in 0u64..3 { for c in 0u64..3 { out[r * 3 + c] = m[r * 3 + c] * s[c] } }
+    out
+}
+
+pub fn gamut_to_709(primaries: i32) -> [f64; 9] fails { Error } {
+    mat_mul(mat_inverse(rgb_to_xyz(chromaticities(1)?)), rgb_to_xyz(chromaticities(primaries)?))
+}
+
+pub struct ColorPlan { pub mode: Mode, pub params: ColorParams, pub peak: f64 }
+
+/// Chooses the path for a source and computes its constants. `peak` 0 means: from the file.
+pub fn plan_color(s: SourceInfo, to_sdr: bool, peak: f64) -> ColorPlan fails { Error } {
+    if s.transfer == HLG { fail Error { message: "HLG video is not supported, only PQ" } }
+    if s.transfer == PQ && !to_sdr {
+        fail Error { message: "the input is HDR (PQ) and the output is 8 bit BT.709: add --sdr" }
+    }
+    if s.transfer != PQ && to_sdr { fail Error { message: "--sdr needs an HDR (PQ) input" } }
+    let (kr, kb) = luma_weights(s.matrix, s.width, s.height)?
+    let mode: Mode = if s.transfer == PQ { .HdrToSdr }
+        else if s.primaries != 1 && s.primaries != 2 { .Gamut }
+        else if kr != 0.2126 { .Matrix }
+        else { .Direct }
+
+    // The decoder always delivers video range. 10 bit codes sit in the high bits of 16.
+    let wide = s.bit_depth > 8
+    let code = if wide { 65535.0 / 64.0 } else { 255.0 }
+    let unit = if wide { 4.0 } else { 1.0 }
+    let direct = code / unit / 255.0
+    let in_y: f64 = code / unit / 219.0
+    let in_c: f64 = code / unit / 224.0
+    let kg = 1.0 - kr - kb
+    let g = gamut_to_709(s.primaries)?
+    let gamut: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0u64..9 { gamut[i] = g[i].to_f32() }
+
+    let from_file = if s.max_cll > 0.0 { s.max_cll } else if s.mastering_peak > 0.0 { s.mastering_peak } else { 1000.0 }
+    let top = std.f64.clamp(if peak > 0.0 { peak } else { from_file }, SDR_WHITE_NITS, 10000.0)
+    let src_pq = pq_from_nits(top)
+    let dst_pq = pq_from_nits(SDR_WHITE_NITS)
+    ColorPlan {
+        mode
+        peak: top
+        params: ColorParams {
+            y_mul: direct.to_f32()
+            c_mul: direct.to_f32()
+            in_y_mul: in_y.to_f32()
+            in_y_add: (-16.0f64 / 219.0).to_f32()
+            in_c_mul: in_c.to_f32()
+            in_c_add: (-128.0f64 / 224.0).to_f32()
+            r_cr: (2.0 * (1.0 - kr)).to_f32()
+            g_cb: (-2.0 * (1.0 - kb) * kb / kg).to_f32()
+            g_cr: (-2.0 * (1.0 - kr) * kr / kg).to_f32()
+            b_cb: (2.0 * (1.0 - kb)).to_f32()
+            gamut
+            src_peak_pq: src_pq.to_f32()
+            knee: (1.5 * dst_pq / src_pq - 0.5).to_f32()
+            target_pq: dst_pq.to_f32()
+            target_nits: SDR_WHITE_NITS.to_f32()
+        }
+    }
+}

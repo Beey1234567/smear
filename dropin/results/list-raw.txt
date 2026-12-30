@@ -1,0 +1,89 @@
+ffmpeg -y -ss 1 -i h_8.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -vf fps=5 -f rawvideo -pix_fmt rgb24 - -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -ss 1 -i h_tff.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_tff.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_tff.mp4 -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -ss 1 -i h_bff.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_bff.mp4 -vf fps=5 -f rawvideo -pix_fmt gray - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_bff.mp4 -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -ss 1 -i h_10.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_10.mp4 -vf fps=5 -f rawvideo -pix_fmt rgba - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_10.mp4 -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -ss 1 -i h_422.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_422.mp4 -vf fps=5 -f rawvideo -pix_fmt bgra - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_422.mp4 -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -ss 1 -i h_42210.mov -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_42210.mov -vf fps=5 -f rawvideo -pix_fmt rgb24 - -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_42210.mov -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ours   -y -ss 1 -i x_8.mp4 -frames:v 9 o.yuv -> done by smear: film to rawvideo
+ours   -y -i x_8.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 - -> done by smear: film to rawvideo
+ours   -y -i x_8.mp4 -frames:v 12 -f yuv4mpegpipe - -> done by smear: film to wrapped_avframe
+ours   -y -ss 1 -i x_10.mp4 -frames:v 9 o.yuv -> done by smear: film to rawvideo
+ffmpeg -y -i x_10.mp4 -vf fps=5 -f rawvideo -pix_fmt gray - -> ffmpeg does it (/usr/bin/ffmpeg): hevc: raw, other samples out of 10 bits is a job for ffmpeg: 0.80 to 0.99
+ffmpeg -y -i x_10.mp4 -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): YUV4MPEG2 with samples of the kind yuv420p10le
+ours   -y -ss 1 -i x_709.mov -frames:v 9 o.yuv -> done by smear: film to rawvideo
+ours   -y -i x_709.mov -vf fps=5 -f rawvideo -pix_fmt rgba - -> done by smear: film to rawvideo
+ours   -y -i x_709.mov -frames:v 12 -f yuv4mpegpipe - -> done by smear: film to wrapped_avframe
+ffmpeg -y -ss 1 -i v_8.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_8.mp4 -vf fps=5 -f rawvideo -pix_fmt bgra - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_8.mp4 -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -ss 1 -i v_8.webm -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_8.webm -vf fps=5 -f rawvideo -pix_fmt rgb24 - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_8.webm -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -ss 1 -i v_10.webm -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_10.webm -vf fps=5 -f rawvideo -pix_fmt bgr24 - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_10.webm -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -ss 1 -i v_709.webm -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_709.webm -vf fps=5 -f rawvideo -pix_fmt gray - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_709.webm -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -ss 1 -i a_8.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_8.mp4 -vf fps=5 -f rawvideo -pix_fmt rgba - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_8.mp4 -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -ss 1 -i a_10.mkv -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_10.mkv -vf fps=5 -f rawvideo -pix_fmt bgra - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_10.mkv -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -ss 1 -i a_8.webm -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_8.webm -vf fps=5 -f rawvideo -pix_fmt rgb24 - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_8.webm -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -ss 1 -i a_709.mp4 -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_709.mp4 -vf fps=5 -f rawvideo -pix_fmt bgr24 - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i a_709.mp4 -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -ss 1 -i h_8.mkv -frames:v 9 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mkv -vf fps=5 -f rawvideo -pix_fmt gray - -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mkv -t 1 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ours   -y -ss 1 -i x_10.mkv -frames:v 9 o.yuv -> done by smear: film to rawvideo
+ffmpeg -y -i x_10.mkv -vf fps=5 -f rawvideo -pix_fmt rgba - -> ffmpeg does it (/usr/bin/ffmpeg): hevc: raw, other samples out of 10 bits is a job for ffmpeg: 0.80 to 0.99
+ffmpeg -y -i x_10.mkv -frames:v 12 -f yuv4mpegpipe - -> ffmpeg does it (/usr/bin/ffmpeg): YUV4MPEG2 with samples of the kind yuv420p10le
+ffmpeg -y -i h_8.mp4 -f rawvideo -pix_fmt rgb24 -v error - -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ours   -y -v error -i x_8.mp4 -f rawvideo -pix_fmt bgr24 pipe:1 -> done by smear: film to rawvideo
+ffmpeg -y -i h_8.mp4 -f rawvideo -pix_fmt yuv420p o.raw -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -c:v rawvideo -pix_fmt yuv420p o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -c:v rawvideo -an -f rawvideo o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -map 0:v:0 -f rawvideo o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -vf scale=160:90 -f rawvideo -pix_fmt rgb24 - -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -vf scale=160:-2 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_8.mp4 -vf fps=5,scale=160:-2 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -i h_tff.mp4 -vf fps=5,scale=160:-2 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_422.mp4 -vf fps=5,scale=160:-2 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i h_10.mp4 -vf fps=5,scale=160:-2 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264, other forms: raw is a job for ffmpeg: 0.67 to 0.95
+ffmpeg -y -i x_10.mp4 -vf fps=5,scale=160:-2 -pix_fmt rgb24 -f rawvideo o.raw -> ffmpeg does it (/usr/bin/ffmpeg): hevc: raw, other samples out of 10 bits is a job for ffmpeg: 0.80 to 0.99
+ffmpeg -y -i v_709.webm -vf scale=640:360:flags=lanczos -frames:v 10 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -i v_709.webm -vf scale=100:-1 -frames:v 10 -pix_fmt gray -f rawvideo o.raw -> ffmpeg does it (/usr/bin/ffmpeg): vp9: raw is a job for ffmpeg: 0.98 to 1.08
+ffmpeg -y -ss 1.05 -i h_8.mp4 -frames:v 5 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -ss 1.5 -i h_8.mkv -t 1 o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): h264: raw is a job for ffmpeg: 0.96 to 1.08
+ffmpeg -y -ss 1 -t 2 -i a_8.mp4 -vf fps=3 -f rawvideo -pix_fmt gray - -> ffmpeg does it (/usr/bin/ffmpeg): av1: raw is a job for ffmpeg: 0.76 to 0.86
+ffmpeg -y -i h_10.mp4 -frames:v 3 o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): YUV4MPEG2 with samples of the kind yuv420p10le
+ffmpeg -y -i h_10.mp4 -frames:v 3 -pix_fmt yuv420p o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): -pix_fmt yuv420p out of yuv420p10le
+ffmpeg -y -i h_8.mp4 -frames:v 3 -pix_fmt yuv444p o.yuv -> ffmpeg does it (/usr/bin/ffmpeg): -pix_fmt yuv444p out of yuv420p
+ffmpeg -y -i h_8.mp4 -frames:v 3 -pix_fmt gray o.y4m -> ffmpeg does it (/usr/bin/ffmpeg): YUV4MPEG2 with -pix_fmt gray
+ffmpeg -y -i h_8.mp4 -frames:v 3 -c:v libx264 -f rawvideo o.264 -> ffmpeg does it (/usr/bin/ffmpeg): the codec libx264 for raw pictures
+ffmpeg -y -i h_8.mp4 -frames:v 3 -f rawvideo -pix_fmt yuyv422 - -> ffmpeg does it (/usr/bin/ffmpeg): -pix_fmt yuyv422 out of yuv420p
+ffmpeg -y -i p2.mp4 -frames:v 3 -f rawvideo - -> ffmpeg does it (/usr/bin/ffmpeg): the input has a track of the kind mp4v
+ffmpeg -y -i h_8.mp4 -r 10 -f rawvideo - -> ffmpeg does it (/usr/bin/ffmpeg): the option -r for the output is not used for rawvideo here
+ffmpeg -y -i turned.mp4 -frames:v 3 -f rawvideo - -> ffmpeg does it (/usr/bin/ffmpeg): the pictures of turned.mp4 are turned
+ours   -n -i h_8.mp4 -frames:v 2 o.yuv -> done by smear: film to rawvideo
+ffmpeg -y -i h_8.mp4 o.yuv -frames:v 2 p.yuv -> ffmpeg does it (/usr/bin/ffmpeg): there is more than one output
+ours   -y -i h_8.mp4 -progress - -nostats -frames:v 2 o.yuv -> done by smear: film to rawvideo
+         standard output has 191 bytes, not 348
+87 commands, 11 done by smear, 0 with a difference that has no name

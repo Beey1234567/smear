@@ -1,0 +1,320 @@
+/// A live playlist with a sliding window (RFC 8216, 6.2), written from a transport stream that keeps coming.
+///
+/// Packets are taken over as they are; only the tables are put in front of every part again, with running numbers of
+/// their own. So nothing can get lost or change between the source and the parts.
+namespace net
+
+pub struct Window {
+    /// The wanted length of a part in milliseconds. It ends at the first key frame after that.
+    pub length: u64 = 4000
+    /// How many parts the playlist shows. Zero: all of them, and nothing is deleted.
+    pub keep: u64 = 6
+}
+
+/// A part that stands in the playlist.
+priv struct Shown { name: str, length: u64, breaks: bool }
+
+/// The most bytes of a part. Without a key frame it is cut there, so that no file grows without end.
+priv const CUT_BYTES: u64 = 268_435_456
+/// Steps of the clock from one picture to the next beyond these, in ticks of 90 kHz, mean that it was set anew.
+priv const STEP_BACK: i64 = -180_000
+priv const STEP_AHEAD: i64 = 900_000
+/// How often the clock may be set anew, and how many parts a playlist without a window can have. Each costs a file.
+priv const JUMPS: u64 = 1000
+priv const ALL_PARTS: u64 = 20_000
+/// Data goes to the file in pieces of this size.
+priv const POUR: u64 = 1_048_576
+
+pub linear struct Cutter {
+    folder: str
+    /// The name of the playlist, and what the names of the parts start with.
+    name: str
+    stem: str
+    w: Window
+    /// Bytes that are no whole packet yet.
+    rest: std.bytes.Bytes
+    map: hls.Map = hls.Map {}
+    programs: Vec<u8> = []
+    streams: Vec<u8> = []
+    /// The last packets with each table, and their next running numbers.
+    first_table: Vec<u8> = []
+    second_table: Vec<u8> = []
+    first_number: u64 = 0
+    second_number: u64 = 0
+    /// The part that is being written.
+    file: Option<std.os.Fd> = .None
+    out: std.bytes.Bytes
+    size: u64 = 0
+    begin: i64 = 0
+    last: i64 = 0
+    /// How far the clock ran from one leading packet to the next, most recently.
+    step: i64 = 3600
+    breaks: bool = false
+    shown: Vec<Shown> = []
+    /// The number of the first part in the playlist and of the one that is being written.
+    first: u64 = 0
+    number: u64 = 0
+    /// How many breaks have left the playlist.
+    turns: u64 = 0
+    target: u64
+    /// Files that no playlist names any more. They stay for a while, because somebody may be loading them.
+    old: Vec<str> = []
+    pub skipped: u64 = 0
+    pub jumps: u64 = 0
+    pub holes: u64 = 0
+    /// The last running number of the leading stream, or 16.
+    running: u64 = 16
+}
+
+priv fn part_name(stem: str, n: u64) -> str {
+    let digits = "${1_000_000 + n % 1_000_000}"
+    if n >= 1_000_000 { "$stem-$n.ts" } else { "$stem-${digits[1..7]}.ts" }
+}
+
+/// Starts a playlist at `path`. If there is one from an earlier run, this one goes on behind it with a break.
+pub fn Cutter.open(path: str, w: Window) -> Cutter needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    let name = if folder.is_empty() { path.clone() } else { path[folder.len()..path.len()].clone() }
+    while name.starts_with("/") { name = name[1..name.len()].clone() }
+    if !name.ends_with(".m3u8") || name.len() < 6 { fail Bad { why: "the name of a playlist must end with .m3u8" } }
+    let stem = name[0..name.len() - 5].clone()
+    if !folder.is_empty() { std.sys.Fs.make_dir_all(folder)? }
+    let first: u64 = 0
+    let turns: u64 = 0
+    let shown: Vec<Shown> = []
+    let target = (w.length + 999) / 1000
+    if std.sys.Fs.exists(path)? {
+        let text = std.bytes.Bytes.new()
+        std.sys.Fs.read_into(path, mut text)?
+        let l = Listing.parse(text) catch { Bad { .. } => fail Bad { why: "$path is there already and is no playlist that can be continued" } }
+        for i in 0..l.parts.len() {
+            let p = l.parts[i]
+            if p.uri != part_name(stem, l.first + i) { fail Bad { why: "$path is there already and was not written by this program" } }
+            shown.push(Shown { name: p.uri.clone(), length: p.length, breaks: p.breaks })
+        }
+        first = l.first
+        turns = l.turns
+        target = std.num.max(target, l.target)
+    }
+    let more = !shown.is_empty()
+    let number = first + shown.len()
+    Cutter {
+        folder, name, stem, w: Window { ..w }, rest: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), breaks: more,
+        shown: move shown, first, number, turns, target,
+    }
+}
+
+priv fn Cutter.path(c: Cutter, name: str) -> str { if c.folder.is_empty() { name.clone() } else { std.path.join(c.folder, name) } }
+
+/// Takes bytes of the stream, in pieces of any size.
+pub fn Cutter.put(mut c: Cutter, d: [u8]) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    c.rest.push_bytes(d)
+    let all = std.mem.replace(mut c.rest, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let b = all.view_of()
+    while b.len() - at >= hls.PACKET {
+        // A place without the sync byte, or one whose neighbour has none, is no start of a packet.
+        if b[at] != 0x47 || (b.len() - at > hls.PACKET && b[at + hls.PACKET] != 0x47) {
+            let next = std.bytes.find_byte(b, at + 1, b.len(), 0x47)
+            c.skipped += next - at
+            at = next
+            continue
+        }
+        c.packet(b[at..at + hls.PACKET])?
+        at += hls.PACKET
+    }
+    c.rest.push_bytes(b[at..b.len()])
+}
+
+/// The time in a PES header that starts in `d`, for decoding if it has one, else for showing.
+priv fn pes_time(d: [u8]) -> Option<i64> {
+    if d.len() < 14 || d[0] != 0 || d[1] != 0 || d[2] != 1 || d[7] & 0x80 == 0 { return .None }
+    let at: u64 = if d[7] & 0x40 != 0 && d.len() >= 19 { 14 } else { 9 }
+    let x = (d[at].to_u64() >> 1 & 7) << 30 | (std.bytes.load_u16_be(d, at + 1).to_u64() >> 1) << 15 | std.bytes.load_u16_be(d, at + 3).to_u64() >> 1
+    .Some(x.to_i64())
+}
+
+/// Whether a picture that starts in `d` can be decoded without those before it, as far as one packet shows.
+priv fn starts_with_key(d: [u8], hevc: bool) -> bool {
+    let at: u64 = 9 + (if d.len() > 8 { d[8].to_u64() } else { 0 })
+    while at + 3 < d.len() {
+        if d[at] == 0 && d[at + 1] == 0 && d[at + 2] == 1 {
+            let k = d[at + 3].to_u64()
+            // H.264: a key picture or its settings. HEVC: a random access picture or its settings.
+            if hevc { if (k >> 1 & 63 >= 16 && k >> 1 & 63 <= 23) || (k >> 1 & 63 >= 32 && k >> 1 & 63 <= 34) { return true } } else if k & 31 == 5 || k & 31 == 7 { return true }
+            at += 3
+        }
+        at += 1
+    }
+    false
+}
+
+/// The distance between two times of 33 bits, the shorter way round.
+priv fn clock_step(from: i64, to: i64) -> i64 {
+    let wrap = hls.WRAP.to_i64()
+    let d = (to - from + wrap) % wrap
+    if d > wrap / 2 { d - wrap } else { d }
+}
+
+priv fn Cutter.packet(mut c: Cutter, p: [u8]) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let head = std.bytes.load_u32_be(p, 0).to_u64()
+    let pid = head >> 8 & 0x1FFF
+    // Stuffing only fills a fixed rate, and a packet with the error bit is no packet.
+    if pid == 0x1FFF || head & 0x80_0000 != 0 { return }
+    let from = 4 + (if head & 0x20 != 0 { 1 + p[4].to_u64() } else { 0 })
+    let has_body = head & 0x10 != 0 && from < hls.PACKET
+    let start = head & 0x40_0000 != 0
+    if pid == 0 || pid == c.map.pid {
+        let tables: Vec<Vec<u8>> = []
+        if has_body {
+            if pid == 0 { hls.gather(mut c.programs, p[from..p.len()], start, mut tables) } else { hls.gather(mut c.streams, p[from..p.len()], start, mut tables) }
+        }
+        if !tables.is_empty() { hls.follow_tables(mut c.map, tables) }
+        if pid == 0 { if start { c.first_table.clear() }; c.first_table.push_bytes(p) } else { if start { c.second_table.clear() }; c.second_table.push_bytes(p) }
+        // Tables longer than any allowed one are not kept.
+        if c.first_table.len() > 8 * hls.PACKET { c.first_table.clear() }
+        if c.second_table.len() > 8 * hls.PACKET { c.second_table.clear() }
+        if c.file.is_some() { c.write_table(pid == 0, p) }
+        return
+    }
+    let lead = if c.map.video != hls.NO_PID { c.map.video } else { c.map.audio }
+    if lead == hls.NO_PID { return }
+    if pid == lead {
+        if has_body {
+            let n = head & 15
+            // The same packet may come twice.
+            if c.running < 16 && n != (c.running + 1) & 15 && n != c.running { c.holes += 1 }
+            c.running = n
+        }
+        if start && has_body {
+            if head & 0xC0 != 0 { fail Bad { why: "the stream is encrypted, which is not supported" } }
+            let d = p[from..p.len()]
+            if pes_time(d) is .Some(t) {
+                let key = c.map.video == hls.NO_PID || (from > 5 && p[5] & 0x40 != 0) || starts_with_key(d, c.map.hevc)
+                c.picture(t, key)?
+            }
+        }
+    }
+    // Nothing is kept before the first key frame.
+    if c.file.is_none() { return }
+    c.out.push_bytes(p)
+    c.size += p.len()
+    if c.out.len() >= POUR { c.pour()? }
+}
+
+/// A picture starts, or a group of sound frames if there is no picture. Ends the part before if it is time.
+priv fn Cutter.picture(mut c: Cutter, t: i64, key: bool) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    if c.file.is_none() {
+        if key { c.begin_part(t)? }
+        return
+    }
+    if c.w.keep == 0 && c.shown.len() >= ALL_PARTS { fail Bad { why: "the playlist has $ALL_PARTS parts; use --keep to show only the last ones" } }
+    let step = clock_step(c.last, t)
+    if step < STEP_BACK || step > STEP_AHEAD {
+        c.jumps += 1
+        if c.jumps > JUMPS { fail Bad { why: "the clock of the stream was set anew more than $JUMPS times" } }
+        c.end_part(c.last + c.step)?
+        c.breaks = true
+        if key { c.begin_part(t)? }
+        return
+    }
+    if step > 0 { c.step = step }
+    let long = clock_step(c.begin, t)
+    if (key && long * 1000 >= c.w.length.to_i64() * hls.CLOCK.to_i64()) || c.size >= CUT_BYTES {
+        c.end_part(t)?
+        c.begin_part(t)?
+        return
+    }
+    c.last = t
+}
+
+priv fn Cutter.begin_part(mut c: Cutter, t: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = c.path(part_name(c.stem, c.number))
+    let fd = std.sys.Fs.open("$path.part", .Truncate)?
+    match move std.mem.replace(mut c.file, .Some(move fd)) { .Some(old) => std.sys.Fs.close_quiet(move old), .None => {} }
+    c.begin = t
+    c.last = t
+    c.size = 0
+    c.out.clear()
+    let a = c.first_table.clone()
+    let b = c.second_table.clone()
+    for i in 0..a.len() / hls.PACKET { c.write_table(true, a[i * hls.PACKET..(i + 1) * hls.PACKET]) }
+    for i in 0..b.len() / hls.PACKET { c.write_table(false, b[i * hls.PACKET..(i + 1) * hls.PACKET]) }
+}
+
+/// Adds a packet with a table, whose running number is ours because there are more of them than in the source.
+priv fn Cutter.write_table(mut c: Cutter, first: bool, p: [u8]) {
+    let at = c.out.len()
+    c.out.push_bytes(p)
+    let n = if first { c.first_number } else { c.second_number }
+    c.out.set(at + 3, (p[3] & 0xF0) | n.to_u8())
+    if first { c.first_number = (n + 1) & 15 } else { c.second_number = (n + 1) & 15 }
+    c.size += p.len()
+}
+
+priv fn Cutter.pour(mut c: Cutter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.file is .Some(fd) { std.sys.Fs.write_all(fd, c.out)? }
+    c.out.clear()
+}
+
+/// Closes the part, which ends at the time `t`, and shows it.
+priv fn Cutter.end_part(mut c: Cutter, t: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    c.pour()?
+    match move std.mem.replace(mut c.file, .None) {
+        .Some(fd) => std.sys.Fs.close(move fd)?
+        .None => return
+    }
+    let name = part_name(c.stem, c.number)
+    let path = c.path(name)
+    std.sys.Fs.rename("$path.part", path)?
+    let ticks = std.num.max(clock_step(c.begin, t), 1).to_u64()
+    c.shown.push(Shown { name, length: (ticks * 1000 + 45_000) / hls.CLOCK, breaks: c.breaks })
+    c.breaks = false
+    c.number += 1
+    if c.w.keep > 0 {
+        while c.shown.len() > c.w.keep {
+            c.old.push(c.shown[0].name.clone())
+            if c.shown[0].breaks { c.turns += 1 }
+            c.shown = c.shown.slice(1, c.shown.len())
+            c.first += 1
+        }
+    }
+    c.list(false)?
+    // RFC 8216 (6.2.2): a part stays as long as a playlist that names it lasts, and its own length.
+    while c.old.len() > c.w.keep + 1 {
+        std.sys.Fs.remove(c.path(c.old[0])) ?? ()
+        c.old = c.old.slice(1, c.old.len())
+    }
+}
+
+/// Writes the playlist. It appears in one go, so nobody reads half of it.
+priv fn Cutter.list(mut c: Cutter, ended: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for x in c.shown { c.target = std.num.max(c.target, (x.length + 500) / 1000) }
+    let s = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:${std.num.max(c.target, 1)}\n#EXT-X-MEDIA-SEQUENCE:${c.first}\n"
+    // Needed as soon as a break can leave the window (RFC 8216, 6.2.2).
+    let turning = c.turns > 0
+    for x in c.shown { if x.breaks && c.w.keep > 0 { turning = true } }
+    if turning { s.push("#EXT-X-DISCONTINUITY-SEQUENCE:${c.turns}\n") }
+    if c.w.keep == 0 { s.push("#EXT-X-PLAYLIST-TYPE:EVENT\n") }
+    for x in c.shown {
+        if x.breaks { s.push("#EXT-X-DISCONTINUITY\n") }
+        s.push("#EXTINF:${seconds(x.length)},\n${x.name}\n")
+    }
+    if ended { s.push("#EXT-X-ENDLIST\n") }
+    std.sys.Fs.write_atomic(c.path(c.name), s)?
+}
+
+/// Ends the last part and the playlist. Returns how many parts there were in this and earlier runs.
+pub fn Cutter.close(move c: Cutter) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = try { c.finish()? }
+    let n = c.number
+    let Cutter { file, .. } = move c
+    match move file { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+    if r is .Err(e) { fail e.clone() }
+    n
+}
+
+priv fn Cutter.finish(mut c: Cutter) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if c.file.is_some() { c.end_part(c.last + c.step)? }
+    if !c.shown.is_empty() { c.list(true)? }
+}

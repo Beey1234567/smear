@@ -1,0 +1,51 @@
+/// Pictures of a camera that come as JPEG images. Their samples are taken as they are: no way through red, green and blue.
+namespace capture
+
+/// A picture of a camera, as it came, into planar 4:2:0.
+pub fn Look.unfold(l: Look, m: Mixer, d: [u8], mut out: [u8]) fails { Bad } {
+    if l.kind == .Jpeg { unpack(d, l.width, l.height, mut out)? } else { l.kind.convert(m, d, l.line, l.width, l.height, mut out)? }
+}
+
+/// Reads a JPEG image of exactly this size into planar 4:2:0. Colour differences that are finer than that are averaged. The samples use all
+/// values from 0 to 255 and BT.601, as JFIF says.
+pub fn unpack(d: [u8], width: u64, height: u64, mut out: [u8]) fails { Bad } {
+    if out.len() != width * height * 3 / 2 || width % 2 != 0 || height % 2 != 0 { fail Bad { why: "a picture of the camera is not complete" } }
+    let p = jpeg.Picture.open(d, true) catch { jpeg.Bad { why } => fail Bad { why: "a picture of the camera: $why" } }
+    if p.h.w != width || p.h.h != height { fail Bad { why: "the camera sends a picture of ${p.h.w}x${p.h.h} instead of ${width}x$height" } }
+    if p.h.colours != .Ycc && p.h.colours != .Gray { fail Bad { why: "the camera sends JPEG images with other colours than luma and colour differences" } }
+    let luma = width * height
+    let o = jpeg.Output.new()
+    p.plane(0, 0, p.h.parts[0].down, mut o)
+    if p.h.parts[0].w != width || p.h.parts[0].h != height || o.view().len() < luma { fail Bad { why: "the camera sends JPEG images whose luma is reduced" } }
+    let _ = std.slice.copy_bytes(mut out[0..luma], o.view()[0..luma])
+    if p.h.colours == .Gray {
+        for i in luma..out.len() { out[i] = 128 }
+        return
+    }
+    let (w, h) = (width / 2, height / 2)
+    for k in 1..3u64 {
+        let part = p.h.parts[k]
+        // How many samples across and down become one.
+        let (across, down) = (part.w / w, part.h / h)
+        if !(across == 1 || across == 2) || !(down == 1 || down == 2) || part.w != w * across || part.h != h * down {
+            fail Bad { why: "the camera sends JPEG images with a reduction of colours that is not supported" }
+        }
+        let c = jpeg.Output.new()
+        p.plane(k, 0, part.down, mut c)
+        let s = c.view()
+        if s.len() < part.w * part.h { fail Bad { why: "a picture of the camera is not complete" } }
+        let to = luma + (k - 1) * w * h
+        for y in 0..h {
+            if across == 1 && down == 1 {
+                let _ = std.slice.copy_bytes(mut out[to + y * w..to + (y + 1) * w], s[y * w..(y + 1) * w])
+                continue
+            }
+            let a = s[y * down * part.w..(y * down + 1) * part.w]
+            let b = s[(y * down + down - 1) * part.w..(y * down + down) * part.w]
+            for x in 0..w {
+                let sum = a[x * across].to_u32() + a[x * across + across - 1].to_u32() + b[x * across].to_u32() + b[x * across + across - 1].to_u32()
+                out[to + y * w + x] = ((sum + 2) >> 2).to_u8()
+            }
+        }
+    }
+}

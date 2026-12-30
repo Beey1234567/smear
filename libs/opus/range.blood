@@ -1,0 +1,195 @@
+/// The range decoder (RFC 6716, section 4.1).
+///
+/// Nothing here fails. A frame that ends too early reads as if zeros followed, as the RFC demands, and the callers compare
+/// [[Reader.tell]] with the size of the frame where that matters.
+///
+/// The functions run without overflow checks. `rng` is a 32-bit number between 2^23 and 2^31 after every symbol, `val` is below
+/// it, and products with a probability are at most `rng` as the tables add up to their total; a wrong sum could only give a
+/// wrong sound, because every place in memory is clamped before it is used.
+namespace opus
+
+/// The longest frame, in bytes (section 3.2.1).
+pub const MOST_BYTES: u64 = 1275
+/// Zeros in front of the frame, so that eight bytes can be loaded at once from its end.
+const LEAD: u64 = 8
+const SPACE: u64 = 1300
+
+pub struct Reader {
+    /// The frame, with zeros before and behind it.
+    priv d: [u8; 1300]
+    /// The next byte for the range coder, counted from the start of `d`.
+    priv at: u64
+    /// Behind the last byte of the frame, and behind the last one that was written.
+    priv end: u64
+    priv dirty: u64
+    /// Bits taken from the end.
+    priv back: u64
+    priv val: u32
+    priv rng: u32
+    /// Bits read so far, in the count of section 4.1.6.
+    priv bits: i32
+    /// A number was larger than it may be.
+    pub fault: bool
+}
+
+pub fn Reader.new() -> Reader { Reader { d: [0; 1300], at: 0, end: 0, dirty: 0, back: 0, val: 0, rng: 0x8000_0000, bits: 0, fault: false } }
+
+/// Starts with a new frame. Bytes behind the longest frame are ignored.
+@overflow(wrap)
+pub fn Reader.start(mut r: Reader, frame: [u8]) {
+    let n = std.num.min(frame.len(), MOST_BYTES)
+    for i in 0..n { r.d[LEAD + i] = frame[i] }
+    for i in LEAD + n..std.num.max(r.dirty, LEAD + n) { r.d[i] = 0 }
+    r.end = LEAD + n
+    r.dirty = r.end
+    r.back = 0
+    r.fault = false
+    r.at = LEAD + 1
+    r.bits = 9
+    r.rng = 128
+    r.val = 127 - (r.d[LEAD] >> 1).to_u32()
+    r.refill()
+}
+
+/// Brings the range back above 2^23 (section 4.1.2.1), up to three bytes in one step.
+@inline(always)
+@overflow(wrap)
+priv fn Reader.refill(mut r: Reader) {
+    let n = ((std.u32.leading_zeros(r.rng - 1) - 1) >> 3).to_u64()
+    // The lowest bit of the byte before belongs to the next number, so the bits start seven behind it.
+    let w = std.bytes.load_u64_be(r.d, r.at - 1) << 7
+    let more = ((w >> 1) >> (63 - 8 * n)).to_u32()
+    let mask = (1u32 << (8 * n).to_u32()) - 1
+    r.val = ((r.val << (8 * n).to_u32()) + (mask & ~more)) & 0x7FFF_FFFF
+    r.rng <<= (8 * n).to_u32()
+    r.bits += (8 * n).to_i32()
+    // Behind the frame there are zeros only, so it does not matter where they are read.
+    r.at = std.num.min(r.at + n, SPACE - 8)
+}
+
+/// Bits used so far, rounded up.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.tell(r: Reader) -> i32 { r.bits - 32 + std.u32.leading_zeros(r.rng).to_i32() }
+
+/// Eighths of a bit used so far (section 4.1.6.2).
+@inline
+@overflow(wrap)
+pub fn Reader.tell_eighths(r: Reader) -> i32 { r.bits * 8 - log_eighths(r.rng) }
+
+@inline(always)
+@overflow(wrap)
+fn log_eighths(rng: u32) -> i32 {
+    let l = 32 - std.u32.leading_zeros(rng)
+    let x = rng >> (l - 16)
+    x = (x * x) >> 15
+    let a = x >> 16
+    x >>= a
+    x = (x * x) >> 15
+    let b = x >> 16
+    x >>= b
+    x = (x * x) >> 15
+    (8 * l + 4 * a + 2 * b + (x >> 16)).to_i32()
+}
+
+/// A symbol from a table that falls to 0 and starts at `from`; the whole is 2^`log`.
+@inline
+@overflow(wrap)
+pub fn Reader.symbol(mut r: Reader, table: [u8], from: u64, log: u32) -> u64 {
+    let unit = r.rng >> log
+    let high = r.rng
+    let i = from
+    let low = unit * table[i].to_u32()
+    while r.val < low {
+        i += 1
+        high = low
+        low = unit * table[i].to_u32()
+    }
+    r.val -= low
+    r.rng = high - low
+    r.refill()
+    i - from
+}
+
+/// A flag that is set with the probability 2^-`log`.
+@inline
+@overflow(wrap)
+pub fn Reader.flag(mut r: Reader, log: u32) -> bool {
+    let part = r.rng >> log
+    let set = r.val < part
+    if set {
+        r.rng = part
+    } else {
+        r.val -= part
+        r.rng -= part
+    }
+    r.refill()
+    set
+}
+
+/// The place of the next symbol in a range of `total`, at most 2^16; [[Reader.take]] must follow.
+@inline(always)
+@overflow(wrap)
+fn Reader.place(r: Reader, unit: u32, total: u32) -> u32 { total - std.num.min(r.val / unit + 1, total) }
+
+/// Takes the symbol from `low` to below `high`.
+@inline(always)
+@overflow(wrap)
+fn Reader.take(mut r: Reader, unit: u32, low: u32, high: u32, total: u32) {
+    let s = unit * (total - high)
+    r.val -= s
+    r.rng = if low > 0 { unit * (high - low) } else { r.rng - s }
+    r.refill()
+}
+
+/// Bits from the end of the frame, at most 25 (section 4.1.4).
+@inline
+@overflow(wrap)
+pub fn Reader.raw(mut r: Reader, n: u64) -> u32 {
+    let skip = std.num.min(r.back >> 3, r.end - LEAD)
+    let w = std.bytes.load_u64_be(r.d, r.end - 8 - skip)
+    // Behind the front of the frame come zeros.
+    let x = if r.back >> 3 > skip { 0u64 } else { w >> (r.back & 7) }
+    r.back += n
+    r.bits += n.to_i32()
+    (x & ((1u64 << n) - 1)).to_u32()
+}
+
+/// One of `total` equally probable numbers, `total` above 1 (section 4.1.5).
+@overflow(wrap)
+pub fn Reader.even(mut r: Reader, total: u32) -> u32 {
+    let last = total - 1
+    let size = 32 - std.u32.leading_zeros(last)
+    if size <= 8 {
+        let unit = r.rng / total
+        let s = r.place(unit, total)
+        r.take(unit, s, s + 1, total)
+        return s
+    }
+    let more = size - 8
+    let part = (last >> more) + 1
+    let unit = r.rng / part
+    let s = r.place(unit, part)
+    r.take(unit, s, s + 1, part)
+    let x = (s << more) | r.raw(more.to_u64())
+    if x > last {
+        r.fault = true
+        return last
+    }
+    x
+}
+
+/// Gives the last `n` bytes of the frame away, which hold a frame of their own (section 4.5.1).
+@overflow(wrap)
+pub fn Reader.give_up(mut r: Reader, n: u64) {
+    let end = r.end - std.num.min(n, r.end - LEAD)
+    for i in std.num.max(end, r.at)..std.num.max(r.end, r.at) { r.d[i] = 0 }
+    r.end = end
+}
+
+/// Counts all bits up to `total` as read.
+@overflow(wrap)
+pub fn Reader.finish(mut r: Reader, total: i32) { r.bits += total - r.tell() }
+
+/// The state after the last symbol. The encoder's is the same, so it shows whether a frame was understood.
+pub fn Reader.state(r: Reader) -> u32 { r.rng }

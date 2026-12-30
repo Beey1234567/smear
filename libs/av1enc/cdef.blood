@@ -1,0 +1,358 @@
+/// The CDEF process (7.15) for one band, from the window of the picture into the band. This follows libs/av1/filters.blood, for samples of 8 bits.
+///
+/// The samples are widened to 16 bits first, so that a number that no sample has can stand for what lies outside of the picture. Nothing is checked for overflow: samples have
+/// 8 bits, differences 9, and at most twelve of them with weights up to 4 are added up.
+namespace av1enc
+
+/// Stands for a sample outside the picture: so far away from every other that it counts nothing.
+priv const AWAY: i16 = 30000
+/// The samples of a band in rows, with two more above and below and on both sides.
+pub struct Soft { priv planes: [Vec<i16>; 3] = [[], [], []], priv line: [u64; 2] = [0; 2] }
+
+/// Numbers in front of each row.
+priv const FRONT: u64 = 16
+
+pub fn Soft.open(mut s: Soft, cols: u64) {
+    let line = [((cols * 4 + 31) & ~31u64) + 2 * FRONT + 16, ((cols * 2 + 31) & ~31u64) + 2 * FRONT + 16]
+    if s.line == line { return }
+    s.line = line
+    for c in 0..3u64 { s.planes[c] = if c == 0 { Vec.filled(line[0] * 68 + 16, AWAY) } else { Vec.filled(line[1] * 36 + 16, AWAY) } }
+}
+
+/// Filters band `k`, that is the rows of luma from `from` up to `to`, whose samples are in `b` already.
+@overflow(wrap)
+pub fn Worker.cdef(mut w: Worker, mut b: Band, fresh: Fresh, k: u64, from: u64, to: u64) {
+    let any = false
+    for i in 0..1u64 << w.head.cdef_bits { for x in w.head.cdef[i] { if x != 0 { any = true } } }
+    if !any { return }
+    w.soften(from, to)
+    if w.head.cdef_bits > 0 { w.choose_cdef(fresh, k * 64, from, to) }
+    let half = w.plan.cols >> 1
+    let r = w.room
+    let damping = w.head.damping.to_i32()
+    let y = from
+    while y < to {
+        let row = y >> 3
+        for x in 0..half {
+            let index = w.plan.cdef[(row >> 3) * w.shape.wide + (x >> 3)]
+            if index < 0 || w.plan.blocks[w.plan.grid[row * half + x].to_u64()].skip { continue }
+            let s = w.head.cdef[index.to_u64() & 7]
+            if s[0] | s[1] | s[2] | s[3] == 0 { continue }
+            let place = r.start(0) + (y + LIFT - k * 64) * r.line + x * 8
+            let at = (y - from + 2) * w.soft.line[0] + FRONT + x * 8
+            // Without first filters nobody asks for the direction.
+            let (way, change) = if s[0] | s[2] == 0 { (0u64, 0i32) } else { direction(w.soft.planes[0], at, w.soft.line[0]) }
+            if s[0] | s[1] != 0 {
+                let more = if change >> 6 != 0 { std.num.min(floor_log((change >> 6).to_u64()), 12).to_i32() } else { 0 }
+                let first = if change != 0 { (s[0].to_i32() * (4 + more) + 8) >> 4 } else { 0 }
+                filter_8(w.soft.planes[0], at, w.soft.line[0], first, s[1].to_i32(), damping, if s[0] == 0 { 0 } else { way }, mut b.samples, place, r.line)
+            }
+            if s[2] | s[3] != 0 {
+                for c in 1..3u64 {
+                    let place = r.start(c) + (y + LIFT - k * 64) / 2 * r.line + x * 4
+                    let at = ((y - from) / 2 + 2) * w.soft.line[1] + FRONT + x * 4
+                    filter_4(w.soft.planes[c], at, w.soft.line[1], s[2].to_i32(), s[3].to_i32(), damping - 1, if s[2] == 0 { 0 } else { way }, mut b.samples, place, r.line)
+                }
+            }
+        }
+        y += 8
+    }
+}
+
+/// Chooses among the strengths of the picture for each superblock whose first row is `top`: that with the least square error against the source in some of its
+/// blocks. A stronger one has to be 2 % better: it takes texture away, which is good by SSIM and bad by VMAF. The last eight rows are not there yet and get the same.
+@overflow(wrap)
+priv fn Worker.choose_cdef(mut w: Worker, fresh: Fresh, top: u64, from: u64, to: u64) {
+    if top >= to { return }
+    let half = w.plan.cols >> 1
+    let line = w.soft.line[0]
+    let damping = w.head.damping.to_i32()
+    let many = 1u64 << w.head.cdef_bits
+    // Every fourth block, or every second one.
+    let apart: u64 = if w.careful { 1 } else { 3 }
+    for sx in 0..w.shape.wide {
+        let sums: [i64; 8] = [0; 8]
+        let y = top
+        while y < to {
+            for x in sx * 8..std.num.min(sx * 8 + 8, half) {
+                if (x + (if w.careful { 1 } else { 2 }) * (y >> 3)) & apart != 0 || w.plan.blocks[w.plan.grid[(y >> 3) * half + x].to_u64()].skip { continue }
+                let at = (y - from + 2) * line + FRONT + x * 8
+                let (way, change) = direction(w.soft.planes[0], at, line)
+                let more = if change >> 6 != 0 { std.num.min(floor_log((change >> 6).to_u64()), 12).to_i32() } else { 0 }
+                for i in 0..many {
+                    let s = w.head.cdef[i]
+                    let first = if change != 0 { (s[0].to_i32() * (4 + more) + 8) >> 4 } else { 0 }
+                    if first == 0 && s[1] == 0 {
+                        sums[i] += error_soft(w.soft.planes[0], at, line, fresh.planes[0], y * fresh.line + x * 8, fresh.line)
+                        continue
+                    }
+                    filter_8(w.soft.planes[0], at, line, first, s[1].to_i32(), damping, if s[0] == 0 { 0 } else { way }, mut w.taste, 0, 8)
+                    sums[i] += error_8(w.taste, fresh.planes[0], y * fresh.line + x * 8, fresh.line)
+                }
+            }
+            y += 8
+        }
+        let best: u64 = 0
+        for i in 1..many { if sums[i] * 100 < sums[best] * 98 { best = i } }
+        w.plan.cdef[(top >> 6) * w.shape.wide + sx] = best.to_i8()
+    }
+}
+
+/// The square error of 8 x 8 samples that lie one after the other.
+@inline(always)
+@overflow(wrap)
+priv fn error_8(a: [u8], b: [u8], at: u64, line: u64) -> i64 {
+    let sum = words(0)
+    for i in 0..4u64 {
+        let t: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(b, at + 2 * i * line))
+        std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(b, at + (2 * i + 1) * line))
+        let d = wide(std.simd.u8x16.load(a, 16 * i)) - wide(std.simd.u8x16.load(t, 0))
+        sum = sum + std.simd.i16x16.madd(d, d)
+    }
+    std.simd.i32x8.reduce_add(sum).to_i64()
+}
+
+/// The same for samples that are wide already.
+@inline(always)
+@overflow(wrap)
+priv fn error_soft(a: [i16], from: u64, step: u64, b: [u8], at: u64, line: u64) -> i64 {
+    let sum = words(0)
+    for i in 0..4u64 {
+        let t: [u8; 16] = [0; 16]
+        std.bytes.store_u64_le_slice(mut t, 0, std.bytes.load_u64_le(b, at + 2 * i * line))
+        std.bytes.store_u64_le_slice(mut t, 8, std.bytes.load_u64_le(b, at + (2 * i + 1) * line))
+        let d = two_rows(a, from + 2 * i * step, step) - wide(std.simd.u8x16.load(t, 0))
+        sum = sum + std.simd.i16x16.madd(d, d)
+    }
+    std.simd.i32x8.reduce_add(sum).to_i64()
+}
+
+/// Widens the samples of a band and those around it.
+@overflow(wrap)
+priv fn Worker.soften(mut w: Worker, from: u64, to: u64) {
+    for c in 0..3u64 {
+        let less: u64 = if c == 0 { 0 } else { 1 }
+        let line = w.soft.line[less]
+        let wide4 = w.plan.cols * 4 >> less
+        let (y0, y1, high) = (from >> less, to >> less, w.plan.rows * 4 >> less)
+        for i in 0..y1 - y0 + 4 {
+            let out = w.soft.planes[c].slice_mut(i * line, (i + 1) * line)
+            if y0 + i < 2 || y0 + i - 2 >= high {
+                std.slice.fill(mut out, AWAY)
+                continue
+            }
+            let at = w.canvas.at(c, 0, y0 + i - 2)
+            let x: u64 = 0
+            while x < wide4 {
+                wide(std.simd.u8x16.load(w.canvas.planes[c], at + x)).store_slice(mut out, FRONT + x)
+                x += 16
+            }
+            out[FRONT - 2] = AWAY
+            out[FRONT - 1] = AWAY
+            out[FRONT + wide4] = AWAY
+            out[FRONT + wide4 + 1] = AWAY
+        }
+    }
+}
+
+/// The CDEF direction process: the direction, and how clear it is. The sums of lines in all eight directions are made with whole rows, moved by some places and added up;
+/// see libs/av1/filters.blood.
+@inline(never)
+@overflow(wrap)
+priv fn direction(d: [i16], at: u64, line: u64) -> (u64, i32) {
+    let less = std.simd.i16x8.splat(128)
+    let zero = std.simd.i16x8.splat(0)
+    let r: [simd<i16, 8>; 8] = [zero; 8]
+    for i in 0..8u64 { r[i] = std.simd.i16x8.load_slice(d, at + i * line) - less }
+    let (d0, d4) = ([0i16; 16], [0i16; 16])
+    let (d1, d3, d5, d7) = ([0i16; 16], [0i16; 16], [0i16; 16], [0i16; 16])
+    let columns = zero
+    for i in 0..8u64 {
+        columns = columns + r[i]
+        add_at(mut d0, i, r[i])
+        add_at(mut d4, i, turned_8(r[i]))
+        add_at(mut d5, 3 - i / 2, r[i])
+        add_at(mut d7, i / 2, r[i])
+        let two = pairs_8(r[i])
+        add_at(mut d1, i, two)
+        add_at(mut d3, i, turned_4(two))
+    }
+    let cost: [i32; 8] = [0; 8]
+    for i in 0..8u64 {
+        let x = std.simd.i16x8.reduce_add(r[i]).to_i32()
+        cost[2] += x * x
+    }
+    cost[2] *= 105
+    cost[6] = std.simd.i32x4.reduce_add(std.simd.i16x8.madd(columns, columns)) * 105
+    // One over the length of each line, times 840.
+    let long: [i32; 16] = [840, 420, 280, 210, 168, 140, 120, 105, 120, 140, 168, 210, 280, 420, 840, 0]
+    let short: [i32; 16] = [420, 210, 140, 105, 105, 105, 105, 105, 140, 210, 420, 0, 0, 0, 0, 0]
+    cost[0] = weigh_lines(d0, long)
+    cost[4] = weigh_lines(d4, long)
+    cost[1] = weigh_lines(d1, short)
+    cost[3] = weigh_lines(d3, short)
+    cost[5] = weigh_lines(d5, short)
+    cost[7] = weigh_lines(d7, short)
+    let (best, way) = (0i32, 0u64)
+    for i in 0..8u64 {
+        if cost[i] > best {
+            best = cost[i]
+            way = i
+        }
+    }
+    (way, (best - cost[(way + 4) & 7]) >> 10)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn add_at(mut t: [i16; 16], at: u64, v: simd<i16, 8>) { (std.simd.i16x8.load_slice(t, at & 7) + v).store_slice(mut t, at & 7) }
+
+priv const NO: u8 = 128
+
+@inline(always)
+priv fn order_8(v: simd<i16, 8>, order: [u8; 16]) -> simd<i16, 8> {
+    let t: [u8; 16] = [0; 16]
+    v.store(mut t, 0)
+    std.simd.u8x16.load(t, 0).swizzle(std.simd.u8x16.from_array(order)).store(mut t, 0)
+    std.simd.i16x8.load(t, 0)
+}
+
+/// The numbers from the last to the first.
+@inline(always)
+priv fn turned_8(v: simd<i16, 8>) -> simd<i16, 8> { order_8(v, [14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1]) }
+
+/// The sums of numbers beside each other in the first four places, and zeros.
+@inline(always)
+@overflow(wrap)
+priv fn pairs_8(v: simd<i16, 8>) -> simd<i16, 8> {
+    order_8(v, [0, 1, 4, 5, 8, 9, 12, 13, NO, NO, NO, NO, NO, NO, NO, NO]) + order_8(v, [2, 3, 6, 7, 10, 11, 14, 15, NO, NO, NO, NO, NO, NO, NO, NO])
+}
+
+/// The first four numbers from the last to the first, and zeros.
+@inline(always)
+priv fn turned_4(v: simd<i16, 8>) -> simd<i16, 8> { order_8(v, [6, 7, 4, 5, 2, 3, 0, 1, NO, NO, NO, NO, NO, NO, NO, NO]) }
+
+/// The sum of the squares, each multiplied by its factor.
+@inline(always)
+@overflow(wrap)
+priv fn weigh_lines(t: [i16; 16], by: [i32; 16]) -> i32 {
+    let a = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(t, 0))
+    let b = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(t, 8))
+    std.simd.i32x8.reduce_add(a * a * std.simd.i32x8.load_slice(by, 0) + b * b * std.simd.i32x8.load_slice(by, 8))
+}
+
+/// How a block is filtered.
+@derive(Copy)
+priv struct Constrain { places: [i64; 6], first: i32, second: i32, first_shift: i32, second_shift: i32, odd: bool }
+
+@inline(always)
+@overflow(wrap)
+priv fn Constrain.new(line: u64, first: i32, second: i32, damping: i32, way: u64) -> Constrain {
+    // Where the samples lie that are looked at: along the direction, and at 45 degrees to it on both sides.
+    let places: [i64; 6] = [0; 6]
+    for i in 0..3u64 {
+        let d = if i == 0 { way } else if i == 1 { (way + 6) & 7 } else { (way + 2) & 7 }
+        for k in 0..2u64 { places[i * 2 + k] = av1.CDEF_WAY[d * 4 + k * 2].to_i64() * line.to_i64() + av1.CDEF_WAY[d * 4 + k * 2 + 1].to_i64() }
+    }
+    Constrain { places, first, second, first_shift: shift_for(first, damping), second_shift: shift_for(second, damping), odd: first & 1 == 1 }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn shift_for(strength: i32, damping: i32) -> i32 { if strength == 0 { 0 } else { std.num.max(damping - floor_log(strength.to_u64()).to_i32(), 0) } }
+
+/// Two rows of eight samples.
+@inline(always)
+priv fn two_rows(d: [i16], at: u64, line: u64) -> simd<i16, 16> {
+    let t: [i16; 16] = [0; 16]
+    std.simd.i16x8.load_slice(d, at).store_slice(mut t, 0)
+    std.simd.i16x8.load_slice(d, at + line).store_slice(mut t, 8)
+    std.simd.i16x16.load_slice(t, 0)
+}
+
+/// Four rows of four samples.
+@inline(always)
+priv fn four_rows(d: [i16], at: u64, line: u64) -> simd<i16, 16> {
+    let (a, b, c, e) = (d[at..at + 4], d[at + line..at + line + 4], d[at + 2 * line..at + 2 * line + 4], d[at + 3 * line..at + 3 * line + 4])
+    std.simd.i16x16.from_array([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], e[0], e[1], e[2], e[3]])
+}
+
+@inline(always)
+priv fn rows(d: [i16], at: u64, line: u64, small: bool) -> simd<i16, 16> { if small { four_rows(d, at, line) } else { two_rows(d, at, line) } }
+
+/// constrain (7.15.3): what the sample `v` adds to `x`.
+@inline(always)
+@overflow(wrap)
+priv fn constrain(v: simd<i16, 16>, x: simd<i16, 16>, strength: simd<i16, 16>, shift: simd<i16, 16>) -> simd<i16, 16> {
+    let d = v - x
+    let a = size_of(d)
+    let r = (strength - (a >> shift)).max(all(0)).min(a)
+    std.simd.i16x16.select(d < all(0), all(0) - r, r)
+}
+
+/// `v` where it is a sample of the picture, otherwise `x`.
+@inline(always)
+priv fn near_of(v: simd<i16, 16>, x: simd<i16, 16>) -> simd<i16, 16> { std.simd.i16x16.select(v == all(AWAY), x, v) }
+
+/// Sixteen samples of a block (the CDEF filter process).
+@inline(always)
+@overflow(wrap)
+priv fn sixteen(d: [i16], at: u64, line: u64, small: bool, b: Constrain) -> simd<i16, 16> {
+    let x = rows(d, at, line, small)
+    let (most, least, sum) = (x, x, all(0))
+    let both = b.first != 0 && b.second != 0
+    if b.first != 0 {
+        let (strength, shift) = (all(b.first.to_i16()), all(b.first_shift.to_i16()))
+        for k in 0..2u64 {
+            let p = rows(d, (at.to_i64() + b.places[k]).to_u64(), line, small)
+            let q = rows(d, (at.to_i64() - b.places[k]).to_u64(), line, small)
+            sum = sum + (constrain(p, x, strength, shift) + constrain(q, x, strength, shift)) * all(if b.odd { 3 } else { 4 - 2 * k.to_i16() })
+            if both {
+                least = least.min(p).min(q)
+                most = most.max(near_of(p, x)).max(near_of(q, x))
+            }
+        }
+    }
+    if b.second != 0 {
+        let (strength, shift) = (all(b.second.to_i16()), all(b.second_shift.to_i16()))
+        for k in 0..2u64 {
+            let part = all(0)
+            for i in 1..3u64 {
+                let p = rows(d, (at.to_i64() + b.places[i * 2 + k]).to_u64(), line, small)
+                let q = rows(d, (at.to_i64() - b.places[i * 2 + k]).to_u64(), line, small)
+                part = part + constrain(p, x, strength, shift) + constrain(q, x, strength, shift)
+                if both {
+                    least = least.min(p).min(q)
+                    most = most.max(near_of(p, x)).max(near_of(q, x))
+                }
+            }
+            sum = sum + if k == 0 { part + part } else { part }
+        }
+    }
+    let v = x + ((all(8) + sum + (sum >> all(15))) >> all(4))
+    // With only one of both the result is always between the samples it was made of.
+    if both { v.max(least).min(most) } else { v }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn filter_8(d: [i16], at: u64, line: u64, first: i32, second: i32, damping: i32, way: u64, mut out: Vec<u8>, to: u64, step: u64) {
+    if first == 0 && second == 0 { return }
+    let b = Constrain.new(line, first, second, damping, way)
+    for i in 0..4u64 {
+        let t: [u8; 16] = [0; 16]
+        pack_16(sixteen(d, at + 2 * i * line, line, false, b)).store(mut t, 0)
+        std.bytes.store_u64_le_slice(mut out, to + 2 * i * step, std.bytes.load_u64_le(t, 0))
+        std.bytes.store_u64_le_slice(mut out, to + (2 * i + 1) * step, std.bytes.load_u64_le(t, 8))
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn filter_4(d: [i16], at: u64, line: u64, first: i32, second: i32, damping: i32, way: u64, mut out: Vec<u8>, to: u64, step: u64) {
+    if first == 0 && second == 0 { return }
+    let t: [u8; 16] = [0; 16]
+    pack_16(sixteen(d, at, line, true, Constrain.new(line, first, second, damping, way))).store(mut t, 0)
+    for i in 0..4u64 { std.bytes.store_u32_le_slice(mut out, to + i * step, std.bytes.load_u32_le(t, 4 * i)) }
+}

@@ -1,0 +1,822 @@
+/// The encoder as others use it. One thread hands in pictures one after the other and takes packets out, while others encode; vp9enc.cli shows it in full.
+/// What comes out never depends on the number of threads.
+///
+/// **The order of pictures.** A group of up to sixteen pictures is coded as a pyramid: its last picture first, then the one in the middle, then those in the
+/// middle of both halves and so on. Each picture is predicted from its nearest neighbours in time that are coded. Pictures are coded hidden and shown by a
+/// packet of one byte when their time comes. So pictures of the same step do not need each other, and several threads encode them side by side.
+///
+/// **Written in order.** The probabilities that a picture is written with follow from the pictures written before it. They are only known when those are
+/// done; but choosing blocks only needs prices, and takes them from the pictures it refers to. So writing is the only chain, and a short one.
+namespace vp9enc
+
+pub struct Options {
+    pub width: u64
+    pub height: u64
+    /// Pictures per second, as a fraction.
+    pub rate: u64
+    pub per: u64 = 1
+    /// From 1, very good and large, to 63.
+    pub quality: u64 = 32
+    /// Bits per second to aim at, instead of a quality.
+    pub bitrate: Option<u64> = .None
+    /// A picture that needs no other comes at least this often.
+    pub gop: u64 = 256
+    /// From 0, slow and small, to 9.
+    pub speed: u64 = 5
+    /// How many threads run [[Crew.work]]; with 1 none does.
+    pub threads: u64 = 1
+    pub colours: Colours = Colours {}
+    pub tile_cols: Option<u64> = .None
+    /// Keeps the encoder's own pictures until their packet is given out, for [[Encoder.look]].
+    pub keep: bool = false
+}
+
+/// What a player gets at one time: one or more pictures of which one is shown.
+pub struct Packet { pub data: std.bytes.Bytes, pub key: bool, pub number: u64, pub id: u64 }
+
+/// A picture in the order of coding.
+priv struct Step {
+    id: u64
+    /// Its number in the order of showing.
+    number: u64
+    head: Head
+    level: u64
+    lambda: f64
+    /// The pictures it refers to, by id.
+    from: [u64; 3] = [0; 3]
+    like: Option<u64> = .None
+    used: bool = true
+    /// Whether its step is known; until then it waits for pictures after it.
+    decided: bool = false
+    height: u64 = 0
+    /// Of the references, those that are not the same picture as one before, as bits.
+    distinct: u64 = 1
+    /// The numbers of the pictures that it refers to.
+    numbers: [u64; 3] = [0; 3]
+}
+
+/// Pictures that are planned together: their first id and the one behind the last, and the last number.
+@derive(Copy)
+priv struct Group { from: u64, end: u64, number: u64 }
+
+/// What follows in the stream after all pictures up to a number are written: showing the picture in a place.
+@derive(Copy)
+priv struct Due { after: u64, place: u64, number: u64, id: u64 }
+
+/// What is known of a planned picture: its headers, what was seen of it, what bits cost in each superblock, its events until they are written and its size.
+priv struct Slip { head: Head, look: Option<Look> = .None, weights: Vec<f64> = [], sheet: Option<Vec<Vec<u32>>> = .None, bits: u64 = 0 }
+
+/// Which picture lies in each of the eight places: number and id.
+@derive(Copy)
+priv struct Place { number: u64, id: u64, height: u64 }
+
+pub struct Encoder {
+    pub size: Size
+    options: Options
+    worker: Worker
+    changer: Changer
+    prices: Prices
+    /// Pictures of the source that are not used up, with the number of the first.
+    sources: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+    first_source: u64 = 0
+    pushed: u64 = 0
+    /// How many pictures are planned.
+    planned: u64 = 0
+    last_key: u64 = 0
+    places: [Option<Place>; 8] = [.None; 8]
+    turn: u64 = 0
+    steps: Vec<Step> = []
+    groups: Vec<Group> = []
+    /// For each picture of the source: what it costs from the one before against what it costs by itself, and the least of both for each block together.
+    novelty: Vec<(f64, f64)> = []
+    first_new: u64 = 0
+    /// What the blocks of each picture in `sources` cost by themselves.
+    insides: Vec<Vec<u32>> = []
+    /// Searches that were done, for pictures that are not planned yet.
+    seen: Vec<Seen> = []
+    ended: bool = false
+    /// What is known of the planned pictures by id, from `base` on; earlier ones are forgotten.
+    slips: Vec<Slip> = []
+    base: u64 = 0
+    /// Encoded pictures by id, from `base` on, as long as something may need them.
+    pictures: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+    /// All encoded pictures before this one are given back.
+    first_kept: u64 = 0
+    flying: u64 = 0
+    /// How many searches and pictures in preparation are out.
+    asked: u64 = 0
+    /// Writing: the next id, the four sets of probabilities, and what is shown when.
+    written: u64 = 0
+    odds: Vec<Odds>
+    behind_key: bool = false
+    shows: Vec<Due> = []
+    shown: u64 = 0
+    /// The packet that is being put together.
+    parts: std.bytes.Bytes = std.bytes.Bytes.new()
+    sizes: Vec<u64> = []
+    ready: Vec<Packet> = []
+    budget: Budget
+    counted_groups: Vec<Group> = []
+    given: u64 = 0
+}
+
+pub fn Options.size(o: Options) -> Size fails { Bad } {
+    if o.quality == 0 || o.quality > 63 { fail Bad { why: "the quality is ${o.quality}, but must be from 1 to 63" } }
+    if o.gop == 0 { fail Bad { why: "there must be at least one picture from one key picture to the next" } }
+    if o.bitrate is .Some(b) { if b < 1000 || b > 1_000_000_000 { fail Bad { why: "the bit rate is $b, but must be from 1000 to 1000000000 bits per second" } } }
+    if o.speed > 9 { fail Bad { why: "the speed is ${o.speed}, but must be from 0 to 9" } }
+    Size.new(o.width, o.height)?
+}
+
+/// An encoder for a size that [[Options.size]] gave.
+pub fn Encoder.new(move o: Options, size: Size) -> Encoder {
+    o.threads = std.num.clamp(o.threads, 1, 64)
+    let budget = Budget.new(o.bitrate ?? 1, o.rate, o.per)
+    Encoder { size, options: move o, worker: Worker.new(size), changer: Changer.new(), prices: Prices.new(), odds: Vec.filled(4, Odds.start()), budget }
+}
+
+pub fn Encoder.close(move e: Encoder, c: Crew) {
+    let Encoder { sources, pictures, .. } = move e
+    sources.drain_with { move s => if move s is .Some(h) { c.drop_picture(move h) } }
+    pictures.drain_with { move s => if move s is .Some(h) { c.drop_picture(move h) } }
+}
+
+/// Pictures of more samples than this, with the room around them, are held in smaller numbers, because the memory would not be there: 60 pictures of 8192x4320 are 3.6 GB. 3840x2160 has 9.6 million.
+priv const LARGE: u64 = 10_000_000
+
+priv fn Encoder.is_large(e: Encoder) -> bool { (e.size.wide * 64 + 2 * PAD) * (e.size.high * 64 + 2 * PAD) > LARGE }
+
+/// How many pictures of a group are coded as one pyramid at most.
+priv fn Encoder.group(e: Encoder) -> u64 { if e.is_large() { 8 } else { 16 } }
+
+/// How many pictures are between the last one that was handed in and the last one that was given back, unless the threads are slower.
+priv fn Encoder.window(e: Encoder) -> u64 {
+    if e.is_large() { e.ahead() + e.group() + std.num.min(e.options.threads, 4) } else { e.ahead() + 2 * e.group() + e.options.threads }
+}
+
+/// A picture is only decided on when so many pictures after its group are known: more than a group, so that the next one is planned.
+priv fn Encoder.ahead(e: Encoder) -> u64 {
+    // The slower speeds see two groups ahead. Large pictures would need too much memory for that.
+    if e.is_large() { 10 } else if e.options.speed <= 3 && e.size.width * e.size.height <= 2_400_000 { 40 } else { 24 }
+}
+
+/// Hands in the next picture: planar 4:2:0, luma first, [[Size.bytes]] long.
+pub fn Encoder.push(mut e: Encoder, c: Crew, d: [u8]) fails { Bad } {
+    if d.len() != e.size.bytes() { fail Bad { why: "a picture has ${d.len()} bytes instead of ${e.size.bytes()}" } }
+    let p = c.picture(e.size, .Source)
+    p.take(d)
+    e.sources.push(.None)
+    e.insides.push([])
+    e.ask(c, .Prepare(Ready { number: e.pushed, picture: move p, inside: [] }))
+    e.pushed += 1
+    if e.pushed - e.planned >= e.group() + 1 { e.plan_group(c, e.group()) }
+    e.decide_ready(c)
+    e.start(c)
+}
+
+/// Says that no more pictures come.
+pub fn Encoder.end(mut e: Encoder, c: Crew) {
+    while e.planned < e.pushed { e.plan_group(c, e.pushed - e.planned) }
+    e.ended = true
+    e.decide_ready(c)
+    e.start(c)
+}
+
+/// Gives a small piece of work to the threads, or does it at once if there are none.
+priv fn Encoder.ask(mut e: Encoder, c: Crew, move x: Work) {
+    e.asked += 1
+    if e.options.threads == 1 { e.receive(c, c.do_one(mut e.worker, move x)) } else { c.send(move x) }
+}
+
+/// Waits until all that was asked for is there.
+priv fn Encoder.settle_asked(mut e: Encoder, c: Crew) {
+    while e.asked > 0 {
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { e.receive(c, move d) } else { return }
+    }
+}
+
+/// Asks for a search if it was not done yet. The threads do many of them at the same time; [[Encoder.search]] takes what they found.
+priv fn Encoder.ask_search(mut e: Encoder, c: Crew, now: u64, from: u64) {
+    for s in e.seen { if s.now == now && s.from == from { return } }
+    let .Some(a) = e.source(now) else { return }
+    if e.source(from) is .Some(b) { e.ask(c, .Search(Pair { now, from, a: move a, b: move b })) } else { c.drop_picture(move a) }
+}
+
+/// Asks for all searches of a pyramid between two pictures.
+priv fn Encoder.ask_pyramid(mut e: Encoder, c: Crew, from: u64, to: u64) {
+    if to - from < 2 { return }
+    let mid = (from + to) / 2
+    e.ask_search(c, mid, from)
+    e.ask_search(c, mid, to)
+    e.ask_pyramid(c, from, mid)
+    e.ask_pyramid(c, mid, to)
+}
+
+/// What a new picture costs when it is predicted from the last one: against what it costs by itself, and as a sum.
+priv fn Encoder.how_new(mut e: Encoder, number: u64) -> (f64, f64) {
+    if number == 0 { return (9.0, 0.0) }
+    let i = e.search(number, number - 1)
+    let (sum, own, least): (f64, f64, f64) = (1.0, 1.0, 0.0)
+    let costs = e.seen[i].costs.view_of()
+    let inside = e.insides[number - e.first_source].view_of()
+    for k in 0..costs.len() {
+        sum += costs[k].to_f64()
+        own += inside[k].to_f64()
+        least += std.num.min(costs[k], inside[k]).to_f64()
+    }
+    (sum / own, least)
+}
+
+/// Searches for the blocks of picture `now` in picture `from`, or finds out that this was done. Returns the place in `seen`.
+priv fn Encoder.search(mut e: Encoder, now: u64, from: u64) -> u64 {
+    for i in 0..e.seen.len() { if e.seen[i].now == now && e.seen[i].from == from { return i } }
+    let costs: Vec<u32> = []
+    let v: Vec<u32> = []
+    if e.sources[now - e.first_source] is .Some(a) {
+        if e.sources[from - e.first_source] is .Some(b) {
+            a.with { p => b.with { q => v = small_search(e.size, p, q, mut costs) } }
+        }
+    }
+    e.seen.push(Seen { now, from, v: move v, costs: move costs })
+    e.seen.len() - 1
+}
+
+/// What picture `now` costs block by block from `before` and `after`, or from `before` alone if both are the same.
+priv fn Encoder.look_between(mut e: Encoder, now: u64, before: u64, after: u64) -> Look {
+    let i = e.search(now, before)
+    let k = if after == before { i } else { e.search(now, after) }
+    let l = Look { inside: e.insides[now - e.first_source].clone() }
+    l.v[0] = e.seen[i].v.clone()
+    if k != i { l.v[1] = e.seen[k].v.clone() }
+    if e.sources[now - e.first_source] is .Some(p) { if e.sources[before - e.first_source] is .Some(a) { if e.sources[after - e.first_source] is .Some(b) {
+        p.with { x => a.with { y => b.with { z => l.weigh(e.size, x, y, z, e.seen[i].costs, e.seen[k].costs, k == i) } } }
+    } } }
+    move l
+}
+
+/// Whether a new scene begins with this picture.
+priv fn Encoder.is_cut(e: Encoder, number: u64) -> bool { e.novelty[number - e.first_new].0 > CUT && (number == 0 || e.novelty[number - e.first_new].0 > 2.0 * e.novelty[number - 1 - e.first_new].0) }
+
+/// A picture that costs more than this part of its own cost when it is predicted from the last one begins a scene.
+priv const CUT: f64 = 0.7
+
+/// Plans the next pictures, at most `most` of them.
+priv fn Encoder.plan_group(mut e: Encoder, c: Crew, most: u64) {
+    let first = e.turn
+    e.settle_asked(c)
+    // How new the next pictures are.
+    let end = std.num.min(e.planned + std.num.min(most, e.group()) + 1, e.pushed)
+    for i in std.num.max(e.first_new + e.novelty.len(), 1)..end { e.ask_search(c, i, i - 1) }
+    e.settle_asked(c)
+    while e.first_new + e.novelty.len() < end { e.novelty.push(e.how_new(e.first_new + e.novelty.len())) }
+    if e.planned == 0 || e.planned - e.last_key >= e.options.gop || e.is_cut(e.planned) {
+        e.plan_step(e.planned, 0, true)
+        e.last_key = e.planned
+        e.planned += 1
+    } else {
+        let n = std.num.min(std.num.min(most, e.group()), e.last_key + e.options.gop - e.planned)
+        for i in 1..n { if n > i && e.is_cut(e.planned + i) { n = i } }
+        // The largest power of two that is there, and that pays.
+        let k: u64 = 1
+        while 2 * k <= n { k *= 2 }
+        let from = e.planned - 1
+        while k > 1 && !e.pays(c, from, k) { k /= 2 }
+        e.plan_step(from + k, 0, false)
+        e.plan_between(from, from + k, 1)
+        e.planned += k
+    }
+    e.groups.push(Group { from: first, end: e.turn, number: e.planned - 1 })
+}
+
+/// Whether `k` pictures behind picture `from` are better coded as a pyramid than one after the other. In a pyramid pictures are predicted from further away, but most of them can have a
+/// larger step.
+priv fn Encoder.pays(mut e: Encoder, c: Crew, from: u64, k: u64) -> bool {
+    let chain: f64 = 0.0
+    for i in from + 1..from + k + 1 { chain += e.novelty[i - e.first_new].1 }
+    // Hardly anything moves.
+    let own: f64 = 0.0
+    for x in e.insides[from + k - e.first_source] { own += x.to_f64() }
+    e.ask_search(c, from + k, from)
+    e.ask_pyramid(c, from, from + k)
+    e.settle_asked(c)
+    if chain < own * 0.002 * k.to_f64() { return true }
+    let sum = e.look_between(from + k, from, from).total() / STEPS[0] + e.costs_between(from, from + k, 1)
+    sum <= chain * PYRAMID
+}
+
+/// What the pictures between two others cost, each divided by its usual step.
+priv fn Encoder.costs_between(mut e: Encoder, from: u64, to: u64, height: u64) -> f64 {
+    if to - from < 2 { return 0.0 }
+    let mid = (from + to) / 2
+    e.look_between(mid, from, to).total() / STEPS[std.num.min(height, 4)] + e.costs_between(from, mid, height + 1) + e.costs_between(mid, to, height + 1)
+}
+
+/// The usual steps by height, against that of pictures in a chain.
+priv const STEPS: [f64; 5] = [0.8, 1.1, 1.3, 1.5, 1.7]
+/// How much more a pyramid may cost by this measure.
+priv const PYRAMID: f64 = 1.1
+
+/// Decides on all groups for which enough is known.
+priv fn Encoder.decide_ready(mut e: Encoder, c: Crew) {
+    while !e.groups.is_empty() && (e.ended || e.pushed > e.groups[0].number + e.ahead()) {
+        let g = e.groups[0]
+        let _ = try e.groups.remove(0)
+        e.decide(c, g)
+    }
+}
+
+/// Chooses the steps of a group's pictures from what they are worth to all later ones that are known.
+priv fn Encoder.decide(mut e: Encoder, c: Crew, g: Group) {
+    if e.options.bitrate is .Some(_) { e.count_groups(c) }
+    let blocks = e.size.wide * 2 * e.size.high * 2
+    // What the blocks of each picture are worth to others, by id from the group's first one on.
+    let worth: Vec<Vec<f32>> = []
+    for _ in g.from..e.turn { worth.push(Vec.filled(blocks, 0.0)) }
+    let n = e.steps.len()
+    // The pictures after the last known ones are not there yet, but what was reused until now will most likely be reused further.
+    if !e.ended {
+        let last = e.steps[n - 1]
+        for s in e.steps { if s.height == 0 { last = s } }
+        if last.id >= g.from && !last.head.key {
+            if e.slips[last.id - e.base].look is .Some(l) {
+                for k in 0..blocks {
+                    let own = l.inside[k].to_f64() + 1.0
+                    let part = std.f64.max(1.0 - l.cost[k].to_f64() / own, 0.0)
+                    worth[last.id - g.from][k] = (own * part * (1.0 + part * (1.0 + part)) * FURTHER).to_f32()
+                }
+            }
+        }
+    }
+    for i in 0..n {
+        let s = e.steps[n - 1 - i]
+        if s.id < g.from || s.head.key { continue }
+        let (one, two): (Vec<f32>, Vec<f32>) = ([], [])
+        let (a, b) = (s.from[0], s.from[2])
+        if a >= g.from { std.mem.swap(mut one, mut worth[a - g.from]) }
+        if b >= g.from && b != a { std.mem.swap(mut two, mut worth[b - g.from]) }
+        if e.slips[s.id - e.base].look is .Some(l) { l.hand_on(e.size, worth[s.id - g.from], mut one, mut two) }
+        if a >= g.from { std.mem.swap(mut one, mut worth[a - g.from]) }
+        if b >= g.from && b != a { std.mem.swap(mut two, mut worth[b - g.from]) }
+    }
+    let means: Vec<f64> = []
+    for i in 0..n {
+        let s = e.steps[i]
+        if s.id < g.from {
+            means.push(0.0)
+            continue
+        }
+        let sum: f64 = 0.0
+        if e.slips[s.id - e.base].look is .Some(l) {
+            for k in 0..blocks {
+                let own = l.inside[k].to_f64() + 256.0
+                sum += std.f64.log2((own + worth[s.id - g.from][k].to_f64()) / own)
+            }
+        }
+        means.push(sum / blocks.to_f64())
+    }
+    let base = if e.options.bitrate is .Some(_) { e.base_for_rate(g, means) } else { vp9.AC_FACTORS[std.num.min(e.options.quality * 4, 255)].to_f64() }
+    for i in 0..n {
+        let s = e.steps[i]
+        if s.id < g.from || s.id >= g.end { continue }
+        let mean = means[i]
+        e.settle_step(i, mean, base)
+        e.modulate(i, worth[s.id - g.from], mean)
+    }
+}
+
+/// Tells the budget the sizes of all groups but the last one. It waits for them, so that the result is always the same.
+priv fn Encoder.count_groups(mut e: Encoder, c: Crew) {
+    while e.counted_groups.len() > 1 {
+        // It stays in the list until it is counted: `forget` keeps what is known of the groups there, and may be called while this waits.
+        let g = e.counted_groups[0]
+        while e.written < g.end {
+            e.start(c)
+            e.write_ready()
+            if e.written >= g.end { break }
+            if e.flying == 0 { return }
+            let r = (try c.done.recv()).ok()
+            if move r is .Some(d) { e.receive(c, move d) } else { return }
+            e.write_ready()
+        }
+        let sizes: Vec<u64> = []
+        for id in g.from..g.end { sizes.push(e.slips[id - e.base].bits) }
+        e.budget.count(sizes)
+        let _ = try e.counted_groups.remove(0)
+    }
+}
+
+/// The step of the quality that suits the bit rate, for group `g`. `means` says for each step what its picture is worth.
+priv fn Encoder.base_for_rate(mut e: Encoder, g: Group, means: Vec<f64>) -> f64 {
+    let (work, all_work): (f64, f64) = (0.0, 0.0)
+    let pictures: u64 = 0
+    for i in 0..e.steps.len() {
+        let s = e.steps[i]
+        if s.id < g.from { continue }
+        let cost: f64 = 0.0
+        if e.slips[s.id - e.base].look is .Some(l) { if s.head.key { for x in l.inside { cost += x.to_f64() } } else { cost = l.total() } }
+        let w = work_of(s.head.key, s.height, cost, TOP * std.f64.exp2(0.0 - means[i] * FOLLOW))
+        all_work += w
+        pictures += 1
+        if s.id < g.end { work += w }
+    }
+    let base = e.budget.choose(g.from, g.end, work, pictures, all_work, e.ended && e.planned == e.pushed, e.slips[g.from - e.base].head.key)
+    e.counted_groups.push(g)
+    base
+}
+
+/// How many times its own worth a picture hands on with each group that follows.
+priv const FURTHER: f64 = 4.0
+
+/// Makes bits dearer in superblocks on which less depends than on others, and cheaper in the others.
+priv fn Encoder.modulate(mut e: Encoder, i: u64, worth: Vec<f32>, mean: f64) {
+    let s = e.steps[i]
+    let wide = e.size.wide * 2
+    if s.height > 3 { return }
+    let list: Vec<f64> = []
+    if e.slips[s.id - e.base].look is .Some(l) {
+        for y in 0..e.size.high {
+            for x in 0..e.size.wide {
+                let sum: f64 = 0.0
+                for i in 0..4 {
+                    let k = (2 * y + (i >> 1)) * wide + 2 * x + (i & 1)
+                    let own = l.inside[k].to_f64() + 256.0
+                    sum += std.f64.log2((own + worth[k].to_f64()) / own)
+                }
+                list.push(mean - sum / 4.0)
+            }
+        }
+    }
+    for x in list { e.slips[s.id - e.base].weights.push(std.f64.clamp(std.f64.exp2(x * MODULATE), 0.4, 2.5)) }
+}
+
+/// How strongly the price of bits follows from what a superblock is worth, where the step does not.
+priv const MODULATE: f64 = 0.33
+
+/// How strongly the step follows from what a picture is worth: its logarithm falls by this for each doubling.
+priv const FOLLOW: f64 = 0.5
+/// What a bit is worth in squared differences, as a part of the square of the real step.
+priv const PRICE: f64 = 0.08
+/// The step of a picture that nothing refers to, against that of the quality.
+priv const TOP: f64 = 1.5
+
+/// Sets the factor and all that follows from it for step `i`. `doublings` says how many times more a picture is worth than itself.
+priv fn Encoder.settle_step(mut e: Encoder, i: u64, doublings: f64, base: f64) {
+    let s = e.steps[i]
+    let factor = factor_for(base * TOP * std.f64.exp2(0.0 - doublings * FOLLOW))
+    let step = vp9.AC_FACTORS[factor].to_f64()
+    s.lambda = step * step / 64.0 * PRICE * (1.0 + s.height.to_f64() * 0.12)
+    // Tried from 0.6 to 1.4 times this: hardly a difference, see docs/vp9enc.md.
+    s.level = std.num.clamp(std.f64.round(step * 0.07 + 3.0).to_u64(), 0, 63)
+    s.head.factor = factor
+    s.head.fine = factor < 160
+    s.head.level = s.level
+    s.decided = true
+    e.slips[s.id - e.base].head = s.head
+    e.steps[i] = s
+}
+
+/// Plans the pictures between two that are planned, and says when they and the last of them are shown.
+priv fn Encoder.plan_between(mut e: Encoder, from: u64, to: u64, height: u64) {
+    if to - from < 2 {
+        if to > from { e.plan_show(to) }
+        return
+    }
+    let mid = (from + to) / 2
+    // Nothing refers to the pictures at the top.
+    e.plan_step(mid, height, false)
+    e.steps[e.steps.len() - 1].used = to - from > 2
+    e.plan_between(from, mid, height + 1)
+    e.plan_between(mid, to, height + 1)
+}
+
+/// The picture with this number is shown as soon as all that is planned until now is written.
+priv fn Encoder.plan_show(mut e: Encoder, number: u64) {
+    for i in 0..8 {
+        if e.places[i] is .Some(p) {
+            if p.number == number {
+                e.shows.push(Due { after: e.turn, place: i, number, id: p.id })
+                return
+            }
+        }
+    }
+}
+
+/// The factor whose step comes nearest to `step`.
+priv fn factor_for(step: f64) -> u64 {
+    let best: u64 = 1
+    for i in 1..256 { if std.f64.abs(vp9.AC_FACTORS[i].to_f64() - step) < std.f64.abs(vp9.AC_FACTORS[best].to_f64() - step) { best = i } }
+    best
+}
+
+/// Plans one picture, `height` steps up in the pyramid.
+priv fn Encoder.plan_step(mut e: Encoder, number: u64, height: u64, key: bool) {
+    let h = Head { key, shown: key, colours: e.options.colours, taps: if effort_of(e.options).filters { EACH_TAPS } else { 0 } }
+    let (least, most) = e.size.tile_limits()
+    h.tile_cols = std.num.clamp(e.options.tile_cols ?? 0, least, most)
+    let s = Step { id: e.turn, number, head: h, level: 0, lambda: 1.0, height }
+    if key {
+        s.head.replaces = 255
+        for i in 0..8 { e.places[i] = .Some(Place { number, id: s.id, height: 0 }) }
+    } else {
+        e.choose_refs(mut s, height)
+        // Three places take turns for the lowest pictures; every height above has its own.
+        let to = if height == 0 { e.next_low() } else { 2 + std.num.min(height, 5) }
+        s.head.replaces = 1u64 << to
+        s.head.place = std.num.min(height, 3)
+        e.places[to] = .Some(Place { number, id: s.id, height })
+    }
+    let l = if key { Look { inside: e.insides[number - e.first_source].clone() } } else { e.look_between(number, s.numbers[0], if s.numbers[2] > number { s.numbers[2] } else { s.numbers[0] }) }
+    e.slips.push(Slip { head: s.head, look: .Some(move l) })
+    e.turn += 1
+    e.pictures.push(.None)
+    e.steps.push(s)
+}
+
+/// The place of the oldest of the lowest pictures.
+priv fn Encoder.next_low(e: Encoder) -> u64 {
+    let (best, oldest): (u64, u64) = (0, 0xFFFF_FFFF_FFFF)
+    for i in 0..3 { if e.places[i] is .Some(p) { if p.id < oldest {
+        oldest = p.id
+        best = i
+    } } }
+    best
+}
+
+/// The references: the nearest picture before, the nearest after it, and the next nearest of all.
+priv fn Encoder.choose_refs(mut e: Encoder, mut s: Step, height: u64) {
+    let order: [u64; 3] = [0; 3]
+    let used: [u64; 3] = [0xFFFF_FFFF_FFFF; 3]
+    let have: u64 = 0
+    // First one before, then one after, then any.
+    for round in 0..4 {
+        if have == 3 { break }
+        let (best, distance): (u64, u64) = (8, 0xFFFF_FFFF_FFFF)
+        for i in 0..8 {
+            if e.places[i] is .Some(p) {
+                // Only pictures lower in the pyramid, so that those of the same height can be encoded side by side.
+                if has(used, p.id) || (p.height > 0 && p.height >= height) || (round == 0 && p.number > s.number) || (round == 1 && p.number < s.number) { continue }
+                let d = if p.number > s.number { p.number - s.number } else { s.number - p.number }
+                if d < distance {
+                    distance = d
+                    best = i
+                }
+            }
+        }
+        if best == 8 { continue }
+        if e.places[best] is .Some(p) {
+            used[have] = p.id
+            order[have] = best
+            have += 1
+        }
+    }
+    // Last is the one before, alternate the one after, golden the third.
+    let slots = if have == 3 { [order[0], order[2], order[1]] } else if have == 2 { [order[0], order[0], order[1]] } else { [order[0]; 3] }
+    let nearest: u64 = 0
+    let highest: u64 = 0
+    for i in 0..3 {
+        s.head.refs[i] = slots[i]
+        if e.places[slots[i]] is .Some(p) {
+            s.from[i] = p.id
+            s.numbers[i] = p.number
+            s.head.bias[i] = bit(p.number > s.number).to_u8()
+            if p.height >= highest {
+                highest = p.height
+                nearest = i
+            }
+        }
+    }
+    s.like = .Some(nearest)
+    s.distinct = 1 | (if s.from[1] != s.from[0] { 2u64 } else { 0 }) | (if s.from[2] != s.from[0] && s.from[2] != s.from[1] { 4u64 } else { 0 })
+    if s.head.bias[1] != s.head.bias[0] || s.head.bias[2] != s.head.bias[0] { s.head.reference = 2 }
+}
+
+/// Starts all pictures whose references are there.
+priv fn Encoder.start(mut e: Encoder, c: Crew) {
+    let i: u64 = 0
+    while i < e.steps.len() {
+        let s = e.steps[i]
+        if !s.decided || !e.can_begin(s) {
+            i += 1
+            continue
+        }
+        let .Some(now) = e.source(s.number) else { return }
+        let refs = Refs {}
+        if !s.head.key { for k in s.from { if e.pictures[k - e.base] is .Some(h) { refs.list.push(h.share()) } } }
+        let like = s.like
+        let job = Job { id: s.id, head: s.head, effort: effort_of(e.options), now: move now, refs: move refs, like, lambda: s.lambda, level: s.level, used: s.used, distinct: s.distinct, coarse: e.coarse_for(s), weights: std.mem.replace(mut e.slips[s.id - e.base].weights, []) }
+        e.flying += 1
+        let _ = try e.steps.remove(i)
+        if e.options.threads == 1 { e.receive(c, c.do_one(mut e.worker, .Encode(move job))) } else { c.send(.Encode(move job)) }
+        // Something earlier may be possible now.
+        i = 0
+    }
+}
+
+/// Vectors to begin the search with, for each reference. Those for pictures that were not looked at follow from the others by the distance in time.
+priv fn Encoder.coarse_for(mut e: Encoder, s: Step) -> [Vec<u32>; 3] {
+    let old = std.mem.replace(mut e.slips[s.id - e.base].look, .None)
+    let .Some(l) = move old else { return [[], [], []] }
+    let Look { v, .. } = move l
+    if s.head.key { return [[], [], []] }
+    let out: [Vec<u32>; 3] = [[], [], []]
+    let time: [i64; 3] = [0; 3]
+    for r in 0..3 { time[r] = s.numbers[r].to_i64() - s.number.to_i64() }
+    out[2] = if v[1].is_empty() { stretched(v[0], time[2], time[0]) } else { v[1].clone() }
+    out[1] = if time[1] > 0 && !v[1].is_empty() { stretched(v[1], time[1], time[2]) } else { stretched(v[0], time[1], time[0]) }
+    out[0] = v[0].clone()
+    move out
+}
+
+/// Vectors for the distance `to` in time from those for `from`.
+@overflow(wrap)
+priv fn stretched(v: Vec<u32>, to: i64, from: i64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    let f = to * 256 / from
+    let far = FARTHEST.to_i64()
+    for x in v { out.push(vector(keep_64((across(x).to_i64() * f) >> 8, 0 - far, far).to_i32(), keep_64((down(x).to_i64() * f) >> 8, 0 - far, far).to_i32())) }
+    move out
+}
+
+priv fn Encoder.can_begin(e: Encoder, s: Step) -> bool {
+    if s.head.key { return true }
+    for k in s.from { if e.pictures[k - e.base] is .None { return false } }
+    true
+}
+
+/// What each speed leaves out. The numbers come from trials, see docs/vp9enc.md.
+priv fn effort_of(o: Options) -> Effort {
+    let v = o.speed
+    Effort {
+        tries: if v <= 1 { 4 } else if v <= 2 { 3 } else if v <= 5 { 2 } else { 1 },
+        filters: v <= 3, eighths: v == 0,
+        less_tx: if v <= 1 { 2 } else { 1 },
+        halves: v <= 4, least_half: if v <= 3 { 1 } else { 2 }, half_tested: if v <= 2 { 0 } else { 3 }, half_near: if v <= 2 { 16 } else { 3 },
+        modes: if v <= 1 { 5 } else if v <= 5 { 3 } else { 2 },
+        calm: if v <= 2 { 0 } else if v <= 6 { 40 } else { 60 },
+        patience: if v <= 1 { 16 } else if v <= 6 { 8 } else { 4 },
+        patience_both: if v <= 6 { 12 } else { 6 },
+        enough: if v <= 4 { 12 } else if v <= 6 { 16 } else { 24 }, enough_coded: if v <= 3 { 0 } else if v <= 5 { 6 } else if v <= 6 { 10 } else if v <= 7 { 16 } else if v <= 8 { 28 } else { 50 },
+    }
+}
+
+priv fn Encoder.source(e: Encoder, number: u64) -> Option<std.sync.Shared<Picture>> {
+    if number < e.first_source || number - e.first_source >= e.sources.len() { return .None }
+    if e.sources[number - e.first_source] is .Some(h) { .Some(h.share()) } else { .None }
+}
+
+/// Takes in what a thread has done.
+priv fn Encoder.receive(mut e: Encoder, c: Crew, move x: Outcome) {
+    match move x {
+        .Coded(d) => {
+            let Sheet { id, picture, tiles } = move d
+            e.flying -= 1
+            let old = std.mem.replace(mut e.pictures[id - e.base], .Some(move picture))
+            if move old is .Some(h) { c.drop_picture(move h) }
+            e.slips[id - e.base].sheet = .Some(move tiles)
+            if !e.options.keep { e.tidy(c) }
+        }
+        .Prepared(r) => {
+            let Ready { number, picture, inside } = move r
+            e.asked -= 1
+            let i = number - e.first_source
+            e.insides[i] = move inside
+            let old = std.mem.replace(mut e.sources[i], .Some(std.sync.Shared.new(move picture)))
+            if move old is .Some(h) { c.drop_picture(move h) }
+        }
+        .Found(s) => {
+            e.asked -= 1
+            e.seen.push(move s)
+        }
+    }
+}
+
+/// Writes all pictures whose turn it is.
+priv fn Encoder.write_ready(mut e: Encoder) {
+    while e.written < e.turn {
+        let k = e.written
+        if e.slips[k - e.base].sheet is .None { return }
+        let sheet = std.mem.replace(mut e.slips[k - e.base].sheet, .None)
+        let .Some(tiles) = move sheet else { return }
+        let h = e.slips[k - e.base].head
+        if h.key { for i in 0..4 { e.odds[i] = Odds.start() } }
+        let before = e.odds[h.place]
+        let now = before
+        let t = Tally {}
+        for x in tiles { t.count(x) }
+        let from = e.parts.len()
+        write_picture(h, e.size, e.changer, e.prices, mut now, t, tiles, mut e.parts)
+        e.sizes.push(e.parts.len() - from)
+        if e.options.bitrate is .Some(_) { e.slips[k - e.base].bits = 8 * (e.parts.len() - from) }
+        e.odds[h.place] = adapted(before, now, t, h.key, e.behind_key, h.tx_mode == 4, h.taps == EACH_TAPS, h.fine)
+        e.behind_key = h.key
+        e.written += 1
+        if h.shown { e.seal(true, k) }
+        while e.shown < e.shows.len() && e.shows[e.shown].after <= e.written {
+            e.parts.push_byte(show_again(e.shows[e.shown].place))
+            e.sizes.push(1)
+            let id = e.shows[e.shown].id
+            e.shown += 1
+            e.seal(false, id)
+        }
+    }
+}
+
+/// Ends the packet at hand.
+priv fn Encoder.seal(mut e: Encoder, key: bool, id: u64) {
+    push_index(mut e.parts, e.sizes)
+    e.ready.push(Packet { data: std.mem.replace(mut e.parts, std.bytes.Bytes.new()), key, number: e.given + e.ready.len(), id })
+    e.sizes = []
+}
+
+/// The next packet, in the order of showing. None when more pictures have to be handed in first, or, with `all`, when there are no more.
+pub fn Encoder.pull(mut e: Encoder, c: Crew, all: bool) -> Option<Packet> {
+    loop {
+        while c.done.try_recv().ok() is .Some(d) { e.receive(c, move d) }
+        e.write_ready()
+        e.start(c)
+        e.write_ready()
+        if e.ready.len() > 0 {
+            e.given += 1
+            e.tidy(c)
+            return (try e.ready.remove(0)).ok()
+        }
+        if e.flying + e.asked == 0 || (!all && e.pushed - e.given < e.window()) { return .None }
+        let r = (try c.done.recv()).ok()
+        if move r is .Some(d) { e.receive(c, move d) } else { return .None }
+    }
+}
+
+/// Shows the samples of the picture in a packet, for tests; to be asked for before the next packet.
+pub fn Encoder.look(e: Encoder, id: u64, mut out: std.bytes.Bytes) { if e.pictures[id - e.base] is .Some(h) { h.with { p => p.write(mut out) } } }
+
+/// Gives pictures back that nothing needs any more.
+priv fn Encoder.tidy(mut e: Encoder, c: Crew) {
+    let oldest = e.pushed
+    for s in e.steps { oldest = std.num.min(oldest, s.number) }
+    // The last planned picture is the one that the next group begins at.
+    oldest = std.num.min(oldest, std.num.max(e.planned, 1) - 1)
+    while e.first_source < oldest && !e.sources.is_empty() {
+        let _ = try e.insides.remove(0)
+        let old = (try e.sources.remove(0)).ok()
+        if move old is .Some(x) { if move x is .Some(h) { c.drop_picture(move h) } }
+        e.first_source += 1
+    }
+    let first = e.first_source
+    let done = std.num.max(e.planned, 1) - 1
+    e.seen.retain { x => x.from >= first && x.now >= first && x.now > done }
+    // Encoded pictures that nothing is predicted from any more.
+    for id in std.num.max(e.first_kept, e.base)..e.turn {
+        if e.pictures[id - e.base] is .None { continue }
+        let needed = false
+        for p in e.places { if p is .Some(x) { if x.id == id { needed = true } } }
+        for s in e.steps { if !s.head.key && has(s.from, id) { needed = true } }
+        if e.options.keep {
+            if id >= e.written { needed = true }
+            for x in e.ready { if x.id == id { needed = true } }
+            for i in e.shown..e.shows.len() { if e.shows[i].id == id { needed = true } }
+        }
+        if needed { continue }
+        let old = std.mem.replace(mut e.pictures[id - e.base], .None)
+        if move old is .Some(h) { c.drop_picture(move h) }
+    }
+    e.forget()
+    while e.first_kept < e.written && e.pictures[e.first_kept - e.base] is .None { e.first_kept += 1 }
+}
+
+priv fn has(list: [u64; 3], x: u64) -> bool { list[0] == x || list[1] == x || list[2] == x }
+
+/// Drops what is known of pictures that are written and given back, now and then, so that a long video does not need more memory than a short one.
+priv fn Encoder.forget(mut e: Encoder) {
+    // A bit rate still counts the sizes of the last groups.
+    let end = std.num.min(e.first_kept, e.written)
+    for g in e.counted_groups { end = std.num.min(end, g.from) }
+    let many = if end > e.base { end - e.base } else { 0 }
+    if many >= 256 {
+        let slips: Vec<Slip> = []
+        let pictures: Vec<Option<std.sync.Shared<Picture>>> = Vec.new_linear()
+        std.mem.swap(mut slips, mut e.slips)
+        std.mem.swap(mut pictures, mut e.pictures)
+        let (i, k): (u64, u64) = (0, 0)
+        slips.drain_with { move x =>
+            if i >= many { e.slips.push(move x) }
+            i += 1
+        }
+        pictures.drain_with { move x =>
+            if k >= many { e.pictures.push_linear(move x) } else if move x is .Some(h) { h.release() }
+            k += 1
+        }
+        e.base += many
+    }
+    if e.shown >= 256 {
+        let rest: Vec<Due> = []
+        for i in e.shown..e.shows.len() { rest.push(e.shows[i]) }
+        e.shows = move rest
+        e.shown = 0
+    }
+    if e.planned > e.first_new + 256 {
+        let from = e.planned - 2 - e.first_new
+        e.novelty = e.novelty.slice(from, e.novelty.len())
+        e.first_new += from
+    }
+}
