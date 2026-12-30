@@ -258,14 +258,20 @@ priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails
     }
     if track.blocks.len() != count || ticks <= edit.to_u64() { fail odd }
     let shown = ticks - edit.to_u64()
+    // The edit can end inside of the last packet, whose table entry still has the whole 1024 samples.
+    let cut = 0u64
     if !t.edits.is_empty() && t.edits[0].length != 0 {
         let length = mp4.scale(shown, m.timescale, rate)?
         let given = t.edits[0].length
-        if given != length && given != length + 1 { fail odd }
+        if given != length && given != length + 1 {
+            let kept = mp4.scale(given, rate, m.timescale)?
+            if m.has_moofs || kept >= shown || shown - kept >= last { fail odd }
+            cut = shown - kept
+        }
     }
     // A short fragment specifies a duration only. In a flat MP4 the
     // sample table also signals how many decoded samples to discard.
-    if !m.has_moofs { track.padding = mp4.scale(1024 - last, 1_000_000_000, rate)? }
+    if !m.has_moofs { track.padding = mp4.scale(1024 - last + cut, 1_000_000_000, rate)? }
     track.end = track.blocks[count - 1].time + mp4.scale(last, 1000, rate)?
     let facts: Option<Fragments> = if m.has_moofs { .Some(Fragments { bytes: track.bytes, ticks, step: 1024, start: 0, shown, last: 0 }) } else { .None }
     (move track, facts)
