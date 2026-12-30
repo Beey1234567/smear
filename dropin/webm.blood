@@ -56,19 +56,19 @@ fn webm_step(packets: Vec<mkv.Raw>) -> u64 fails { Hand } {
 
 /// Keep only complete WebM downloads. In particular, never silently drop an
 /// auxiliary stream, the first packet of a lace, a subtitle or a chapter.
-priv fn web_input(fd: std.os.Fd, path: str, video: bool) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
+priv fn web_input(fd: std.os.Fd, path: str, video: bool, timing: MuxTime) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
     let f = mkv.File.read(fd, .Webm)?
     let odd = hand("$path is not a complete single-track WebM download")
     if f.kind != "webm" || f.incomplete || f.damaged != 0 || f.another || f.chapters || !f.attachments.is_empty() ||
        f.tick != 1_000_000 || f.begin != .Some(0) || f.tracks.len() != 1 { fail odd }
     if video && f.tracks[0].step == 0 { f.tracks[0].step = webm_step(f.tracks[0].packets)? }
-    let track = web_blocks(f, 0, video)?
+    let track = web_blocks(f, 0, video, timing)?
     let page = page_of_matroska(path, f, fd, f.size, .Some(track.end))?
     (move page, move track)
 }
 
 /// Validate the WebM clock and codec setup before copying to either container.
-fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp4.Bad } {
+fn web_blocks(f: mkv.File, index: u64, video: bool, timing: MuxTime = .Truncate) -> WebTrack fails { Hand, mp4.Bad } {
     let odd = hand("unsupported WebM track or block timing")
     let t = f.tracks[index]
     if t.packets.is_empty() || t.packets[0].begin() != 0 || !t.packets[0].key || t.stretch != 1.0 ||
@@ -80,7 +80,7 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
         if t.kind != 1 || (t.codec != .Vp9 && t.codec != .Av1) || t.delay != 0 || t.drop_end != 0 ||
            t.step < 1_000_000 || t.step > 1_000_000_000 || t.unit > 0 || t.crop != [0u64; 4] ||
            (t.codec == .Vp9 && !setup.is_empty()) { fail odd }
-        length = t.step / f.tick
+        length = if timing == .Nearest { (t.step + f.tick / 2) / f.tick } else { t.step / f.tick }
     } else {
         if t.kind != 2 || t.codec != .Opus || t.rate != 48000.0 || t.channels < 1 || t.channels > 2 ||
            setup.len() != 19 || !std.bytes.eq(setup[..8], b"OpusHead") || setup[8] != 1 ||
@@ -89,9 +89,8 @@ fn web_blocks(f: mkv.File, index: u64, video: bool) -> WebTrack fails { Hand, mp
         if mp4.scale(t.delay, 48_000, 1_000_000_000)? != skip { fail odd }
         let cut = mp4.scale(t.drop_end, 48_000, 1_000_000_000)?
         if cut >= last.samples.to_u64() { fail odd }
-        // If a block has no duration, FFmpeg truncates its packet length
-        // to whole ticks (including 2.5 ms Opus frames).
-        length = last.samples.to_u64() / 48
+        // Only infer a duration when the block has none of its own.
+        length = (last.samples.to_u64() + (if timing == .Nearest { 24 } else { 0 })) / 48
         if t.last_length != 0 { length = t.last_length }
     }
     let (bytes, prev, after) = (0u64, -1i64, 0u64)
@@ -307,13 +306,17 @@ priv fn web_aac(m: mp4.Movie, index: u64) -> (WebTrack, Option<Fragments>) fails
     (move track, facts)
 }
 
-priv fn web_source(fd: std.os.Fd, path: str, video: bool, matroska: bool) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
-    if container_of(path)? != .Movie { return web_input(fd, path, video)? }
+priv fn web_source(fd: std.os.Fd, path: str, video: bool, matroska: bool, timing: MuxTime) -> (Page, WebTrack) needs { std.sys.Fs } fails { Hand, mp4.Bad, std.sys.IoError } {
+    if container_of(path)? != .Movie { return web_input(fd, path, video, timing)? }
     let m = mp4.Movie.read(fd)?
     if m.tracks.len() != 1 { fail hand("$path is not a single-track download") }
     if video { return web_movie(m, path, matroska)? }
     if !matroska { fail hand("WebM needs Opus audio") }
     let (audio, facts) = web_aac(m, 0)?
+    // The older MOV reader exposes the full AAC frame in a fragment.
+    if timing == .Legacy && m.has_moofs {
+        audio.end = audio.blocks[audio.blocks.len() - 1].time + mp4.scale(1024, 1000, audio.rate)?
+    }
     (page_of_movie(path, m, m.size, facts, true)?, move audio)
 }
 
@@ -357,11 +360,14 @@ pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs
         } else {
             let (a, _) = open_plain(c.inputs[1].name)?
             defer std.sys.Fs.close_quiet(move a)
-            let (picture_page, pictures) = web_source(v, c.inputs[0].name, true, matroska)?
-            let (sound_page, sound) = web_source(a, c.inputs[1].name, false, matroska)?
+            let timing = installed_timing()
+            let legacy = timing == .Legacy
+            let (picture_page, pictures) = web_source(v, c.inputs[0].name, true, matroska, timing)?
+            let (sound_page, sound) = web_source(a, c.inputs[1].name, false, matroska, timing)?
+            if legacy { legacy_matroska(mut pictures, mut sound)? }
             pages.push(move picture_page)
             pages.push(move sound_page)
-            webm_write(place, v, a, pictures, sound, pages, picks, mut told)?
+            webm_write(place, v, a, pictures, sound, pages, picks, mut told, legacy)?
         }
         told.size = size_of_new(place)?
         told.heads = say_copy(p, move pages, picks, format, c.outputs[0].name, .Some(Rate { n: 1000 }), "", "")
@@ -373,15 +379,23 @@ pub fn webm_job(mut c: Command, place: str, p: Pulse, format: str) -> Told needs
     }
 }
 
-/// Older muxers move both streams forward instead of storing AAC
-/// priming and padding. web_aac already added the rounded delay to every
-/// audio block, so only video needs moving. The last AAC packet plays whole.
+/// Older muxers handle a negative start differently for AAC and Opus.
 fn legacy_matroska(mut video: WebTrack, mut audio: WebTrack) fails { mp4.Bad } {
     let shift = mp4.scale(audio.delay, 1, 1_000_000)?
+    if audio.codec == "A_OPUS" {
+        // A separate Opus input starts at negative CodecDelay. Older
+        // muxers rebase its timestamps while keeping pre-skip and padding.
+        for k in mut audio.blocks { k.time += shift }
+        audio.end += shift
+        return
+    }
+    // web_aac already added the rounded AAC delay to every audio block.
+    // Move video to match and let the parser infer each whole packet's duration.
     for k in mut video.blocks { k.time += shift }
     video.end += shift
     audio.delay = 0
     audio.padding = 0
+    audio.step = 0
 }
 
 /// WebM track entries. The output has its own track numbers and UIDs. Put
@@ -421,7 +435,7 @@ priv fn webm_entry(t: WebTrack, l: Line, number: u64) -> std.bytes.Bytes fails {
     } else {
         if t.delay != 0 { mkv.put_number(mut e, 0x56AA, t.delay) }
         if t.codec == "A_OPUS" { mkv.put_number(mut e, 0x56BB, 80_000_000) }
-        if t.codec == "A_AAC" { mkv.put_number(mut e, 0x23E383, t.step) }
+        if t.codec == "A_AAC" && t.step != 0 { mkv.put_number(mut e, 0x23E383, t.step) }
         let a = std.bytes.Bytes.new()
         mkv.put_real(mut a, 0xB5, t.rate.to_f64())
         mkv.put_number(mut a, 0x9F, t.channels)
