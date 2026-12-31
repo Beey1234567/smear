@@ -12,7 +12,7 @@ warm-up. Before each command: mains power, no thermal warning, load below 3.
 """
 import ctypes, json, os, re, shlex, statistics, subprocess, sys, time
 
-ROOT = os.path.expanduser("~/smear")
+ROOT = os.path.expanduser(os.environ.get("BENCH_ROOT", "~/smear"))
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SDR, HDR, LOGO = (f"{ROOT}/media/{f}" for f in ("sdr.mp4", "hdr.mp4", "logo.png"))
 OUT = f"{ROOT}/out"
@@ -144,11 +144,16 @@ def run(name, round_no, label):
     p = subprocess.run(["/usr/bin/time", "-l", *CMD[name], target], capture_output=True, text=True)
     wall, busy = time.monotonic() - t, busy_seconds() - busy
     err = p.stderr
+
+    def stat(pat, cast=int, default=0):
+        m = re.search(pat, err)
+        return cast(m[1]) if m else default
+
     row = dict(name=name, label=label, round=round_no, rc=p.returncode, wall=round(wall, 3),
-               cpu=sum(float(re.search(rf"([\d.]+) {k}", err)[1]) for k in ("user", "sys")),
+               cpu=round(sum(stat(rf"([\d.]+) {k}", float, 0.0) for k in ("user", "sys")), 3),
                machine_cpu=round(busy, 2),
-               footprint=int(re.search(r"(\d+)\s+peak memory footprint", err)[1]),
-               rss=int(re.search(r"(\d+)\s+maximum resident", err)[1]),
+               footprint=stat(r"(\d+)\s+peak memory footprint"),
+               rss=stat(r"(\d+)\s+maximum resident"),
                size=os.path.getsize(target) if p.returncode == 0 else 0, waited=waited, load=round(load, 2),
                therm_same=therm == sh("pmset", "-g", "therm"),
                therm="ok" if therm.count("No ") >= 3 else therm, at=time.strftime("%H:%M:%S"))
@@ -163,10 +168,11 @@ def run(name, round_no, label):
 
 
 def show():
-    rows = [json.loads(l) for l in open(LOG)]
+    with open(LOG) as f:
+        rows = [json.loads(l) for l in f]
     med = {}
     for label in sorted({r["label"] for r in rows}):
-        rs = [r for r in rows if r["label"] == label and r["round"] > 0]
+        rs = [r for r in rows if r["label"] == label and r["round"] > 0 and r.get("rc", 0) == 0]
         if not rs:
             continue
         w = [r["wall"] for r in rs]
