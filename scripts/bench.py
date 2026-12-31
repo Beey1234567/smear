@@ -176,11 +176,10 @@ def show():
         print(f"{label:9} {rs[0]['name']:9} n={len(w)} median {med[label]:.2f} s ({min(w):.2f}-{max(w):.2f}) "
               f"first/last {drift:.1f}% cpu {m('cpu'):.1f} machine {m('machine_cpu'):.1f} "
               f"footprint {m('footprint') / 2**20:.0f} MiB rss {m('rss') / 2**20:.0f} MiB size {m('size') / 1e6:.1f} MB")
-    for n in "1234":
-        if f"job{n}-ours" in med:
+       for n in "1234":
+        if all(f"job{n}-{k}" in med for k in ("ours", "A", "B")):
             o = med[f"job{n}-ours"]
             print(f"job {n}: ours is {med[f'job{n}-B'] / o:.2f} x B, {med[f'job{n}-A'] / o:.2f} x A")
-
 
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
